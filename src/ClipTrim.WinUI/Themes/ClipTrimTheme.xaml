@@ -19,6 +19,7 @@
             <SolidColorBrush x:Key="CT.ButtonPressedBrush" Color="#33FFFFFF" />
             <SolidColorBrush x:Key="CT.InnerPanelBrush" Color="#14FFFFFF" />
             <SolidColorBrush x:Key="CT.WindowEdgeBrush" Color="#26FFFFFF" />
+            <SolidColorBrush x:Key="CT.CloseHoverBrush" Color="#C42B1C" />
         </ResourceDictionary>
         <ResourceDictionary x:Key="Light">
             <SolidColorBrush x:Key="CT.ShadowBrush" Color="#14000000" />
@@ -28,6 +29,7 @@
             <SolidColorBrush x:Key="CT.ButtonPressedBrush" Color="#1F000000" />
             <SolidColorBrush x:Key="CT.InnerPanelBrush" Color="#0A000000" />
             <SolidColorBrush x:Key="CT.WindowEdgeBrush" Color="#14000000" />
+            <SolidColorBrush x:Key="CT.CloseHoverBrush" Color="#C42B1C" />
         </ResourceDictionary>
         <ResourceDictionary x:Key="HighContrast">
             <SolidColorBrush x:Key="CT.ShadowBrush" Color="Transparent" />
@@ -37,6 +39,7 @@
             <SolidColorBrush x:Key="CT.ButtonPressedBrush" Color="Transparent" />
             <SolidColorBrush x:Key="CT.InnerPanelBrush" Color="Transparent" />
             <SolidColorBrush x:Key="CT.WindowEdgeBrush" Color="Transparent" />
+            <SolidColorBrush x:Key="CT.CloseHoverBrush" Color="Transparent" />
         </ResourceDictionary>
     </ResourceDictionary.ThemeDictionaries>
 
@@ -331,5 +334,98 @@
         <Setter Property="Height" Value="4" />
         <Setter Property="CornerRadius" Value="2" />
         <Setter Property="Foreground" Value="{ThemeResource AccentFillColorDefaultBrush}" />
+    </Style>
+
+    <!-- ===== 自前キャプション（ウィンドウ右上の最小化・最大化・閉じる） ===== -->
+    <!-- ネイティブのキャプション帯を消しているため、ヘッダの右端に自前で置く（46x32・角丸6）。 -->
+    <ControlTemplate x:Key="CT.CaptionButtonTemplate" TargetType="Button">
+        <Grid x:Name="CaptionRoot" RenderTransformOrigin="0.5,0.5" Background="Transparent">
+            <Grid.RenderTransform>
+                <ScaleTransform x:Name="CaptionScale" ScaleX="1" ScaleY="1" />
+            </Grid.RenderTransform>
+            <Border x:Name="CaptionSurface"
+                    Background="{TemplateBinding Background}"
+                    CornerRadius="{TemplateBinding CornerRadius}" />
+            <ContentPresenter
+                Content="{TemplateBinding Content}"
+                Padding="{TemplateBinding Padding}"
+                HorizontalAlignment="Center"
+                VerticalAlignment="Center" />
+            <VisualStateManager.VisualStateGroups>
+                <VisualStateGroup x:Name="CommonStates">
+                    <VisualState x:Name="Normal" />
+                    <VisualState x:Name="PointerOver">
+                        <VisualState.Setters>
+                            <Setter Target="CaptionSurface.Background" Value="{ThemeResource CT.ButtonHoverBrush}" />
+                        </VisualState.Setters>
+                    </VisualState>
+                    <VisualState x:Name="Pressed">
+                        <VisualState.Setters>
+                            <Setter Target="CaptionSurface.Background" Value="{ThemeResource CT.ButtonPressedBrush}" />
+                        </VisualState.Setters>
+                    </VisualState>
+                    <VisualState x:Name="Disabled">
+                        <VisualState.Setters>
+                            <Setter Target="CaptionRoot.Opacity" Value="0.4" />
+                        </VisualState.Setters>
+                    </VisualState>
+                </VisualStateGroup>
+            </VisualStateManager.VisualStateGroups>
+        </Grid>
+    </ControlTemplate>
+
+    <!-- 閉じるボタンだけホバーを赤系にする（Windows の標準と同じ振る舞い）。 -->
+    <ControlTemplate x:Key="CT.CaptionCloseTemplate" TargetType="Button">
+        <Grid x:Name="CaptionRoot" Background="Transparent">
+            <Border x:Name="CaptionSurface"
+                    Background="{TemplateBinding Background}"
+                    CornerRadius="{TemplateBinding CornerRadius}" />
+            <ContentPresenter
+                Content="{TemplateBinding Content}"
+                Padding="{TemplateBinding Padding}"
+                HorizontalAlignment="Center"
+                VerticalAlignment="Center" />
+            <VisualStateManager.VisualStateGroups>
+                <VisualStateGroup x:Name="CommonStates">
+                    <VisualState x:Name="Normal" />
+                    <VisualState x:Name="PointerOver">
+                        <VisualState.Setters>
+                            <Setter Target="CaptionSurface.Background" Value="{ThemeResource CT.CloseHoverBrush}" />
+                        </VisualState.Setters>
+                    </VisualState>
+                    <VisualState x:Name="Pressed">
+                        <VisualState.Setters>
+                            <Setter Target="CaptionSurface.Background" Value="{ThemeResource CT.CloseHoverBrush}" />
+                            <Setter Target="CaptionSurface.Opacity" Value="0.8" />
+                        </VisualState.Setters>
+                    </VisualState>
+                    <VisualState x:Name="Disabled">
+                        <VisualState.Setters>
+                            <Setter Target="CaptionRoot.Opacity" Value="0.4" />
+                        </VisualState.Setters>
+                    </VisualState>
+                </VisualStateGroup>
+            </VisualStateManager.VisualStateGroups>
+        </Grid>
+    </ControlTemplate>
+
+    <Style x:Key="CT.CaptionButton" TargetType="Button">
+        <Setter Property="Width" Value="46" />
+        <Setter Property="Height" Value="32" />
+        <Setter Property="MinWidth" Value="0" />
+        <Setter Property="Padding" Value="0" />
+        <Setter Property="CornerRadius" Value="6" />
+        <Setter Property="FontSize" Value="10" />
+        <Setter Property="Background" Value="{ThemeResource SubtleFillColorTransparentBrush}" />
+        <Setter Property="BorderThickness" Value="0" />
+        <Setter Property="Foreground" Value="{ThemeResource TextFillColorSecondaryBrush}" />
+        <Setter Property="UseSystemFocusVisuals" Value="True" />
+        <Setter Property="HorizontalContentAlignment" Value="Center" />
+        <Setter Property="VerticalContentAlignment" Value="Center" />
+        <Setter Property="Template" Value="{StaticResource CT.CaptionButtonTemplate}" />
+    </Style>
+
+    <Style x:Key="CT.CaptionCloseButton" TargetType="Button" BasedOn="{StaticResource CT.CaptionButton}">
+        <Setter Property="Template" Value="{StaticResource CT.CaptionCloseTemplate}" />
     </Style>
 </ResourceDictionary>

@@ -1,5 +1,8 @@
 using ClipTrim.Desktop.Interop;
 using ClipTrim.Core.Abstractions;
+using Microsoft.UI;
+using Microsoft.UI.Windowing;
+using Windows.Graphics;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
@@ -10,7 +13,7 @@ namespace ClipTrim.Desktop.Hosting;
 /// トップレベル Win32 ウィンドウ。XAML Island と動画 HWND を並べるだけの薄いホスト（technical-spec §2）。
 /// レイアウト・DPI・フォーカス・ライフサイクルを仲介する。
 /// </summary>
-internal sealed class MainWindow : NativeWindow, IPreviewSurfaceHost
+internal sealed class MainWindow : NativeWindow, IPreviewSurfaceHost, IWindowChromeHost
 {
     private const int DefaultWidthDip = 1280;
     private const int DefaultHeightDip = 820;
@@ -22,6 +25,8 @@ internal sealed class MainWindow : NativeWindow, IPreviewSurfaceHost
     private PreviewOverlayWindow? _overlay;
     private FrameworkElement? _content;
     private bool _videoVisible = true;
+    private AppWindow? _appWindow;
+    private bool _wasMaximized;
 
     public MainWindow()
         : base("ClipTrim.MainWindow")
@@ -66,6 +71,7 @@ internal sealed class MainWindow : NativeWindow, IPreviewSurfaceHost
     protected override void OnCreated()
     {
         ApplyTitleBarTheme();
+        ConfigureModernTitleBar();
 
         // 診断用: 起動直後に映像 HWND を仮の矩形へ置く（MainView からの通知が来たら上書きされる）。
 
@@ -131,6 +137,44 @@ internal sealed class MainWindow : NativeWindow, IPreviewSurfaceHost
         if (IsHandleCreated) NativeMethods.SetWindowText(Handle, string.IsNullOrWhiteSpace(title) ? "ClipTrim" : title);
     }
 
+    // ---- 自前キャプション（ネイティブのタイトルバーを持たない） ----
+
+    public bool IsMaximized => IsHandleCreated && NativeMethods.IsZoomed(Handle);
+
+    public event EventHandler<WindowChromeState>? StateChanged;
+
+    /// <summary>ヘッダのドラッグでウィンドウを動かす。システムの移動ループに入るため、画面端のスナップも効く。</summary>
+    public void BeginDragMove()
+    {
+        if (!IsHandleCreated) return;
+        NativeMethods.ReleaseCapture();
+        NativeMethods.SendMessage(Handle, NativeMethods.WM_NCLBUTTONDOWN, NativeMethods.HTCAPTION, IntPtr.Zero);
+    }
+
+    public void Minimize()
+    {
+        if (IsHandleCreated) NativeMethods.ShowWindow(Handle, NativeMethods.SW_MINIMIZE);
+    }
+
+    public void ToggleMaximize()
+    {
+        if (!IsHandleCreated) return;
+        NativeMethods.ShowWindow(Handle, IsMaximized ? NativeMethods.SW_RESTORE : NativeMethods.SW_MAXIMIZE);
+    }
+
+    public void Close()
+    {
+        if (IsHandleCreated) NativeMethods.SendMessage(Handle, NativeMethods.WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
+    }
+
+    private void RaiseChromeStateIfChanged()
+    {
+        var maximized = IsMaximized;
+        if (maximized == _wasMaximized) return;
+        _wasMaximized = maximized;
+        StateChanged?.Invoke(this, new WindowChromeState(maximized));
+    }
+
     public void FocusXaml()
     {
         _island?.FocusContent();
@@ -173,6 +217,64 @@ internal sealed class MainWindow : NativeWindow, IPreviewSurfaceHost
         }
     }
 
+    /// <summary>
+    /// クラシックなタイトルバーをやめて、中身と一体化したモダンなキャプションへ切り替える。
+    /// Win32 ホストでも AppWindowTitleBar が使える環境では、クライアント領域をキャプションまで広げる。
+    /// </summary>
+    private void ConfigureModernTitleBar()
+    {
+        try
+        {
+            var windowId = Microsoft.UI.Win32Interop.GetWindowIdFromWindow(Handle);
+            _appWindow = AppWindow.GetFromWindowId(windowId);
+            var supported = AppWindowTitleBar.IsCustomizationSupported();
+            Log.Write($"titlebar: customizationSupported={supported}");
+
+            if (!supported)
+            {
+                Log.Write("titlebar: カスタムタイトルバー非対応のため従来のキャプションを使います");
+                return;
+            }
+
+            var titleBar = _appWindow.TitleBar;
+            titleBar.ExtendsContentIntoTitleBar = true;
+            titleBar.ButtonBackgroundColor = Colors.Transparent;
+            titleBar.ButtonInactiveBackgroundColor = Colors.Transparent;
+            titleBar.ButtonHoverBackgroundColor = ColorHelper.FromArgb(0x24, 0xFF, 0xFF, 0xFF);
+            titleBar.ButtonPressedBackgroundColor = ColorHelper.FromArgb(0x3A, 0xFF, 0xFF, 0xFF);
+            titleBar.ButtonForegroundColor = null;
+            titleBar.ButtonInactiveForegroundColor = null;
+
+            // キャプション帯の高さを詰める（対応 SDK のみ）。
+            try
+            {
+                titleBar.PreferredHeightOption = Microsoft.UI.Windowing.TitleBarHeightOption.Collapsed;
+                Log.Write("titlebar: PreferredHeightOption=Collapsed");
+            }
+            catch (Exception ex)
+            {
+                Log.Write("titlebar: PreferredHeightOption 未対応: " + ex.Message);
+            }
+
+            // キャプション帯を DWM の Mica で描かせる（未設定だと黒い帯が残る）。
+            var backdropType = 2; // DWMSBT_MAINWINDOW
+            var hr = Interop.NativeMethods.DwmSetWindowAttribute(Handle, 38 /* DWMWA_SYSTEMBACKDROP_TYPE */, ref backdropType, sizeof(int));
+            Log.Write($"titlebar: systemBackdropType=MAINWINDOW hr={hr}");
+
+            // 角丸（Windows 11）。枠の丸みを中身の角丸と揃える。
+            var corner = 2; // DWMWCP_ROUND
+            Interop.NativeMethods.DwmSetWindowAttribute(Handle, 33 /* DWMWA_WINDOW_CORNER_PREFERENCE */, ref corner, sizeof(int));
+
+            Log.Write("titlebar: ExtendsContentIntoTitleBar=true");
+
+            LayoutClientArea();
+        }
+        catch (Exception ex)
+        {
+            Log.Write("titlebar: 設定に失敗しました: " + ex.Message);
+        }
+    }
+
     private static bool IsSystemDarkTheme()
     {
         try
@@ -197,6 +299,7 @@ internal sealed class MainWindow : NativeWindow, IPreviewSurfaceHost
                 return IntPtr.Zero;
             case NativeMethods.WM_SIZE:
                 LayoutClientArea();
+                RaiseChromeStateIfChanged();
                 return IntPtr.Zero;
             case NativeMethods.WM_DPICHANGED:
             {

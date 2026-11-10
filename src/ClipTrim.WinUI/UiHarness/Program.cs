@@ -49,6 +49,7 @@ internal static class Program
         await Run("MainViewModel: 最近使った動画（最大10件・起動時に一覧）", TestRecentVideos);
         await Run("レイアウト: 960/1120 DIP の折り畳みと 125/150/200% の DIP→物理丸め", TestDpiAndLayout);
         await Run("外部通知と起動時の未完成出力の案内（利用者の承認時だけ整理）", TestExternalNoticeAndResiduals);
+        await Run("自前キャプション: 最小化・最大化/元に戻す・閉じる・ドラッグ・ダブルタップ", TestWindowCaption);
         await Run("スレッド親和性: 通知はすべて UI スレッドで発火する（RPC_E_WRONG_THREAD の再発防止）", TestUiThreadAffinity);
         await Run("ObservableObject: 別スレッドからの通知を UI スレッドへ移送する", TestObservableDispatcherGuard);
 
@@ -1295,6 +1296,109 @@ internal static class Program
         Check(prefetchWatch.Elapsed.TotalMilliseconds < 300, "1画面分(40枚)が300ms以内: " + prefetchWatch.ElapsedMilliseconds + "ms");
         Console.WriteLine($"      1画面分 {perView} 枚: 単発 {singleWatch.ElapsedMilliseconds}ms → バッチ {batchWatch.ElapsedMilliseconds}ms / " +
                           $"索引完成後の先回り {prefetchWatch.ElapsedMilliseconds}ms（{prefetched} 枚・ホバーはキャッシュヒット）");
+    }
+
+    // ---------------- 26.5 自前キャプション ----------------
+
+    /// <summary>
+    /// ネイティブのキャプション帯を消したので、ヘッダから 最小化 / 最大化（元に戻す） / 閉じる を操作する。
+    /// ヘッダの空白部分だけがドラッグ開始とダブルタップの対象で、ボタンの上では動かないことを実測する。
+    /// </summary>
+    private static Task TestWindowCaption()
+    {
+        var host = new FakeWindowChromeHost();
+        var caption = new WindowCaptionController();
+        var changed = 0;
+        caption.Changed += (_, _) => changed++;
+
+        // 未接続でも落ちない・何もしない
+        Check(!caption.IsAttached, "最初は未接続");
+        caption.Minimize();
+        caption.ToggleMaximize();
+        caption.Close();
+        CheckEqual(host.MinimizeCalls, 0, "未接続では最小化を呼ばない");
+        CheckEqual(host.CloseCalls, 0, "未接続では閉じるを呼ばない");
+        Check(!caption.TryBeginDrag(isLeftButton: true, isInteractiveControl: false), "未接続ではドラッグしない");
+
+        caption.Attach(host);
+        Check(caption.IsAttached, "接続できる");
+        Check(changed >= 1, "接続時に UI へ通知する: " + changed);
+
+        // 最小化・閉じるは1回ずつ呼ばれる
+        caption.Minimize();
+        CheckEqual(host.MinimizeCalls, 1, "最小化が1回");
+        caption.Close();
+        CheckEqual(host.CloseCalls, 1, "閉じるが1回");
+
+        // 最大化は状態が変わると UI 側へ反映される
+        Check(!caption.IsMaximized, "通常は未最大化");
+        var before = changed;
+        caption.ToggleMaximize();
+        CheckEqual(host.ToggleMaximizeCalls, 1, "最大化を要求する");
+        host.SetMaximized(true);
+        Check(caption.IsMaximized, "最大化状態が反映される");
+        Check(changed > before, "最大化で UI へ通知する");
+        host.SetMaximized(true);
+        CheckEqual(changed, before + 1, "同じ状態の再通知はしない");
+
+        // ヘッダの空白部分: 左ボタンならドラッグ開始
+        Check(caption.TryBeginDrag(isLeftButton: true, isInteractiveControl: false), "空白のドラッグで移動を開始");
+        CheckEqual(host.BeginDragMoveCalls, 1, "BeginDragMove が1回");
+        // ボタン・入力欄の上、右ボタンでは開始しない
+        Check(!caption.TryBeginDrag(isLeftButton: true, isInteractiveControl: true), "ボタンの上ではドラッグしない");
+        Check(!caption.TryBeginDrag(isLeftButton: false, isInteractiveControl: false), "左ボタン以外ではドラッグしない");
+        CheckEqual(host.BeginDragMoveCalls, 1, "ボタン・右ボタンでは呼ばれない");
+
+        // ダブルタップで最大化（ボタンの上では何もしない）
+        Check(caption.TryToggleMaximizeOnDoubleTap(isInteractiveControl: false), "空白のダブルタップで最大化");
+        CheckEqual(host.ToggleMaximizeCalls, 2, "ToggleMaximize が2回");
+        Check(!caption.TryToggleMaximizeOnDoubleTap(isInteractiveControl: true), "ボタンのダブルタップは無視");
+        CheckEqual(host.ToggleMaximizeCalls, 2, "ボタン上では増えない");
+
+        // 元に戻す
+        host.SetMaximized(false);
+        Check(!caption.IsMaximized, "元に戻すと未最大化へ戻る");
+
+        // 切断後は呼ばない
+        caption.Detach();
+        caption.Minimize();
+        caption.Close();
+        CheckEqual(host.MinimizeCalls, 1, "切断後は最小化を呼ばない");
+        CheckEqual(host.CloseCalls, 1, "切断後は閉じるを呼ばない");
+        Console.WriteLine($"      最小化 {host.MinimizeCalls} / 最大化 {host.ToggleMaximizeCalls} / 閉じる {host.CloseCalls} / " +
+                          $"ドラッグ {host.BeginDragMoveCalls} / UI への通知 {changed} 回");
+        return Task.CompletedTask;
+    }
+
+    /// <summary>ウィンドウ操作を数えるだけのホスト（Desktop の MainWindow の代わり）。</summary>
+    private sealed class FakeWindowChromeHost : IWindowChromeHost
+    {
+        public bool IsMaximized { get; private set; }
+
+        public int BeginDragMoveCalls { get; private set; }
+
+        public int MinimizeCalls { get; private set; }
+
+        public int ToggleMaximizeCalls { get; private set; }
+
+        public int CloseCalls { get; private set; }
+
+        public event EventHandler<WindowChromeState>? StateChanged;
+
+        public void SetMaximized(bool maximized)
+        {
+            if (IsMaximized == maximized) return;
+            IsMaximized = maximized;
+            StateChanged?.Invoke(this, new WindowChromeState(maximized));
+        }
+
+        public void BeginDragMove() => BeginDragMoveCalls++;
+
+        public void Minimize() => MinimizeCalls++;
+
+        public void ToggleMaximize() => ToggleMaximizeCalls++;
+
+        public void Close() => CloseCalls++;
     }
 
     /// <summary>昇順に並べた値の分位点（線形補間）。</summary>

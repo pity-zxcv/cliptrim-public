@@ -144,6 +144,28 @@ ISourceDeletionService / ISourceRemovalService / IFileDialogService。
 - 選択中のクリップはアクセントの枠 + 「対象」バッジ、ホバーではアクセントの縁を 150ms でフェード
   （`ClipCard.xaml.cs` の `AnimateHoverRing`）。色だけで区別しない原則は維持。
 
+### 自前キャプション（ネイティブのタイトルバーを消したあとのウィンドウ操作）
+
+Desktop は AppWindowTitleBar の `ExtendsContentIntoTitleBar = true` + `PreferredHeightOption = Collapsed`
+でネイティブのキャプション帯を消している（リサイズ枠だけプラットフォームが持つ）。UI 側はヘッダを
+そのままウィンドウのキャプションにする。
+
+- `MainView.AttachWindowChrome(IWindowChromeHost)`: Desktop の AppHost が MainView 生成後・Loaded 前に呼ぶ。
+  `Hosting/WindowCaptionController` が `IWindowChromeHost` を保持し、`StateChanged` を購読して
+  最大化状態を UI に反映する（最大化ボタンのアイコン E922/E923、ツールチップ、ヘッダの角丸）。
+- ヘッダは上端に密着（ルートの余白は上下左右 10 のうち上だけ 0）。通常は上角も含めて角丸 16、
+  最大化時は上角 0（DWM が四角になるため）。下と左右は 10 のまま。
+- ヘッダ右端に 46×32・角丸 6 のキャプションボタン: 最小化 `E921` / 最大化・元に戻す `E922`・`E923` /
+  閉じる `E8BB`（Segoe Fluent Icons）。ホバーは半透明の背景（`CT.ButtonHoverBrush`）、
+  閉じるだけ `CT.CloseHoverBrush`（#C42B1C）に変わる。テンプレートは `CT.CaptionButtonTemplate` /
+  `CT.CaptionCloseTemplate`、スタイルは `CT.CaptionButton` / `CT.CaptionCloseButton`。
+- 操作: ヘッダの空白部分を左ボタンで押すと `BeginDragMove()`（システムの移動ループ＝スナップ有効）、
+  ダブルタップで `ToggleMaximize()`。ボタン・入力欄の上（`ButtonBase/TextBox/ComboBox/CheckBox/
+  Slider/ToggleSwitch/ScrollBar` など）では開始しない。最小化 / 最大化 / 閉じるは各ボタンから呼ぶ。
+- 検証（UiHarness 27 項目目）: Fake の `IWindowChromeHost` を渡し、最小化・最大化・閉じるが
+  それぞれ 1 回ずつ呼ばれること、空白ドラッグで `BeginDragMove` が呼ばれボタン上では呼ばれないこと、
+  ダブルタップで `ToggleMaximize` が呼ばれること、未接続・切断後は何もしないことを実測している。
+
 ### 検証
 
 - ビルド 0 警告 / 0 エラー、UiHarness 26 項目すべて成功。

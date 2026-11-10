@@ -41,6 +41,7 @@ public sealed partial class MainView : UserControl, IAppShellView, IExternalNoti
     private const double HandleHitWidth = TimelineLayout.HandleHitWidth;
 
     private readonly PreviewRectTracker _previewTracker = new();
+    private readonly WindowCaptionController _caption = new();
     private IPreviewSurfaceHost? _previewHost;
     private bool _disposed;
     private bool _isRebuildingTimeline;
@@ -115,6 +116,77 @@ public sealed partial class MainView : UserControl, IAppShellView, IExternalNoti
 
     /// <summary>ホストが入力を受け取る状態か（OS ダイアログからの復帰時などに参照）。</summary>
     public bool WantsKeyboardFocus => IsLoaded && !_disposed;
+
+    // ---- 自前キャプション（ネイティブのタイトルバーを持たない） ----
+
+    /// <summary>
+    /// ウィンドウ操作の口を受け取る（Desktop の AppHost が MainView 生成後・Loaded 前に呼ぶ）。
+    /// 最大化状態の変化はここで購読し、ボタンのアイコンとヘッダの角丸へ反映する。
+    /// </summary>
+    public void AttachWindowChrome(IWindowChromeHost host)
+    {
+        ArgumentNullException.ThrowIfNull(host);
+        _caption.Changed -= OnCaptionChanged;
+        _caption.Changed += OnCaptionChanged;
+        _caption.Attach(host);
+        UpdateWindowChromeVisuals();
+    }
+
+    private void OnCaptionChanged(object? sender, EventArgs e) => RunOnUiThread(UpdateWindowChromeVisuals);
+
+    /// <summary>最大化中はヘッダの上角を角丸にしない（DWM が四角にするため）。</summary>
+    private void UpdateWindowChromeVisuals()
+    {
+        var maximized = _caption.IsMaximized;
+        if (CaptionMaximizeIcon is not null) CaptionMaximizeIcon.Glyph = maximized ? "\uE923" : "\uE922";
+        if (CaptionMaximizeButton is not null)
+        {
+            ToolTipService.SetToolTip(CaptionMaximizeButton, maximized ? "元に戻す" : "最大化");
+        }
+        if (HeaderCard is not null)
+        {
+            HeaderCard.CornerRadius = maximized ? new CornerRadius(0, 0, 16, 16) : new CornerRadius(16);
+        }
+    }
+
+    private void OnCaptionMinimizeClicked(object sender, RoutedEventArgs e) => _caption.Minimize();
+
+    private void OnCaptionMaximizeClicked(object sender, RoutedEventArgs e) => _caption.ToggleMaximize();
+
+    private void OnCaptionCloseClicked(object sender, RoutedEventArgs e) => _caption.Close();
+
+    /// <summary>ヘッダの空白部分を左ボタンで押したらウィンドウの移動を始める（ボタンの上では始めない）。</summary>
+    private void OnHeaderPointerPressed(object sender, PointerRoutedEventArgs e)
+    {
+        var properties = e.GetCurrentPoint(RootLayer).Properties;
+        if (!properties.IsLeftButtonPressed) return;
+
+        var interactive = IsInteractiveSource(e.OriginalSource as DependencyObject);
+        if (_caption.TryBeginDrag(isLeftButton: true, isInteractiveControl: interactive)) e.Handled = true;
+    }
+
+    /// <summary>ヘッダのダブルタップで最大化/元に戻す（ボタンの上では何もしない）。</summary>
+    private void OnHeaderDoubleTapped(object sender, DoubleTappedRoutedEventArgs e)
+    {
+        var interactive = IsInteractiveSource(e.OriginalSource as DependencyObject);
+        if (_caption.TryToggleMaximizeOnDoubleTap(interactive)) e.Handled = true;
+    }
+
+    /// <summary>押された要素が操作部品（ボタン・入力欄など）の中かどうか。ドラッグ開始の判定に使う。</summary>
+    private static bool IsInteractiveSource(DependencyObject? source)
+    {
+        var current = source;
+        while (current is not null)
+        {
+            if (current is ButtonBase or TextBox or PasswordBox or RichEditBox or AutoSuggestBox
+                or ComboBox or CheckBox or RadioButton or Slider or ToggleSwitch or ScrollBar)
+            {
+                return true;
+            }
+            current = VisualTreeHelper.GetParent(current);
+        }
+        return false;
+    }
 
     /// <summary>
     /// ホスト側の問題（元動画を読み取り専用で保持できなかった等）を通知帯へ出す。
@@ -219,6 +291,8 @@ public sealed partial class MainView : UserControl, IAppShellView, IExternalNoti
         ViewModel.TimelineChanged -= OnTimelineChanged;
         ViewModel.PropertyChanged -= OnViewModelPropertyChanged;
         ViewModel.HoverThumbnailChanged -= OnHoverThumbnailChanged;
+        _caption.Changed -= OnCaptionChanged;
+        _caption.Detach();
         ViewModel.Dispose();
     }
 

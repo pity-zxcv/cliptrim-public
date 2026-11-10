@@ -166,6 +166,9 @@ public interface IAppShellView : IPreviewInputTarget
     /// <summary>映像 HWND を置く先を渡す。Loaded 前に呼ばれる。</summary>
     void AttachPreviewSurface(IPreviewSurfaceHost host);
 
+    /// <summary>自前キャプション（最小化・最大化・閉じる・ドラッグ）の操作先を渡す。Loaded 前に呼ばれる。</summary>
+    void AttachWindowChrome(IWindowChromeHost host);
+
     /// <summary>アプリ全体のキー入力を受け取る状態かどうか（OS ダイアログからの復帰時などに参照）。</summary>
     bool WantsKeyboardFocus { get; }
 }
@@ -226,4 +229,27 @@ public interface IThumbnailBatchService
         IReadOnlyList<ThumbnailRequest> requests,
         IProgress<ThumbnailBatchProgress>? progress = null,
         CancellationToken cancellationToken = default);
+}
+
+/// <summary>ウィンドウのキャプション操作の状態。</summary>
+public sealed record WindowChromeState(bool IsMaximized);
+
+/// <summary>
+/// ネイティブのタイトルバーを持たないウィンドウの操作（ドラッグ移動・最小化・最大化・閉じる）。
+/// UI は自前のキャプション（ヘッダ）からこの契約を呼ぶ。ウィンドウのリサイズ枠はプラットフォームが持つ。
+/// </summary>
+public interface IWindowChromeHost
+{
+    bool IsMaximized { get; }
+
+    /// <summary>ヘッダのドラッグ開始。システムの移動ループに入るので、スナップも有効になる。</summary>
+    void BeginDragMove();
+
+    void Minimize();
+
+    void ToggleMaximize();
+
+    void Close();
+
+    event EventHandler<WindowChromeState>? StateChanged;
 }

@@ -59,7 +59,8 @@
                 IsHitTestVisible="False" />
         <Border BorderBrush="{ThemeResource CT.WindowEdgeBrush}" BorderThickness="1" IsHitTestVisible="False" />
 
-        <Grid Padding="10" RowSpacing="0">
+        <!-- 上は 0（ヘッダがウィンドウのキャプションになる）。左右と下は外周 10。 -->
+        <Grid Padding="10,0,10,10" RowSpacing="0">
             <Grid.RowDefinitions>
                 <RowDefinition Height="Auto" />
                 <RowDefinition Height="*" />
@@ -70,8 +71,10 @@
                 <RowDefinition Height="Auto" />
             </Grid.RowDefinitions>
 
-            <!-- 0: ヘッダ（ファイル情報と録画の切り替え） -->
-            <views:CardSurface Grid.Row="0" Margin="0,0,0,10" Padding="16,12,14,12">
+            <!-- 0: ヘッダ = 自前キャプション（ファイル情報・録画の切り替え・ウィンドウ操作） -->
+            <views:CardSurface x:Name="HeaderCard" Grid.Row="0" Margin="0,0,0,10" Padding="16,12,14,12"
+                               PointerPressed="OnHeaderPointerPressed"
+                               DoubleTapped="OnHeaderDoubleTapped">
                 <Grid ColumnSpacing="12">
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="Auto" />
@@ -106,10 +109,25 @@
                                 Command="{Binding NextRecordingCommand}" />
                     </StackPanel>
 
-                    <TextBlock Grid.Column="3" />
-                    <Button Grid.Column="4" Style="{StaticResource CT.ButtonIcon}" Content="?"
+                    <Button Grid.Column="3" Style="{StaticResource CT.ButtonIcon}" Content="?"
                             VerticalAlignment="Center" Command="{Binding ToggleHelpCommand}"
                             ToolTipService.ToolTip="ショートカット一覧 (?)" />
+
+                    <!-- 自前のキャプションボタン（最小化・最大化/元に戻す・閉じる） -->
+                    <StackPanel Grid.Column="4" Orientation="Horizontal" Spacing="2" VerticalAlignment="Center">
+                        <Button x:Name="CaptionMinimizeButton" Style="{StaticResource CT.CaptionButton}"
+                                Click="OnCaptionMinimizeClicked" ToolTipService.ToolTip="最小化">
+                            <FontIcon Glyph="&#xE921;" FontSize="10" />
+                        </Button>
+                        <Button x:Name="CaptionMaximizeButton" Style="{StaticResource CT.CaptionButton}"
+                                Click="OnCaptionMaximizeClicked" ToolTipService.ToolTip="最大化">
+                            <FontIcon x:Name="CaptionMaximizeIcon" Glyph="&#xE922;" FontSize="10" />
+                        </Button>
+                        <Button x:Name="CaptionCloseButton" Style="{StaticResource CT.CaptionCloseButton}"
+                                Click="OnCaptionCloseClicked" ToolTipService.ToolTip="閉じる">
+                            <FontIcon Glyph="&#xE8BB;" FontSize="10" />
+                        </Button>
+                    </StackPanel>
                 </Grid>
             </views:CardSurface>
 

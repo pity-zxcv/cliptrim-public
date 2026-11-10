@@ -166,7 +166,7 @@ WinUI の標準テーマ（ThemeResource）を正本に、余白の多いカー�
 | 文字 | Title 15 / SectionTitle 13 / Body 12 / Caption 11（SemiBold は見出しのみ）、数値は Consolas 12 |
 | ボタン | 通常・プライマリ（アクセント）・ゴースト・アイコン・小。ホバー 1.03（140ms）・押下 0.985・無効 0.4 |
 | アクセント | システムアクセント（選択中のクリップ、再生位置、プライマリボタン、フォーカス枠）。色だけに頼らない区別（バッジ・番号・枠太さ）は維持 |
-| タイトルバー | ネイティブのまま、OS のライト/ダークに追従（`DWMWA_USE_IMMERSIVE_DARK_MODE`） |
+| タイトルバー | **ネイティブのキャプションを廃止**。`AppWindowTitleBar.ExtendsContentIntoTitleBar=true` + `PreferredHeightOption=Collapsed` でキャプション帯の高さを 0 にし、ヘッダをウィンドウ最上部へ。右端に自前の最小化/最大化・元に戻す/閉じる（46×32、角丸6、閉じるはホバー #C42B1C）。ヘッダ空白のドラッグで移動（スナップ有効）、ダブルタップで最大化切替。リサイズ枠と角丸・影はプラットフォーム（DWM）が担当 |
 | 検証用 | `CLIPTRIM_UI_THEME=Light|Dark` でテーマを固定できる（スクリーンショット検証用） |
 
 実測（実機、DPI 100%）:
@@ -179,7 +179,9 @@ WinUI の標準テーマ（ThemeResource）を正本に、余白の多いカー�
 | プレビュー | カード内側の井戸に 428x241（16:9）で配置。mpv の HWND が同じ矩形（実測） |
 | レイアウト | 960×640: 通常 422 / 一覧あり 572 / 通知+一覧 626 DIP（≤640）。820: プレビュー行 398 DIP |
 | 回帰 | UiHarness 26 項目すべて成功（60Hz 間引き・差分描画・ホバー経路は不変） |
-| スクリーンショット | `out/ui/window-dark.png` / `out/ui/window-light.png`（`tools\inspect-ui.ps1` で再取得可能） |
+| スクリーンショット | `out/ui/chrome-dark.png` / `out/ui/chrome-light.png` / `out/ui/header-right-zoom.png`（`tools\inspect-ui.ps1` で再取得可能） |
+| ネイティブ帯の除去 | WindowRect − ClientRect = 16×8 px（縦 8px は上下 4px ずつのリサイズ枠のみ。旧キャプション帯は約 31px） |
+| キャプションボタン | ヘッダ右端に 3 つのグリフクラスタを検出（中心 x=1127 / 1175 / 1223、間隔 48 = 46px + 2px） |
 
 ## 9. 既知の制約・未達
 
