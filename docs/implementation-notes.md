@@ -127,7 +127,7 @@ priming を物理保持しない経路（出力 153,920,473 bytes・物理 538 �
 | `ClipTrim.Media.Tests` | 77 | `dotnet test`（実素材は `CLIPTRIM_MEDIA_TESTS=1`） |
 | `ClipTrim.Storage.Tests` | 47 | `dotnet test` |
 | `ClipTrim.IntegrationTests` | 22 | `CLIPTRIM_MEDIA_TESTS=1 dotnet test` |
-| `ClipTrim.WinUI.UiHarness` | 26 | `dotnet run --project src/ClipTrim.WinUI/UiHarness` |
+| `ClipTrim.WinUI.UiHarness` | 29 | `dotnet run --project src/ClipTrim.WinUI/UiHarness` |
 
 - Core は実素材の数値（time_base 1/15360、1 フレーム 64 tick、境界間隔 16000 tick、
   希望 10.20–20.10 秒 → 144000–320000 tick / 2750 フレーム / 音声 439..976 + priming 438）を合成索引で固定。
@@ -186,7 +186,30 @@ WinUI の標準テーマ（ThemeResource）を正本に、余白の多いカー�
 | ネイティブ帯の除去 | WindowRect − ClientRect = 16×8 px（縦 8px は上下 4px ずつのリサイズ枠のみ。旧キャプション帯は約 31px） |
 | キャプションボタン | ヘッダ右端に 3 つのグリフクラスタを検出（中心 x=1127 / 1175 / 1223、間隔 48 = 46px + 2px） |
 
-## 9. 既知の制約・未達
+## 9. 保存先の選択と記憶
+
+| 項目 | 実装 |
+| --- | --- |
+| 既定の保存先 | 元動画と同じフォルダーの Clips（ui-spec §6） |
+| 選択 | 保存バーの「変更」→ OS のフォルダー選択。**Win32 の IFileOpenDialog（FOS_PICKFOLDERS）** を使う |
+| 記憶 | %LOCALAPPDATA%\ClipTrim\settings.json の LastOutputDirectory（端末内のみ・外部送信なし） |
+| 起動時の決定 | 記憶したフォルダーが実在すればそれ、無ければ既定へフォールバック |
+| 選択後 | 空き容量・書込可否を再評価し、通知帯に「保存先を変更しました」。書けない場合は理由を出す（勝手に戻さない） |
+| 開く | 「フォルダーを開く」でエクスプローラー。保存結果の「フォルダーで表示」も同じ経路 |
+
+実測した経緯と注意:
+
+- WinRT の FolderPicker はこの XAML Island ホストで**ダイアログが表示されず、呼び出しも完了しない**
+  （--pick-folder-test で、ウィンドウが作られず await が返らないことを確認）。
+- クラシック COM に置き換えた結果、#32770 の「保存先のフォルダーを選択」ダイアログが表示され、
+  キャンセルで null が返ることを実測。
+- 実機の通し: settings.json に保存先を書いて起動 → 保存結果がそのフォルダーに出る（D:\obs\ClipsCustom）。
+  実在しないフォルダーを記憶していた場合は既定の D:\obs\Clips に保存される。
+- 保存先の変更に伴い、XAML トークン（CT.*）は **アプリケーション Resources に登録**する方式へ変更した。
+  ClipCard のように単独で InitializeComponent するコントロールは親の Resources を見ないため、
+  旧来の MainView へのマージだけでは ClipCard 生成時に XamlParseException になった（実測・修正済み）。
+
+## 10. 既知の制約・未達
 
 1. priming 経路は音声のみの MP4 を一時作成する（録画長に比例。実測: 179 秒で 3.7 MB / 抽出 182 ms）。
    1 時間の録画では約 75 MB。成功・失敗・キャンセルで必ず削除し、1 日より古い残骸は次回保存前に片づけるが、
@@ -206,7 +229,7 @@ WinUI の標準テーマ（ThemeResource）を正本に、余白の多いカー�
 9. 索引の更なる高速化は ffprobe が 2.38 GB を読む費用が下限（CSV 単一で 650〜700 ms）。これ以上は
    moov を自前解析する別方式が必要で、無劣化契約への影響が大きいため今回は見送った。
 
-## 10. 再現手順
+## 11. 再現手順
 
 ```powershell
 # ビルド
@@ -234,7 +257,7 @@ $env:PATH = "$env:DOTNET_ROOT;$env:PATH"
 .\.dotnet\dotnet.exe run --project src\ClipTrim.Cli -- export --source "<動画パス>" --out "<出力先>" --range 10.20-20.10
 ```
 
-## 11. 次の段階
+## 12. 次の段階
 
 - P3: 障害試験の拡充（容量不足、長い日本語パス、強制終了、外付け切断）と、削除操作の実機確認、
   AAC 切れ目の聴感確認。

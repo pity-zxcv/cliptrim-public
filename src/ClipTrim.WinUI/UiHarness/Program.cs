@@ -51,6 +51,7 @@ internal static class Program
         await Run("外部通知と起動時の未完成出力の案内（利用者の承認時だけ整理）", TestExternalNoticeAndResiduals);
         await Run("自前キャプション: 最小化・最大化/元に戻す・閉じる・ドラッグ・ダブルタップ", TestWindowCaption);
         await Run("ヘルプ: キーキャップ一覧がキー表を網羅し、幅が 4 の倍数で揃っている", TestHelpShortcuts);
+        await Run("保存先: 既定・記憶・見つからない場合の尊重・フォルダーを開く", TestOutputDirectory);
         await Run("スレッド親和性: 通知はすべて UI スレッドで発火する（RPC_E_WRONG_THREAD の再発防止）", TestUiThreadAffinity);
         await Run("ObservableObject: 別スレッドからの通知を UI スレッドへ移送する", TestObservableDispatcherGuard);
 
@@ -1428,6 +1429,97 @@ internal static class Program
         return Task.CompletedTask;
     }
 
+    // ---------------- 27. 保存先の決定と記憶・フォルダーを開く ----------------
+
+    /// <summary>
+    /// 保存先は「明示的に選んだ設定（実在するとき）」→「元動画フォルダー\Clips」の順で決める。
+    /// 変更した保存先は設定に記憶し、次の起動でも使う。見つからない選択は理由を出して尊重する。
+    /// </summary>
+    private static async Task TestOutputDirectory()
+    {
+        var sampleDirectory = Path.GetDirectoryName(FakeMediaProbe.SamplePath) ?? Path.GetPathRoot(Path.GetTempPath())!;
+        var workspace = Path.Combine(Path.GetTempPath(), "ClipTrim.UiHarness", "outdir-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(workspace);
+        var chosen = Path.Combine(workspace, "Chosen");
+        Directory.CreateDirectory(chosen);
+        var missing = Path.Combine(workspace, "Missing");
+
+        try
+        {
+            // 1) 設定が無いときは 元動画フォルダー\Clips
+            var settings = new FakeAppSettingsStore();
+            var shell = new FakeShellService();
+            var dialogs = new FakeFileDialogService();
+            var (services, _, _) = CreateServices(
+                indexDelayMs: 20, settings: settings, shell: shell, isolateOutputDirectory: false, dialogs: dialogs);
+            using var vm = new MainViewModel(services);
+            await vm.OpenAsync(FakeMediaProbe.SamplePath);
+            var expectedDefault = Path.Combine(sampleDirectory, "Clips");
+            CheckEqual(vm.OutputDirectoryText, expectedDefault, "既定の保存先は 元動画フォルダーの Clips");
+            CheckEqual(settings.LastOutputDirectory ?? "", "", "まだ設定には保存していない");
+            // 「開く」は保存先の実在に一致する（D:\obs\Clips が既にある環境では有効）。
+            CheckEqual(vm.CanOpenOutputFolder, Directory.Exists(expectedDefault), "「開く」の可否は保存先の実在に一致");
+
+            // 2) 「変更」で設定に保存され、次の VM でも同じ保存先が既定になる
+            dialogs.NextOutputFolder = chosen;
+            ((System.Windows.Input.ICommand)vm.ChangeOutputFolderCommand).Execute(null);
+            await WaitUntil(() => settings.SaveCount == 1, TimeSpan.FromSeconds(3), "設定が保存される");
+            CheckEqual(settings.LastOutputDirectory, chosen, "選んだ保存先を設定に記憶");
+            CheckEqual(vm.OutputDirectoryText, chosen, "画面の保存先が変わる");
+            Check(vm.NotificationText.Contains("保存先を変更しました"), "変更の通知: " + vm.NotificationText);
+            Check(vm.CanOpenOutputFolder, "実在する保存先では「開く」が有効");
+
+            var (services2, _, _) = CreateServices(
+                indexDelayMs: 20, settings: settings, shell: shell, isolateOutputDirectory: false, dialogs: dialogs);
+            using var vm2 = new MainViewModel(services2);
+            await vm2.OpenAsync(FakeMediaProbe.SamplePath);
+            CheckEqual(vm2.OutputDirectoryText, chosen, "次の起動では記憶した保存先が既定になる");
+
+            // 3) 録画を切り替えても、明示した保存先は維持する
+            await vm2.OpenAsync("D:\\obs\\Replay Other.mp4");
+            CheckEqual(vm2.OutputDirectoryText, chosen, "録画を切り替えても保存先を維持");
+
+            // 4) 実在しないフォルダーを選んだら理由を出し、勝手に既定へ戻さない
+            dialogs.NextOutputFolder = missing;
+            ((System.Windows.Input.ICommand)vm2.ChangeOutputFolderCommand).Execute(null);
+            await WaitUntil(() => vm2.NotificationText.Contains("見つかりません"), TimeSpan.FromSeconds(3), "理由の通知");
+            CheckEqual(vm2.OutputDirectoryText, missing, "選んだ保存先を勝手に戻さない");
+            CheckEqual(settings.LastOutputDirectory, missing, "見つからなくても選択は記憶する");
+            Check(!vm2.CanOpenOutputFolder, "実在しない保存先では「開く」が無効");
+
+            // 記憶した保存先が実在しない場合は、既定へフォールバックする（開いたとき）
+            var (services3, _, _) = CreateServices(
+                indexDelayMs: 20, settings: settings, shell: shell, isolateOutputDirectory: false, dialogs: dialogs);
+            using var vm3 = new MainViewModel(services3);
+            await vm3.OpenAsync(FakeMediaProbe.SamplePath);
+            CheckEqual(vm3.OutputDirectoryText, expectedDefault, "見つからない記憶は既定へフォールバック");
+
+            // 5) 「フォルダーを開く」がシェルを1回だけ正しいパスで呼ぶ
+            dialogs.NextOutputFolder = chosen;
+            ((System.Windows.Input.ICommand)vm3.ChangeOutputFolderCommand).Execute(null);
+            await WaitUntil(() => vm3.CanOpenOutputFolder, TimeSpan.FromSeconds(3), "保存先が実在になる");
+            ((System.Windows.Input.ICommand)vm3.OpenOutputFolderCommand).Execute(null);
+            CheckEqual(shell.OpenedPaths.Count, 1, "シェルを1回だけ呼ぶ");
+            CheckEqual(shell.LastOpenedPath, chosen, "正しいパスで開く");
+            Check(vm3.NotificationText.Contains("保存先を開きました"), "開いた通知: " + vm3.NotificationText);
+
+            // シェルが無い環境では通知だけで落ちない
+            var (services4, _, _) = CreateServices(indexDelayMs: 20, isolateOutputDirectory: false);
+            using var vm4 = new MainViewModel(services4);
+            await vm4.OpenAsync(FakeMediaProbe.SamplePath);
+            ((System.Windows.Input.ICommand)vm4.OpenOutputFolderCommand).Execute(null);
+            Check(vm4.NotificationText.Contains("この環境ではフォルダーを開けません"), "シェルが無いときの通知: " + vm4.NotificationText);
+            Check(!vm4.CanOpenOutputFolder, "シェルが無いときは「開く」が無効");
+
+            Console.WriteLine($"      既定 {expectedDefault} / 記憶 {chosen} / 欠落時は既定へ・選択は尊重・シェル呼び出し {shell.OpenedPaths.Count} 回");
+        }
+        finally
+        {
+            try { Directory.Delete(workspace, recursive: true); } catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
+    }
+
     /// <summary>昇順に並べた値の分位点（線形補間）。</summary>
     private static double Percentile(List<double> values, double fraction)
     {
@@ -1458,7 +1550,11 @@ internal static class Program
         int indexDelayMs = 80,
         int probeDelayMs = 0,
         int playbackLoadMs = 0,
-        int thumbnailLatencyMs = 0)
+        int thumbnailLatencyMs = 0,
+        FakeAppSettingsStore? settings = null,
+        FakeShellService? shell = null,
+        bool isolateOutputDirectory = true,
+        FakeFileDialogService? dialogs = null)
     {
         var indexer = new FakePacketIndexer { BuildDelay = TimeSpan.FromMilliseconds(indexDelayMs) };
         var probe = new FakeMediaProbe { ProbeDelay = TimeSpan.FromMilliseconds(probeDelayMs) };
@@ -1466,10 +1562,10 @@ internal static class Program
         var storage = new FakeStorageService
         {
             // 実在するフォルダー（D:\obs\Clips）を読みに行かない。保存名の一意化を実行環境に依存させない。
-            DefaultOutputDirectory = Path.Combine(
-                Path.GetTempPath(),
-                "ClipTrim.UiHarness",
-                Guid.NewGuid().ToString("N")),
+            // isolateOutputDirectory=false のときは、実際の既定（元動画フォルダー\Clips）を使う。
+            DefaultOutputDirectory = isolateOutputDirectory
+                ? Path.Combine(Path.GetTempPath(), "ClipTrim.UiHarness", Guid.NewGuid().ToString("N"))
+                : null,
         };
         var export = new FakeExportService
         {
@@ -1479,7 +1575,7 @@ internal static class Program
         };
         var deletion = new FakeSourceDeletionService { Duration = TimeSpan.FromMilliseconds(300) };
         var session = new FakeSessionStore();
-        var dialogs = new FakeFileDialogService();
+        dialogs ??= new FakeFileDialogService();
 
         var services = new UiServices(
             probe,
@@ -1498,7 +1594,11 @@ internal static class Program
             TimeProvider.System)
         {
             // Fake の出力はファイルを作らない。保存結果の「再生」で開けるよう、保存先配下を実在扱いにする。
-            OutputFileExists = path => path.StartsWith(storage.DefaultOutputDirectory!, StringComparison.OrdinalIgnoreCase),
+            OutputFileExists = path => storage.DefaultOutputDirectory is { } isolated
+                ? path.StartsWith(isolated, StringComparison.OrdinalIgnoreCase)
+                : true,
+            Settings = settings,
+            Shell = shell,
         };
 
         return (services, session, dialogs);

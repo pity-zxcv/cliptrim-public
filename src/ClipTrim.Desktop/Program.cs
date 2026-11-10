@@ -44,6 +44,7 @@ internal static class Program
             Log.Write("winui metadata provider registered");
 
             var selfTestPath = GetArgument(args, "--selftest");
+            var folderTest = args.Any(a => string.Equals(a, "--pick-folder-test", StringComparison.OrdinalIgnoreCase));
             var openPath = GetArgument(args, "--open");
             var autoTest = args.Any(a => string.Equals(a, "--autotest", StringComparison.OrdinalIgnoreCase));
 
@@ -57,6 +58,35 @@ internal static class Program
             window.Show();
             NativeMethods.UpdateWindow(window.Handle);
             Log.Write("window shown");
+
+            if (folderTest)
+            {
+                dispatcherQueue.TryEnqueue(async () =>
+                {
+                    try
+                    {
+                        Log.Write("pick-folder-test: opening folder picker");
+                        var dialogs = appHost.FileDialogs;
+                        if (dialogs is null)
+                        {
+                            Log.Write("pick-folder-test: dialog service is null");
+                        }
+                        else
+                        {
+                            var folder = await dialogs.PickOutputFolderAsync(null, CancellationToken.None);
+                            Log.Write("pick-folder-test: result=" + (folder ?? "<null>"));
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        Log.WriteException("pick-folder-test failed", ex);
+                    }
+                    finally
+                    {
+                        NativeMethods.PostQuitMessage(0);
+                    }
+                });
+            }
 
             if (!string.IsNullOrWhiteSpace(openPath))
             {

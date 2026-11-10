@@ -46,6 +46,15 @@ public sealed record UiServices(
     /// </summary>
     public IThumbnailBatchService? ThumbnailBatch { get; init; }
 
+    /// <summary>
+    /// 端末内の小さな設定（任意）。最後に選んだ保存先の記憶に使う。
+    /// null のときは保存先を記憶せず、元動画のフォルダーClips を毎回使う。
+    /// </summary>
+    public IAppSettingsStore? Settings { get; init; }
+
+    /// <summary>OS のシェル操作（任意）。null のときは「フォルダーを開く」を無効にする。</summary>
+    public IShellService? Shell { get; init; }
+
     public IEditSession CreateEditSession(PacketIndex index, CutPlanner planner, ClipSet? initial) =>
         EditSessionFactory(index, planner, initial);
 

@@ -1,4 +1,5 @@
 using System.Reflection;
+using ClipTrim.Desktop.Interop;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Hosting;
@@ -22,10 +23,15 @@ internal sealed class XamlHostApp : Application, IXamlMetadataProvider
         try
         {
             Resources.MergedDictionaries.Add(new XamlControlsResources());
+            // アプリ独自のトークンはアプリ Resources に置く（ClipCard など単独で生成する
+            // コントロールも親の Resources ではなくアプリの Resources を見るため）。
+            ClipTrim.WinUI.Themes.ClipTrimTheme.EnsureRegistered(this);
+            Log.Write("theme: ClipTrimTheme registered at application level");
         }
-        catch (Exception)
+        catch (Exception ex)
         {
             // リソース辞書は OnLaunched でも登録する。ここでの失敗は致命的ではない。
+            Log.WriteException("theme: 登録に失敗", ex);
         }
     }
 

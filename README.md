@@ -114,6 +114,16 @@ Windows 11 の Mica を活かした、余白の多いカード型レイアウト
 - テーマ: ライト/ダーク/ハイコントラストに追従。タイトルバーも OS のテーマに合わせる。
   検証用に `CLIPTRIM_UI_THEME=Light|Dark` で固定できる。
 
+## 保存先
+
+- 初期値は **元動画と同じフォルダーの Clips**。保存バーの「変更」で OS のフォルダー選択を開き、任意のフォルダーを選べる。
+- 選んだ保存先は **%LOCALAPPDATA%\ClipTrim\settings.json に記憶**し、次回起動・別の録画でも同じ場所を使う
+  （記憶したフォルダーが消えている場合は既定の「元動画フォルダー\Clips」へ戻る）。
+- 保存先の空き容量・書き込み可否を表示し、足りなければ保存ボタンを無効にして理由を出す。
+- 「フォルダーを開く」でエクスプローラーを開ける（保存結果の「フォルダーで表示」も同じ）。
+- フォルダー選択は Win32 標準の IFileOpenDialog を使う。WinRT の FolderPicker は
+  この XAML Island ホストでは表示されないことを実測したため採用しない。
+
 ## 開発の原則
 
 - 見た目は [unslop](https://github.com/heydamir/unslop)（Damir Sokolovsky, CC BY 4.0）の監査手法で点検する（[docs/unslop-audit.md](docs/unslop-audit.md)）。

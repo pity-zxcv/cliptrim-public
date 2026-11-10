@@ -159,6 +159,27 @@ public interface IFileDialogService
 }
 
 /// <summary>
+/// 端末内に保存する小さな設定。ネットワークへは送らない（ui-spec §3）。
+/// </summary>
+public interface IAppSettingsStore
+{
+    /// <summary>最後に選んだ保存先。未設定なら null。</summary>
+    string? LastOutputDirectory { get; }
+
+    void SetLastOutputDirectory(string? directory);
+
+    /// <summary>変更を永続化する。失敗しても例外にしない（次回起動時の既定に戻るだけ）。</summary>
+    Task SaveAsync(CancellationToken cancellationToken = default);
+}
+
+/// <summary>OS のシェル操作（フォルダーを開く等）。</summary>
+public interface IShellService
+{
+    /// <summary>エクスプローラーでフォルダー（またはファイルの場所）を開く。</summary>
+    void OpenInExplorer(string path);
+}
+
+/// <summary>
 /// UI ルートがホストに対して満たす契約。Desktop ホストはこの型で画面を操作する。
 /// </summary>
 public interface IAppShellView : IPreviewInputTarget

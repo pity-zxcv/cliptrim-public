@@ -214,6 +214,7 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
         });
         RestoreSourcePlaybackCommand = new RelayCommand(() => _ = RestoreSourcePlaybackAsync(), () => IsPlayingOutput);
         CleanupResidualsCommand = new RelayCommand(() => _ = CleanupResidualsAsync(), () => ResidualNoticeVisible);
+        OpenOutputFolderCommand = new RelayCommand(OpenOutputFolder, () => CanOpenOutputFolder);
 
         // タイマーはスレッドプール上で発火する。XAML へ通知する処理は必ず UI スレッドへ渡す
         // （渡さないと PropertyChanged が RPC_E_WRONG_THREAD で落ちる）。
@@ -718,6 +719,9 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
     /// <summary>起動時に見つかった未完成出力の整理（利用者の操作時だけ実行する）。</summary>
     public ICommand CleanupResidualsCommand { get; }
 
+    /// <summary>保存先をエクスプローラーで開く。</summary>
+    public ICommand OpenOutputFolderCommand { get; }
+
     private bool StorageUsable => _outputDirectory.Length > 0 && (_storage?.IsUsable ?? true);
 
     private string FreedByDeletingText => _probe is null || _estimate is null
@@ -954,8 +958,9 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
                 _durationSeconds = _videoTimeBase.ToSeconds(_videoEndPts);
             }
 
-            _outputDirectory = _services.Storage.GetDefaultOutputDirectory(path);
-            OnPropertiesChanged(nameof(OutputDirectoryText));
+            // 明示的に選んだ保存先（設定）が実在すればそれを維持し、無ければ元動画のフォルダーClips を使う。
+            _outputDirectory = ResolveOutputDirectory(path);
+            OnPropertiesChanged(nameof(OutputDirectoryText), nameof(CanOpenOutputFolder));
 
             _loadingStageText = "最初のフレームを準備中";
             _playheadPts = 0;
@@ -1170,19 +1175,40 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
 
     private async Task ChangeOutputFolderAsync()
     {
+        string? folder;
         try
         {
-            var folder = await _services.Dialogs.PickOutputFolderAsync(_outputDirectory).ConfigureAwait(true);
+            folder = await _services.Dialogs.PickOutputFolderAsync(_outputDirectory).ConfigureAwait(true);
             await EnsureUiThreadAsync().ConfigureAwait(false);
-            if (!string.IsNullOrEmpty(folder)) _outputDirectory = folder;
         }
         catch (Exception ex)
         {
             _notification.SetProblem("保存先を選択できませんでした", ex.Message);
             return;
         }
+        if (string.IsNullOrEmpty(folder)) return;
+
+        // 選んだ保存先を採用し、次回起動の既定として記憶する（端末内のみ）。
+        _outputDirectory = folder;
+        OnPropertiesChanged(nameof(OutputDirectoryText), nameof(CanOpenOutputFolder));
+        await PersistOutputDirectoryAsync(folder).ConfigureAwait(true);
+        await EnsureUiThreadAsync().ConfigureAwait(false);
         await EnsureStorageAsync().ConfigureAwait(true);
         await EnsureUiThreadAsync().ConfigureAwait(false);
+
+        // 実在しない・書けない場合でも既定へは勝手に戻さない（利用者の選択を尊重して理由を出す）。
+        if (!Directory.Exists(folder))
+        {
+            _notification.SetProblem("保存先が見つかりません", folder);
+        }
+        else if (_storage is { CanWrite: false } || _storage is { IsUsable: false })
+        {
+            _notification.SetProblem("保存先に書き込めません", _storage?.Problem ?? folder);
+        }
+        else
+        {
+            _notification.SetResult("保存先を変更しました: " + folder);
+        }
         UpdateDerived();
     }
 
@@ -1973,12 +1999,38 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
         if (_sourcePath is null) return;
         if (string.IsNullOrEmpty(_outputDirectory))
         {
-            _outputDirectory = _services.Storage.GetDefaultOutputDirectory(_sourcePath);
+            _outputDirectory = ResolveOutputDirectory(_sourcePath);
         }
         await EstimateAsync().ConfigureAwait(true);
         await EnsureUiThreadAsync().ConfigureAwait(false);
         await RefreshStorageAsync().ConfigureAwait(true);
         await EnsureUiThreadAsync().ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// 保存先の決定: 明示的に選んだ保存先（設定）が実在すればそれを維持し、
+    /// 無ければ従来どおり元動画のフォルダーClips を使う。
+    /// </summary>
+    private string ResolveOutputDirectory(string sourcePath)
+    {
+        var configured = _services.Settings?.LastOutputDirectory;
+        if (!string.IsNullOrWhiteSpace(configured) && Directory.Exists(configured)) return configured;
+        return _services.Storage.GetDefaultOutputDirectory(sourcePath);
+    }
+
+    /// <summary>選んだ保存先を端末内の設定へ保存する（失敗しても操作は止めない）。</summary>
+    private async Task PersistOutputDirectoryAsync(string directory)
+    {
+        if (_services.Settings is not { } settings) return;
+        try
+        {
+            settings.SetLastOutputDirectory(directory);
+            await settings.SaveAsync().ConfigureAwait(false);
+        }
+        catch (Exception)
+        {
+            // 記憶できなくても今回は選んだ保存先で保存できる。
+        }
     }
 
     private async Task EstimateAsync()
@@ -3010,7 +3062,8 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
             nameof(CanRequestDelete),
             nameof(ResidualNoticeVisible),
             nameof(ResidualNoticeText),
-            nameof(ResidualCleanupButtonText));
+            nameof(ResidualCleanupButtonText),
+            nameof(CanOpenOutputFolder));
         UpdateTimelineScrollProperties();
         UpdateCommandStates();
         RaiseTimelineChanged();
@@ -3033,6 +3086,7 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
         (PlayWithCpuCommand as RelayCommand)?.RaiseCanExecuteChanged();
         (RestoreSourcePlaybackCommand as RelayCommand)?.RaiseCanExecuteChanged();
         (CleanupResidualsCommand as RelayCommand)?.RaiseCanExecuteChanged();
+        (OpenOutputFolderCommand as RelayCommand)?.RaiseCanExecuteChanged();
     }
 
     /// <summary>通知帯の期限切れ処理と、保存中の経過時間の更新。タイマーからは必ず UI スレッド経由で呼ぶ。</summary>
@@ -3203,7 +3257,60 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
             _notification.SetResult("出力先が分かりません");
             return;
         }
-        _notification.SetResult("フォルダーを開きます: " + (Path.GetDirectoryName(result.OutputPath) ?? result.OutputPath));
+
+        var directory = Path.GetDirectoryName(result.OutputPath) ?? result.OutputPath;
+        if (_services.Shell is not { } shell)
+        {
+            _notification.SetProblem("この環境ではフォルダーを開けません", directory);
+            return;
+        }
+        try
+        {
+            shell.OpenInExplorer(directory);
+            _notification.SetResult("フォルダーを開きました");
+        }
+        catch (Exception ex)
+        {
+            _notification.SetProblem("フォルダーを開けませんでした", ex.Message);
+        }
+    }
+
+    // ---- 保存先 ----
+
+    /// <summary>「フォルダーを開く」が使えるか（シェルがあり、保存先が実在するとき）。</summary>
+    public bool CanOpenOutputFolder =>
+        _services.Shell is not null
+        && !string.IsNullOrWhiteSpace(_outputDirectory)
+        && Directory.Exists(_outputDirectory);
+
+    /// <summary>保存先をエクスプローラーで開く。</summary>
+    public void OpenOutputFolder()
+    {
+        if (_services.Shell is not { } shell)
+        {
+            _notification.SetProblem("この環境ではフォルダーを開けません");
+            return;
+        }
+        if (string.IsNullOrWhiteSpace(_outputDirectory))
+        {
+            _notification.SetProblem("保存先が未設定です");
+            return;
+        }
+        if (!Directory.Exists(_outputDirectory))
+        {
+            _notification.SetProblem("保存先が見つかりません", _outputDirectory);
+            return;
+        }
+
+        try
+        {
+            shell.OpenInExplorer(_outputDirectory);
+            _notification.SetResult("保存先を開きました");
+        }
+        catch (Exception ex)
+        {
+            _notification.SetProblem("保存先を開けませんでした", ex.Message);
+        }
     }
 
     public void Dispose()

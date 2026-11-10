@@ -54,6 +54,7 @@ internal sealed class AppHost
         _paths = new ClipTrimPaths();
         _paths.EnsureDirectories();
         _cache = new CacheManager(_paths);
+        var settings = new AppSettingsStore(_paths);
 
         // --- 解析・再生（Media） ---
         // 索引のディスクキャッシュ（technical-spec §5）。内容が同一のときだけ再利用する。
@@ -109,6 +110,8 @@ internal sealed class AppHost
             SourceRemoval = removal,
             Dispatcher = new DispatcherQueueUiDispatcher(dispatcherQueue),
             Dialogs = _fileDialogs,
+            Settings = settings,
+            Shell = new ExplorerShellService(),
         };
 
         _view = new MainView(Services);

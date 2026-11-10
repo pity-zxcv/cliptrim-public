@@ -207,6 +207,25 @@ Desktop は AppWindowTitleBar の `ExtendsContentIntoTitleBar = true` + `Preferr
   3 段階で、左端が揃う。行の高さ 28・行間 4（上下 2 のマージン）。
 - 表示形式だけの変更で、ショートカットは減らしていない（19 行。キー表の全項目を網羅）。
 - UiHarness に「ヘルプ: キーキャップ一覧がキー表を網羅し、幅が 4 の倍数で揃っている」を追加（28 項目）。
+### 保存先の選択と記憶（フォルダー選択）
+
+WinRT の FolderPicker がこの Win32 ホストでダイアログを出さないため、Desktop はクラシック COM の
+IFileOpenDialog を使う。UI 側は次の配線だけを持つ。
+
+- `UiServices.Settings`（`IAppSettingsStore?`）と `UiServices.Shell`（`IShellService?`）を init で追加
+  （Fake は `FakeAppSettingsStore` / `FakeShellService`。null でも動く）。
+- 保存先の決め方（`MainViewModel.ResolveOutputDirectory`）:
+  1. `Settings.LastOutputDirectory` が実在するフォルダーならそれを使う（明示した保存先を維持）
+  2. 無ければ `Storage.GetDefaultOutputDirectory(sourcePath)`＝元動画のフォルダー\Clips
+  - 録画を切り替えても、明示した保存先は維持する（開くたびにリセットしない）。
+- 「変更」: 選ばれたフォルダーを採用して設定へ保存（SetLastOutputDirectory + SaveAsync）し、
+  空き容量・書込可否を再評価。成功は「保存先を変更しました: <パス>」、実在しない/書けない場合は
+  プロブレム通知にして理由を出し、**既定へは勝手に戻さない**（保存先未設定・見つからないときは
+  「フォルダーを開く」を無効化）。記憶した保存先が実在しない場合は、次に開いたときに既定へ戻る。
+- 「フォルダーを開く」（`OpenOutputFolderCommand`）: `IShellService.OpenInExplorer` を 1 回呼ぶ。
+  シェルが無い環境では「この環境ではフォルダーを開けません」を通知するだけ（落ちない）。
+  保存結果の「フォルダーで表示」も同じシェルサービスを通す。
+- UiHarness: 「保存先: 既定・記憶・見つからない場合の尊重・フォルダーを開く」を追加（29 項目）。
 ## 未実装・未確認
 
 - 実際の Desktop 上での目視確認（レイアウトの微調整、狭い幅での見え方）。DPI と 960/1120 DIP の

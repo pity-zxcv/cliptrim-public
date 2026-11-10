@@ -623,7 +623,17 @@
                             <TextBlock Text="{Binding OutputDirectoryText}" Style="{StaticResource CT.Secondary}"
                                        VerticalAlignment="Center" TextTrimming="CharacterEllipsis" MaxWidth="368" />
                             <Button Content="変更" Style="{StaticResource CT.ButtonSmall}"
-                                    Command="{Binding ChangeOutputFolderCommand}" />
+                                    Command="{Binding ChangeOutputFolderCommand}"
+                                    ToolTipService.ToolTip="保存先のフォルダーを選ぶ" />
+                            <Button Style="{StaticResource CT.ButtonSmall}"
+                                    Command="{Binding OpenOutputFolderCommand}"
+                                    IsEnabled="{Binding CanOpenOutputFolder}"
+                                    ToolTipService.ToolTip="保存先をエクスプローラーで開く">
+                                <StackPanel Orientation="Horizontal" Spacing="4">
+                                    <FontIcon Glyph="&#xE8B7;" FontSize="16" />
+                                    <TextBlock Text="フォルダーを開く" />
+                                </StackPanel>
+                            </Button>
                             <TextBlock Text="{Binding FreeSpaceText}" Style="{StaticResource CT.NumericMeta}"
                                        VerticalAlignment="Center" />
                             <TextBlock Text="{Binding EstimatedIncreaseText}" Style="{StaticResource CT.NumericMeta}"
