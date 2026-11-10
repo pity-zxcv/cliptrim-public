@@ -50,6 +50,7 @@ internal static class Program
         await Run("レイアウト: 960/1120 DIP の折り畳みと 125/150/200% の DIP→物理丸め", TestDpiAndLayout);
         await Run("外部通知と起動時の未完成出力の案内（利用者の承認時だけ整理）", TestExternalNoticeAndResiduals);
         await Run("自前キャプション: 最小化・最大化/元に戻す・閉じる・ドラッグ・ダブルタップ", TestWindowCaption);
+        await Run("ヘルプ: キーキャップ一覧がキー表を網羅し、幅が 4 の倍数で揃っている", TestHelpShortcuts);
         await Run("スレッド親和性: 通知はすべて UI スレッドで発火する（RPC_E_WRONG_THREAD の再発防止）", TestUiThreadAffinity);
         await Run("ObservableObject: 別スレッドからの通知を UI スレッドへ移送する", TestObservableDispatcherGuard);
 
@@ -197,15 +198,15 @@ internal static class Program
         CheckEqual(UiText.Clock(12.345), "0:12.345", "m:ss.mmm");
         CheckEqual(UiText.Clock(0), "0:00.000", "0秒");
         CheckEqual(UiText.Frame(2963), "#2963", "フレーム番号");
-        CheckEqual(UiText.Bytes(2_378_388_311), "2.38GB", "元動画の容量");
-        CheckEqual(UiText.SignedBytes(-1_770_000_000), "−1.77GB", "削減量");
-        CheckEqual(UiText.SignedBytes(610_000_000), "+0.61GB", "保存後の増分");
-        CheckEqual(UiText.Length(11.4583333), "11.5秒", "クリップの長さ");
-        CheckEqual(UiText.ClockShort(9.375), "0:09.4", "一覧カードの範囲");
-        CheckEqual(UiText.PaddingBadge(1.5), "余白 +1.5秒", "余白バッジ");
+        CheckEqual(UiText.Bytes(2_378_388_311), "2.38 GB", "元動画の容量");
+        CheckEqual(UiText.SignedBytes(-1_770_000_000), "−1.77 GB", "削減量");
+        CheckEqual(UiText.SignedBytes(610_000_000), "+0.61 GB", "保存後の増分");
+        CheckEqual(UiText.Length(11.4583333), "0:11.458", "クリップの長さ（m:ss.mmm）");
+        CheckEqual(UiText.ClockShort(9.375), "0:09.375", "一覧カードの範囲（m:ss.mmm）");
+        CheckEqual(UiText.PaddingBadge(1.5), "余白 +1.5 秒", "余白バッジ");
         CheckEqual(UiText.PaddingBadge(0), null, "余白0はバッジなし");
-        CheckEqual(UiText.Total(42, 610_000_000), "合計 0:42.0 / 0.61GB", "合計表示");
-        CheckEqual(UiText.RecordingPosition(3, 12), "3/12", "録画位置");
+        CheckEqual(UiText.Total(42, 610_000_000), "合計 0:42.000 / 0.61 GB", "合計表示");
+        CheckEqual(UiText.RecordingPosition(3, 12), "3 / 12", "録画位置");
         return Task.CompletedTask;
     }
 
@@ -304,7 +305,7 @@ internal static class Program
         Check(vm.SourceInfoText.Contains("2560×1440"), "解像度が出る: " + vm.SourceInfoText);
         Check(vm.SourceInfoText.Contains("240fps"), "fps が出る: " + vm.SourceInfoText);
         Check(vm.SourceInfoText.Contains("対応"), "対応可否が出る: " + vm.SourceInfoText);
-        CheckEqual(vm.RecordingPositionText, "1/12", "前後の録画の位置");
+        CheckEqual(vm.RecordingPositionText, "1 / 12", "前後の録画の位置");
         Check(vm.CanPlay, "再生できる");
         Check(Math.Abs(vm.Timeline.TotalSeconds - 179.066667) < 0.01, "タイムラインの長さ: " + vm.Timeline.TotalSeconds);
         CheckEqual(vm.Timeline.BoundaryPts.Count, 172, "安全境界の数");
@@ -336,7 +337,7 @@ internal static class Program
 
         var card = vm.Clips[0];
         Check(!string.IsNullOrEmpty(card.PaddingBadge), "余白バッジが出る");
-        Check(card.RangeText.StartsWith("0:09.4"), "範囲表示: " + card.RangeText);
+        Check(card.RangeText.StartsWith("0:09.375"), "範囲表示: " + card.RangeText);
         Check(vm.TargetText.Contains("clip01"), "I/O の対象を表示: " + vm.TargetText);
         CheckEqual(vm.ClipCountText, "クリップ 1件", "一覧の件数");
         Check(vm.CanExport, "索引と完成クリップが揃えば保存できる");
@@ -377,7 +378,7 @@ internal static class Program
         // Esc で対象を新しいクリップへ
         await vm.ExecuteCommandAsync(UiCommand.ClearTarget);
         Check(vm.ClipsState.TargetClipId is null, "Esc で対象を解除");
-        CheckEqual(vm.TargetText, "I/Oの対象: 新しいクリップ", "対象の表示");
+        CheckEqual(vm.TargetText, "対象 新しいクリップ", "対象の表示");
 
         // 完全重複は作成しない（空き部分のドラッグ＝AddClip の経路）
         var beforeDuplicate = vm.ClipsState.Clips.Count;
@@ -1218,7 +1219,7 @@ internal static class Program
         vm.SetResidualOutputs(new[] { @"D:\obs\Clips\a.partial.mp4", @"D:\obs\Clips\b.partial.mp4" }, 123_000_000);
         Check(vm.ResidualNoticeVisible, "案内を出す");
         Check(vm.ResidualNoticeText.Contains("2 件"), "件数を出す: " + vm.ResidualNoticeText);
-        Check(vm.ResidualNoticeText.Contains("123MB"), "合計容量を出す: " + vm.ResidualNoticeText);
+        Check(vm.ResidualNoticeText.Contains("123 MB"), "合計容量を出す: " + vm.ResidualNoticeText);
         CheckEqual(cleaned.Count, 0, "案内しただけではファイルを消さない");
 
         var removed = await vm.CleanupResidualsAsync();
@@ -1399,6 +1400,32 @@ internal static class Program
         public void ToggleMaximize() => ToggleMaximizeCalls++;
 
         public void Close() => CloseCalls++;
+    }
+
+    // ---------------- 26.6 ヘルプのキーキャップ一覧 ----------------
+
+    private static Task TestHelpShortcuts()
+    {
+        var rows = HelpShortcutTable.All;
+        Check(rows.Count >= 18, "ショートカットの行数: " + rows.Count);
+
+        // ui-spec §10 のキー表がすべて載っている（表示形式だけ変え、機能を減らさない）。
+        var expected = new[]
+        {
+            "Space", "← →", "Shift+← →", "↑ ↓", "Home End", "I O", "Esc", "[ ]", "Enter",
+            "Shift+Enter", "S", "PageUp", "F2", "Z", "Ctrl+Z", "Ctrl+O", "Ctrl+PageUp", "Ctrl+Enter", "? F1",
+        };
+        foreach (var key in expected)
+        {
+            Check(rows.Any(row => row.Key.Contains(key, StringComparison.Ordinal)), "キーが載っている: " + key);
+        }
+
+        // キーキャップの幅は 4 の倍数・3 段階まで（左端が揃う）。
+        foreach (var row in rows) Check(row.KeyWidth % 4 == 0, "キーキャップ幅が 4 の倍数: " + row.Key);
+        Check(rows.Select(row => row.KeyWidth).Distinct().Count() <= 3, "キーキャップの幅は 3 段階まで");
+        Check(rows.All(row => !string.IsNullOrWhiteSpace(row.Description)), "説明が空の行はない");
+        Console.WriteLine("      行数 " + rows.Count + " / 幅 " + string.Join(",", rows.Select(r => r.KeyWidth).Distinct().OrderBy(v => v)));
+        return Task.CompletedTask;
     }
 
     /// <summary>昇順に並べた値の分位点（線形補間）。</summary>

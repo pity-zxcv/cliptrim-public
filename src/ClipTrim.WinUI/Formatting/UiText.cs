@@ -18,17 +18,8 @@ public static class UiText
 
     public static string Clock(MediaTime time) => MediaMath.FormatClock(time.Seconds);
 
-    /// <summary>一覧カード向けの短い表示（m:ss.d）。</summary>
-    public static string ClockShort(double seconds)
-    {
-        if (double.IsNaN(seconds) || double.IsInfinity(seconds)) return "--:--.-";
-        var negative = seconds < 0;
-        var total = Math.Abs(seconds);
-        var minutes = (int)(total / 60);
-        var rest = total - (minutes * 60);
-        var text = string.Format(CultureInfo.InvariantCulture, "{0}:{1:00.0}", minutes, rest);
-        return negative ? "-" + text : text;
-    }
+    /// <summary>一覧カード向けの短い表示。時刻はすべて m:ss.mmm に統一する。</summary>
+    public static string ClockShort(double seconds) => Clock(seconds);
 
     /// <summary>0 始まりのフレーム番号（#2963）。</summary>
     public static string Frame(long zeroBasedFrame) => "#" + zeroBasedFrame.ToString(CultureInfo.InvariantCulture);
@@ -38,13 +29,14 @@ public static class UiText
     {
         var value = Math.Abs(bytes);
         // design.md の例（0.61GB / 150MB）に合わせて、0.5GB 以上は GB 表示にする。
-        if (value >= Gb / 2) return Format(value / (double)Gb) + "GB";
-        if (value >= Mb) return Format(value / (double)Mb) + "MB";
-        if (value >= Kb) return Format(value / (double)Kb) + "KB";
-        return bytes.ToString(CultureInfo.InvariantCulture) + "B";
+        // 「2.38 GB」の 1 形式に統一する（数値と単位の間に半角空白）。
+        if (value >= Gb / 2) return Format(value / (double)Gb) + " GB";
+        if (value >= Mb) return Format(value / (double)Mb) + " MB";
+        if (value >= Kb) return Format(value / (double)Kb) + " KB";
+        return bytes.ToString(CultureInfo.InvariantCulture) + " B";
     }
 
-    /// <summary>増減量（+0.61GB / −1.77GB）。</summary>
+    /// <summary>増減量（+0.61 GB / −1.77 GB）。</summary>
     public static string SignedBytes(long bytes)
     {
         var sign = bytes < 0 ? "−" : "+";
@@ -57,29 +49,29 @@ public static class UiText
         return string.Format(CultureInfo.InvariantCulture, "{0:0}%", clamped);
     }
 
-    /// <summary>クリップの範囲表示（0:09.4–0:20.8）。</summary>
+    /// <summary>クリップの範囲表示（0:09.375–0:20.833）。</summary>
     public static string ClipRange(double startSeconds, double endSeconds) =>
         ClockShort(startSeconds) + "–" + ClockShort(endSeconds);
 
-    /// <summary>実保存の長さ（11.5秒 / 1:02.5）。</summary>
+    /// <summary>実保存の長さ（0:11.458）。時刻と同じ m:ss.mmm を使う。</summary>
     public static string Length(double seconds)
     {
         if (double.IsNaN(seconds) || seconds < 0) return "--";
-        if (seconds < 60) return string.Format(CultureInfo.InvariantCulture, "{0:0.0}秒", seconds);
-        return ClockShort(seconds);
+        return Clock(seconds);
     }
 
-    /// <summary>余白バッジ（余白 +1.5秒）。0 なら出さない。</summary>
+    /// <summary>余白バッジ（余白 +1.6 秒）。0 なら出さない。</summary>
     public static string? PaddingBadge(double paddingSeconds) =>
         paddingSeconds > 0.0005
-            ? "余白 +" + string.Format(CultureInfo.InvariantCulture, "{0:0.0}秒", paddingSeconds)
+            ? "余白 +" + string.Format(CultureInfo.InvariantCulture, "{0:0.0}", paddingSeconds) + " 秒"
             : null;
 
-    /// <summary>合計表示（合計 0:42 / 0.61GB）。</summary>
-    public static string Total(double seconds, long bytes) => "合計 " + ClockShort(seconds) + " / " + Bytes(bytes);
+    /// <summary>合計表示（合計 0:42.000 / 0.61 GB）。</summary>
+    public static string Total(double seconds, long bytes) => "合計 " + Clock(seconds) + " / " + Bytes(bytes);
 
-    /// <summary>録画位置（3/12）。</summary>
-    public static string RecordingPosition(int oneBasedIndex, int total) => oneBasedIndex + "/" + total;
+    /// <summary>録画位置（3 / 12）。</summary>
+    public static string RecordingPosition(int oneBasedIndex, int total) =>
+        oneBasedIndex.ToString(CultureInfo.InvariantCulture) + " / " + total.ToString(CultureInfo.InvariantCulture);
 
     private static string Format(double value)
     {

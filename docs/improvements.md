@@ -212,6 +212,7 @@ ADTS 経由は extradata（AudioSpecificConfig）が 5→2 bytes に変わり不
 | 最近使った動画（最大 10 件） | ui-spec §3 | 起動時に一覧表示（端末内のみ） |
 | サムネイルの一括生成 | tech §3 | 172 枚を 1 回の ffmpeg で 1,310 ms（1 枚ずつは 25,149 ms）。実 PTS 検証は維持 |
 | UI のモダン化（Mica・カード・アクセント） | ui-spec 全体の見た目 | カード型レイアウト・角丸 16・軽い影・システムアクセント・60Hz 維持。トークンは `Themes/ClipTrimTheme.xaml` に集約。文字コントラスト ダーク 6.58:1 / ライト 7.65:1 |
+| デザインの作り直し（unslop の 9 パス） | UI 全体 | 4px グリッド・グラファイトのランプ・ダークは影なし・アクセント 3 か所・文字 12/13/14/16・キーキャップ・押下 0.98（ホバー拡大なし）。記録は [unslop-audit.md](unslop-audit.md) |
 | ネイティブのタイトルバー廃止 | ui-spec §2 | `ExtendsContentIntoTitleBar` + `PreferredHeightOption=Collapsed` でキャプション帯を 0 にし、ヘッダを自前キャプション化（最小化・最大化・閉じる・ドラッグ・ダブルタップ）。ウィンドウ枠の除去を実測（ClientRect − WindowRect で確認） |
 
 ### 7.4 運用面

@@ -9,28 +9,25 @@
         <conv:BoolToVisibilityConverter x:Key="BoolToVisible" />
         <conv:BoolToVisibilityConverter x:Key="InverseBoolToVisible" Invert="True" />
         <conv:TextToVisibilityConverter x:Key="TextToVisible" />
-        <conv:TargetToBrushConverter x:Key="TargetBrush" />
         <conv:PendingOpacityConverter x:Key="PendingOpacity" />
-        <conv:HexToBrushConverter x:Key="HexToBrush" />
     </UserControl.Resources>
 
     <!--
-        一覧の1行。角丸14 + 軽い影 + 選択中はアクセント枠、ホバーでアクセントの縁を 150ms でフェード。
-        影とホバー枠は当たり判定に影響させない（IsHitTestVisible=False）。
+        一覧の1行。面の段差（card → raised）と 1px のハーフラインで境界を作り、
+        選択は「アクセント 1px ＋ 対象バッジ ＋ 番号」で示す（色だけに頼らない）。
+        影はライトのみ（CT.CardShadowBrush はダークで透明）。
     -->
-    <Grid x:Name="CardHost" Margin="0,0,0,4">
-        <Border Background="{ThemeResource CT.ShadowBrush}" CornerRadius="14" Translation="0,3,0"
-                IsHitTestVisible="False" />
-        <Border Background="{ThemeResource CT.ShadowBrushSoft}" CornerRadius="14" Translation="0,6,0"
+    <Grid x:Name="CardHost" Margin="0,0,0,12">
+        <Border Background="{ThemeResource CT.CardShadowBrush}" CornerRadius="8" Translation="0,2,0"
                 IsHitTestVisible="False" />
 
         <Border x:Name="CardSurfaceBorder"
-                Padding="14,12,12,12"
-                CornerRadius="14"
+                Padding="12"
+                CornerRadius="8"
                 BorderThickness="1"
-                Opacity="{Binding IsPending, Converter={StaticResource PendingOpacity}}"
-                Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
-                BorderBrush="{Binding IsTarget, Converter={StaticResource TargetBrush}}">
+                BorderBrush="{ThemeResource CT.HairlineBrush}"
+                Background="{ThemeResource CT.RaisedBrush}"
+                Opacity="{Binding IsPending, Converter={StaticResource PendingOpacity}}">
             <Grid RowSpacing="8">
                 <Grid.RowDefinitions>
                     <RowDefinition Height="Auto" />
@@ -41,59 +38,49 @@
                     <RowDefinition Height="Auto" />
                 </Grid.RowDefinitions>
 
-                <!-- 見出し: 色の目印・番号・名前・対象・状態 -->
+                <!-- 見出し: 番号（等幅）・名前・状態 -->
                 <Grid Grid.Row="0" ColumnSpacing="8">
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="Auto" />
                         <ColumnDefinition Width="*" />
                         <ColumnDefinition Width="Auto" />
-                        <ColumnDefinition Width="Auto" />
                     </Grid.ColumnDefinitions>
 
-                    <Border Grid.Column="0" Width="4" Height="16" CornerRadius="2" VerticalAlignment="Center"
-                            Background="{Binding AccentColor, Converter={StaticResource HexToBrush}}" />
-
-                    <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-                        <TextBlock Text="{Binding OrdinalText}" Style="{StaticResource CT.Caption}" FontFamily="Consolas" />
-                        <TextBlock Text="{Binding Label}" Style="{StaticResource CT.BodyStrong}" />
-                    </StackPanel>
-
-                    <Border Grid.Column="2" Style="{StaticResource CT.ChipAccent}"
-                            Visibility="{Binding IsTarget, Converter={StaticResource BoolToVisible}}">
-                        <TextBlock Text="対象" FontSize="10"
-                                   Foreground="{ThemeResource TextOnAccentFillColorPrimaryBrush}" />
-                    </Border>
-
-                    <TextBlock Grid.Column="3" Text="{Binding StatusText}" Style="{StaticResource CT.Caption}"
-                               VerticalAlignment="Center" />
+                    <TextBlock Grid.Column="0" Text="{Binding OrdinalText}" Style="{StaticResource CT.NumericMeta}"
+                               MinWidth="24" VerticalAlignment="Center" />
+                    <TextBlock Grid.Column="1" Text="{Binding Label}" Style="{StaticResource CT.BodyStrong}"
+                               VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+                    <TextBlock Grid.Column="2" Text="{Binding StatusText}" Style="{StaticResource CT.Meta}"
+                               VerticalAlignment="Center" MinWidth="56" TextAlignment="Right" />
                 </Grid>
 
-                <!-- 実保存範囲 -->
+                <!-- 実保存範囲（時刻は m:ss.mmm の等幅） -->
                 <StackPanel Grid.Row="1" Orientation="Horizontal" Spacing="8">
-                    <TextBlock Text="{Binding RangeText}" Style="{StaticResource CT.Numeric}" />
-                    <TextBlock Text="{Binding PendingText}" Style="{StaticResource CT.Caption}"
+                    <TextBlock Text="{Binding RangeText}" Style="{StaticResource CT.NumericMeta}" />
+                    <TextBlock Text="{Binding PendingText}" Style="{StaticResource CT.Meta}"
                                Foreground="{ThemeResource SystemFillColorCautionBrush}"
                                Visibility="{Binding PendingText, Converter={StaticResource TextToVisible}}" />
                 </StackPanel>
 
-                <!-- 長さ・容量・余白・重なり -->
-                <StackPanel Grid.Row="2" Orientation="Horizontal" Spacing="8">
-                    <TextBlock Text="{Binding LengthText}" Style="{StaticResource CT.BodyStrong}" />
-                    <TextBlock Text="{Binding SizeText}" Style="{StaticResource CT.Caption}" VerticalAlignment="Center" />
-                    <Border Style="{StaticResource CT.Chip}"
-                            Background="{ThemeResource SystemFillColorCautionBackgroundBrush}"
-                            Visibility="{Binding HasPadding, Converter={StaticResource BoolToVisible}}">
-                        <TextBlock Text="{Binding PaddingBadge}" FontSize="10" />
-                    </Border>
-                    <TextBlock Text="他のクリップと重なっています" Style="{StaticResource CT.Caption}"
+                <!-- 長さ・容量・余白・重なり（数値は等幅・右揃え） -->
+                <StackPanel Grid.Row="2" Spacing="4">
+                    <StackPanel Orientation="Horizontal" Spacing="8">
+                        <TextBlock Text="{Binding LengthText}" Style="{StaticResource CT.NumericMeta}" MinWidth="72" />
+                        <TextBlock Text="{Binding SizeText}" Style="{StaticResource CT.NumericMeta}" MinWidth="72" />
+                        <Border Style="{StaticResource CT.KeyCap}"
+                                Visibility="{Binding HasPadding, Converter={StaticResource BoolToVisible}}">
+                            <TextBlock Text="{Binding PaddingBadge}" Style="{StaticResource CT.KeyCapText}" />
+                        </Border>
+                    </StackPanel>
+                    <TextBlock Text="他のクリップと重なっています" Style="{StaticResource CT.Meta}"
                                Foreground="{ThemeResource SystemFillColorCautionBrush}"
                                Visibility="{Binding IsOverlapping, Converter={StaticResource BoolToVisible}}" />
-                    <TextBlock Text="保存後に変更" Style="{StaticResource CT.Caption}"
+                    <TextBlock Text="保存後に変更" Style="{StaticResource CT.Meta}"
                                Foreground="{ThemeResource SystemFillColorCautionBrush}"
                                Visibility="{Binding ChangedAfterSave, Converter={StaticResource BoolToVisible}}" />
                 </StackPanel>
 
-                <!-- 先頭・末尾フレーム（ui-spec §4.4） -->
+                <!-- 先頭・末尾フレーム -->
                 <Grid Grid.Row="3" ColumnSpacing="8"
                       Visibility="{Binding IsComplete, Converter={StaticResource BoolToVisible}}">
                     <Grid.ColumnDefinitions>
@@ -106,10 +93,10 @@
                             Command="{Binding SeekStartCommand}"
                             ToolTipService.ToolTip="最初に残るフレームへ移動">
                         <StackPanel Spacing="4">
-                            <Border Height="46" CornerRadius="8" Background="{ThemeResource CT.PreviewWellBrush}">
+                            <Border Height="48" CornerRadius="4" Background="{ThemeResource CT.PreviewWellBrush}">
                                 <Image x:Name="StartThumbImage" Stretch="UniformToFill" />
                             </Border>
-                            <TextBlock Text="先頭" Style="{StaticResource CT.Caption}" HorizontalAlignment="Center" />
+                            <TextBlock Text="先頭" Style="{StaticResource CT.Muted}" HorizontalAlignment="Center" />
                         </StackPanel>
                     </Button>
 
@@ -118,30 +105,38 @@
                             Command="{Binding SeekEndCommand}"
                             ToolTipService.ToolTip="最後に残るフレームへ移動">
                         <StackPanel Spacing="4">
-                            <Border Height="46" CornerRadius="8" Background="{ThemeResource CT.PreviewWellBrush}">
+                            <Border Height="48" CornerRadius="4" Background="{ThemeResource CT.PreviewWellBrush}">
                                 <Image x:Name="EndThumbImage" Stretch="UniformToFill" />
                             </Border>
-                            <TextBlock Text="末尾" Style="{StaticResource CT.Caption}" HorizontalAlignment="Center" />
+                            <TextBlock Text="末尾" Style="{StaticResource CT.Muted}" HorizontalAlignment="Center" />
                         </StackPanel>
                     </Button>
                 </Grid>
 
-                <!-- 境界の微調整（ui-spec §4.3）と操作 -->
-                <StackPanel Grid.Row="4" Spacing="6">
-                    <StackPanel Orientation="Horizontal" Spacing="6">
-                        <TextBlock Text="開始" Style="{StaticResource CT.Caption}" VerticalAlignment="Center" MinWidth="24" />
-                        <Button Style="{StaticResource CT.ButtonSmall}" Content="◀" MinWidth="30"
-                                Command="{Binding MoveStartPreviousCommand}" ToolTipService.ToolTip="開始を前の境界へ" />
-                        <Button Style="{StaticResource CT.ButtonSmall}" Content="▶" MinWidth="30"
-                                Command="{Binding MoveStartNextCommand}" ToolTipService.ToolTip="開始を次の境界へ" />
-                        <TextBlock Text="終了" Style="{StaticResource CT.Caption}" VerticalAlignment="Center" MinWidth="24"
+                <!-- 境界の微調整（画面仕様）と操作 -->
+                <StackPanel Grid.Row="4" Spacing="8">
+                    <StackPanel Orientation="Horizontal" Spacing="4">
+                        <TextBlock Text="開始" Style="{StaticResource CT.Meta}" VerticalAlignment="Center" MinWidth="28" />
+                        <Button Style="{StaticResource CT.ButtonSmall}" Width="32" Padding="0"
+                                Command="{Binding MoveStartPreviousCommand}" ToolTipService.ToolTip="開始を前の境界へ">
+                            <FontIcon Glyph="&#xE76B;" FontSize="16" />
+                        </Button>
+                        <Button Style="{StaticResource CT.ButtonSmall}" Width="32" Padding="0"
+                                Command="{Binding MoveStartNextCommand}" ToolTipService.ToolTip="開始を次の境界へ">
+                            <FontIcon Glyph="&#xE76C;" FontSize="16" />
+                        </Button>
+                        <TextBlock Text="終了" Style="{StaticResource CT.Meta}" VerticalAlignment="Center" MinWidth="28"
                                    Margin="8,0,0,0" />
-                        <Button Style="{StaticResource CT.ButtonSmall}" Content="◀" MinWidth="30"
-                                Command="{Binding MoveEndPreviousCommand}" ToolTipService.ToolTip="終了を前の境界へ" />
-                        <Button Style="{StaticResource CT.ButtonSmall}" Content="▶" MinWidth="30"
-                                Command="{Binding MoveEndNextCommand}" ToolTipService.ToolTip="終了を次の境界へ" />
+                        <Button Style="{StaticResource CT.ButtonSmall}" Width="32" Padding="0"
+                                Command="{Binding MoveEndPreviousCommand}" ToolTipService.ToolTip="終了を前の境界へ">
+                            <FontIcon Glyph="&#xE76B;" FontSize="16" />
+                        </Button>
+                        <Button Style="{StaticResource CT.ButtonSmall}" Width="32" Padding="0"
+                                Command="{Binding MoveEndNextCommand}" ToolTipService.ToolTip="終了を次の境界へ">
+                            <FontIcon Glyph="&#xE76C;" FontSize="16" />
+                        </Button>
                     </StackPanel>
-                    <StackPanel Orientation="Horizontal" Spacing="6">
+                    <StackPanel Orientation="Horizontal" Spacing="8">
                         <Button Style="{StaticResource CT.ButtonSmall}" Content="再生"
                                 Command="{Binding PlayCommand}" ToolTipService.ToolTip="このクリップを再生" />
                         <Button Style="{StaticResource CT.ButtonSmall}" Content="削除"
@@ -150,22 +145,27 @@
                 </StackPanel>
 
                 <!-- 名前変更（F2） -->
-                <StackPanel Grid.Row="5"
+                <StackPanel Grid.Row="5" Spacing="4"
                             Visibility="{Binding IsRenaming, Converter={StaticResource BoolToVisible}}">
                     <TextBox x:Name="RenameBox" Style="{StaticResource CT.TextBox}"
                              Text="{Binding EditingName, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
                              PlaceholderText="クリップの名前"
                              KeyDown="OnRenameKeyDown"
                              LostFocus="OnRenameLostFocus" />
-                    <TextBlock Text="{Binding NameError}" Style="{StaticResource CT.Caption}"
+                    <TextBlock Text="{Binding NameError}" Style="{StaticResource CT.Meta}"
                                Foreground="{ThemeResource SystemFillColorCriticalBrush}"
                                Visibility="{Binding NameError, Converter={StaticResource TextToVisible}}" />
                 </StackPanel>
             </Grid>
         </Border>
 
-        <!-- ホバー時のアクセントの縁（当たり判定に影響させない） -->
-        <Border x:Name="HoverRing" CornerRadius="14" BorderThickness="1.5" Opacity="0" IsHitTestVisible="False"
+        <!-- 選択中（アクセント使用 3/3: 選択中クリップ） -->
+        <Border CornerRadius="8" BorderThickness="1" IsHitTestVisible="False"
+                BorderBrush="{ThemeResource AccentFillColorDefaultBrush}"
+                Visibility="{Binding IsTarget, Converter={StaticResource BoolToVisible}}" />
+
+        <!-- ホバー時のアクセントの縁（色のみ・150ms） -->
+        <Border x:Name="HoverRing" CornerRadius="8" BorderThickness="1" Opacity="0" IsHitTestVisible="False"
                 BorderBrush="{ThemeResource AccentFillColorDefaultBrush}" />
     </Grid>
 </UserControl>

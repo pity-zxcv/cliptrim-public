@@ -16,6 +16,7 @@ using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Shapes;
+using Windows.UI.ViewManagement;
 using Windows.Foundation;
 using Windows.System;
 using DispatcherQueue = Microsoft.UI.Dispatching.DispatcherQueue;
@@ -42,6 +43,7 @@ public sealed partial class MainView : UserControl, IAppShellView, IExternalNoti
 
     private readonly PreviewRectTracker _previewTracker = new();
     private readonly WindowCaptionController _caption = new();
+    private TimelineSceneColors _sceneColors = TimelineSceneColors.Dark;
     private IPreviewSurfaceHost? _previewHost;
     private bool _disposed;
     private bool _isRebuildingTimeline;
@@ -149,6 +151,36 @@ public sealed partial class MainView : UserControl, IAppShellView, IExternalNoti
         }
     }
 
+    // ---- タイムラインの配色（面のランプ＋システムアクセント） ----
+
+    private void OnActualThemeChanged(FrameworkElement sender, object args)
+    {
+        _sceneColors = ResolveSceneColors();
+        RunOnUiThread(RebuildTimeline);
+    }
+
+    /// <summary>テーマの明暗から面のランプを選び、アクセントだけはシステムの値を使う。</summary>
+    private TimelineSceneColors ResolveSceneColors()
+    {
+        var dark = ActualTheme != ElementTheme.Light;
+        var colors = UiPalette.ForTimeline(dark, SystemAccentHex());
+        _sceneColors = colors;
+        return colors;
+    }
+
+    private static string? SystemAccentHex()
+    {
+        try
+        {
+            var accent = new UISettings().GetColorValue(UIColorType.Accent);
+            return "#" + accent.A.ToString("X2") + accent.R.ToString("X2") + accent.G.ToString("X2") + accent.B.ToString("X2");
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+    }
+
     private void OnCaptionMinimizeClicked(object sender, RoutedEventArgs e) => _caption.Minimize();
 
     private void OnCaptionMaximizeClicked(object sender, RoutedEventArgs e) => _caption.ToggleMaximize();
@@ -228,6 +260,8 @@ public sealed partial class MainView : UserControl, IAppShellView, IExternalNoti
     {
         _dispatcherQueue = DispatcherQueue;
         ApplyBackdropFallback();
+        _sceneColors = ResolveSceneColors();
+        ActualThemeChanged += OnActualThemeChanged;
 
         // この画面の await 継続が必ず UI スレッドへ戻るようにする。
         // 無いと背景スレッドから XAML のバインディングを触り、RPC_E_WRONG_THREAD でプロセスが落ちる。
@@ -293,6 +327,7 @@ public sealed partial class MainView : UserControl, IAppShellView, IExternalNoti
         ViewModel.HoverThumbnailChanged -= OnHoverThumbnailChanged;
         _caption.Changed -= OnCaptionChanged;
         _caption.Detach();
+        ActualThemeChanged -= OnActualThemeChanged;
         ViewModel.Dispose();
     }
 
@@ -524,7 +559,7 @@ public sealed partial class MainView : UserControl, IAppShellView, IExternalNoti
             TimelineCanvas.Clip = new RectangleGeometry { Rect = new Rect(0, 0, width, height) };
 
             var snapshot = ViewModel.Timeline.BuildSnapshot(width, height, ViewModel.ClipsState, ViewModel.ClipsState.TargetClipId, ViewModel.PlayheadPts);
-            var scene = TimelineSceneBuilder.Build(snapshot, ViewModel.ClipsState.Clips.Count == 0);
+            var scene = TimelineSceneBuilder.Build(snapshot, ViewModel.ClipsState.Clips.Count == 0, ResolveSceneColors());
             ApplyScene(scene);
             DrawHover(snapshot, width);
             DrawDragGuide();

@@ -53,6 +53,37 @@ public sealed record TimelineSceneItem(
 /// <summary>タイムライン全体の描画データ。Changed が無ければ要素を作り直さない。</summary>
 public sealed record TimelineScene(IReadOnlyList<TimelineSceneItem> Items, bool HasContent, TimelineSceneItem? EmptyHint = null);
 
+/// <summary>
+/// タイムラインの配色。テーマ（面のランプ）とシステムアクセントは View が渡す。
+/// アクセントを使うのは「再生位置」と「選択中クリップ」だけ（unslop: アクセントは3種類まで）。
+/// </summary>
+public sealed record TimelineSceneColors(
+    string AccentHex,
+    string BarFillHex,
+    string BarBorderHex,
+    string CellHex,
+    string TextHex,
+    string MutedHex)
+{
+    /// <summary>既定（ダークのランプ）。ヘッドレス検証と、配色が取れないときの予備。</summary>
+    public static readonly TimelineSceneColors Dark = new(
+        AccentHex: "#FF3B82F6",
+        BarFillHex: "#FF2A2A2E",
+        BarBorderHex: "#24FFFFFF",
+        CellHex: "#FF232325",
+        TextHex: "#FFEDEDED",
+        MutedHex: "#FF85858B");
+
+    /// <summary>ライトのランプ。</summary>
+    public static readonly TimelineSceneColors Light = new(
+        AccentHex: "#FF3B82F6",
+        BarFillHex: "#FFECECEF",
+        BarBorderHex: "#24000000",
+        CellHex: "#FFF4F4F5",
+        TextHex: "#FF171717",
+        MutedHex: "#FF6F6F6F");
+}
+
 /// <summary>前回の描画データとの差分。作成・更新・削除だけを行う（全消し＋全作成をしない）。</summary>
 public readonly record struct TimelineSceneChange(
     IReadOnlyList<TimelineSceneItem> Create,
@@ -73,18 +104,13 @@ public readonly record struct TimelineSceneChange(
 /// </summary>
 public static class TimelineSceneBuilder
 {
-    private const string TickLineColor = "#B0A0A0A0";
-    private const string BoundaryColor = "#70FFD070";
-    private const string SeparatorColor = "#40FFFFFF";
-    private const string PlayheadColor = "#FFFF6B6B";
-    private const string WaveformColor = "#C07AC0E0";
     private const string HandleFillColor = "#F0FFFFFF";
-    private const string BarBorderColor = "#80FFFFFF";
-    private const string EmptyHintText = "I で開始・O で終了、またはここをドラッグ";
+    private const string EmptyHintText = "ここをドラッグ、または I / O で開始・終了";
 
-    public static TimelineScene Build(TimelineSnapshot snapshot, bool showEmptyClipLaneHint)
+    public static TimelineScene Build(TimelineSnapshot snapshot, bool showEmptyClipLaneHint, TimelineSceneColors? colors = null)
     {
         ArgumentNullException.ThrowIfNull(snapshot);
+        colors ??= TimelineSceneColors.Dark;
         if (!snapshot.HasContent)
         {
             var hint = new TimelineSceneItem(
@@ -112,14 +138,14 @@ public static class TimelineSceneBuilder
                 tick.X,
                 TimelineLayout.TickBandHeight - 5,
                 Height: 5,
-                ColorHex: TickLineColor,
+                ColorHex: colors.MutedHex,
                 Thickness: 1));
             items.Add(new TimelineSceneItem(
                 "tick-label:" + i,
                 TimelineSceneKind.TickLabel,
                 tick.X + 2,
                 0,
-                ColorHex: "#BFFFFFFF",
+                ColorHex: colors.MutedHex,
                 Text: tick.Label));
         }
 
@@ -133,7 +159,7 @@ public static class TimelineSceneBuilder
                 mark.X,
                 TimelineLayout.TickBandHeight,
                 Height: TimelineLayout.ThumbnailBandTop + TimelineLayout.ThumbnailBandHeight - TimelineLayout.TickBandHeight,
-                ColorHex: BoundaryColor,
+                ColorHex: colors.MutedHex,
                 Thickness: 1));
         }
 
@@ -148,8 +174,8 @@ public static class TimelineSceneBuilder
                 TimelineLayout.ThumbnailBandTop,
                 Math.Max(1, cell.Width - 1),
                 TimelineLayout.ThumbnailBandHeight,
-                ColorHex: cell.ColorHex,
-                Opacity: 0.85));
+                ColorHex: colors.CellHex,
+                Opacity: 1));
         }
         items.Add(new TimelineSceneItem(
             "band-separator:thumbnail",
@@ -157,7 +183,7 @@ public static class TimelineSceneBuilder
             0,
             TimelineLayout.ThumbnailBandTop + TimelineLayout.ThumbnailBandHeight,
             snapshot.WidthDip,
-            ColorHex: SeparatorColor));
+            ColorHex: colors.BarBorderHex));
 
         // 4) クリップレーン（帯 + 境界ハンドル）
         foreach (var bar in snapshot.ClipBars)
@@ -170,10 +196,10 @@ public static class TimelineSceneBuilder
                 TimelineLayout.ClipBandTop + 4,
                 barWidth,
                 TimelineLayout.ClipBandHeight - 8,
-                ColorHex: TimelineColors.ForOrdinal(bar.Ordinal),
-                SecondaryColorHex: bar.IsTarget ? "#FFFFFFFF" : BarBorderColor,
-                Opacity: bar.IsComplete ? 0.92 : 0.55,
-                Thickness: bar.IsTarget ? 2 : 1,
+                ColorHex: colors.BarFillHex,
+                SecondaryColorHex: bar.IsTarget ? colors.AccentHex : colors.BarBorderHex,
+                Opacity: bar.IsComplete ? 1 : 0.6,
+                Thickness: bar.IsTarget ? 1 : 1,
                 Text: bar.ShowLabel ? (bar.IsComplete ? bar.Label : bar.Label + "（未完成）") : null));
 
             if (!bar.IsComplete) continue;
@@ -187,7 +213,7 @@ public static class TimelineSceneBuilder
                 8,
                 handleHeight,
                 ColorHex: HandleFillColor,
-                SecondaryColorHex: TimelineColors.ForOrdinal(bar.Ordinal)));
+                SecondaryColorHex: colors.BarBorderHex));
             items.Add(new TimelineSceneItem(
                 "clip-handle:" + bar.ClipId.ToString("N") + ":end",
                 TimelineSceneKind.ClipHandle,
@@ -196,7 +222,7 @@ public static class TimelineSceneBuilder
                 8,
                 handleHeight,
                 ColorHex: HandleFillColor,
-                SecondaryColorHex: TimelineColors.ForOrdinal(bar.Ordinal)));
+                SecondaryColorHex: colors.BarBorderHex));
         }
 
         if (showEmptyClipLaneHint && snapshot.ClipBars.Count == 0)
@@ -206,7 +232,7 @@ public static class TimelineSceneBuilder
                 TimelineSceneKind.EmptyHint,
                 10,
                 TimelineLayout.ClipBandTop + 12,
-                ColorHex: "#B3FFFFFF",
+                ColorHex: colors.MutedHex,
                 Text: EmptyHintText,
                 ZIndex: 5));
         }
@@ -218,7 +244,7 @@ public static class TimelineSceneBuilder
             0,
             TimelineLayout.WaveformBandTop,
             snapshot.WidthDip,
-            ColorHex: SeparatorColor));
+            ColorHex: colors.BarBorderHex));
         if (snapshot.WaveformPoints.Count > 0)
         {
             var points = new List<(double X, double Y)>(snapshot.WaveformPoints.Count * 2);
@@ -234,7 +260,7 @@ public static class TimelineSceneBuilder
                 TimelineLayout.WaveformBandTop,
                 snapshot.WidthDip,
                 TimelineLayout.WaveformBandHeight,
-                ColorHex: WaveformColor,
+                ColorHex: colors.MutedHex,
                 Points: points));
         }
 
@@ -245,7 +271,7 @@ public static class TimelineSceneBuilder
             snapshot.PlayheadX,
             0,
             Height: snapshot.HeightDip,
-            ColorHex: PlayheadColor,
+            ColorHex: colors.AccentHex,
             Thickness: 2,
             ZIndex: 30));
 

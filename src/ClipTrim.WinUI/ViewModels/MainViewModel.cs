@@ -353,7 +353,7 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
         get
         {
             var target = _clips.Target;
-            return target is null ? "I/Oの対象: 新しいクリップ" : "I/Oの対象: " + LabelFor(target);
+            return target is null ? "対象 新しいクリップ" : "対象 " + LabelFor(target);
         }
     }
 
@@ -568,6 +568,9 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
 
     /// <summary>直近に開いた動画の段階ごとの所要（ms）。</summary>
     public OpenStageTrace? LastOpenTrace { get; private set; }
+
+    /// <summary>ヘルプの一覧（左にキーキャップ、右に説明）。表示形式だけの違いで、機能は HelpText と同じ。</summary>
+    public IReadOnlyList<HelpShortcut> HelpShortcuts => HelpShortcutTable.All;
 
     public string HelpText => string.Join(Environment.NewLine, new[]
     {
