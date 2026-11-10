@@ -1,0 +1,16 @@
+# build outputs
+bin/
+obj/
+artifacts/
+*.user
+*.suo
+
+# local toolchain (installed by tools/install-dotnet.ps1)
+.dotnet/
+
+# scratch and captures
+tools/*.json
+tools/probe-*/
+third_party/
+out/
+*.log

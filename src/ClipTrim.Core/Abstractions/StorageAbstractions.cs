@@ -1,0 +1,110 @@
+namespace ClipTrim.Core.Abstractions;
+
+public enum ExportStage
+{
+    Preparing = 0,
+    Writing = 1,
+    Verifying = 2,
+    Committing = 3,
+    Completed = 4,
+    Failed = 5,
+    Cancelled = 6,
+}
+
+public sealed record ExportClipProgress(int Ordinal, int Total, ExportStage Stage, string OutputFileName, double? Fraction = null);
+
+public sealed record ExportProgress(ExportStage Stage, ExportClipProgress? Clip, string? Message)
+{
+    public static ExportProgress Preparing(string? message = null) => new(ExportStage.Preparing, null, message);
+}
+
+public sealed record ExportClipResult(
+    Guid RangeId,
+    string OutputPath,
+    bool Succeeded,
+    long Size,
+    VerificationReport? Verification,
+    string? ErrorCode,
+    string? ErrorMessage);
+
+public sealed record ExportRunResult(
+    string PlanId,
+    IReadOnlyList<ExportClipResult> Clips,
+    bool Cancelled,
+    DateTimeOffset CompletedAt)
+{
+    public IReadOnlyList<ExportClipResult> Succeeded => Clips.Where(c => c.Succeeded).ToList();
+
+    public IReadOnlyList<ExportClipResult> Failed => Clips.Where(c => !c.Succeeded).ToList();
+
+    public bool AllSucceeded => Clips.Count > 0 && Clips.All(c => c.Succeeded);
+}
+
+/// <summary>保存。範囲・revision・出力先を固定した計画を受け取り、1クリップずつ直列に処理する（technical-spec §8）。</summary>
+public interface IExportService
+{
+    Task<ExportRunResult> RunAsync(ExportPlan plan, IProgress<ExportProgress>? progress = null, CancellationToken cancellationToken = default);
+}
+
+public sealed record StorageStatus(string Directory, long FreeBytes, long RequiredBytes, bool CanWrite, string? Problem)
+{
+    public bool HasEnoughSpace => FreeBytes >= RequiredBytes;
+
+    public bool IsUsable => CanWrite && HasEnoughSpace;
+}
+
+/// <summary>保存先・空き容量・一時ファイルの管理。</summary>
+public interface IStorageService
+{
+    Task<StorageStatus> InspectAsync(string outputDirectory, long requiredBytes, CancellationToken cancellationToken = default);
+
+    Task EnsureDirectoryAsync(string outputDirectory, CancellationToken cancellationToken = default);
+
+    string GetDefaultOutputDirectory(string sourcePath);
+
+    /// <summary>起動時に前回の未完成出力を案内するための走査（technical-spec §8）。</summary>
+    Task<IReadOnlyList<string>> FindResidualPartialFilesAsync(string outputDirectory, CancellationToken cancellationToken = default);
+}
+
+/// <summary>編集状態の自動保存・復元（ui-spec §11）。</summary>
+public interface ISessionStore
+{
+    Task SaveAsync(EditingSessionState state, CancellationToken cancellationToken = default);
+
+    Task<EditingSessionState?> TryLoadAsync(string sourcePath, CancellationToken cancellationToken = default);
+
+    Task<IReadOnlyList<EditingSessionState>> LoadRecentAsync(int max, CancellationToken cancellationToken = default);
+
+    Task ForgetAsync(string sourcePath, CancellationToken cancellationToken = default);
+}
+
+public sealed record EditingSessionState(
+    string SourcePath,
+    SourceIdentity Source,
+    IReadOnlyList<Editing.ClipRangeSnapshot> Clips,
+    Guid? TargetClipId,
+    long PlayheadPts,
+    double Zoom,
+    DateTimeOffset SavedAt,
+    int SchemaVersion = 1);
+
+/// <summary>保存成功後の強検証と、元動画の削除可否の管理（technical-spec §9、ui-spec §7）。</summary>
+public interface ISourceDeletionService
+{
+    /// <summary>保存済み出力に対する強検証を低優先度で開始する。</summary>
+    Task<StrongVerificationState> StartStrongVerificationAsync(ExportRunResult result, ExportPlan plan, CancellationToken cancellationToken = default);
+
+    StrongVerificationState CurrentState { get; }
+
+    event EventHandler<StrongVerificationState>? StateChanged;
+}
+
+public sealed record StrongVerificationState(bool Running, bool Ready, double? Fraction, string? Message, IReadOnlyList<ExportClipResult>? VerifiedClips = null);
+
+/// <summary>最後の確認操作のあとで、対象と出力の同一性を再確認してから元動画を削除する。</summary>
+public interface ISourceRemovalService
+{
+    Task<SourceRemovalResult> RemoveSourceAsync(ExportPlan plan, ExportRunResult result, IReadOnlyList<OutputReceipt> receipts, CancellationToken cancellationToken = default);
+}
+
+public sealed record SourceRemovalResult(bool Removed, long FreedBytes, string? ErrorCode, string? ErrorMessage);

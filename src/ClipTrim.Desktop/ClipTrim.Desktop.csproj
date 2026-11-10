@@ -1,0 +1,29 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
+    <TargetPlatformMinVersion>10.0.17763.0</TargetPlatformMinVersion>
+    <RootNamespace>ClipTrim.Desktop</RootNamespace>
+    <AssemblyName>ClipTrim.Desktop</AssemblyName>
+    <UseWinUI>true</UseWinUI>
+    <EnableMsixTooling>false</EnableMsixTooling>
+    <WindowsPackageType>None</WindowsPackageType>
+    <WindowsAppSDKSelfContained>true</WindowsAppSDKSelfContained>
+    <SelfContained>true</SelfContained>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <Platforms>x64</Platforms>
+    <PlatformTarget>x64</PlatformTarget>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.WindowsAppSDK" Version="1.8.260921001" />
+    <PackageReference Include="Microsoft.Windows.SDK.BuildTools" Version="10.0.26100.9457" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\ClipTrim.Core\ClipTrim.Core.csproj" />
+    <ProjectReference Include="..\ClipTrim.Media\ClipTrim.Media.csproj" />
+    <ProjectReference Include="..\ClipTrim.Storage\ClipTrim.Storage.csproj" />
+    <ProjectReference Include="..\ClipTrim.WinUI\ClipTrim.WinUI.csproj" />
+  </ItemGroup>
+</Project>

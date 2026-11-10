@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <RootNamespace>ClipTrim.Cli</RootNamespace>
+    <AssemblyName>cliptrim</AssemblyName>
+    <InvariantGlobalization>false</InvariantGlobalization>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\ClipTrim.Core\ClipTrim.Core.csproj" />
+    <ProjectReference Include="..\ClipTrim.Media\ClipTrim.Media.csproj" />
+    <ProjectReference Include="..\ClipTrim.Storage\ClipTrim.Storage.csproj" />
+  </ItemGroup>
+</Project>
