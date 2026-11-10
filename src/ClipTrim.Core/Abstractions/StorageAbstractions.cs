@@ -25,7 +25,15 @@ public sealed record ExportClipResult(
     long Size,
     VerificationReport? Verification,
     string? ErrorCode,
-    string? ErrorMessage);
+    string? ErrorMessage)
+{
+    /// <summary>
+    /// 音声の直前 access unit（AAC priming）を物理保存できたか。
+    /// "used"（保持した）/ "fallback-single-input"（保持できないため単一入力へ戻した）/ "not-requested"（要求なし）。
+    /// 保存経路の選択は検証で裏付けられるが、記録として残す（technical-spec §7-2）。
+    /// </summary>
+    public string? AudioPrimingMode { get; init; }
+}
 
 public sealed record ExportRunResult(
     string PlanId,

@@ -47,6 +47,49 @@ public sealed class WaveformUnitTests
         Assert.Equal(0f, data.Peaks[2]);
     }
 
+    [Fact]
+    public void BuildPeaks_従来の式と同じ結果になる()
+    {
+        // バケット境界の決め方は floor(i / samplesPerBucket)。除算を無くした実装でも同じ結果になることを固定する。
+        var random = new Random(1234);
+        const int sampleCount = 5000;
+        var raw = new byte[sampleCount * 2];
+        for (var i = 0; i < sampleCount; i++)
+        {
+            WriteSample(raw, i, (short)random.Next(short.MinValue, short.MaxValue + 1));
+        }
+
+        // 絶対値の境界（-32768）も混ぜる。
+        WriteSample(raw, 1234, short.MinValue);
+
+        foreach (var buckets in new[] { 1, 7, 199, 200, 1000, 5000, 9999 })
+        {
+            var expected = ReferencePeaks(raw, buckets);
+            var actual = FfmpegWaveformService.BuildPeaks(raw, buckets);
+            Assert.NotNull(actual);
+            Assert.Equal(expected, actual!.Peaks);
+        }
+    }
+
+    /// <summary>最適化前の式（サンプルごとに割り算する）そのもの。比較の正本として残す。</summary>
+    private static float[] ReferencePeaks(byte[] raw, int bucketCount)
+    {
+        var sampleCount = raw.Length / 2;
+        var peaks = new float[bucketCount];
+        var samplesPerBucket = (double)sampleCount / bucketCount;
+        if (samplesPerBucket < 1) samplesPerBucket = 1;
+        for (var i = 0; i < sampleCount; i++)
+        {
+            var sample = (short)(raw[i * 2] | (raw[(i * 2) + 1] << 8));
+            var magnitude = Math.Abs((int)sample) / 32768f;
+            var bucket = (int)(i / samplesPerBucket);
+            if (bucket >= bucketCount) bucket = bucketCount - 1;
+            if (magnitude > peaks[bucket]) peaks[bucket] = magnitude;
+        }
+
+        return peaks;
+    }
+
     private static void WriteSample(byte[] target, int index, short value)
     {
         target[index * 2] = (byte)(value & 0xFF);

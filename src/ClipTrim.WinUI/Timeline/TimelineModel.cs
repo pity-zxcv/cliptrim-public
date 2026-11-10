@@ -154,12 +154,41 @@ public sealed class TimelineModel
         SetWindow(_window with { StartSeconds = Math.Clamp(_window.StartSeconds + deltaSeconds, 0, maxStart) });
     }
 
-    public void FollowPlayhead(long playheadPts)
+    /// <summary>再生位置が表示窓の外へ出たら1画面分送る。動いたときだけ true を返す（毎フレームの通知を避ける）。</summary>
+    public bool FollowPlayhead(long playheadPts)
     {
-        if (!HasSource) return;
+        if (!HasSource) return false;
         var seconds = VideoTimeBase.ToSeconds(playheadPts);
         var updated = TimelineMetrics.FollowPlayhead(_window, seconds, TotalSeconds);
-        if (Math.Abs(updated.StartSeconds - _window.StartSeconds) > 0.0005) SetWindow(updated);
+        if (Math.Abs(updated.StartSeconds - _window.StartSeconds) <= 0.0005) return false;
+        SetWindow(updated);
+        return true;
+    }
+
+    /// <summary>
+    /// 表示窓の中から、指定位置に近い安全境界を max 個まで返す。
+    /// ホバー用サムネイルの先回り取得に使う（ui-spec §5・§13 のホバー 100ms 目標）。
+    /// 窓の外の境界は対象にしない（見えていない場所の画像を作らない）。
+    /// </summary>
+    public IReadOnlyList<long> BoundariesNear(long anchorPts, int max)
+    {
+        if (!HasSource || max <= 0 || _boundaryPts.Count == 0) return Array.Empty<long>();
+
+        var distances = new List<(long Distance, long Pts)>();
+        for (var i = 0; i < _boundarySeconds.Count; i++)
+        {
+            var seconds = _boundarySeconds[i];
+            if (seconds < _window.StartSeconds || seconds > _window.EndSeconds) continue;
+            var pts = _boundaryPts[i];
+            distances.Add((Math.Abs(pts - anchorPts), pts));
+        }
+        if (distances.Count == 0) return Array.Empty<long>();
+
+        distances.Sort((left, right) => left.Distance.CompareTo(right.Distance));
+        var count = Math.Min(max, distances.Count);
+        var result = new List<long>(count);
+        for (var i = 0; i < count; i++) result.Add(distances[i].Pts);
+        return result;
     }
 
     public TimelineSnapshot BuildSnapshot(double widthDip, double heightDip, ClipSet clips, Guid? targetId, long playheadPts)

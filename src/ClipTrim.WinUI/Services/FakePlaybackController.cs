@@ -8,7 +8,7 @@ namespace ClipTrim.WinUI.Services;
 /// mpv の JSON IPC を模した Fake 再生。実装が入るまで UI の再生・シーク・コマ送りを検証する。
 /// 位置通知は専用タイマーで行い、UI 側は IUiDispatcher 経由で受け取る。
 /// </summary>
-public sealed class FakePlaybackController : IPlaybackController, IPlaybackTimeBaseConfigurator
+public sealed class FakePlaybackController : IPlaybackController, IPlaybackTimeBaseConfigurator, IPlaybackRecovery
 {
     private TimeBase _videoTimeBase = FakeMediaProbe.SampleVideoTimeBase;
     private long _frameTicks = 64;
@@ -34,27 +34,67 @@ public sealed class FakePlaybackController : IPlaybackController, IPlaybackTimeB
         get { lock (_gate) return _state; }
     }
 
+    /// <summary>位置を自動で進めるか。性能測定では止めて、通知の発生回数を自分で決める。</summary>
+    public bool AutoAdvance { get; set; } = true;
+
+    /// <summary>LoadAsync にかける時間。mpv の起動＋loadfile＋最初のフレーム表示（実測約 400ms）を模す。</summary>
+    public TimeSpan LoadDelay { get; set; } = TimeSpan.Zero;
+
+    /// <summary>true なら LoadAsync が失敗する（GPU 再生失敗の導線を確認するため）。</summary>
+    public bool FailOnLoad { get; set; }
+
+    /// <summary>LoadAsync を呼ばれた回数。</summary>
+    public int LoadCount { get; private set; }
+
+    /// <summary>RestartAsync / RestartWithoutHardwareDecodeAsync の呼び出し回数。</summary>
+    public int RestartCount { get; private set; }
+
+    public int CpuRestartCount { get; private set; }
+
+    /// <summary>現在ハードウェアデコードを使っているか（GetDiagnosticsAsync の hwdec-current 相当）。</summary>
+    public bool HardwareDecode { get; private set; } = true;
+
+    /// <summary>false にすると CPU への切り替えに失敗する実装を模す。</summary>
+    public bool CpuFallbackSupported { get; set; } = true;
+
+    /// <summary>最後に読み込んだパス。</summary>
+    public string? Path { get; private set; }
+
+    /// <summary>最後に読み込んだ開始 PTS。</summary>
+    public long LastLoadStartPts { get; private set; }
+
+    /// <summary>このインスタンスに読み込まれたパスの一覧（出力ファイルを開いたことの確認に使う）。</summary>
+    public List<string> LoadedPaths { get; } = new();
+
     public long VideoEndPts { get; set; } = FakePacketIndexer.VideoFrameCount * 64;
+
+    public long CurrentPts
+    {
+        get { lock (_gate) return _pts; }
+    }
 
     public event EventHandler<PlaybackPosition>? PositionChanged;
 
     public event EventHandler<PlaybackState>? StateChanged;
 
-    public Task LoadAsync(string path, long startPts, bool paused, CancellationToken cancellationToken = default)
+    public async Task LoadAsync(string path, long startPts, bool paused, CancellationToken cancellationToken = default)
     {
+        if (LoadDelay > TimeSpan.Zero) await Task.Delay(LoadDelay, cancellationToken).ConfigureAwait(false);
+        if (FailOnLoad) throw new InvalidOperationException("mpv を起動できませんでした（Fake）");
+
         lock (_gate)
         {
             Path = path;
+            LoadedPaths.Add(path);
+            LastLoadStartPts = startPts;
+            LoadCount++;
             _pts = Math.Clamp(startPts, 0, VideoEndPts);
             _lastTickUtc = DateTime.UtcNow;
             _state = paused ? PlaybackState.Paused : PlaybackState.Playing;
         }
         RaisePosition();
         RaiseState();
-        return Task.CompletedTask;
     }
-
-    public string? Path { get; private set; }
 
     /// <summary>索引から渡される映像の time_base とフレーム間隔（IPlaybackTimeBaseConfigurator）。</summary>
     public void Configure(TimeBase videoTimeBase, long frameDurationTicks = 0)
@@ -140,7 +180,61 @@ public sealed class FakePlaybackController : IPlaybackController, IPlaybackTimeB
     public Task<int> GetVideoHeightAsync(CancellationToken cancellationToken = default) => Task.FromResult(1440);
 
     public Task<PlaybackDiagnostics> GetDiagnosticsAsync(CancellationToken cancellationToken = default) =>
-        Task.FromResult(new PlaybackDiagnostics("d3d11va", "d3d11", "gpu", "wasapi", "mpv 0.42.0"));
+        Task.FromResult(new PlaybackDiagnostics(
+            HardwareDecode ? "d3d11va" : "no",
+            "d3d11",
+            "gpu",
+            "wasapi",
+            "mpv 0.42.0"));
+
+    // ---- IPlaybackRecovery（任意契約） ----
+
+    public Task RestartAsync(CancellationToken cancellationToken = default)
+    {
+        RestartCount++;
+        return RestartCoreAsync(cancellationToken);
+    }
+
+    public async Task<bool> RestartWithoutHardwareDecodeAsync(CancellationToken cancellationToken = default)
+    {
+        RestartCount++;
+        if (!CpuFallbackSupported) return false;
+        CpuRestartCount++;
+        HardwareDecode = false;
+        await RestartCoreAsync(cancellationToken).ConfigureAwait(false);
+        return true;
+    }
+
+    private async Task RestartCoreAsync(CancellationToken cancellationToken)
+    {
+        var path = Path ?? FakeMediaProbe.SamplePath;
+        long startPts;
+        bool paused;
+        lock (_gate)
+        {
+            startPts = _pts;
+            paused = _state != PlaybackState.Playing;
+            _state = PlaybackState.Idle;
+        }
+        await LoadAsync(path, startPts, paused, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>位置通知だけを発行する（性能測定で 240fps の通知を再現する）。</summary>
+    public void PublishPosition(long videoPts, bool isPlaying)
+    {
+        lock (_gate)
+        {
+            _pts = Math.Clamp(videoPts, 0, VideoEndPts);
+        }
+        PositionChanged?.Invoke(this, new PlaybackPosition(_pts, _videoTimeBase, _videoTimeBase.ToSeconds(_pts), isPlaying));
+    }
+
+    /// <summary>状態だけを発行する（失敗状態の導線を確認する）。</summary>
+    public void PublishState(PlaybackState state)
+    {
+        lock (_gate) _state = state;
+        StateChanged?.Invoke(this, state);
+    }
 
     public ValueTask DisposeAsync()
     {
@@ -159,6 +253,7 @@ public sealed class FakePlaybackController : IPlaybackController, IPlaybackTimeB
         lock (_gate)
         {
             if (_disposed || _state != PlaybackState.Playing) return;
+            if (!AutoAdvance) return;
             var now = DateTime.UtcNow;
             var elapsed = (now - _lastTickUtc).TotalSeconds;
             _lastTickUtc = now;

@@ -12,10 +12,17 @@ public sealed record ExportPlanOptions
 {
     /// <summary>
     /// 音声の復号準備用に直前1パケットを物理保存するか（technical-spec §7-2「可能なら保持する」）。
-    /// 既定は <c>false</c>。現行の保存経路は FFmpeg CLI の単一入力 stream copy で、入力の seek が
-    /// 映像キーフレーム索引で解決されるため、映像区間より前の AAC access unit だけを余分に取り出せない
-    /// （実測: 音声を 9.344 秒へ seek しても 8.3333 秒から読まれ、ordinal 391〜438 の余分な48パケットが入る）。
-    /// つまり CLI 経路では priming を物理保存できない。
+    /// 既定は <c>true</c>。
+    /// <para>
+    /// 保存経路は「開始に重なる AAC access unit の手前 464 サンプルを elst で非提示にする」だけでなく、
+    /// 直前の access unit を物理的に含める（実装は音声のみの MP4 を 1 度作り、映像=元動画・音声=その MP4 の
+    /// 2 入力で保存する）。MP4 の seek は映像キーフレーム索引で解決されるため、音声だけを元動画から
+    /// 先行シークすると余計なパケットが入るが、音声のみの MP4 に切り出せば sample 単位で位置を合わせられる。
+    /// </para>
+    /// <para>
+    /// 事前抽出できない・2 入力の保存が不合格・元動画の編集情報が提示内容を変えている、のいずれかでは
+    /// 自動で単一入力（priming なし）へ戻して保存を成立させる（「可能なら」の要求なので保存は失敗させない）。
+    /// </para>
     /// </summary>
     /// <remarks>
     /// <para>
@@ -30,11 +37,12 @@ public sealed record ExportPlanOptions
     /// 代わりに、この非提示区間で立ち上がりを確保する扱いであり、どちらの経路でも元のパケットは改変しない。
     /// </para>
     /// <para>
-    /// 独立 remux worker を採用して priming を物理保存できるようになった時点で <c>true</c> を渡す
-    /// （その場合の期待物理列は priming + 区間）。
+    /// 保存経路が priming を持てない場合（音声を事前抽出できない等）は、保存側が単一入力経路へ自動で戻し、
+    /// その事実を <see cref="ExportClipResult.AudioPrimingMode"/> に残す。計画の期待列（priming を含む）と
+    /// 実際の出力が食い違えば検証で不合格になるため、経路の取り違えは保存として成立しない。
     /// </para>
     /// </remarks>
-    public bool IncludeAudioPriming { get; init; }
+    public bool IncludeAudioPriming { get; init; } = true;
 
     public static ExportPlanOptions Default { get; } = new();
 }
@@ -58,9 +66,8 @@ public sealed record ExportPlanOptions
 /// </description></item>
 /// <item><description>
 /// <see cref="AudioTrackSelection.PrimingIsPresented"/> は常に false。priming を物理保存する場合
-/// （<see cref="ExportPlanOptions.IncludeAudioPriming"/> = true を明示した場合のみ）は、
-/// MP4 の編集情報（media_time）で提示から除外し、復号器の立ち上がりだけに使う（technical-spec §7-3）。
-/// 既定は false（<see cref="ExportPlanOptions.IncludeAudioPriming"/> の注記を参照）。
+/// （<see cref="ExportPlanOptions.IncludeAudioPriming"/> が true。既定）は、
+/// MP4 の編集情報（media_time / skip_samples）で提示から除外し、復号器の立ち上がりだけに使う（technical-spec §7-3）。
 /// </description></item>
 /// <item><description>
 /// 提示時刻の原点は全トラック共通で映像の <see cref="ExportClip.VideoInPts"/>。音声の提示PTSは

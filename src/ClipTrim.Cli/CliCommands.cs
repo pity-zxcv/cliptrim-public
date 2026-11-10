@@ -290,7 +290,6 @@ internal static class ExportCommand
     public static async Task<int> RunAsync(CommandLine line)
     {
         var verifyLevel = ParseVerificationLevel(line.Value("verify"));
-        var includePriming = line.Flag("include-priming");
         var paths = new ClipTrimPaths(line.Value("data-dir"));
         var locator = MediaToolLocator.CreateDefault();
 
@@ -312,6 +311,8 @@ internal static class ExportCommand
             plan = await BuildPlanAsync(line, locator).ConfigureAwait(false);
         }
 
+        // 既定は priming を物理保持する（technical-spec §7-2）。--no-include-priming で無効化できる。
+        var includePriming = plan.Clips.Any(clip => clip.Audio.Any(audio => audio.PrimingOrdinal >= 0));
         var estimateWorking = Math.Max(CapacityEstimator.WorkingMinimum, (long)Math.Ceiling(plan.TotalEstimatedBytes * CapacityEstimator.WorkingRatio));
         var requiredBytes = checked(plan.TotalEstimatedBytes + estimateWorking);
         var journal = new ExportJournal(paths);
@@ -337,7 +338,7 @@ internal static class ExportCommand
         PrintPlan(plan);
         if (includePriming)
         {
-            CliProgress.Info("注意: --include-priming を指定しました。CLI 単一入力の stream copy は AAC 先行パケットを物理保存できないため、音声検証は不一致になります（remux worker 待ち）。");
+            CliProgress.Info("AAC の直前 access unit（priming）を物理保存します。音声のみの MP4 を一時作成して 2 入力で保存し、保持できない素材では自動で単一入力へ戻します（--no-include-priming で無効化）。");
         }
 
         var verifier = new OutputVerifier(locator);
@@ -397,6 +398,7 @@ internal static class ExportCommand
                 errorMessage = clipResult.Succeeded ? (strong is { Passed: false } ? strong.Summary : null) : clipResult.ErrorMessage,
                 verification = clipResult.Verification is null ? null : CliJson.Report(clipResult.Verification),
                 strongVerification = strong is null ? null : CliJson.Report(strong),
+                audioPrimingMode = clipResult.AudioPrimingMode,
             };
         }).ToList();
 
@@ -518,7 +520,7 @@ internal static class ExportCommand
             outputDirectory,
             existing,
             DateTimeOffset.Now,
-            new ExportPlanOptions { IncludeAudioPriming = line.Flag("include-priming") });
+            new ExportPlanOptions { IncludeAudioPriming = !line.Flag("no-include-priming") });
         if (plan.Clips.Count != clips.Count)
         {
             throw new CliUsageException("保存できないクリップが含まれています（開始/終了が未設定、空、または映像0フレーム）。");

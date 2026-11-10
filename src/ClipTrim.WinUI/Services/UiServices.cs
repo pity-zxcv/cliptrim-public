@@ -34,6 +34,18 @@ public sealed record UiServices(
     public Func<PacketIndex, CutPlanner, ClipSet?, IEditSession> EditSessionFactory { get; init; } =
         static (index, planner, initial) => new CoreEditSession(index, planner, initial);
 
+    /// <summary>
+    /// 保存結果の「再生」で開く出力ファイルが存在するかの判定（ui-spec §5・§9）。
+    /// ヘッドレス検証では Fake の出力パスを実在扱いに差し替える。
+    /// </summary>
+    public Func<string, bool> OutputFileExists { get; init; } = static path => File.Exists(path);
+
+    /// <summary>
+    /// まとめて生成するサムネイル（任意）。実装がある環境では、タイムラインの先回り取得を
+    /// 1 回のバッチへまとめる。null のときは従来どおり 1 枚ずつ取得する。
+    /// </summary>
+    public IThumbnailBatchService? ThumbnailBatch { get; init; }
+
     public IEditSession CreateEditSession(PacketIndex index, CutPlanner planner, ClipSet? initial) =>
         EditSessionFactory(index, planner, initial);
 

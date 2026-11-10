@@ -12,11 +12,20 @@ internal sealed class VerifiedSourceRemovalService : ISourceRemovalService
 {
     private readonly ISourceRemovalService _inner;
     private readonly OutputReceiptStore _receipts;
+    private readonly SourceFileLeaseManager? _lease;
 
-    public VerifiedSourceRemovalService(ISourceRemovalService inner, OutputReceiptStore receipts)
+    /// <param name="inner">実際の削除手順。</param>
+    /// <param name="receipts">保存領域の receipt。</param>
+    /// <param name="lease">
+    /// 編集中の元動画を保持している管理役（省略可）。削除の直前に必ず解除する。
+    /// 保持したままだと自プロセスの削除も共有違反で失敗するため、渡された場合はここで閉じる
+    /// （technical-spec §9「削除段階は自分の handle を閉じて取得し直す」）。
+    /// </param>
+    public VerifiedSourceRemovalService(ISourceRemovalService inner, OutputReceiptStore receipts, SourceFileLeaseManager? lease = null)
     {
         _inner = inner ?? throw new ArgumentNullException(nameof(inner));
         _receipts = receipts ?? throw new ArgumentNullException(nameof(receipts));
+        _lease = lease;
     }
 
     public async Task<SourceRemovalResult> RemoveSourceAsync(
@@ -44,6 +53,13 @@ internal sealed class VerifiedSourceRemovalService : ISourceRemovalService
         {
             Interop.Log.Write($"remove source: 強検証未完了 {notStrong.Count} 件");
             return new SourceRemovalResult(false, 0, "not-strong-verified", "強検証が完了していないため元動画を削除できません。");
+        }
+
+        // 削除の直前に元動画の読み取り保持を閉じる（開いたままだと削除が共有違反になる）。
+        if (_lease is { IsHeld: true })
+        {
+            Interop.Log.Write("remove source: 読み取り保持を解除します " + _lease.CurrentPath);
+            _lease.Release();
         }
 
         return await _inner.RemoveSourceAsync(plan, result, stored, cancellationToken).ConfigureAwait(false);

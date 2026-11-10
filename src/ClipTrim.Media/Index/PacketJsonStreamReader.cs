@@ -28,7 +28,7 @@ internal struct PacketDraft
 /// <see cref="Utf8JsonReader"/> を差分入力モード（isFinalBlock=false）で回す。
 /// </para>
 /// </summary>
-internal sealed class PacketJsonStreamReader
+internal sealed class PacketJsonStreamReader : IPacketStreamParser
 {
     private const int InitialBufferSize = 256 * 1024;
 

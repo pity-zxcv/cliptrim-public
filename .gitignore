@@ -14,3 +14,4 @@ tools/probe-*/
 third_party/
 out/
 *.log
+/tools/dotnet-install.ps1

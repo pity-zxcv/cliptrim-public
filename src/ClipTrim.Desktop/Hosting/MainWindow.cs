@@ -39,6 +39,20 @@ internal sealed class MainWindow : NativeWindow, IPreviewSurfaceHost
         var width = DefaultWidthDip * dpi / 96;
         var height = DefaultHeightDip * dpi / 96;
 
+        // 画面の作業領域に収める（ui-spec §2）。小さい画面でもはみ出さない。
+        var monitor = NativeMethods.MonitorFromWindow(IntPtr.Zero, NativeMethods.MONITOR_DEFAULTTONEAREST);
+        if (monitor != IntPtr.Zero)
+        {
+            var info = new NativeMethods.MONITORINFO { cbSize = System.Runtime.InteropServices.Marshal.SizeOf<NativeMethods.MONITORINFO>() };
+            if (NativeMethods.GetMonitorInfo(monitor, ref info))
+            {
+                var workWidth = info.rcWork.Width;
+                var workHeight = info.rcWork.Height;
+                width = Math.Min(width, workWidth - 40);
+                height = Math.Min(height, workHeight - 40);
+            }
+        }
+
         CreateWindow(
             NativeMethods.WS_OVERLAPPEDWINDOW | NativeMethods.WS_CLIPCHILDREN,
             NativeMethods.CW_USEDEFAULT,
@@ -107,6 +121,12 @@ internal sealed class MainWindow : NativeWindow, IPreviewSurfaceHost
         _videoVisible = visible;
         _videoHost?.SetVisible(visible);
         _overlay?.SetVisible(visible);
+    }
+
+    /// <summary>ウィンドウタイトルを更新する（ファイル名を出して、どの録画を編集中か分かるようにする）。</summary>
+    public void SetTitle(string title)
+    {
+        if (IsHandleCreated) NativeMethods.SetWindowText(Handle, string.IsNullOrWhiteSpace(title) ? "ClipTrim" : title);
     }
 
     public void FocusXaml()

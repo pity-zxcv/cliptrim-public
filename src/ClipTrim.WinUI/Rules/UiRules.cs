@@ -33,9 +33,19 @@ public static class UiRules
         return incompleteCount > 0 ? baseText + "（未完成" + incompleteCount + "件を除く）" : baseText;
     }
 
-    /// <summary>元動画の削除可否。強検証が完了し、保存が全成功しているときだけ有効（ui-spec §7）。</summary>
-    public static bool CanDeleteSource(UiScreenState state, bool strongVerificationReady, bool allClipsSaved) =>
-        state is UiScreenState.Saved or UiScreenState.ConfirmDelete && strongVerificationReady && allClipsSaved;
+    /// <summary>
+    /// 元動画の削除可否。強検証が完了し、保存が全成功しているときだけ有効（ui-spec §7）。
+    /// 出力の確認再生で出力が消えていた・変わっていた場合は削除を止める（ui-spec §9）。
+    /// </summary>
+    public static bool CanDeleteSource(
+        UiScreenState state,
+        bool strongVerificationReady,
+        bool allClipsSaved,
+        bool outputCheckFailed = false) =>
+        !outputCheckFailed
+        && (state is UiScreenState.Saved or UiScreenState.ConfirmDelete)
+        && strongVerificationReady
+        && allClipsSaved;
 
     /// <summary>録画の切り替え可否。一括保存中は無効（ui-spec §3）。</summary>
     public static bool CanSwitchRecording(UiScreenState state) =>

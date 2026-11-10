@@ -57,8 +57,9 @@ internal static class AutomationDriver
                 return 3;
             }
 
+            var exportWatch = System.Diagnostics.Stopwatch.StartNew();
             await viewModel.ExecuteCommandAsync(UiCommand.Export).ConfigureAwait(true);
-            log("export command issued");
+            log($"export command issued ({exportWatch.ElapsedMilliseconds} ms)");
 
             var lastStage = string.Empty;
             while (!viewModel.IsResultScreen && DateTimeOffset.UtcNow < deadline)
@@ -77,20 +78,35 @@ internal static class AutomationDriver
                 return 4;
             }
 
-            log("export finished: " + viewModel.SaveButtonText);
+            log($"export finished ({exportWatch.ElapsedMilliseconds} ms): {viewModel.SaveButtonText}");
             foreach (var result in viewModel.ExportResults)
             {
                 log($"output: {result.OutputFileName} len={result.LengthText} size={result.SizeText} status={result.StatusText} succeeded={result.Succeeded} path={result.OutputPath} error={result.ErrorText}");
             }
 
             // 保存成功後に裏で始まる強検証の完了を待つ（削除は実行しない）。
+            var verifyWatch = System.Diagnostics.Stopwatch.StartNew();
             var verifyDeadline = DateTimeOffset.UtcNow.AddMinutes(4);
             while (!viewModel.CanRequestDelete && DateTimeOffset.UtcNow < verifyDeadline)
             {
                 await Task.Delay(500, cancellationToken).ConfigureAwait(true);
             }
 
-            log($"strong verification: ready={viewModel.CanRequestDelete} text={viewModel.StrongVerificationText} message={viewModel.StrongVerificationMessage}");
+            log($"strong verification: ready={viewModel.CanRequestDelete} ({verifyWatch.ElapsedMilliseconds} ms) text={viewModel.StrongVerificationText} message={viewModel.StrongVerificationMessage}");
+
+            // 保存結果の「再生」が実際の出力ファイルを開くこと（ui-spec §5）を確認する。
+            if (viewModel.ExportResults.Count > 0)
+            {
+                var first = viewModel.ExportResults[0];
+                var playWatch = System.Diagnostics.Stopwatch.StartNew();
+                viewModel.PlayOutput(first.Id);
+                await Task.Delay(2000, cancellationToken).ConfigureAwait(true);
+                log($"output playback: {first.OutputFileName} started ({playWatch.ElapsedMilliseconds} ms) source={viewModel.SourceFileName}");
+                viewModel.BackToEditingCommand.Execute(null);
+                await Task.Delay(800, cancellationToken).ConfigureAwait(true);
+                log($"back to editing: source={viewModel.SourceFileName} screen={viewModel.IsEditingScreen}");
+            }
+
             return 0;
         }
         catch (Exception ex)

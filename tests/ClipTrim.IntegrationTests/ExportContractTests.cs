@@ -277,6 +277,14 @@ internal static class PlanHelper
         MediaToolLocator locator,
         string sourcePath,
         string outputDirectory,
+        params (decimal Start, decimal End)[] ranges) =>
+        await BuildAsync(locator, sourcePath, outputDirectory, includeAudioPriming: false, ranges);
+
+    public static async Task<ExportPlan> BuildAsync(
+        MediaToolLocator locator,
+        string sourcePath,
+        string outputDirectory,
+        bool includeAudioPriming,
         params (decimal Start, decimal End)[] ranges)
     {
         var probe = new FfprobeProbe(locator);
@@ -308,7 +316,7 @@ internal static class PlanHelper
             outputDirectory,
             ClipNaming.ReadExistingNames(outputDirectory),
             DateTimeOffset.Now,
-            new ExportPlanOptions { IncludeAudioPriming = false });
+            new ExportPlanOptions { IncludeAudioPriming = includeAudioPriming });
     }
 
     private static long ToTicks(decimal seconds, TimeBase timeBase) =>

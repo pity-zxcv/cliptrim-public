@@ -211,6 +211,43 @@ public sealed class MpvPlaybackControllerTests
     }
 
     [Fact]
+    public async Task Mpv_CPUデコードへ切り替えて再起動し位置へ戻る()
+    {
+        if (!MediaTestEnvironment.CanRunSample(out var reason))
+        {
+            _output.WriteLine("SKIP: " + reason);
+            return;
+        }
+
+        await using var controller = new MpvPlaybackController(MpvLaunchOptions.Headless(), new TimeBase(1, 15360));
+        await controller.LoadAsync(MediaTestEnvironment.SamplePath, 144000, paused: true);
+        var firstPid = controller.ProcessId;
+        Assert.True(controller.UsesHardwareDecode);
+        Assert.Equal("d3d11va", controller.LaunchOptions.HwdecMode);
+
+        var stopwatch = Stopwatch.StartNew();
+        var switched = await controller.RestartWithoutHardwareDecodeAsync();
+        stopwatch.Stop();
+        var secondPid = controller.ProcessId;
+        _output.WriteLine($"switched={switched} restart_ms={stopwatch.ElapsedMilliseconds} firstPid={firstPid} secondPid={secondPid} hwdec={controller.LaunchOptions.HwdecMode}");
+
+        Assert.True(switched);
+        Assert.NotNull(secondPid);
+        Assert.NotEqual(firstPid, secondPid);
+        Assert.False(controller.UsesHardwareDecode);
+        Assert.Equal("no", controller.LaunchOptions.HwdecMode);
+        Assert.Equal(PlaybackState.Paused, controller.State);
+
+        var resumed = await controller.GetTimePositionSecondsAsync();
+        _output.WriteLine($"resumed={resumed}");
+        Assert.NotNull(resumed);
+        Assert.Equal(9.375, resumed!.Value, 2);
+
+        // 既に CPU 設定なので切り替えるものが無く false。
+        Assert.False(await controller.RestartWithoutHardwareDecodeAsync());
+    }
+
+    [Fact]
     public async Task Mpv_Disposeでmpvのプロセスを残さない()
     {
         if (!MediaTestEnvironment.CanRunSample(out var reason))

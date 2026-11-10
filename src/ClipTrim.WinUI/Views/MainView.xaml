@@ -102,6 +102,29 @@
                     <TextBlock Text="このウィンドウに MP4 をドロップしても開けます" FontSize="11" Opacity="0.7"
                                Foreground="White" HorizontalAlignment="Center" />
                 </StackPanel>
+
+                <!-- 最近使った動画（ui-spec §3。最大10件・端末内のみ） -->
+                <Border VerticalAlignment="Top" HorizontalAlignment="Right" Margin="10" Padding="8"
+                        CornerRadius="4" Background="#B0000000" MaxWidth="320"
+                        Visibility="{Binding IsEmptyScreen, Converter={StaticResource BoolToVisible}}">
+                    <StackPanel Spacing="4"
+                                Visibility="{Binding HasRecentVideos, Converter={StaticResource BoolToVisible}}">
+                        <TextBlock Text="{Binding RecentVideosTitle}" FontSize="12" FontWeight="SemiBold" Foreground="White" />
+                        <ItemsControl ItemsSource="{Binding RecentVideos}">
+                            <ItemsControl.ItemTemplate>
+                                <DataTemplate>
+                                    <Button HorizontalAlignment="Stretch" HorizontalContentAlignment="Left"
+                                            Padding="6,2" Margin="0,1"
+                                            ToolTipService.ToolTip="{Binding TooltipText}"
+                                            Command="{Binding DataContext.OpenRecentCommand, ElementName=RootLayer}"
+                                            CommandParameter="{Binding Path}">
+                                        <TextBlock Text="{Binding FileName}" FontSize="11" TextTrimming="CharacterEllipsis" />
+                                    </Button>
+                                </DataTemplate>
+                            </ItemsControl.ItemTemplate>
+                        </ItemsControl>
+                    </StackPanel>
+                </Border>
                 <Border VerticalAlignment="Top" HorizontalAlignment="Left" Margin="10"
                         Padding="8,4" CornerRadius="4" Background="#B0000000"
                         Visibility="{Binding IsLoadingScreen, Converter={StaticResource BoolToVisible}}">
@@ -187,6 +210,15 @@
                                         Visibility="{Binding HasFailedClips, Converter={StaticResource BoolToVisible}}" />
 
                                 <TextBlock Text="元動画は保持しています" FontSize="11" Opacity="0.8" />
+
+                                <!-- 出力の確認再生（ui-spec §5。実際の出力ファイルを開いて確認する） -->
+                                <StackPanel Orientation="Horizontal" Spacing="6"
+                                            Visibility="{Binding IsPlayingOutput, Converter={StaticResource BoolToVisible}}">
+                                    <TextBlock Text="{Binding OutputPlaybackText}" FontSize="11" VerticalAlignment="Center"
+                                               TextTrimming="CharacterEllipsis" MaxWidth="150" />
+                                    <Button Content="元動画に戻る" Style="{StaticResource SmallButtonStyle}"
+                                            Command="{Binding RestoreSourcePlaybackCommand}" />
+                                </StackPanel>
 
                                 <!-- 削除前の強検証の進行（ui-spec §7） -->
                                 <StackPanel Spacing="2" Margin="0,4,0,0">
@@ -306,7 +338,7 @@
                        VerticalAlignment="Center" HorizontalAlignment="Right" />
         </Grid>
 
-        <!-- 3: 通知帯（1行。ui-spec §9） -->
+        <!-- 3: 通知帯（1行。ui-spec §9）。GPU再生の失敗と未完成出力の案内は操作ボタンを添える -->
         <Border Grid.Row="3" Padding="10,4" Background="{ThemeResource SolidBackgroundFillColorTertiaryBrush}"
                 Visibility="{Binding NotificationVisible, Converter={StaticResource BoolToVisible}}">
             <StackPanel Orientation="Horizontal" Spacing="8">
@@ -316,6 +348,24 @@
                 <TextBlock Text="{Binding NotificationText}" FontSize="12" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
                 <TextBlock Text="{Binding NotificationDetail}" FontSize="11" Opacity="0.7" VerticalAlignment="Center"
                            TextTrimming="CharacterEllipsis" />
+                <Button Content="CPUで再生" Style="{StaticResource SmallButtonStyle}"
+                        Command="{Binding PlayWithCpuCommand}"
+                        Visibility="{Binding PlaybackFailureVisible, Converter={StaticResource BoolToVisible}}" />
+                <Button Content="再試行" Style="{StaticResource SmallButtonStyle}"
+                        Command="{Binding RetryPlaybackCommand}"
+                        Visibility="{Binding PlaybackFailureVisible, Converter={StaticResource BoolToVisible}}" />
+            </StackPanel>
+        </Border>
+
+        <!-- 3': 起動時の未完成出力の案内（technical-spec §8）。利用者が押したときだけ整理する -->
+        <Border Grid.Row="3" Padding="10,4" Background="{ThemeResource SolidBackgroundFillColorTertiaryBrush}"
+                Visibility="{Binding ResidualNoticeVisible, Converter={StaticResource BoolToVisible}}">
+            <StackPanel Orientation="Horizontal" Spacing="8">
+                <TextBlock Text="●" FontSize="10" VerticalAlignment="Center"
+                           Foreground="{ThemeResource SystemFillColorCautionBrush}" />
+                <TextBlock Text="{Binding ResidualNoticeText}" FontSize="12" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+                <Button Content="{Binding ResidualCleanupButtonText}" Style="{StaticResource SmallButtonStyle}"
+                        Command="{Binding CleanupResidualsCommand}" />
             </StackPanel>
         </Border>
 
@@ -410,6 +460,13 @@
                         <TextBlock Text="元動画は保持しています" FontSize="11" Opacity="0.8" VerticalAlignment="Center" />
                         <TextBlock Text="{Binding StrongVerificationText}" FontSize="11" VerticalAlignment="Center" />
                         <ProgressBar Value="{Binding StrongVerificationPercent}" Maximum="100" Width="120" Height="4" VerticalAlignment="Center" />
+                    </StackPanel>
+                    <StackPanel Orientation="Horizontal" Spacing="6"
+                                Visibility="{Binding IsPlayingOutput, Converter={StaticResource BoolToVisible}}">
+                        <TextBlock Text="{Binding OutputPlaybackText}" FontSize="11" VerticalAlignment="Center"
+                                   TextTrimming="CharacterEllipsis" MaxWidth="240" />
+                        <Button Content="元動画に戻る" Style="{StaticResource SmallButtonStyle}"
+                                Command="{Binding RestoreSourcePlaybackCommand}" />
                     </StackPanel>
                     <StackPanel Orientation="Horizontal" Spacing="6">
                         <Button Content="{Binding RetryFailedText}" Style="{StaticResource SmallButtonStyle}"

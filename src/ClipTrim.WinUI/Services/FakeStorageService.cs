@@ -12,6 +12,12 @@ public sealed class FakeStorageService : IStorageService
 
     public string? Problem { get; set; }
 
+    /// <summary>
+    /// 既定の保存先を差し替える。ヘッドレス検証で実在するフォルダー（D:\obs\Clips など）を
+    /// 読みに行かないようにするため（保存名の一意化が実行環境で変わらないようにする）。
+    /// </summary>
+    public string? DefaultOutputDirectory { get; set; }
+
     public Task<StorageStatus> InspectAsync(string outputDirectory, long requiredBytes, CancellationToken cancellationToken = default)
     {
         var usable = CanWrite && FreeBytes >= requiredBytes;
@@ -25,6 +31,7 @@ public sealed class FakeStorageService : IStorageService
 
     public string GetDefaultOutputDirectory(string sourcePath)
     {
+        if (!string.IsNullOrEmpty(DefaultOutputDirectory)) return DefaultOutputDirectory;
         var directory = Path.GetDirectoryName(sourcePath);
         return string.IsNullOrEmpty(directory)
             ? Path.Combine(Path.GetTempPath(), "ClipTrim", "Clips")

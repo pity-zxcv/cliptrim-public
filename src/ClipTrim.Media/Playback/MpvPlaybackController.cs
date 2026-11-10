@@ -21,8 +21,10 @@ namespace ClipTrim.Media.Playback;
 /// 発火する。UI の購読側は必ずディスパッチャーへ切り替えること。
 /// </para>
 /// </summary>
-public sealed class MpvPlaybackController : IPlaybackController, IVideoHostAttacher, IPlaybackTimeBaseConfigurator
+public sealed class MpvPlaybackController : IPlaybackController, IVideoHostAttacher, IPlaybackTimeBaseConfigurator, IPlaybackRecovery
 {
+    /// <summary>CPU デコードへ切り替えるときの --hwdec の値。</summary>
+    private const string CpuHwdecMode = "no";
     private const int ObserveTimePosition = 1;
     private const int ObservePause = 2;
     private const int ObserveEofReached = 3;
@@ -43,6 +45,10 @@ public sealed class MpvPlaybackController : IPlaybackController, IVideoHostAttac
     private static readonly TimeSpan SeekVerifyPollInterval = TimeSpan.FromMilliseconds(5);
 
     private readonly MpvLaunchOptions _options;
+
+    /// <summary>実際の起動引数の元。<see cref="RestartWithoutHardwareDecodeAsync"/> で差し替える。</summary>
+    private MpvLaunchOptions _launchOptions;
+
     private readonly MediaToolLocator _locator;
     private readonly object _sync = new();
     private readonly List<char> _toolOutputTail = new();
@@ -67,6 +73,7 @@ public sealed class MpvPlaybackController : IPlaybackController, IVideoHostAttac
     public MpvPlaybackController(MpvLaunchOptions? options = null, TimeBase? videoTimeBase = null, MediaToolLocator? locator = null)
     {
         _options = options ?? new MpvLaunchOptions();
+        _launchOptions = _options;
         _videoHostHandle = _options.VideoWindowHandle;
         _videoTimeBase = videoTimeBase ?? TimeBase.Seconds;
         _locator = locator ?? MediaToolLocator.CreateDefault();
@@ -539,9 +546,16 @@ public sealed class MpvPlaybackController : IPlaybackController, IVideoHostAttac
         }
     }
 
+    /// <summary>起動引数の元。CPU デコードへ切り替えた後は <c>HwdecMode</c> が "no" になる。</summary>
+    public MpvLaunchOptions LaunchOptions => _launchOptions;
+
+    /// <summary>現在ハードウェアデコードを使う設定か。</summary>
+    public bool UsesHardwareDecode => !string.Equals(_launchOptions.HwdecMode, CpuHwdecMode, StringComparison.OrdinalIgnoreCase);
+
     /// <summary>
-    /// mpv の異常終了・hang から復旧する。自分が起動したプロセスだけを終了して起動し直し、
-    /// 直前の読み込み位置へ戻す（design §8「mpv の起動失敗・crash・hang から編集状態を失わず復旧」）。
+    /// mpv の異常終了・hang から復旧する（<see cref="IPlaybackRecovery.RestartAsync"/>）。自分が起動した
+    /// プロセスだけを終了して起動し直し、直前の読み込み位置へ戻す
+    /// （design §8「mpv の起動失敗・crash・hang から編集状態を失わず復旧」）。
     /// </summary>
     public async Task RestartAsync(CancellationToken cancellationToken = default)
     {
@@ -567,6 +581,37 @@ public sealed class MpvPlaybackController : IPlaybackController, IVideoHostAttac
         }
     }
 
+    /// <summary>
+    /// ハードウェアデコードを使わずに起動し直す（ui-spec §9「GPU再生に失敗 → CPUで再生」）。
+    /// <para>
+    /// 起動オプションの <c>HwdecMode</c> だけを "no" に差し替えて <see cref="RestartAsync"/> と同じ手順で
+    /// 再起動する。ウィンドウへの描画経路は変わらない。切り替え後は <see cref="LaunchOptions"/> が
+    /// CPU 設定を返し、以降の再起動もその設定を引き継ぐ。
+    /// </para>
+    /// <para>既に CPU 設定のときは切り替えるものが無いので false。再起動そのものが失敗した場合は
+    /// 設定を元へ戻して例外を伝える（呼び出し側は GPU 失敗の案内を出せる）。</para>
+    /// </summary>
+    public async Task<bool> RestartWithoutHardwareDecodeAsync(CancellationToken cancellationToken = default)
+    {
+        ThrowIfDisposed();
+        if (string.Equals(_launchOptions.HwdecMode, CpuHwdecMode, StringComparison.OrdinalIgnoreCase)) return false;
+
+        var previous = _launchOptions;
+        _launchOptions = previous with { HwdecMode = CpuHwdecMode };
+        try
+        {
+            // 復旧処理そのものはハードウェア設定時の RestartAsync と同じ経路を使う
+            // （別 PID で起動し直し、直前のファイルと位置へ戻す）。
+            await RestartAsync(cancellationToken).ConfigureAwait(false);
+            return true;
+        }
+        catch
+        {
+            _launchOptions = previous;
+            throw;
+        }
+    }
+
     public async ValueTask DisposeAsync()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
@@ -585,7 +630,7 @@ public sealed class MpvPlaybackController : IPlaybackController, IVideoHostAttac
         var executablePath = await ResolveExecutableAsync(cancellationToken).ConfigureAwait(false);
         var pipeName = string.Create(CultureInfo.InvariantCulture, $"cliptrim-{Environment.ProcessId}-{Guid.NewGuid():N}");
         var pipePath = @"\\.\pipe\" + pipeName;
-        var arguments = MpvLaunchOptions.BuildArguments(_options, pipePath, _videoHostHandle);
+        var arguments = MpvLaunchOptions.BuildArguments(_launchOptions, pipePath, _videoHostHandle);
 
         lock (_sync)
         {

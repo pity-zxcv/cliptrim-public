@@ -44,8 +44,22 @@ internal static class Program
         await Run("MainViewModel: 保存 → 強検証 → 削除確認 → 削除", TestExportAndDelete);
         await Run("MainViewModel: 時刻・フレーム番号の入力", TestPositionInput);
         await Run("MainViewModel: Undo / Redo と S 分割", TestUndoAndSplit);
+        await Run("MainViewModel: 保存結果の「再生」は出力ファイルを開き、終了で元動画へ戻る", TestOutputPlayback);
+        await Run("MainViewModel: GPU再生の失敗 → CPUで再生 / 再試行の導線", TestPlaybackFailure);
+        await Run("MainViewModel: 最近使った動画（最大10件・起動時に一覧）", TestRecentVideos);
+        await Run("レイアウト: 960/1120 DIP の折り畳みと 125/150/200% の DIP→物理丸め", TestDpiAndLayout);
+        await Run("外部通知と起動時の未完成出力の案内（利用者の承認時だけ整理）", TestExternalNoticeAndResiduals);
         await Run("スレッド親和性: 通知はすべて UI スレッドで発火する（RPC_E_WRONG_THREAD の再発防止）", TestUiThreadAffinity);
         await Run("ObservableObject: 別スレッドからの通知を UI スレッドへ移送する", TestObservableDispatcherGuard);
+
+        // ---- 性能測定（同じ条件で前後比較できるように、待ち時間を実測値に合わせる） ----
+        Console.WriteLine(new string('-', 70));
+        Console.WriteLine("性能測定（probe 88ms / 再生開始 400ms / 索引 1026ms を模した条件）");
+        await Run("性能: 起動と読み込みの段階（起動→表示・開く→最初のフレーム・索引完成・操作可能）", TestOpenStages);
+        await Run("性能: 再生位置の更新（240fps 相当の 240 通知/秒の割り当てと反映）", TestPositionUpdates);
+        await Run("性能: タイムラインの描画データ（拡大・パンの p50/p95 と要素数）", TestTimelinePerf);
+        await Run("性能: ホバーサムネイル（キャッシュミス/ヒットの表示遅延）", TestHoverPerf);
+        await Run("性能: 先回りサムネイル（1画面分 40 枚をバッチで 300ms 以内）", TestThumbnailBatchPrefetch);
 
         Console.WriteLine(new string('-', 70));
         Console.WriteLine($"結果: {_passed} 成功 / {_failed} 失敗");
@@ -724,6 +738,545 @@ internal static class Program
         }
     }
 
+    // ---------------- 17. 起動と読み込みの段階 ----------------
+
+    /// <summary>
+    /// 実測値に合わせた待ち時間で「どこで待たされるか」を切り分ける。
+    /// probe 63〜88ms（88ms を使用）、mpv の起動＋最初のフレーム 約400ms（実機 491ms − probe 88ms）、
+    /// 索引 767〜1026ms（1026ms を使用）。
+    /// </summary>
+    private static async Task TestOpenStages()
+    {
+        var (services, _, _) = CreateServices(
+            indexDelayMs: 1026,
+            probeDelayMs: 88,
+            playbackLoadMs: 400);
+        var playback = (FakePlaybackController)services.Playback;
+        using var vm = new MainViewModel(services);
+
+        var startup = Stopwatch.StartNew();
+        await vm.InitializeAsync();
+        startup.Stop();
+
+        long firstFrameAt = -1, canPlayAt = -1, indexReadyAt = -1;
+        var sawIndexing = false;
+        var watch = Stopwatch.StartNew();
+        playback.StateChanged += (_, state) =>
+        {
+            if (firstFrameAt < 0 && state is PlaybackState.Paused or PlaybackState.Playing)
+            {
+                firstFrameAt = watch.ElapsedMilliseconds;
+            }
+        };
+        vm.PropertyChanged += (_, e) =>
+        {
+            if (e.PropertyName == nameof(MainViewModel.CanPlay) && vm.CanPlay && canPlayAt < 0)
+            {
+                canPlayAt = watch.ElapsedMilliseconds;
+            }
+
+            // 索引中→完成の遷移だけを見る（開く前後の IsIndexing=false は索引完成ではない）。
+            if (e.PropertyName == nameof(MainViewModel.IsIndexing))
+            {
+                if (vm.IsIndexing) sawIndexing = true;
+                else if (sawIndexing && vm.HasSource && indexReadyAt < 0) indexReadyAt = watch.ElapsedMilliseconds;
+            }
+        };
+
+        await vm.OpenAsync(FakeMediaProbe.SamplePath);
+        watch.Stop();
+
+        CheckEqual(vm.Screen, UiScreenState.Editing, "索引完成後に編集できる");
+        Check(firstFrameAt > 0, "最初のフレームの時刻が取れる");
+        Check(indexReadyAt > 0, "索引完成の時刻が取れる");
+        Check(canPlayAt > 0, "再生操作が有効になった時刻が取れる");
+        Check(firstFrameAt < indexReadyAt, "最初のフレームは索引完成より先（待たせない構造）");
+        Console.WriteLine($"      起動（VM構築+初期化） {startup.ElapsedMilliseconds}ms / " +
+                          $"開く→最初のフレーム {firstFrameAt}ms / 索引完成 {indexReadyAt}ms / " +
+                          $"再生操作が有効 {canPlayAt}ms / 開く全体 {watch.ElapsedMilliseconds}ms");
+    }
+
+    // ---------------- 18. 再生位置の更新 ----------------
+
+    /// <summary>240fps 素材の 1 秒分（240 通知）を流し、UI 更新の回数と割り当てを測る。</summary>
+    private static async Task TestPositionUpdates()
+    {
+        var (services, _, _) = CreateServices(indexDelayMs: 40);
+        var playback = (FakePlaybackController)services.Playback;
+        playback.AutoAdvance = false;
+        using var vm = new MainViewModel(services);
+        await vm.OpenAsync(FakeMediaProbe.SamplePath);
+        // 索引直後の先回り取得（12枚 = 約 440KB）が終わってから測る（測定区間へ混ぜない）。
+        await Task.Delay(400);
+        await playback.PlayAsync();
+
+        var countersBefore = vm.PerfCounters;
+        var positionNotifications = 0;
+        var allNotifications = 0;
+        vm.PropertyChanged += (_, e) =>
+        {
+            allNotifications++;
+            if (e.PropertyName == nameof(MainViewModel.PositionText)) positionNotifications++;
+        };
+
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        GC.Collect();
+        var allocatedBeforeTotal = GC.GetTotalAllocatedBytes(precise: true);
+
+        // 240fps 相当（4.17ms 間隔で 240 回）＝ 1 秒分。
+        var watch = Stopwatch.StartNew();
+        const int events = 240;
+        for (var i = 1; i <= events; i++)
+        {
+            playback.PublishPosition(i * 64, isPlaying: true);
+            await Task.Delay(4);
+        }
+        var elapsed = watch.Elapsed;
+        var lastPts = events * 64;
+
+        // 間引きがあっても最後の値は必ず反映される（取りこぼし禁止）。
+        // 再生中は次フレーム、停止・一時停止では状態変化で即時に反映する（250ms のタイマーは最終の保険）。
+        var settle = Stopwatch.StartNew();
+        await playback.PauseAsync();
+        while (vm.PlayheadPts != lastPts && settle.ElapsedMilliseconds < 300) await Task.Delay(1);
+        settle.Stop();
+
+        var allocatedTotal = GC.GetTotalAllocatedBytes(precise: true) - allocatedBeforeTotal;
+        CheckEqual(vm.PlayheadPts, lastPts, "最後の位置が画面へ反映される");
+        Check(settle.ElapsedMilliseconds < 300, "最後の位置が 300ms 以内に反映される: " + settle.ElapsedMilliseconds + "ms");
+        CheckEqual(vm.PositionText, UiText.Clock(lastPts / 15360.0), "時刻表示が最後の位置");
+
+        // 240 通知/秒に対して UI の適用は 60Hz 程度（余裕を見て 80 回まで）。
+        Check(positionNotifications <= 80, "位置の適用が 60Hz 程度に間引かれている: " + positionNotifications + " 回/秒");
+        Check(positionNotifications >= 30, "間引きすぎない（再生位置がなめらかに見える）: " + positionNotifications + " 回/秒");
+        var counters = vm.PerfCounters;
+        var eventDelta = counters.PositionEvents - countersBefore.PositionEvents;
+        var applyDelta = counters.PositionApplies - countersBefore.PositionApplies;
+        CheckEqual(eventDelta, (long)events, "位置通知の総数");
+        CheckEqual(applyDelta, (long)positionNotifications, "適用回数は位置の通知回数と一致");
+        Check(applyDelta <= 80, "通知に対して適用は 60Hz 程度: " + applyDelta + " 回");
+        Check(applyDelta < eventDelta * 0.5, "適用は通知の半数未満（間引きが効いている）");
+
+        // 一時停止中のシーク・コマ送りは間引かずに最終位置を反映する（0.3 秒以内）。
+        await playback.PauseAsync();
+        const long seekTarget = 300_000;
+        var seekWatch = Stopwatch.StartNew();
+        await playback.SeekAsync(seekTarget);
+        await WaitUntil(() => vm.PlayheadPts == seekTarget, TimeSpan.FromMilliseconds(300), "シーク後の位置が 0.3 秒以内に出る");
+        seekWatch.Stop();
+        var seekMs = seekWatch.Elapsed.TotalMilliseconds;
+
+        var stepWatch = Stopwatch.StartNew();
+        await vm.ExecuteCommandAsync(UiCommand.StepForward);
+        await WaitUntil(() => vm.PlayheadPts > seekTarget, TimeSpan.FromMilliseconds(300), "コマ送りの位置が 0.3 秒以内に出る");
+        stepWatch.Stop();
+        var stepMs = stepWatch.Elapsed.TotalMilliseconds;
+
+        Console.WriteLine($"      通知 {events} 回 / {elapsed.TotalMilliseconds:0}ms → 位置の適用 {positionNotifications} 回・" +
+                          $"PropertyChanged {allNotifications} 回・割り当て {allocatedTotal / 1024.0:0.0} KB（1秒あたり）・" +
+                          $"最後の反映 {settle.Elapsed.TotalMilliseconds:0.0}ms / シーク追従 {seekMs:0.0}ms / コマ送り追従 {stepMs:0.0}ms");
+    }
+
+    // ---------------- 19. タイムラインの描画データ ----------------
+
+    private static async Task TestTimelinePerf()
+    {
+        var (services, _, _) = CreateServices(indexDelayMs: 40);
+        using var vm = new MainViewModel(services);
+        await vm.OpenAsync(FakeMediaProbe.SamplePath);
+
+        // 実素材に近いサムネイル帯・波形を入れる（描画の要素数が変わる）。
+        vm.Timeline.SetWaveform(await services.Waveform.GetAsync(FakeMediaProbe.SamplePath, 1600));
+        const double width = 1200;
+        const double height = 172;
+
+        var times = new List<double>(220);
+        var allocations = new List<long>(220);
+        var elementCount = 0;
+        IReadOnlyList<TimelineSceneItem> sceneItems = Array.Empty<TimelineSceneItem>();
+        long created = 0, updated = 0, removed = 0;
+        for (var i = 0; i < 220; i++)
+        {
+            GC.Collect();
+            var before = GC.GetTotalAllocatedBytes(precise: true);
+            var watch = Stopwatch.StartNew();
+            // 拡大・縮小を交互に（Ctrl+ホイールの往復）。
+            vm.ZoomTimeline(width / 2, i % 2 == 0 ? 1.2 : 1 / 1.2);
+            var snapshot = vm.Timeline.BuildSnapshot(width, height, vm.ClipsState, vm.ClipsState.TargetClipId, vm.PlayheadPts);
+            var scene = TimelineSceneBuilder.Build(snapshot, vm.ClipsState.Clips.Count == 0);
+            var change = TimelineSceneBuilder.Compare(sceneItems, scene.Items);
+            watch.Stop();
+            created += change.Created;
+            updated += change.Updated;
+            removed += change.Removed;
+            sceneItems = scene.Items;
+            times.Add(watch.Elapsed.TotalMilliseconds);
+            allocations.Add(GC.GetTotalAllocatedBytes(precise: true) - before);
+            if (i == 0)
+            {
+                // View が Canvas に置く子要素の数（要素を作り直さずに使い回せる単位）。
+                elementCount = scene.Items.Count;
+            }
+        }
+
+        var p50 = Percentile(times, 0.50);
+        var p95 = Percentile(times, 0.95);
+        var worst = times.Max();
+        var allocP95 = Percentile(allocations.Select(value => (double)value).ToList(), 0.95);
+        Check(p95 < 50, "拡大・パンの1フレームが 50ms 未満: " + p95.ToString("0.00") + "ms");
+        Check(elementCount > 0, "タイムラインの要素数が取れる");
+        // 従来は 1 フレームごとに全消し＋全作成（要素数 320 個）。今は差分だけ。
+        var recreateLimit = 220 * (elementCount / 4);
+        Check(created < recreateLimit, "拡大/縮小でも要素の作り直しは全作成より大幅に少ない（作成 " + created + " 回）");
+        Check(removed < recreateLimit, "拡大/縮小でも要素を破棄し続けない（削除 " + removed + " 回）");
+        Check(updated >= elementCount, "変わった要素だけを更新する（更新 " + updated + " 回）");
+
+        // 同じ倍率でのパン（スクロール）でも作り直さない。
+        var panItems = sceneItems;
+        long panCreated = 0, panUpdated = 0, panRemoved = 0;
+        for (var i = 0; i < 60; i++)
+        {
+            vm.PanTimelineTo((i % 2 == 0) ? 10.0 : 20.0);
+            var snapshot = vm.Timeline.BuildSnapshot(width, height, vm.ClipsState, vm.ClipsState.TargetClipId, vm.PlayheadPts);
+            var scene = TimelineSceneBuilder.Build(snapshot, vm.ClipsState.Clips.Count == 0);
+            var change = TimelineSceneBuilder.Compare(panItems, scene.Items);
+            panCreated += change.Created;
+            panUpdated += change.Updated;
+            panRemoved += change.Removed;
+            panItems = scene.Items;
+        }
+        CheckEqual(panCreated, 0L, "パンで要素を作らない");
+        CheckEqual(panRemoved, 0L, "パンで要素を破棄しない");
+
+        Console.WriteLine($"      拡大/縮小 220 回: p50 {p50:0.000}ms / p95 {p95:0.000}ms / 最大 {worst:0.000}ms / " +
+                          $"割り当て p95 {allocP95 / 1024.0:0.0} KB / 要素 {elementCount} 個（1200 DIP・172 DIP）");
+        Console.WriteLine($"      要素の再利用: 拡大/縮小 作成 {created} 更新 {updated} 削除 {removed} / " +
+                          $"パン 作成 {panCreated} 更新 {panUpdated} 削除 {panRemoved}（従来は毎回 全消し＋全作成）");
+    }
+
+    // ---------------- 20. ホバーサムネイル ----------------
+
+    private static async Task TestHoverPerf()
+    {
+        // 実測のサムネイル生成は 150ms。ここでは UI 側の経路を測るため、サービスの 12ms を差し引いて評価する。
+        const int thumbnailServiceMs = 12;
+        var (services, _, _) = CreateServices(indexDelayMs: 40, thumbnailLatencyMs: thumbnailServiceMs);
+        using var vm = new MainViewModel(services);
+        await vm.OpenAsync(FakeMediaProbe.SamplePath);
+
+        var shown = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        vm.HoverThumbnailChanged += (_, _) => shown.TrySetResult(true);
+
+        // キャッシュミス（初回）: ポインター移動からサムネイルが入るまで。
+        var watch = Stopwatch.StartNew();
+        vm.UpdateHover(300);
+        Check(vm.HoverVisible, "ホバーの吹き出しが出る");
+        await shown.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var miss = watch.Elapsed.TotalMilliseconds;
+
+        // 同じ位置（キャッシュヒット）: 同期で反映されるはず。
+        var hitWatch = Stopwatch.StartNew();
+        var eventsBefore = 0;
+        vm.PropertyChanged += (_, e) => { if (e.PropertyName == nameof(MainViewModel.HoverThumbnail)) eventsBefore++; };
+        vm.UpdateHover(300);
+        hitWatch.Stop();
+        var hit = hitWatch.Elapsed.TotalMilliseconds;
+        Check(vm.HoverThumbnail is { Length: > 0 }, "キャッシュヒットでサムネイルが入る");
+
+        Check(miss < 200, "キャッシュミスでも 200ms 以内: " + miss.ToString("0.0") + "ms");
+        Console.WriteLine($"      キャッシュミス {miss:0.0}ms（うちサムネイル生成 {thumbnailServiceMs}ms）/ " +
+                          $"キャッシュヒット {hit:0.000}ms / ヒット時の同期反映 {eventsBefore} 回");
+    }
+
+    // ---------------- 21. 保存結果の再生（出力ファイルを開く） ----------------
+
+    /// <summary>
+    /// ui-spec §5: 保存結果の再生確認では実際の出力ファイルを開く。元動画の区間再生で代用しない。
+    /// 終了したら元動画と編集位置へ戻る。出力が無ければ削除を止める（§9）。
+    /// </summary>
+    private static async Task TestOutputPlayback()
+    {
+        var (services, _, _) = CreateServices(indexDelayMs: 40);
+        var playback = (FakePlaybackController)services.Playback;
+        using var vm = new MainViewModel(services);
+        await vm.OpenAsync(FakeMediaProbe.SamplePath);
+
+        await vm.ScrubAsync(10.20, committed: true);
+        await vm.ExecuteCommandAsync(UiCommand.SetIn);
+        await vm.ScrubAsync(20.10, committed: true);
+        await vm.ExecuteCommandAsync(UiCommand.SetOut);
+        await vm.ExecuteCommandAsync(UiCommand.Export);
+        await WaitUntil(() => vm.Screen == UiScreenState.Saved && vm.ExportResults.Count == 1, TimeSpan.FromSeconds(10), "保存が終わる");
+
+        var output = vm.ExportResults[0];
+        var outputPath = output.OutputPath;
+        var playheadBefore = vm.PlayheadPts;
+
+        ((System.Windows.Input.ICommand)output.PlayCommand).Execute(null);
+        await WaitUntil(() => vm.IsPlayingOutput, TimeSpan.FromSeconds(3), "出力の再生を開始する");
+        CheckEqual(playback.Path, outputPath, "再生しているのは出力ファイル");
+        CheckEqual(playback.LastLoadStartPts, 0L, "出力は先頭から開く");
+        Check(vm.OutputPlaybackText.Contains(output.OutputFileName), "再生中の出力名を出す: " + vm.OutputPlaybackText);
+
+        // 出力の再生が終わる（一時停止）→ 元動画と編集位置へ戻る
+        await playback.PauseAsync();
+        await WaitUntil(() => !vm.IsPlayingOutput, TimeSpan.FromSeconds(3), "元動画へ戻る");
+        CheckEqual(playback.Path, FakeMediaProbe.SamplePath, "戻り先は元動画");
+        CheckEqual(playback.LastLoadStartPts, playheadBefore, "元動画の編集位置へ戻る");
+        CheckEqual(vm.PlayheadPts, playheadBefore, "画面の位置も戻る");
+
+        // 出力が消えていたら削除を止めて知らせる（§9）
+        var missing = services with { OutputFileExists = _ => false };
+        using var vm2 = new MainViewModel(missing);
+        await vm2.OpenAsync(FakeMediaProbe.SamplePath);
+        await vm2.ScrubAsync(10.20, committed: true);
+        await vm2.ExecuteCommandAsync(UiCommand.SetIn);
+        await vm2.ScrubAsync(20.10, committed: true);
+        await vm2.ExecuteCommandAsync(UiCommand.SetOut);
+        await vm2.ExecuteCommandAsync(UiCommand.Export);
+        await WaitUntil(() => vm2.Screen == UiScreenState.Saved && vm2.ExportResults.Count == 1, TimeSpan.FromSeconds(10), "保存が終わる");
+        ((System.Windows.Input.ICommand)vm2.ExportResults[0].PlayCommand).Execute(null);
+        await WaitUntil(() => vm2.NotificationText.Contains("再確認"), TimeSpan.FromSeconds(2), "再確認の通知");
+        Check(!vm2.IsPlayingOutput, "開けなかった出力で再生を始めない");
+        Check(!vm2.CanRequestDelete, "出力が確認できない間は元動画を削除できない");
+        Console.WriteLine($"      出力 {output.OutputFileName} を開いて再生 → 元動画の {playheadBefore} tick へ復帰 / 消失時は削除不可");
+    }
+
+    // ---------------- 22. 再生の失敗と復旧 ----------------
+
+    private static async Task TestPlaybackFailure()
+    {
+        var (services, _, _) = CreateServices(indexDelayMs: 40);
+        var playback = (FakePlaybackController)services.Playback;
+        playback.FailOnLoad = true;
+
+        using var vm = new MainViewModel(services);
+        await vm.OpenAsync(FakeMediaProbe.SamplePath);
+
+        Check(vm.PlaybackFailureVisible, "GPU再生の失敗を表示する");
+        CheckEqual(vm.PlaybackFailureText, "GPU再生を開始できませんでした", "通知帯の文言");
+        Check(vm.PlaybackCpuAvailable, "CPU再生へ切り替えられる（IPlaybackRecovery）");
+        CheckEqual(vm.NotificationText, "GPU再生を開始できませんでした", "通知帯に出る");
+        Check(!vm.CanPlay, "失敗中は再生できない");
+
+        // CPU で再生（ui-spec §9）
+        playback.FailOnLoad = false;
+        Check(((System.Windows.Input.ICommand)vm.PlayWithCpuCommand).CanExecute(null), "CPUで再生が押せる");
+        ((System.Windows.Input.ICommand)vm.PlayWithCpuCommand).Execute(null);
+        await WaitUntil(() => playback.CpuRestartCount == 1, TimeSpan.FromSeconds(3), "CPU再生へ切り替わる");
+        await WaitUntil(() => !vm.PlaybackFailureVisible, TimeSpan.FromSeconds(3), "失敗の表示が消える");
+        Check(!playback.HardwareDecode, "ハードウェアデコードを使わない");
+        Check(vm.CanPlay, "CPU再生で再生できる");
+
+        // 再試行（GPU のまま起動し直す）
+        var restartsBefore = playback.RestartCount;
+        playback.PublishState(PlaybackState.Failed);
+        await WaitUntil(() => vm.PlaybackFailureVisible, TimeSpan.FromSeconds(2), "失敗の表示が戻る");
+        ((System.Windows.Input.ICommand)vm.RetryPlaybackCommand).Execute(null);
+        await WaitUntil(() => playback.RestartCount > restartsBefore, TimeSpan.FromSeconds(3), "再試行する");
+        await WaitUntil(() => !vm.PlaybackFailureVisible, TimeSpan.FromSeconds(3), "再試行で復帰する");
+        Console.WriteLine($"      失敗→CPUで再生（hwdec={playback.HardwareDecode}）→ 再試行 {playback.RestartCount} 回 / 編集状態は保持");
+    }
+
+    // ---------------- 23. 最近使った動画 ----------------
+
+    private static async Task TestRecentVideos()
+    {
+        var (services, session, _) = CreateServices(indexDelayMs: 20);
+        using var vm = new MainViewModel(services);
+        await vm.InitializeAsync();
+        Check(!vm.HasRecentVideos, "初回起動では一覧が空");
+
+        await vm.OpenAsync(@"D:\obs\Replay A.mp4");
+        await vm.OpenAsync(@"D:\obs\Replay B.mp4");
+        await vm.RefreshRecentVideosAsync();
+        CheckEqual(vm.RecentVideos.Count, 2, "開いた動画が一覧に出る");
+        CheckEqual(vm.RecentVideos[0].FileName, "Replay B.mp4", "最後に開いた動画が先頭");
+        CheckEqual(vm.RecentVideos[1].FileName, "Replay A.mp4", "古い動画は後ろ");
+        Check(vm.HasRecentVideos, "一覧ありの表示");
+
+        // 10 件を超えたら 10 件まで（ui-spec §3）
+        var now = DateTimeOffset.UtcNow;
+        for (var i = 0; i < 12; i++)
+        {
+            await session.SaveAsync(new EditingSessionState(
+                @"D:\obs\Bulk " + i + ".mp4",
+                FakeMediaProbe.SampleIdentity with { CanonicalPath = @"D:\obs\Bulk " + i + ".mp4" },
+                Array.Empty<ClipRangeSnapshot>(),
+                null,
+                0,
+                1.0,
+                now.AddMinutes(i)));
+        }
+        await vm.RefreshRecentVideosAsync();
+        CheckEqual(vm.RecentVideos.Count, 10, "最大10件");
+
+        // 一覧から開ける
+        var target = vm.RecentVideos[0].Path;
+        ((System.Windows.Input.ICommand)vm.OpenRecentCommand).Execute(target);
+        await WaitUntil(() => string.Equals(vm.SourcePath, target, StringComparison.OrdinalIgnoreCase), TimeSpan.FromSeconds(3), "一覧から開ける");
+        Console.WriteLine($"      最近使った動画 {vm.RecentVideos.Count} 件 / 先頭 {vm.RecentVideos[0].FileName} を開ける");
+    }
+
+    // ---------------- 24. DPI とレイアウト ----------------
+
+    private static Task TestDpiAndLayout()
+    {
+        // ui-spec §2: 1120 DIP 未満で右パネルを畳む。960 DIP が最小。
+        Check(LayoutMetrics.IsNarrow(LayoutMetrics.MinimumWidthDip), "960 DIP は畳む");
+        Check(LayoutMetrics.IsNarrow(1119.5), "1120 DIP の直前は畳む");
+        Check(!LayoutMetrics.IsNarrow(1120), "1120 DIP ちょうどは畳まない");
+        Check(!LayoutMetrics.IsNarrow(1280), "1280 DIP は通常表示");
+        Check(LayoutMetrics.IsNarrowClipPanelVisible(960), "狭いときは横並びのクリップ一覧");
+        CheckEqual(LayoutMetrics.PreviewAreaWidthDip(960), 960.0, "960 DIP のプレビュー幅");
+        CheckEqual(LayoutMetrics.PreviewAreaWidthDip(1120), 800.0, "1120 DIP のプレビュー幅（右パネル320）");
+        CheckEqual(LayoutMetrics.PreviewAreaWidthDip(1280), 960.0, "1280 DIP のプレビュー幅");
+
+        var (fitWidth, fitHeight) = LayoutMetrics.FitPreview(960, 520);
+        Check(Math.Abs((fitWidth / fitHeight) - (16.0 / 9.0)) < 1e-9, "プレビューは 16:9 を保つ");
+        Check(fitWidth <= 960.0001 && fitHeight <= 520.0001, "プレビューは領域に収まる");
+
+        // DPI 125/150/200%: 端点で丸め、幅の累積丸めをしない。
+        var lines = new List<string>();
+        foreach (var scale in new[] { 1.0, 1.25, 1.5, 2.0 })
+        {
+            foreach (var windowWidth in new[] { 960.0, 1120.0, 1280.0 })
+            {
+                var areaWidth = LayoutMetrics.PreviewAreaWidthDip(windowWidth);
+                var (widthDip, heightDip) = LayoutMetrics.FitPreview(areaWidth, 520);
+                Check(PreviewRectTracker.TryCompute(0, 0, widthDip, heightDip, scale, out var rect), scale + " 倍で計算できる");
+                var expectedRight = (int)Math.Round(widthDip * scale, MidpointRounding.AwayFromZero);
+                CheckEqual(rect.X, 0, scale + " 倍の左端");
+                CheckEqual(rect.Width, expectedRight, scale + " 倍の幅（右端-左端）");
+                CheckEqual(rect.Height, (int)Math.Round(heightDip * scale, MidpointRounding.AwayFromZero), scale + " 倍の高さ");
+                Check(rect.Width > 0 && rect.Height > 0, "正の大きさ");
+                Check(rect.X + rect.Width <= (int)Math.Round(windowWidth * scale, MidpointRounding.AwayFromZero), "ウィンドウ幅を超えない");
+                lines.Add(scale.ToString("0.00", System.Globalization.CultureInfo.InvariantCulture) + "×" +
+                          windowWidth.ToString("0", System.Globalization.CultureInfo.InvariantCulture) + "DIP→" + rect.Width + "x" + rect.Height + "px");
+            }
+        }
+
+        // 960x640 の最小ウィンドウでも、タイムラインと操作バーを除いたプレビューが残る。
+        var previewHeight = LayoutMetrics.MinimumHeightDip - LayoutMetrics.TimelineHeightDip - 120;
+        Check(previewHeight >= 180, "960x640 でプレビューの高さが残る: " + previewHeight);
+        Check(LayoutMetrics.MinimumWidthDip > LayoutMetrics.RightPanelWidthDip, "最小幅でも右パネルより広い");
+        Console.WriteLine("      " + string.Join(" / ", lines));
+        return Task.CompletedTask;
+    }
+
+    // ---------------- 25. 外部通知と未完成出力の案内 ----------------
+
+    private static async Task TestExternalNoticeAndResiduals()
+    {
+        var (services, _, _) = CreateServices(indexDelayMs: 20);
+        using var vm = new MainViewModel(services);
+
+        // Desktop からの通知（元動画を読み取り専用で保持できなかった等）。UI スレッド以外から呼ばれる。
+        await Task.Run(() => vm.ShowExternalProblem("動画を読み取り専用で開けませんでした", "録画中のため保持できません"));
+        CheckEqual(vm.NotificationText, "動画を読み取り専用で開けませんでした", "外部からの問題を通知帯に出す");
+        Check(vm.NotificationIsProblem, "継続する問題として扱う");
+        CheckEqual(vm.NotificationDetail, "録画中のため保持できません", "詳細も出す");
+
+        // 起動時の未完成出力（technical-spec §8）
+        var cleaned = new List<IReadOnlyList<string>>();
+        vm.ResidualCleanupHandler = (paths, _) =>
+        {
+            cleaned.Add(paths.ToList());
+            return Task.FromResult(true);
+        };
+        vm.SetResidualOutputs(new[] { @"D:\obs\Clips\a.partial.mp4", @"D:\obs\Clips\b.partial.mp4" }, 123_000_000);
+        Check(vm.ResidualNoticeVisible, "案内を出す");
+        Check(vm.ResidualNoticeText.Contains("2 件"), "件数を出す: " + vm.ResidualNoticeText);
+        Check(vm.ResidualNoticeText.Contains("123MB"), "合計容量を出す: " + vm.ResidualNoticeText);
+        CheckEqual(cleaned.Count, 0, "案内しただけではファイルを消さない");
+
+        var removed = await vm.CleanupResidualsAsync();
+        Check(removed, "承認後に整理できる");
+        CheckEqual(cleaned.Count, 1, "整理を1回だけ呼ぶ");
+        CheckEqual(cleaned[0].Count, 2, "案内した2件を渡す");
+        Check(!vm.ResidualNoticeVisible, "整理後は案内を消す");
+        Check(vm.NotificationText.Contains("整理しました"), "結果を通知する: " + vm.NotificationText);
+
+        // 接続が無い画面では整理しない（勝手に消さない）
+        vm.ResidualCleanupHandler = null;
+        vm.SetResidualOutputs(new[] { @"D:\obs\Clips\c.partial.mp4" }, 1_000);
+        Check(!await vm.CleanupResidualsAsync(), "未接続なら整理しない");
+        Check(vm.ResidualNoticeVisible, "案内は残す");
+        Console.WriteLine($"      外部通知と未完成出力 2 件の案内 → 承認後に整理 / 未接続時は消さない");
+    }
+
+    // ---------------- 26. 先回りサムネイル（バッチ） ----------------
+
+    /// <summary>
+    /// 実装（perfmedia）の実測は 172 境界を 1 回の ffmpeg で 2.1〜3.4 秒、単発は 150ms/枚。
+    /// ここでは同じ比率の Fake を使う（単発 12ms/枚 ≒ 実測 150ms、バッチ 1.5ms/枚 ≒ 実測約 19ms）。
+    /// 目標: 表示範囲 1 画面分（40 枚）が 300ms 以内に揃う。
+    /// </summary>
+    private static async Task TestThumbnailBatchPrefetch()
+    {
+        const int perView = 40;
+        var boundaries = FakePacketIndexer.BuildBoundaries();
+        var step = Math.Max(1, boundaries.Length / perView);
+        var requests = new List<ThumbnailRequest>(perView);
+        for (var i = 0; i < boundaries.Length && requests.Count < perView; i += step)
+        {
+            requests.Add(new ThumbnailRequest(FakeMediaProbe.SamplePath, boundaries[i], FakeMediaProbe.SampleVideoTimeBase, 128));
+        }
+        CheckEqual(requests.Count, perView, "1画面分の要求を作る");
+
+        // 単発（従来の経路）
+        var single = new FakeThumbnailService { Latency = TimeSpan.FromMilliseconds(12) };
+        var singleWatch = Stopwatch.StartNew();
+        foreach (var request in requests) await single.GetAsync(request);
+        singleWatch.Stop();
+
+        // バッチ（1 プロセスでまとめて）
+        var batch = new FakeThumbnailBatchService
+        {
+            PerItemTime = TimeSpan.FromMilliseconds(1.5),
+            StartupTime = TimeSpan.FromMilliseconds(10),
+        };
+        var batchWatch = Stopwatch.StartNew();
+        var batchResults = await batch.BatchAsync(requests);
+        batchWatch.Stop();
+        CheckEqual(batchResults.Count, requests.Count, "要求と同じ数の結果が返る");
+        Check(batchResults.All(item => !item.Result.IsEmpty), "全部に画像が入る");
+
+        // VM の先回り取得がバッチ経路を使い、1画面分を 300ms 以内に用意する
+        var (services, _, _) = CreateServices(indexDelayMs: 40);
+        var withBatch = services with { ThumbnailBatch = batch };
+        using var vm = new MainViewModel(withBatch);
+        await vm.OpenAsync(FakeMediaProbe.SamplePath);
+
+        var prefetchWatch = Stopwatch.StartNew();
+        await WaitUntil(() => vm.PerfCounters.HoverPrefetched >= perView, TimeSpan.FromSeconds(5), "先回り取得が終わる");
+        prefetchWatch.Stop();
+        var prefetched = vm.PerfCounters.HoverPrefetched;
+
+        // 先回りした範囲へポインターを置くとキャッシュヒットになる
+        var hitsBefore = vm.PerfCounters.HoverCacheHits;
+        // 先回りした 40 枚（再生位置に近い順）の中の1つへポインターを置く。
+        var target = boundaries[perView / 2];
+        vm.UpdateHover(vm.SecondsToTimelineX(target / 15360.0));
+        Check(vm.PerfCounters.HoverCacheHits > hitsBefore, "先回りしたサムネイルでホバーがヒットする");
+        Check(vm.HoverThumbnail is { Length: > 0 }, "吹き出しの画像が入っている");
+
+        Check(batchWatch.Elapsed.TotalMilliseconds < singleWatch.Elapsed.TotalMilliseconds / 2, "バッチは単発の半分未満");
+        Check(prefetchWatch.Elapsed.TotalMilliseconds < 300, "1画面分(40枚)が300ms以内: " + prefetchWatch.ElapsedMilliseconds + "ms");
+        Console.WriteLine($"      1画面分 {perView} 枚: 単発 {singleWatch.ElapsedMilliseconds}ms → バッチ {batchWatch.ElapsedMilliseconds}ms / " +
+                          $"索引完成後の先回り {prefetchWatch.ElapsedMilliseconds}ms（{prefetched} 枚・ホバーはキャッシュヒット）");
+    }
+
+    /// <summary>昇順に並べた値の分位点（線形補間）。</summary>
+    private static double Percentile(List<double> values, double fraction)
+    {
+        if (values.Count == 0) return 0;
+        var ordered = values.OrderBy(value => value).ToList();
+        var index = Math.Clamp((int)Math.Round((ordered.Count - 1) * fraction), 0, ordered.Count - 1);
+        return ordered[index];
+    }
+
     // ---------------- 補助 ----------------
 
     private static async Task WaitUntil(Func<bool> condition, TimeSpan timeout, string what)
@@ -737,11 +1290,27 @@ internal static class Program
         throw new InvalidOperationException(what + "（タイムアウト " + timeout.TotalSeconds + "秒）");
     }
 
-    /// <summary>実装差し替え前の Fake 一式。検証が速く終わるよう待ち時間を短くしたもの。</summary>
-    private static (UiServices Services, FakeSessionStore Session, FakeFileDialogService Dialogs) CreateServices(int indexDelayMs = 80)
+    /// <summary>
+    /// 実装差し替え前の Fake 一式。検証が速く終わるよう待ち時間を短くしたもの。
+    /// 性能測定では実測値に合わせて待ち時間を渡す。
+    /// </summary>
+    private static (UiServices Services, FakeSessionStore Session, FakeFileDialogService Dialogs) CreateServices(
+        int indexDelayMs = 80,
+        int probeDelayMs = 0,
+        int playbackLoadMs = 0,
+        int thumbnailLatencyMs = 0)
     {
         var indexer = new FakePacketIndexer { BuildDelay = TimeSpan.FromMilliseconds(indexDelayMs) };
-        var probe = new FakeMediaProbe { ProbeDelay = TimeSpan.Zero };
+        var probe = new FakeMediaProbe { ProbeDelay = TimeSpan.FromMilliseconds(probeDelayMs) };
+        var playback = new FakePlaybackController { LoadDelay = TimeSpan.FromMilliseconds(playbackLoadMs) };
+        var storage = new FakeStorageService
+        {
+            // 実在するフォルダー（D:\obs\Clips）を読みに行かない。保存名の一意化を実行環境に依存させない。
+            DefaultOutputDirectory = Path.Combine(
+                Path.GetTempPath(),
+                "ClipTrim.UiHarness",
+                Guid.NewGuid().ToString("N")),
+        };
         var export = new FakeExportService
         {
             PreparingTime = TimeSpan.FromMilliseconds(20),
@@ -755,18 +1324,22 @@ internal static class Program
         var services = new UiServices(
             probe,
             indexer,
-            new FakePlaybackController(),
-            new FakeThumbnailService { Latency = TimeSpan.Zero },
+            playback,
+            new FakeThumbnailService { Latency = TimeSpan.FromMilliseconds(thumbnailLatencyMs) },
             new FakeWaveformService { Latency = TimeSpan.Zero },
             new FakeRecordingFolderService(),
             export,
-            new FakeStorageService(),
+            storage,
             session,
             deletion,
             new FakeSourceRemovalService(),
             dialogs,
             new ImmediateUiDispatcher(),
-            TimeProvider.System);
+            TimeProvider.System)
+        {
+            // Fake の出力はファイルを作らない。保存結果の「再生」で開けるよう、保存先配下を実在扱いにする。
+            OutputFileExists = path => path.StartsWith(storage.DefaultOutputDirectory!, StringComparison.OrdinalIgnoreCase),
+        };
 
         return (services, session, dialogs);
     }

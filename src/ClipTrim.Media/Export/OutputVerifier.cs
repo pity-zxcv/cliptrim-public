@@ -1,7 +1,5 @@
-using System.Buffers;
 using System.Diagnostics;
 using System.Globalization;
-using System.Security.Cryptography;
 using ClipTrim.Core;
 using ClipTrim.Core.Time;
 using ClipTrim.Media.Probe;
@@ -36,15 +34,47 @@ public sealed class OutputVerifier
     private readonly object _toolLock = new();
     private MediaTool? _ffmpegTool;
     private string _toolVersion = string.Empty;
+    private IReadOnlyList<VerificationPhaseTiming> _lastTimings = Array.Empty<VerificationPhaseTiming>();
+    private long _lastElapsedMilliseconds;
 
     public OutputVerifier(MediaToolLocator locator)
+        : this(locator, forceFfprobePacketRead: false)
+    {
+    }
+
+    /// <summary>
+    /// <paramref name="forceFfprobePacketRead"/> を true にすると、元動画のパケット列を
+    /// moov のサンプル表から読む高速経路を使わず ffprobe -show_packets で読む。
+    /// 2 つの経路が同じ判定になることを試験で確認するために公開している。
+    /// </summary>
+    public OutputVerifier(MediaToolLocator locator, bool forceFfprobePacketRead)
     {
         _locator = locator ?? throw new ArgumentNullException(nameof(locator));
         _ffprobe = new ExportFfprobe(locator);
+        ForceFfprobePacketRead = forceFfprobePacketRead;
     }
+
+    /// <summary>元動画のパケット列を ffprobe 経路で読む設定か。</summary>
+    public bool ForceFfprobePacketRead { get; }
 
     /// <summary>検証に使ったツールの表示（レポートに埋める）。</summary>
     public string ToolVersion => _toolVersion;
+
+    /// <summary>
+    /// 直近の <see cref="VerifyAsync"/> の段階別所要（ミリ秒）。合否の判定には使わない。
+    /// 保存・検証の時間を別計測して記録するための実測値で、並列に走った段階は
+    /// それぞれの開始から完了までを測るため合計は壁時計と一致しない（"合計" を別に持つ）。
+    /// </summary>
+    public IReadOnlyList<VerificationPhaseTiming> LastPhaseTimings => _lastTimings;
+
+    /// <summary>直近の <see cref="VerifyAsync"/> の壁時計（ミリ秒）。</summary>
+    public long LastElapsedMilliseconds => _lastElapsedMilliseconds;
+
+    /// <summary>
+    /// 直近に元動画のパケット列をどこから読んだか（診断用）。
+    /// "mp4-sample-table" は moov のサンプル表、"ffprobe" は ffprobe -show_packets 経路。
+    /// </summary>
+    public string LastSourcePacketSource { get; private set; } = string.Empty;
 
     /// <summary>1クリップ分の出力を検証する。</summary>
     public async Task<VerificationReport> VerifyAsync(
@@ -57,9 +87,42 @@ public sealed class OutputVerifier
         ArgumentNullException.ThrowIfNull(plan);
         ArgumentNullException.ThrowIfNull(clip);
         ArgumentException.ThrowIfNullOrWhiteSpace(outputPath);
-        await EnsureToolsAsync(cancellationToken).ConfigureAwait(false);
-
+        var timings = new VerificationTimings();
         var checks = new List<VerificationCheck>();
+        var totalTimer = Stopwatch.StartNew();
+        try
+        {
+            return await VerifyCoreAsync(plan, clip, outputPath, level, checks, timings, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            totalTimer.Stop();
+            _lastElapsedMilliseconds = totalTimer.ElapsedMilliseconds;
+            var items = timings.Items.ToList();
+            items.Add(new VerificationPhaseTiming("合計", _lastElapsedMilliseconds));
+            _lastTimings = items;
+        }
+    }
+
+    /// <summary>
+    /// 検証の本体。段階別の所要を測るため <see cref="VerifyAsync"/> から分けている。
+    /// <para>
+    /// 独立的な解析（元動画の probe とパケット列、出力の probe、物理パケット、提示パケット）は
+    /// 同時に走らせる。プロセス起動と ffprobe の待ち時間が直列に積み上がっていたため。
+    /// payload の照合（重い）と先頭単独復号 / 全復号も同時に走らせる。
+    /// </para>
+    /// </summary>
+    private async Task<VerificationReport> VerifyCoreAsync(
+        ExportPlan plan,
+        ExportClip clip,
+        string outputPath,
+        VerificationLevel level,
+        List<VerificationCheck> checks,
+        VerificationTimings timings,
+        CancellationToken cancellationToken)
+    {
+        await timings.MeasureAsync("ツール解決", () => EnsureToolsAsync(cancellationToken)).ConfigureAwait(false);
+
         if (!File.Exists(outputPath))
         {
             checks.Add(new VerificationCheck(VerificationCheckCode.OutputExists, false, $"出力ファイルがありません: {outputPath}"));
@@ -69,7 +132,7 @@ public sealed class OutputVerifier
         Win32FileIdentity? outputIdentity = null;
         try
         {
-            outputIdentity = Win32FileIdentityReader.Read(outputPath);
+            outputIdentity = timings.Measure("出力のファイル実体", () => Win32FileIdentityReader.Read(outputPath));
             checks.Add(new VerificationCheck(
                 VerificationCheckCode.OutputExists,
                 true,
@@ -83,12 +146,25 @@ public sealed class OutputVerifier
 
         checks.Add(BuildOutputIdentityCheck(plan, outputPath, outputIdentity));
 
-        FfprobeDocument sourceProbe;
-        SourcePacketTable sourceTable;
+        // 元動画と出力の解析は互いに独立なので同時に走らせる。
+        var sourceProbeTask = timings.MeasureAsync("元動画の解析", () => GetSourceProbeAsync(plan.Source.CanonicalPath, cancellationToken));
+        var sourcePacketsTask = timings.MeasureAsync("元動画のパケット列", async () =>
+        {
+            // サンプル表の採用可否を probe（nb_frames / time_base）と突き合わせて決める
+            var probe = await sourceProbeTask.ConfigureAwait(false);
+            return await GetSourcePacketsAsync(plan.Source.CanonicalPath, probe, cancellationToken).ConfigureAwait(false);
+        });
+        var outputProbeTask = timings.MeasureAsync("出力の解析", () => _ffprobe.GetDocumentAsync(outputPath, cancellationToken));
+        var outputPhysicalTask = timings.MeasureAsync("出力の物理パケット", () => _ffprobe.ReadPacketsAsync(outputPath, withDataHash: false, ignoreEditList: true, cancellationToken));
+        var outputPresentedTask = timings.MeasureAsync("出力の提示パケット", () => _ffprobe.ReadPacketsAsync(outputPath, withDataHash: false, ignoreEditList: false, cancellationToken));
+
+        FfprobeDocument? sourceProbe = null;
+        SourcePacketTable? sourceTable = null;
+        Exception? sourceFailure = null;
         try
         {
-            sourceProbe = await GetSourceProbeAsync(plan.Source.CanonicalPath, cancellationToken).ConfigureAwait(false);
-            sourceTable = await GetSourcePacketsAsync(plan.Source.CanonicalPath, cancellationToken).ConfigureAwait(false);
+            sourceProbe = await sourceProbeTask.ConfigureAwait(false);
+            sourceTable = await sourcePacketsTask.ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
@@ -96,55 +172,97 @@ public sealed class OutputVerifier
         }
         catch (Exception exception)
         {
-            checks.Add(new VerificationCheck(VerificationCheckCode.PlanMatch, false, $"元動画を解析できません: {Truncate(exception.Message)}"));
+            sourceFailure = exception;
+        }
+
+        FfprobeDocument? outputProbe = null;
+        IReadOnlyList<ExportPacket>? physicalPackets = null;
+        IReadOnlyList<ExportPacket>? presentedPackets = null;
+        Exception? outputFailure = null;
+        try
+        {
+            outputProbe = await outputProbeTask.ConfigureAwait(false);
+            physicalPackets = await outputPhysicalTask.ConfigureAwait(false);
+            presentedPackets = await outputPresentedTask.ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception exception)
+        {
+            outputFailure = exception;
+        }
+
+        if (sourceFailure is not null)
+        {
+            checks.Add(new VerificationCheck(VerificationCheckCode.PlanMatch, false, $"元動画を解析できません: {Truncate(sourceFailure.Message)}"));
             AddUnavailable(checks, "元動画の解析失敗", VerificationCheckCode.VideoPayload, VerificationCheckCode.AudioPayload, VerificationCheckCode.VideoTimestamps, VerificationCheckCode.AudioTimestamps, VerificationCheckCode.CodecConfig, VerificationCheckCode.GeometryAndColor, VerificationCheckCode.AudioFormat, VerificationCheckCode.BoundaryDecode, VerificationCheckCode.FrameCount, VerificationCheckCode.NoResidualFiles);
             return BuildReport(level, checks);
         }
 
-        FfprobeDocument outputProbe;
-        IReadOnlyList<ExportPacket> physicalPackets;
-        IReadOnlyList<ExportPacket> presentedPackets;
-        try
+        if (outputFailure is not null)
         {
-            outputProbe = await _ffprobe.GetDocumentAsync(outputPath, cancellationToken).ConfigureAwait(false);
-            physicalPackets = await _ffprobe.ReadPacketsAsync(outputPath, withDataHash: true, ignoreEditList: true, cancellationToken).ConfigureAwait(false);
-            presentedPackets = await _ffprobe.ReadPacketsAsync(outputPath, withDataHash: false, ignoreEditList: false, cancellationToken).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException)
-        {
-            throw;
-        }
-        catch (Exception exception)
-        {
-            checks.Add(new VerificationCheck(VerificationCheckCode.PlanMatch, false, $"出力を解析できません: {Truncate(exception.Message)}"));
+            checks.Add(new VerificationCheck(VerificationCheckCode.PlanMatch, false, $"出力を解析できません: {Truncate(outputFailure.Message)}"));
             AddUnavailable(checks, "出力の解析失敗", VerificationCheckCode.VideoPayload, VerificationCheckCode.AudioPayload, VerificationCheckCode.VideoTimestamps, VerificationCheckCode.AudioTimestamps, VerificationCheckCode.CodecConfig, VerificationCheckCode.GeometryAndColor, VerificationCheckCode.AudioFormat, VerificationCheckCode.BoundaryDecode, VerificationCheckCode.FrameCount, VerificationCheckCode.NoResidualFiles);
             return BuildReport(level, checks);
         }
 
-        var outputVideo = outputProbe.PrimaryVideo;
-        var physicalVideo = Filter(outputVideo, physicalPackets);
-        var presentedVideo = Filter(outputVideo, presentedPackets);
+        var outputVideo = outputProbe!.PrimaryVideo;
+        var physicalVideo = Filter(outputVideo, physicalPackets!);
+        var presentedVideo = Filter(outputVideo, presentedPackets!);
         var outputAudio = outputProbe.AudioStreams;
-        var physicalAudio = outputAudio.Select(stream => Filter(stream, physicalPackets)).ToList();
-        var presentedAudio = outputAudio.Select(stream => Filter(stream, presentedPackets)).ToList();
+        var physicalAudio = outputAudio.Select(stream => Filter(stream, physicalPackets!)).ToList();
+        var presentedAudio = outputAudio.Select(stream => Filter(stream, presentedPackets!)).ToList();
 
-        using var sourceHandle = TryOpenSourceHandle(plan.Source.CanonicalPath);
+        using var sourceHandle = TryOpenReadHandle(plan.Source.CanonicalPath);
+        using var outputHandle = TryOpenReadHandle(outputPath);
 
-        checks.Add(BuildPlanMatchCheck(plan, clip, outputPath));
-        checks.Add(BuildVideoPayloadCheck(clip, sourceTable, physicalVideo, sourceHandle));
-        checks.Add(BuildAudioPayloadCheck(clip, sourceTable, physicalAudio, sourceHandle));
-        checks.Add(BuildVideoTimestampCheck(clip, sourceTable, presentedVideo));
-        checks.Add(BuildAudioTimestampCheck(clip, sourceProbe, sourceTable, presentedAudio));
-        checks.Add(BuildCodecConfigCheck(clip, sourceProbe, outputProbe, plan.Source.CanonicalPath, outputPath));
-        checks.Add(BuildGeometryAndColorCheck(sourceProbe, outputProbe));
-        checks.Add(BuildAudioFormatCheck(clip, sourceProbe, outputProbe));
-        checks.Add(await BuildBoundaryDecodeCheckAsync(clip, physicalVideo, presentedVideo, outputPath, cancellationToken).ConfigureAwait(false));
-        checks.Add(await BuildFrameCountCheckAsync(clip, presentedVideo, outputPath, level, cancellationToken).ConfigureAwait(false));
-        checks.Add(BuildNoResidualFilesCheck(clip, outputPath));
-
+        // 復号は出力だけに依存するので先に始め、payload 照合の待ち時間に重ねる。
+        // Strong は全復号 1 回で「エラー0」「フレーム数」「先頭単独復号」をまとめて判定する
+        // （フレーム数のために ffprobe -count_frames でもう一度全復号していたのを廃止）。
+        Task<DecodeRunOutcome>? decodeTask = null;
         if (level == VerificationLevel.Strong)
         {
-            checks.Add(await BuildFullDecodeCheckAsync(clip, outputPath, cancellationToken).ConfigureAwait(false));
+            decodeTask = timings.MeasureAsync("全復号", () => RunFullDecodeAsync(outputPath, cancellationToken));
+        }
+        else
+        {
+            decodeTask = timings.MeasureAsync("先頭単独復号", () => RunFfmpegRawAsync(new[] { "-i", outputPath, "-frames:v", "1", "-f", "null", "-" }, cancellationToken));
+        }
+
+        checks.Add(BuildPlanMatchCheck(plan, clip, outputPath));
+
+        var videoPayloadTask = timings.MeasureAsync(
+            "映像 payload 照合",
+            () => BuildVideoPayloadCheckAsync(clip, sourceTable!, physicalVideo, sourceHandle, outputHandle));
+        var audioPayloadTask = timings.MeasureAsync(
+            "音声 payload 照合",
+            () => BuildAudioPayloadCheckAsync(clip, sourceTable!, physicalAudio, sourceHandle, outputHandle));
+
+        // payload 照合（重い）を走らせている間に、時刻・設定の照合（軽い）を済ませる。
+        var structuralTimer = Stopwatch.StartNew();
+        var structural = new List<VerificationCheck>
+        {
+            BuildVideoTimestampCheck(clip, sourceTable!, presentedVideo),
+            BuildAudioTimestampCheck(clip, sourceProbe!, sourceTable!, presentedAudio),
+            BuildCodecConfigCheck(clip, sourceProbe!, outputProbe, plan.Source.CanonicalPath, outputPath),
+            BuildGeometryAndColorCheck(sourceProbe!, outputProbe),
+            BuildAudioFormatCheck(clip, sourceProbe!, outputProbe),
+        };
+        timings.Record("時刻・設定の照合", structuralTimer.Elapsed.TotalMilliseconds);
+
+        checks.Add(await videoPayloadTask.ConfigureAwait(false));
+        checks.Add(await audioPayloadTask.ConfigureAwait(false));
+        checks.AddRange(structural);
+
+        var decode = await decodeTask.ConfigureAwait(false);
+        checks.Add(BuildBoundaryDecodeCheck(clip, physicalVideo, presentedVideo, decode, level));
+        checks.Add(BuildFrameCountCheck(clip, presentedVideo, level, decode));
+        checks.Add(BuildNoResidualFilesCheck(clip, outputPath));
+        if (level == VerificationLevel.Strong)
+        {
+            checks.Add(BuildFullDecodeCheck(clip, decode));
         }
 
         return BuildReport(level, checks);
@@ -278,14 +396,14 @@ public sealed class OutputVerifier
         }
     }
 
-    private async Task<SourcePacketTable> GetSourcePacketsAsync(string sourcePath, CancellationToken cancellationToken)
+    private async Task<SourcePacketTable> GetSourcePacketsAsync(string sourcePath, FfprobeDocument probe, CancellationToken cancellationToken)
     {
         Task<SourcePacketTable> task;
         lock (_cacheLock)
         {
             if (!_sourcePacketCache.TryGetValue(sourcePath, out task!))
             {
-                task = ReadSourcePacketsAsync(sourcePath, cancellationToken);
+                task = ReadSourcePacketsAsync(sourcePath, probe, cancellationToken);
                 _sourcePacketCache[sourcePath] = task;
             }
         }
@@ -301,10 +419,81 @@ public sealed class OutputVerifier
         }
     }
 
-    private async Task<SourcePacketTable> ReadSourcePacketsAsync(string sourcePath, CancellationToken cancellationToken)
+    /// <summary>
+    /// 元動画のパケット列。MP4 は moov のサンプル表から直接読む（ffprobe -show_packets は
+    /// 全 payload を read するため 2.38GB の素材で 1 秒近くかかる）。
+    /// サンプル表を使えない・probe と整合しない場合は ffprobe 経路へ戻す。
+    /// </summary>
+    private async Task<SourcePacketTable> ReadSourcePacketsAsync(string sourcePath, FfprobeDocument probe, CancellationToken cancellationToken)
     {
+        var fromMp4 = ForceFfprobePacketRead
+            ? null
+            : await Task.Run(() => TryReadSourcePacketsFromMp4(sourcePath, probe), cancellationToken).ConfigureAwait(false);
+        if (fromMp4 is not null)
+        {
+            LastSourcePacketSource = "mp4-sample-table";
+            return fromMp4;
+        }
+
+        LastSourcePacketSource = "ffprobe";
         var packets = await _ffprobe.ReadPacketsAsync(sourcePath, withDataHash: false, ignoreEditList: false, cancellationToken).ConfigureAwait(false);
         return new SourcePacketTable(packets);
+    }
+
+    /// <summary>
+    /// moov のサンプル表から元動画のパケット列を作る。probe の nb_frames・time_base・duration と
+    /// 一致したときだけ使う（一致しなければ ffprobe 経路へ戻す）。
+    /// </summary>
+    internal static SourcePacketTable? TryReadSourcePacketsFromMp4(string sourcePath, FfprobeDocument probe)
+    {
+        var table = Mp4SampleTableReader.TryRead(sourcePath);
+        if (table is null) return null;
+
+        var videoStreams = probe.VideoStreams;
+        var audioStreams = probe.AudioStreams;
+        if (table.VideoTracks.Count != videoStreams.Count || table.AudioTracks.Count != audioStreams.Count) return null;
+
+        var packets = new List<ExportPacket>();
+        if (!AppendTrackPackets(table, packets, videoStreams, table.VideoTracks)) return null;
+        if (!AppendTrackPackets(table, packets, audioStreams, table.AudioTracks)) return null;
+        return new SourcePacketTable(packets);
+    }
+
+    private static bool AppendTrackPackets(
+        Mp4SampleTable table,
+        List<ExportPacket> packets,
+        IReadOnlyList<FfprobeStreamInfo> streams,
+        IReadOnlyList<Mp4SampleTrack> tracks)
+    {
+        for (var index = 0; index < streams.Count; index++)
+        {
+            var stream = streams[index];
+            var track = tracks[index];
+            // 編集情報が提示範囲を変える場合は ffprobe のパケット列と一致しないので高速経路を使わない
+            if (!table.HasNoOpEditList(track)) return false;
+            if (track.Samples.Count == 0) return false;
+            if (stream.TimeBase.Numerator != 1 || stream.TimeBase.Denominator != track.TimeScale) return false;
+            if (stream.FrameCount is { } frameCount && frameCount != track.Samples.Count) return false;
+            if (stream.StartPts is { } startPts && startPts != 0) return false;
+            if (track.Samples.Count == 0) return false;
+            var last = track.Samples[^1];
+            if (stream.DurationTicks is { } durationTicks && durationTicks != last.Dts + last.Duration) return false;
+
+            foreach (var sample in track.Samples)
+            {
+                packets.Add(new ExportPacket(
+                    stream.Index,
+                    sample.Pts,
+                    sample.Dts,
+                    sample.Duration,
+                    sample.Position,
+                    sample.Size,
+                    sample.IsKey ? "K__" : "___",
+                    null));
+            }
+        }
+
+        return true;
     }
 
     private static List<ExportPacket> Filter(FfprobeStreamInfo? stream, IReadOnlyList<ExportPacket> packets) =>
@@ -381,11 +570,16 @@ public sealed class OutputVerifier
             : new VerificationCheck(VerificationCheckCode.PlanMatch, false, Truncate(string.Join(" / ", problems)), problems.Count);
     }
 
-    private static VerificationCheck BuildVideoPayloadCheck(
+    /// <summary>
+    /// 映像 payload の照合。size を先に比べて読み出す範囲を確定し、元動画と出力の範囲を
+    /// まとめて読んで並列に SHA-256 を取る（パケットごとの read と ffprobe の -show_data_hash を廃止）。
+    /// </summary>
+    private static async Task<VerificationCheck> BuildVideoPayloadCheckAsync(
         ExportClip clip,
         SourcePacketTable sourceTable,
         IReadOnlyList<ExportPacket> physicalVideo,
-        SafeFileHandle? sourceHandle)
+        SafeFileHandle? sourceHandle,
+        SafeFileHandle? outputHandle)
     {
         var expectedCount = clip.Video.Count;
         var mismatches = 0;
@@ -401,7 +595,14 @@ public sealed class OutputVerifier
             return new VerificationCheck(VerificationCheckCode.VideoPayload, false, "元動画を開けないため payload 照合ができません", 1);
         }
 
+        if (outputHandle is null)
+        {
+            return new VerificationCheck(VerificationCheckCode.VideoPayload, false, "出力を開けないため payload 照合ができません", 1);
+        }
+
         var compared = Math.Min(physicalVideo.Count, expectedCount);
+        var sourceRanges = new PayloadRange[compared];
+        var outputRanges = new PayloadRange[compared];
         for (var index = 0; index < compared; index++)
         {
             var source = sourceTable.TryGet(clip.Video.StreamIndex, clip.Video.FirstOrdinal + index);
@@ -420,13 +621,31 @@ public sealed class OutputVerifier
                 continue;
             }
 
-            var expectedHash = TryHashPayload(sourceHandle, source);
-            var actualHash = output.Sha256;
-            if (expectedHash is null || !string.Equals(expectedHash, actualHash, StringComparison.OrdinalIgnoreCase))
+            if (output.Position < 0 || output.Size <= 0)
             {
                 mismatches++;
-                if (detail.Count < 4) detail.Add($"hash不一致 ordinal={clip.Video.FirstOrdinal + index} 期待={ShortHash(expectedHash)} 出力={ShortHash(actualHash)}");
+                if (detail.Count < 4) detail.Add($"出力の格納位置が不明 ordinal={clip.Video.FirstOrdinal + index} pos={output.Position}");
+                continue;
             }
+
+            sourceRanges[index] = new PayloadRange(source.Position, source.Size);
+            outputRanges[index] = new PayloadRange(output.Position, output.Size);
+        }
+
+        var degree = PayloadHashing.DefaultDegreeOfParallelism;
+        var sourceHashesTask = Task.Run(() => PayloadHashing.Hash(sourceHandle, sourceRanges, degree));
+        var outputHashesTask = Task.Run(() => PayloadHashing.Hash(outputHandle, outputRanges, degree));
+        var sourceHashes = await sourceHashesTask.ConfigureAwait(false);
+        var outputHashes = await outputHashesTask.ConfigureAwait(false);
+
+        for (var index = 0; index < compared; index++)
+        {
+            if (sourceRanges[index].Size <= 0) continue;
+            var expectedHash = sourceHashes[index];
+            var actualHash = outputHashes[index];
+            if (expectedHash is not null && actualHash is not null && string.Equals(expectedHash, actualHash, StringComparison.Ordinal)) continue;
+            mismatches++;
+            if (detail.Count < 4) detail.Add($"hash不一致 ordinal={clip.Video.FirstOrdinal + index} 期待={ShortHash(expectedHash)} 出力={ShortHash(actualHash)}");
         }
 
         return mismatches == 0
@@ -441,11 +660,13 @@ public sealed class OutputVerifier
                 mismatches);
     }
 
-    private static VerificationCheck BuildAudioPayloadCheck(
+    /// <summary>音声 payload の照合。考え方は <see cref="BuildVideoPayloadCheckAsync"/> と同じ。</summary>
+    private static async Task<VerificationCheck> BuildAudioPayloadCheckAsync(
         ExportClip clip,
         SourcePacketTable sourceTable,
         IReadOnlyList<IReadOnlyList<ExportPacket>> physicalAudio,
-        SafeFileHandle? sourceHandle)
+        SafeFileHandle? sourceHandle,
+        SafeFileHandle? outputHandle)
     {
         if (clip.Audio.Count == 0)
         {
@@ -457,6 +678,12 @@ public sealed class OutputVerifier
             return new VerificationCheck(VerificationCheckCode.AudioPayload, false, "元動画を開けないため payload 照合ができません", 1);
         }
 
+        if (outputHandle is null)
+        {
+            return new VerificationCheck(VerificationCheckCode.AudioPayload, false, "出力を開けないため payload 照合ができません", 1);
+        }
+
+        var degree = PayloadHashing.DefaultDegreeOfParallelism;
         var mismatches = 0;
         var details = new List<string>();
         var comparedTotal = 0;
@@ -476,6 +703,8 @@ public sealed class OutputVerifier
             }
 
             var compared = Math.Min(outputPackets.Count, expectedOrdinals.Count);
+            var sourceRanges = new PayloadRange[compared];
+            var outputRanges = new PayloadRange[compared];
             for (var i = 0; i < compared; i++)
             {
                 var ordinal = expectedOrdinals[i];
@@ -488,12 +717,29 @@ public sealed class OutputVerifier
                     continue;
                 }
 
-                var expectedHash = TryHashPayload(sourceHandle, source);
-                if (expectedHash is null || !string.Equals(expectedHash, output.Sha256, StringComparison.OrdinalIgnoreCase))
+                if (output.Position < 0 || output.Size <= 0)
                 {
                     streamMismatches++;
-                    if (details.Count < 4) details.Add($"stream{selection.StreamIndex} ordinal={ordinal} hash不一致");
+                    if (details.Count < 4) details.Add($"stream{selection.StreamIndex} ordinal={ordinal} 出力の格納位置が不明 pos={output.Position}");
+                    continue;
                 }
+
+                sourceRanges[i] = new PayloadRange(source.Position, source.Size);
+                outputRanges[i] = new PayloadRange(output.Position, output.Size);
+            }
+
+            var sourceHashesTask = Task.Run(() => PayloadHashing.Hash(sourceHandle, sourceRanges, degree));
+            var outputHashesTask = Task.Run(() => PayloadHashing.Hash(outputHandle, outputRanges, degree));
+            var sourceHashes = await sourceHashesTask.ConfigureAwait(false);
+            var outputHashes = await outputHashesTask.ConfigureAwait(false);
+            for (var i = 0; i < compared; i++)
+            {
+                if (sourceRanges[i].Size <= 0) continue;
+                var expectedHash = sourceHashes[i];
+                var actualHash = outputHashes[i];
+                if (expectedHash is not null && actualHash is not null && string.Equals(expectedHash, actualHash, StringComparison.Ordinal)) continue;
+                streamMismatches++;
+                if (details.Count < 4) details.Add($"stream{selection.StreamIndex} ordinal={expectedOrdinals[i]} hash不一致");
             }
 
             comparedTotal += compared;
@@ -596,17 +842,38 @@ public sealed class OutputVerifier
 
             var origin = MediaMath.Rescale(clip.VideoInPts, videoTimeBase, sourceStream.TimeBase);
             var packets = trackIndex < presentedAudio.Count ? presentedAudio[trackIndex] : Array.Empty<ExportPacket>();
-            if (packets.Count != selection.Count)
+
+            // AAC の直前 access unit を物理保持した出力（technical-spec §7-2）では、提示列の先頭に
+            // 「丸ごと非提示」のパケットが現れる。ffprobe は編集情報を skip_samples として返すので、
+            // 先頭が priming の ordinal と PTS で一致するときだけ 1 件分を読み飛ばして照合する。
+            var leadingPriming = false;
+            if (selection.PrimingOrdinal >= 0 && packets.Count == selection.Count + 1)
+            {
+                var primingSource = sourceTable.TryGet(selection.StreamIndex, selection.PrimingOrdinal);
+                if (primingSource is not null && packets[0].Pts == primingSource.Pts - origin) leadingPriming = true;
+            }
+
+            var firstIndex = leadingPriming ? 1 : 0;
+            if (packets.Count - firstIndex != selection.Count)
             {
                 allPassed = false;
-                mismatches += Math.Abs(packets.Count - selection.Count);
-                details.Add($"stream{selection.StreamIndex} 提示パケット数不一致 期待={selection.Count} 出力={packets.Count}");
+                mismatches += Math.Abs(packets.Count - firstIndex - selection.Count);
+                details.Add($"stream{selection.StreamIndex} 提示パケット数不一致 期待={selection.Count} 出力={packets.Count}（priming={(leadingPriming ? "物理保持" : "なし")}）");
                 continue;
             }
 
             var streamMismatches = 0;
             string? firstMismatch = null;
-            for (var index = 0; index < packets.Count; index++)
+
+            // 提示原点: 先頭パケットの PTS + 非提示サンプル数が 0（= 共通原点）であること。
+            // これで「先頭サンプルが非提示」と「提示時刻が正しい」を同時に確認する。
+            if (packets.Count > 0 && packets[0].Pts + packets[0].SkipSamples != 0)
+            {
+                streamMismatches++;
+                firstMismatch = $"提示原点が0ではありません 先頭PTS={packets[0].Pts} 非提示サンプル={packets[0].SkipSamples}";
+            }
+
+            for (var index = 0; index < selection.Count; index++)
             {
                 var source = sourceTable.TryGet(selection.StreamIndex, selection.FirstOrdinal + index);
                 if (source is null)
@@ -617,19 +884,18 @@ public sealed class OutputVerifier
                 }
 
                 var expected = source.Pts - origin;
-                if (packets[index].Pts != expected)
+                var actual = packets[firstIndex + index].Pts;
+                if (actual != expected)
                 {
                     streamMismatches++;
-                    firstMismatch ??= $"index={index} ordinal={selection.FirstOrdinal + index} 期待PTS={expected} 出力PTS={packets[index].Pts}";
+                    firstMismatch ??= $"index={index} ordinal={selection.FirstOrdinal + index} 期待PTS={expected} 出力PTS={actual}";
                 }
             }
 
             var videoEndInAudio = MediaMath.Rescale(clip.VideoOutPtsExclusive - clip.VideoInPts, videoTimeBase, sourceStream.TimeBase);
             var lastEnd = packets.Count > 0 ? packets[^1].EndPts : 0;
             var trailing = lastEnd - videoEndInAudio;
-            var leadingHidden = 0;
-            var firstSource = sourceTable.TryGet(selection.StreamIndex, selection.FirstOrdinal);
-            if (firstSource is not null) leadingHidden = (int)(origin - firstSource.Pts);
+            var leadingHidden = packets.Count > 0 && packets[0].Pts < 0 ? (int)Math.Min(-packets[0].Pts, int.MaxValue) : 0;
 
             if (trailing >= 1024)
             {
@@ -851,66 +1117,62 @@ public sealed class OutputVerifier
         }
     }
 
-    private async Task<VerificationCheck> BuildBoundaryDecodeCheckAsync(
+    /// <summary>
+    /// 境界復号の判定。Standard は先頭 1 フレームだけを復号した結果を、
+    /// Strong は全復号の結果を「先頭からの単独復号」として使う（先頭 IDR に先行データが要らないことの確認で、
+    /// 全復号は 0 から状態なしで復号するため同等以上）。
+    /// </summary>
+    private static VerificationCheck BuildBoundaryDecodeCheck(
         ExportClip clip,
         IReadOnlyList<ExportPacket> physicalVideo,
         IReadOnlyList<ExportPacket> presentedVideo,
-        string outputPath,
-        CancellationToken cancellationToken)
+        DecodeRunOutcome decode,
+        VerificationLevel level)
     {
         var firstKey = physicalVideo.Count > 0 && physicalVideo[0].IsKey;
-        var timer = Stopwatch.StartNew();
-        ExportProcessResult? decode = null;
-        try
-        {
-            decode = await RunFfmpegAsync(new[] { "-i", outputPath, "-frames:v", "1", "-f", "null", "-" }, cancellationToken).ConfigureAwait(false);
-        }
-        catch (VerificationToolException exception)
-        {
-            return new VerificationCheck(VerificationCheckCode.BoundaryDecode, false, Truncate($"先頭単独復号を実行できません: {exception.Message}"), 1);
-        }
-
-        timer.Stop();
-        var decodeErrors = decode?.StandardErrorLines.Count ?? 1;
         var expectedLength = clip.VideoOutPtsExclusive - clip.VideoInPts;
         var lastEnd = presentedVideo.Count > 0 ? presentedVideo[^1].EndPts : 0;
         var endMatches = lastEnd == expectedLength;
-        var passed = firstKey && decode is { Succeeded: true } && decodeErrors == 0 && endMatches;
+        if (decode.Error is not null)
+        {
+            return new VerificationCheck(VerificationCheckCode.BoundaryDecode, false, Truncate($"先頭単独復号を実行できません: {decode.Error}"), 1);
+        }
+
+        var decodeErrors = decode.Result?.StandardErrorLines.Count ?? 1;
+        var passed = firstKey && decode.Result is { Succeeded: true } && decodeErrors == 0 && endMatches;
+        var source = level == VerificationLevel.Strong ? "全復号の先頭フレーム" : "先頭単独復号";
         return new VerificationCheck(
             VerificationCheckCode.BoundaryDecode,
             passed,
-            $"先頭キーフレーム={firstKey}、先頭単独復号={decodeErrors}エラー（{timer.ElapsedMilliseconds}ms）、終端={lastEnd}ticks（期待={expectedLength}、終了境界フレームを含まない={endMatches}）",
+            $"先頭キーフレーム={firstKey}、{source}={decodeErrors}エラー（{decode.ElapsedMilliseconds}ms）、終端={lastEnd}ticks（期待={expectedLength}、終了境界フレームを含まない={endMatches}）",
             passed ? 0 : 1);
     }
 
-    private async Task<VerificationCheck> BuildFrameCountCheckAsync(
+    /// <summary>
+    /// フレーム数の判定。Standard は提示パケット数、Strong は全復号の実フレーム数で判定する
+    /// （ffprobe -count_frames による 2 回目の全復号は廃止し、同じ全復号の進捗から数える）。
+    /// </summary>
+    private static VerificationCheck BuildFrameCountCheck(
         ExportClip clip,
         IReadOnlyList<ExportPacket> presentedVideo,
-        string outputPath,
         VerificationLevel level,
-        CancellationToken cancellationToken)
+        DecodeRunOutcome decode)
     {
         var expected = clip.VideoFrameCount;
         if (level == VerificationLevel.Strong)
         {
-            try
+            if (decode.Error is not null)
             {
-                var decoded = await _ffprobe.CountDecodedVideoFramesAsync(outputPath, cancellationToken).ConfigureAwait(false);
-                var passed = decoded == expected;
-                return new VerificationCheck(
-                    VerificationCheckCode.FrameCount,
-                    passed,
-                    passed ? $"復号フレーム数={decoded}（期待{expected}）" : $"復号フレーム数不一致 期待={expected} 実際={decoded}",
-                    passed ? 0 : Math.Abs(decoded - expected));
+                return new VerificationCheck(VerificationCheckCode.FrameCount, false, Truncate($"復号フレーム数を計測できません: {decode.Error}"), 1);
             }
-            catch (OperationCanceledException)
-            {
-                throw;
-            }
-            catch (Exception exception)
-            {
-                return new VerificationCheck(VerificationCheckCode.FrameCount, false, Truncate($"復号フレーム数を計測できません: {exception.Message}"), 1);
-            }
+
+            var decoded = decode.FrameCount;
+            var passed = decoded == expected;
+            return new VerificationCheck(
+                VerificationCheckCode.FrameCount,
+                passed,
+                passed ? $"復号フレーム数={decoded}（期待{expected}）" : $"復号フレーム数不一致 期待={expected} 実際={decoded}",
+                passed ? 0 : Math.Abs(decoded - expected));
         }
 
         var count = presentedVideo.Count;
@@ -922,29 +1184,71 @@ public sealed class OutputVerifier
             passedStandard ? 0 : Math.Abs(count - expected));
     }
 
-    private async Task<VerificationCheck> BuildFullDecodeCheckAsync(
-        ExportClip clip,
-        string outputPath,
-        CancellationToken cancellationToken)
+    private static VerificationCheck BuildFullDecodeCheck(ExportClip clip, DecodeRunOutcome decode)
     {
-        var timer = Stopwatch.StartNew();
-        ExportProcessResult result;
-        try
+        if (decode.Error is not null)
         {
-            result = await RunFfmpegAsync(new[] { "-i", outputPath, "-f", "null", "-" }, cancellationToken).ConfigureAwait(false);
-        }
-        catch (VerificationToolException exception)
-        {
-            return new VerificationCheck(VerificationCheckCode.FullDecode, false, Truncate($"全復号を実行できません: {exception.Message}"), 1);
+            return new VerificationCheck(VerificationCheckCode.FullDecode, false, Truncate($"全復号を実行できません: {decode.Error}"), 1);
         }
 
-        timer.Stop();
+        var result = decode.Result!;
         var errors = result.StandardErrorLines.Count;
         var passed = result.Succeeded && errors == 0;
         var detail = passed
-            ? $"全復号 {clip.VideoFrameCount} フレーム、エラー0（{timer.Elapsed.TotalSeconds:F2}秒）"
+            ? $"全復号 {decode.FrameCount} フレーム、エラー0（{decode.ElapsedMilliseconds / 1000d:F2}秒）"
             : $"全復号エラー {errors}件 exit={result.ExitCode}: " + Truncate(string.Join(" / ", result.StandardErrorLines.Take(3)));
         return new VerificationCheck(VerificationCheckCode.FullDecode, passed, detail, errors);
+    }
+
+    /// <summary>復号 1 回分の結果。フレーム数は -progress の frame= から取る。</summary>
+    private sealed record DecodeRunOutcome(ExportProcessResult? Result, long FrameCount, long ElapsedMilliseconds, string? Error);
+
+    /// <summary>全復号。エラー行とフレーム数を 1 回の復号で同時に得る。</summary>
+    private async Task<DecodeRunOutcome> RunFullDecodeAsync(string outputPath, CancellationToken cancellationToken)
+    {
+        var timer = Stopwatch.StartNew();
+        try
+        {
+            var result = await RunFfmpegAsync(new[] { "-i", outputPath, "-f", "null", "-", "-progress", "pipe:1" }, cancellationToken).ConfigureAwait(false);
+            timer.Stop();
+            return new DecodeRunOutcome(result, ParseProgressFrameCount(result.StandardOutput), timer.ElapsedMilliseconds, null);
+        }
+        catch (VerificationToolException exception)
+        {
+            timer.Stop();
+            return new DecodeRunOutcome(null, -1, timer.ElapsedMilliseconds, exception.Message);
+        }
+    }
+
+    /// <summary>先頭 1 フレームだけの復号（Standard の境界確認）。</summary>
+    private async Task<DecodeRunOutcome> RunFfmpegRawAsync(IReadOnlyList<string> tailArguments, CancellationToken cancellationToken)
+    {
+        var timer = Stopwatch.StartNew();
+        try
+        {
+            var result = await RunFfmpegAsync(tailArguments, cancellationToken).ConfigureAwait(false);
+            timer.Stop();
+            return new DecodeRunOutcome(result, -1, timer.ElapsedMilliseconds, null);
+        }
+        catch (VerificationToolException exception)
+        {
+            timer.Stop();
+            return new DecodeRunOutcome(null, -1, timer.ElapsedMilliseconds, exception.Message);
+        }
+    }
+
+    /// <summary>ffmpeg の -progress 出力から最後の frame= を読む。読めなければ -1。</summary>
+    private static long ParseProgressFrameCount(string standardOutput)
+    {
+        var frames = -1L;
+        foreach (var rawLine in standardOutput.Split('\n'))
+        {
+            var line = rawLine.AsSpan().Trim();
+            if (!line.StartsWith("frame=", StringComparison.Ordinal)) continue;
+            if (long.TryParse(line[6..].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var value)) frames = value;
+        }
+
+        return frames;
     }
 
     private static VerificationCheck BuildNoResidualFilesCheck(ExportClip clip, string outputPath)
@@ -989,7 +1293,11 @@ public sealed class OutputVerifier
         }
     }
 
-    private static SafeFileHandle? TryOpenSourceHandle(string path)
+    /// <summary>
+    /// payload 照合用の読み取りハンドル。位置指定 read を並列に行うので、
+    /// 順次読みのヒント（SequentialScan）は付けない（複数範囲を同時に読むと逆効果になりうる）。
+    /// </summary>
+    private static SafeFileHandle? TryOpenReadHandle(string path)
     {
         try
         {
@@ -998,32 +1306,6 @@ public sealed class OutputVerifier
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
             return null;
-        }
-    }
-
-    private static string? TryHashPayload(SafeFileHandle handle, ExportPacket packet)
-    {
-        if (packet.Position < 0 || packet.Size <= 0) return null;
-        var buffer = ArrayPool<byte>.Shared.Rent(packet.Size);
-        try
-        {
-            var filled = 0;
-            while (filled < packet.Size)
-            {
-                var read = RandomAccess.Read(handle, buffer.AsSpan(filled, packet.Size - filled), packet.Position + filled);
-                if (read <= 0) return null;
-                filled += read;
-            }
-
-            return Convert.ToHexString(SHA256.HashData(buffer.AsSpan(0, packet.Size))).ToLowerInvariant();
-        }
-        catch (IOException)
-        {
-            return null;
-        }
-        finally
-        {
-            ArrayPool<byte>.Shared.Return(buffer);
         }
     }
 

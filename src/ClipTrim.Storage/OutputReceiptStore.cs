@@ -8,6 +8,11 @@ namespace ClipTrim.Storage;
 /// <summary>
 /// 保存・検証の記録（<see cref="OutputReceipt"/>）の永続化。
 /// <paramref name="receipt"/> の 64bit 整数は JSON 文字列で保存する（technical-spec §4）。
+/// <para>
+/// 元動画のパスは <see cref="OutputReceipt"/> の公開契約には含まれないため、この保存側で
+/// 任意の追加情報として記録する（schemaVersion 1 のまま、無い記録は null として読める）。
+/// 記録しておくと、起動時の整理で「元動画も出力も存在しない」ことを確認できる（technical-spec §10）。
+/// </para>
 /// </summary>
 public sealed class OutputReceiptStore : IOutputReceiptSink
 {
@@ -23,20 +28,35 @@ public sealed class OutputReceiptStore : IOutputReceiptSink
 
     public ClipTrimPaths Paths => _paths;
 
-    public Task SaveAsync(OutputReceipt receipt, CancellationToken cancellationToken = default)
-    {
-        ArgumentNullException.ThrowIfNull(receipt);
-        cancellationToken.ThrowIfCancellationRequested();
-        var record = ToFile(receipt);
-        AtomicJsonFile.Write(GetPath(receipt.PlanId, receipt.RangeId), record);
-        return Task.CompletedTask;
-    }
+    public Task SaveAsync(OutputReceipt receipt, CancellationToken cancellationToken = default) =>
+        SaveCoreAsync(receipt, sourcePath: null, cancellationToken);
+
+    /// <summary>
+    /// 元動画のパスも一緒に記録する。強検証後の更新など、元動画が分かる場面で使う。
+    /// パスは削除可否の判断には使わない（存在確認だけに使う）。
+    /// </summary>
+    public Task SaveWithSourceAsync(OutputReceipt receipt, string? sourcePath, CancellationToken cancellationToken = default) =>
+        SaveCoreAsync(receipt, sourcePath, cancellationToken);
 
     public Task<OutputReceipt?> TryLoadAsync(string planId, Guid rangeId, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
         var record = AtomicJsonFile.Read<OutputReceiptFile>(GetPath(planId, rangeId));
         return Task.FromResult(record is null ? null : ToReceipt(record));
+    }
+
+    /// <summary>記録に残した元動画のパスを返す（記録が無い・旧形式のときは null）。</summary>
+    public string? TryGetSourcePath(string planId, Guid rangeId)
+    {
+        try
+        {
+            var record = AtomicJsonFile.Read<OutputReceiptFile>(GetPath(planId, rangeId));
+            return string.IsNullOrWhiteSpace(record?.SourcePath) ? null : record!.SourcePath;
+        }
+        catch (Exception exception) when (exception is IOException or System.Text.Json.JsonException)
+        {
+            return null;
+        }
     }
 
     public Task<IReadOnlyList<OutputReceipt>> LoadAllAsync(CancellationToken cancellationToken = default)
@@ -62,33 +82,90 @@ public sealed class OutputReceiptStore : IOutputReceiptSink
 
     /// <summary>
     /// 元動画と出力の両方が存在しない古い記録を整理する（technical-spec §10、初期値30日）。
+    /// 詳細な理由が必要な場合は <see cref="CleanupWithReportAsync"/> を使う。
     /// </summary>
-    public Task<int> CleanupAsync(DateTimeOffset olderThan, CancellationToken cancellationToken = default)
+    public async Task<int> CleanupAsync(DateTimeOffset olderThan, CancellationToken cancellationToken = default)
     {
-        var removed = 0;
-        if (!Directory.Exists(_paths.ReceiptsDirectory)) return Task.FromResult(0);
+        var report = await CleanupWithReportAsync(olderThan, cancellationToken).ConfigureAwait(false);
+        return report.Removed;
+    }
+
+    /// <summary>
+    /// 整理の判断材料まで返す版。削除するのは次のすべてを満たす記録だけ:
+    /// <list type="number">
+    /// <item>記録の <c>CommittedAt</c> が読めて、基準時刻より前（新しい記録は消さない）。</item>
+    /// <item><c>CommittedAt</c> が未来でない（時計ずれの記録は判断できないので残す）。</item>
+    /// <item>出力パスが存在しない（ファイルもディレクトリも無い）。</item>
+    /// <item>元動画のパスが記録されている場合は、その元動画も存在しない。
+    /// 記録が無い旧形式は、出力が無いことだけを条件にする（動画そのものには触らない記録の整理のため）。</item>
+    /// </list>
+    /// 壊れた JSON・必須項目が読めない記録は消さない。削除に失敗した記録も残す（次回に回す）。
+    /// </summary>
+    public Task<ReceiptCleanupReport> CleanupWithReportAsync(DateTimeOffset olderThan, CancellationToken cancellationToken = default)
+    {
+        var removedPaths = new List<string>();
+        var scanned = 0;
+        var keptOutputExists = 0;
+        var keptSourceExists = 0;
+        var keptTooNew = 0;
+        var keptUnreadable = 0;
+        if (!Directory.Exists(_paths.ReceiptsDirectory))
+        {
+            return Task.FromResult(new ReceiptCleanupReport(0, 0, 0, 0, 0, 0, removedPaths, olderThan));
+        }
+
         foreach (var path in Directory.EnumerateFiles(_paths.ReceiptsDirectory, "*.json"))
         {
             cancellationToken.ThrowIfCancellationRequested();
+            scanned++;
             OutputReceiptFile? record;
             try
             {
                 record = AtomicJsonFile.Read<OutputReceiptFile>(path);
             }
-            catch (Exception exception) when (exception is IOException or System.Text.Json.JsonException)
+            catch (Exception exception) when (exception is IOException or System.Text.Json.JsonException or UnauthorizedAccessException)
             {
+                keptUnreadable++;
                 continue;
             }
 
-            if (record is null) continue;
-            var committed = ParseTimestamp(record.CommittedAt);
-            if (committed is null || committed >= olderThan) continue;
-            if (File.Exists(record.OutputPath)) continue;
+            if (record is null
+                || string.IsNullOrWhiteSpace(record.OutputPath)
+                || ParseTimestamp(record.CommittedAt) is not { } committed)
+            {
+                keptUnreadable++;
+                continue;
+            }
+
+            if (committed > DateTimeOffset.Now)
+            {
+                // 時計ずれ・改変。判断できない記録は残す。
+                keptUnreadable++;
+                continue;
+            }
+
+            if (committed >= olderThan)
+            {
+                keptTooNew++;
+                continue;
+            }
+
+            if (File.Exists(record.OutputPath) || Directory.Exists(record.OutputPath))
+            {
+                keptOutputExists++;
+                continue;
+            }
+
+            if (!string.IsNullOrWhiteSpace(record.SourcePath) && File.Exists(record.SourcePath))
+            {
+                keptSourceExists++;
+                continue;
+            }
 
             try
             {
                 File.Delete(path);
-                removed++;
+                removedPaths.Add(path);
             }
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
             {
@@ -96,7 +173,38 @@ public sealed class OutputReceiptStore : IOutputReceiptSink
             }
         }
 
-        return Task.FromResult(removed);
+        return Task.FromResult(new ReceiptCleanupReport(
+            scanned,
+            removedPaths.Count,
+            keptOutputExists,
+            keptSourceExists,
+            keptTooNew,
+            keptUnreadable,
+            removedPaths,
+            olderThan));
+    }
+
+    private Task SaveCoreAsync(OutputReceipt receipt, string? sourcePath, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(receipt);
+        cancellationToken.ThrowIfCancellationRequested();
+        var path = GetPath(receipt.PlanId, receipt.RangeId);
+        var resolvedSource = string.IsNullOrWhiteSpace(sourcePath) ? ReadExistingSourcePath(path) : Path.GetFullPath(sourcePath);
+        AtomicJsonFile.Write(path, ToFile(receipt, resolvedSource));
+        return Task.CompletedTask;
+    }
+
+    private static string? ReadExistingSourcePath(string path)
+    {
+        try
+        {
+            var record = AtomicJsonFile.Read<OutputReceiptFile>(path);
+            return string.IsNullOrWhiteSpace(record?.SourcePath) ? null : record!.SourcePath;
+        }
+        catch (Exception exception) when (exception is IOException or System.Text.Json.JsonException)
+        {
+            return null;
+        }
     }
 
     private string GetPath(string planId, Guid rangeId)
@@ -105,7 +213,7 @@ public sealed class OutputReceiptStore : IOutputReceiptSink
         return Path.Combine(_paths.ReceiptsDirectory, safePlan + "_" + rangeId.ToString("N") + ".json");
     }
 
-    private static OutputReceiptFile ToFile(OutputReceipt receipt) => new(
+    private static OutputReceiptFile ToFile(OutputReceipt receipt, string? sourcePath) => new(
         SchemaVersion,
         receipt.RangeId.ToString("D"),
         receipt.OutputPath,
@@ -118,7 +226,8 @@ public sealed class OutputReceiptStore : IOutputReceiptSink
         receipt.CommittedAt.ToString("O", CultureInfo.InvariantCulture),
         receipt.VerifiedLevel.ToString(),
         receipt.Verified,
-        receipt.SourceSha256);
+        receipt.SourceSha256,
+        sourcePath);
 
     private static OutputReceipt ToReceipt(OutputReceiptFile file) => new(
         Guid.TryParse(file.RangeId, out var rangeId) ? rangeId : Guid.Empty,
@@ -140,6 +249,7 @@ public sealed class OutputReceiptStore : IOutputReceiptSink
     private static DateTimeOffset? ParseTimestamp(string? text) =>
         DateTimeOffset.TryParse(text, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var value) ? value : null;
 
+    /// <summary>receipt の保存形式。末尾の <see cref="SourcePath"/> は後から足した任意項目。</summary>
     private sealed record OutputReceiptFile(
         int SchemaVersion,
         string RangeId,
@@ -153,5 +263,6 @@ public sealed class OutputReceiptStore : IOutputReceiptSink
         string CommittedAt,
         string VerifiedLevel,
         bool Verified,
-        string SourceSha256);
+        string SourceSha256,
+        string? SourcePath = null);
 }

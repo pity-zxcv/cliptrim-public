@@ -93,7 +93,10 @@ internal sealed class ReceiptVerificationService : ISourceDeletionService
             }
 
             if (receipt.VerifiedLevel == VerificationLevel.Strong && receipt.Verified) continue;
-            await _receipts.SaveAsync(receipt with { VerifiedLevel = VerificationLevel.Strong, Verified = true }).ConfigureAwait(false);
+            // 元動画のパスも記録しておく。起動時の receipt 整理で「元動画も出力も無い」ことを確認するため。
+            await _receipts.SaveWithSourceAsync(
+                receipt with { VerifiedLevel = VerificationLevel.Strong, Verified = true },
+                plan.Source.CanonicalPath).ConfigureAwait(false);
             Interop.Log.Write($"receipt upgraded to Strong: {clip.OutputFileName}");
         }
     }

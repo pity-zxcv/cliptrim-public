@@ -1,5 +1,6 @@
 using ClipTrim.Core.Abstractions;
 using ClipTrim.Desktop.Interop;
+using ClipTrim.Desktop.Diagnostics;
 using ClipTrim.Desktop.Services;
 using ClipTrim.Media.Export;
 using ClipTrim.Media.Imaging;
@@ -10,7 +11,9 @@ using ClipTrim.Media.Probe;
 using ClipTrim.Media.Tools;
 using ClipTrim.Storage;
 using ClipTrim.WinUI.Services;
+using ClipTrim.WinUI.ViewModels;
 using ClipTrim.WinUI.Views;
+using System.Diagnostics;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 
@@ -25,6 +28,12 @@ internal sealed class AppHost
     private MpvPlaybackController? _playback;
     private MainView? _view;
     private IFileDialogService? _fileDialogs;
+    private readonly SourceFingerprintCache _fingerprints = new();
+    private readonly SourceFileLeaseManager _sourceLease = new();
+    private Stopwatch? _openWatch;
+    private bool _firstFrameLogged;
+    private bool _indexLogged;
+    private bool _sawIndexing;
     private ClipTrimPaths? _paths;
     private CacheManager? _cache;
 
@@ -41,24 +50,41 @@ internal sealed class AppHost
     {
         _window = window;
 
-        // --- 解析・再生（Media） ---
-        var probe = new FfprobeProbe(Tools);
-        var indexer = new FfprobePacketIndexer(Tools);
-        var playback = new MpvPlaybackController(locator: Tools);
-        _playback = playback;
-
         // --- 保存先・記録（Storage） ---
         _paths = new ClipTrimPaths();
         _paths.EnsureDirectories();
         _cache = new CacheManager(_paths);
+
+        // --- 解析・再生（Media） ---
+        // 索引のディスクキャッシュ（technical-spec §5）。内容が同一のときだけ再利用する。
+        var probe = new FfprobeProbe(Tools)
+        {
+            DiskCacheDirectory = _paths.CacheDirectory,
+            CacheLog = message => Log.Write(message),
+        };
+        var indexer = new FfprobePacketIndexer(Tools, probe)
+        {
+            DiskCacheDirectory = _paths.CacheDirectory,
+            CacheLog = message => Log.Write(message),
+        };
+        var playback = new MpvPlaybackController(locator: Tools);
+        _playback = playback;
         var journal = new ExportJournal(_paths);
         var receipts = new OutputReceiptStore(_paths);
 
         // --- 保存と検証（Media/Export） ---
         var verifier = new OutputVerifier(Tools);
-        var exporter = new LoggingExportService(new FfmpegExportService(Tools, verifier, new ExportTransactionFactory(journal), receipts));
+        var exporter = new LoggingExportService(
+            new FfmpegExportService(
+                Tools,
+                verifier,
+                new ExportTransactionFactory(journal),
+                receipts,
+                Path.Combine(_paths.CacheDirectory, "temp")),
+            _fingerprints);
         var strongVerification = new ReceiptVerificationService(new StrongVerificationService(verifier), receipts);
-        var removal = new VerifiedSourceRemovalService(new SourceRemovalService(_paths), receipts);
+        var removal = new VerifiedSourceRemovalService(new SourceRemovalService(_paths), receipts, _sourceLease);
+        var thumbnails = new FfmpegThumbnailService(Tools, _paths.CacheDirectory);
 
         _fileDialogs = new ShellFileDialogService(
             () => window.Handle,
@@ -72,7 +98,8 @@ internal sealed class AppHost
             Probe = probe,
             Indexer = indexer,
             Playback = playback,
-            Thumbnails = new FfmpegThumbnailService(Tools, _paths.CacheDirectory),
+            Thumbnails = thumbnails,
+            ThumbnailBatch = thumbnails as IThumbnailBatchService,
             Waveform = new FfmpegWaveformService(Tools),
             Recordings = new RecordingFolderService(),
             Export = exporter,
@@ -87,8 +114,62 @@ internal sealed class AppHost
         _view = new MainView(Services);
         _view.AttachPreviewSurface(window);
 
+        // 初回表示と索引完成の実測（technical-spec §11 の性能目標を確認するため）。
+        playback.StateChanged += (_, state) =>
+        {
+            if (_firstFrameLogged || _openWatch is null) return;
+            if (state is not (PlaybackState.Paused or PlaybackState.Playing)) return;
+            _firstFrameLogged = true;
+            Log.Write($"timing: first frame {_openWatch.ElapsedMilliseconds} ms after open");
+        };
+        _view.ViewModel.PropertyChanged += (_, e) =>
+        {
+            if (e.PropertyName is nameof(MainViewModel.SourcePath) or nameof(MainViewModel.SourceFileName))
+            {
+                UpdateSourceLease();
+            }
+
+            if (e.PropertyName == nameof(MainViewModel.SourceFileName))
+            {
+                window.SetTitle(_view.ViewModel.HasSource ? "ClipTrim - " + _view.ViewModel.SourceFileName : "ClipTrim");
+            }
+
+            if (e.PropertyName != nameof(MainViewModel.IsIndexing)) return;
+            if (_view.ViewModel.IsIndexing)
+            {
+                _sawIndexing = true;
+                return;
+            }
+
+            if (!_sawIndexing || _indexLogged || _view.ViewModel.HasSource is false) return;
+            _indexLogged = true;
+            Log.Write($"timing: index ready {_openWatch?.ElapsedMilliseconds ?? 0} ms after open");
+        };
+
         _ = LogToolVersionsAsync();
         _ = _cache.EnforceLimitAsync(CancellationToken.None);
+
+        // 起動時の後片付け（ログ容量・receipt 整理・前回の未完成出力の検出）。失敗しても起動は止めない。
+        StartupMaintenance.Completed += (_, report) =>
+        {
+            Log.Write(report.Summary);
+            var residuals = report.Residuals;
+            if (!residuals.HasResiduals) return;
+            var paths = residuals.Files.Select(file => file.Path).ToList();
+            var totalBytes = residuals.TotalBytes;
+            Log.Write($"residual outputs: {paths.Count} 件 / {totalBytes} bytes（案内のみ。削除は利用者承認後）");
+            dispatcherQueue.TryEnqueue(() => _view?.ViewModel.SetResidualOutputs(paths, totalBytes));
+        };
+
+        // 未完成出力の削除は、通知帯の「整理する」を押したときだけ実行する（起動時には消さない）。
+        _view.ViewModel.ResidualCleanupHandler = async (paths, cancellationToken) =>
+        {
+            var result = await StartupMaintenance.CleanupResidualsAsync(paths, _paths, cancellationToken).ConfigureAwait(false);
+            Log.Write($"residual cleanup: deleted={result.Deleted} freed={result.FreedBytes} failed={result.Failed}");
+            return result.Deleted > 0;
+        };
+
+        _ = StartupMaintenance.RunAsync(Services.Session, _paths);
         Log.Write("services: " + string.Join(", ", new[]
         {
             probe.GetType().Name, indexer.GetType().Name, playback.GetType().Name,
@@ -116,10 +197,17 @@ internal sealed class AppHost
     public async Task OpenAsync(string path)
     {
         if (_view is null) return;
+        _openWatch = Stopwatch.StartNew();
+        _firstFrameLogged = false;
+        _indexLogged = false;
+        _sawIndexing = false;
+        var watch = _openWatch;
         try
         {
+            // 開いた直後に元動画の完全指紋を低優先度で先読みする（保存時の待ち時間を消す）。
+            _fingerprints.Prefetch(path);
             await _view.ViewModel.OpenAsync(path).ConfigureAwait(true);
-            Log.Write("opened: " + path);
+            Log.Write($"opened: {path} ({watch.ElapsedMilliseconds} ms)");
         }
         catch (Exception ex)
         {
@@ -156,8 +244,38 @@ internal sealed class AppHost
         }
     }
 
+    /// <summary>
+    /// 編集中は元動画を読み取り専用で保持し、他プロセスからの書き換え・削除を防ぐ（technical-spec §9）。
+    /// 録画中のファイルは InUse で失敗するので、その場合は理由をログと通知帯に残す。
+    /// </summary>
+    private void UpdateSourceLease()
+    {
+        var path = _view?.ViewModel.SourcePath;
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            _sourceLease.Release();
+            return;
+        }
+
+        if (_sourceLease.IsHeld && string.Equals(_sourceLease.CurrentPath, path, StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        var result = _sourceLease.Acquire(path);
+        if (result.Succeeded)
+        {
+            Log.Write("source lease acquired: " + path);
+            return;
+        }
+
+        Log.Write($"source lease failed ({result.Failure}): {result.Message}");
+        (_view as IExternalNoticeSink)?.ShowProblem("動画を読み取り専用で開けませんでした", result.Message ?? "理由を特定できませんでした");
+    }
+
     public async Task ShutdownAsync()
     {
+        _sourceLease.Release();
         if (_playback is not null)
         {
             await _playback.DisposeAsync().ConfigureAwait(false);

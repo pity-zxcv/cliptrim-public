@@ -57,12 +57,12 @@ public sealed class FfmpegWaveformService : IWaveformService
         ProcessRunner.TrySetPriority(process, ProcessPriorityClass.BelowNormal);
         var stderrTask = process.StandardError.ReadToEndAsync(CancellationToken.None);
 
-        byte[] raw;
+        // 読み取りは MemoryStream の内部バッファをそのまま解析に使う（ToArray の全コピーを避ける）。
+        MemoryStream buffer;
         try
         {
-            using var buffer = new MemoryStream(1024 * 256);
+            buffer = new MemoryStream(1024 * 256);
             await process.StandardOutput.BaseStream.CopyToAsync(buffer, cancellationToken).ConfigureAwait(false);
-            raw = buffer.ToArray();
         }
         catch (OperationCanceledException)
         {
@@ -80,11 +80,21 @@ public sealed class FfmpegWaveformService : IWaveformService
                 standardError);
         }
 
-        return BuildPeaks(raw, bucketCount);
+        using (buffer)
+        {
+            return BuildPeaks(buffer.GetBuffer().AsSpan(0, (int)buffer.Length), bucketCount);
+        }
     }
 
-    /// <summary>16bit リトルエンディアンのモノラル PCM からバケットごとのピークを作る。</summary>
-    internal static WaveformData? BuildPeaks(byte[] raw, int bucketCount)
+    /// <summary>
+    /// 16bit リトルエンディアンのモノラル PCM からバケットごとのピークを作る。
+    /// <para>
+    /// サンプルごとの除算（<c>i / samplesPerBucket</c>）をやめ、バケットの境界を進めながら読む。
+    /// 実素材（1,432,406 サンプル）では約 1,430,000 回の浮動小数点除算を削れる。
+    /// サンプルが属するバケットの決め方は従来と同じ（floor(i / samplesPerBucket)、最後は末尾へ丸める）。
+    /// </para>
+    /// </summary>
+    internal static WaveformData? BuildPeaks(ReadOnlySpan<byte> raw, int bucketCount)
     {
         if (raw.Length < 2 || bucketCount <= 0) return null;
 
@@ -95,14 +105,22 @@ public sealed class FfmpegWaveformService : IWaveformService
         var samplesPerBucket = (double)sampleCount / bucketCount;
         if (samplesPerBucket < 1) samplesPerBucket = 1;
 
+        var bucket = 0;
+        var nextBoundary = samplesPerBucket;
         for (var i = 0; i < sampleCount; i++)
         {
+            if (i >= nextBoundary)
+            {
+                bucket++;
+                nextBoundary = (bucket + 1) * samplesPerBucket;
+            }
+
+            if (bucket >= bucketCount) bucket = bucketCount - 1;
+
             var sample = (short)(raw[i * 2] | (raw[(i * 2) + 1] << 8));
             // .NET 7 以降の Math.Abs(short) は short.MinValue(-32768) で OverflowException を投げるため、
             // 先に int へ拡張してから絶対値を取る。
             var magnitude = Math.Abs((int)sample) / 32768f;
-            var bucket = (int)(i / samplesPerBucket);
-            if (bucket >= bucketCount) bucket = bucketCount - 1;
             if (magnitude > peaks[bucket]) peaks[bucket] = magnitude;
         }
 

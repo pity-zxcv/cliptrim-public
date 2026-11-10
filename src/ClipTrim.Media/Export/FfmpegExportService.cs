@@ -11,6 +11,22 @@ using ClipTrim.Media.Win32;
 namespace ClipTrim.Media.Export;
 
 /// <summary>保存結果のエラーコード。成功と失敗・キャンセルを区別する（design §8）。</summary>
+/// <summary>
+/// AAC の直前 access unit を物理保持したか（technical-spec §7-2）。
+/// 保持は「可能なら」の要求なので、2 入力で作れない・検証で不合格の場合は単一入力へ戻す。
+/// </summary>
+public enum AudioPrimingRoute
+{
+    /// <summary>計画が先行パケットを要求していない。</summary>
+    NotRequested = 0,
+
+    /// <summary>音声のみの複製と 2 入力で、先行パケットを物理保持して保存した。</summary>
+    PrimingUsed = 1,
+
+    /// <summary>2 入力では作れない・検証で不合格だったため、単一入力経路で保存した。</summary>
+    FallbackSingleInput = 2,
+}
+
 public static class ExportErrorCodes
 {
     public const string Cancelled = "cancelled";
@@ -41,19 +57,35 @@ public sealed class FfmpegExportService : IExportService
     private readonly OutputVerifier _verifier;
     private readonly IExportTransactionFactory _transactions;
     private readonly IOutputReceiptSink? _receipts;
+    private readonly string _primingTempDirectory;
+    private readonly Dictionary<Guid, AudioPrimingRoute> _audioPrimingRoutes = new();
 
+    /// <param name="primingTempDirectory">
+    /// AAC の先行パケット保持用に音声のみを複製する場所。省略時は
+    /// <c>%LOCALAPPDATA%\ClipTrim\cache\temp</c>（technical-spec §10 のキャッシュ配下）。
+    /// </param>
     public FfmpegExportService(
         MediaToolLocator locator,
         OutputVerifier verifier,
         IExportTransactionFactory transactions,
-        IOutputReceiptSink? receipts = null)
+        IOutputReceiptSink? receipts = null,
+        string? primingTempDirectory = null)
     {
         _locator = locator ?? throw new ArgumentNullException(nameof(locator));
         _verifier = verifier ?? throw new ArgumentNullException(nameof(verifier));
         _transactions = transactions ?? throw new ArgumentNullException(nameof(transactions));
         _receipts = receipts;
         _ffprobe = new ExportFfprobe(locator);
+        _primingTempDirectory = string.IsNullOrWhiteSpace(primingTempDirectory)
+            ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ClipTrim", "cache", "temp")
+            : primingTempDirectory;
     }
+
+    /// <summary>
+    /// 直近の <see cref="RunAsync"/> で各クリップが使った音声先行パケットの経路。
+    /// 保存結果に経路を残すための材料（ExportClipResult への項目追加は契約側の判断）。
+    /// </summary>
+    public IReadOnlyDictionary<Guid, AudioPrimingRoute> LastAudioPrimingRoutes => _audioPrimingRoutes;
 
     public async Task<ExportRunResult> RunAsync(
         ExportPlan plan,
@@ -76,7 +108,7 @@ public sealed class FfmpegExportService : IExportService
         }
         catch (OperationCanceledException)
         {
-            return new ExportRunResult(plan.PlanId, MarkAllCancelled(plan), true, DateTimeOffset.Now);
+            return new ExportRunResult(plan.PlanId, WithPrimingModes(MarkAllCancelled(plan)), true, DateTimeOffset.Now);
         }
         catch (Exception exception)
         {
@@ -86,39 +118,111 @@ public sealed class FfmpegExportService : IExportService
                 results.Add(new ExportClipResult(plan.Clips[index].RangeId, string.Empty, false, 0, null, code, Truncate(exception.Message)));
             }
 
-            return new ExportRunResult(plan.PlanId, results, false, DateTimeOffset.Now);
+            return new ExportRunResult(plan.PlanId, WithPrimingModes(results), false, DateTimeOffset.Now);
         }
 
-        for (var index = 0; index < plan.Clips.Count; index++)
+        // AAC の直前 access unit を物理保持する計画（technical-spec §7-2）では、
+        // 音声だけを事前に音声のみの MP4 へ複製し、2 本目の入力として時間を正確に置く。
+        // 元動画を直接 2 本目の入力にすると seek が映像キーフレームへ着地し、余計な音声パケットが入る。
+        // 保持は「可能なら」の要求なので、用意できない・2 入力で不合格の場合は単一入力へ戻す。
+        _audioPrimingRoutes.Clear();
+        var primingAudio = new Dictionary<int, PrimingAudioSource>();
+        string? primingUnavailable = null;
+        if (RequiresAudioPriming(plan))
         {
-            var clip = plan.Clips[index];
-            if (cancellationToken.IsCancellationRequested)
+            primingUnavailable = DescribePrimingUnavailable(plan, sourceProbe);
+            if (primingUnavailable is null)
+            try
             {
-                cancelled = true;
-                for (var rest = index; rest < plan.Clips.Count; rest++)
+                progress?.Report(ExportProgress.Preparing("AAC の先行パケット保持用に音声を複製しています"));
+                CleanStalePrimingAudio(progress);
+                foreach (var streamIndex in PlanPrimingStreams(plan))
                 {
-                    results.Add(NotStarted(plan.Clips[rest], ExportErrorCodes.Cancelled, "キャンセルにより未処理"));
+                    primingAudio[streamIndex] = await ExtractPrimingAudioAsync(plan, sourceProbe, streamIndex, ffmpeg, progress, cancellationToken).ConfigureAwait(false);
                 }
-
-                break;
+            }
+            catch (OperationCanceledException)
+            {
+                DeletePrimingAudio(primingAudio, progress);
+                return new ExportRunResult(plan.PlanId, MarkAllCancelled(plan), true, DateTimeOffset.Now);
+            }
+            catch (Exception exception)
+            {
+                DeletePrimingAudio(primingAudio, progress);
+                primingAudio.Clear();
+                primingUnavailable = Truncate($"先行パケット保持用の音声を用意できないため単一入力で保存します: {exception.Message}");
             }
 
-            var result = await ExportClipAsync(plan, clip, ffmpeg, sourceProbe, index, total, progress, cancellationToken).ConfigureAwait(false);
-            results.Add(result);
-            if (string.Equals(result.ErrorCode, ExportErrorCodes.Cancelled, StringComparison.Ordinal))
+            if (primingUnavailable is not null)
             {
-                cancelled = true;
-                for (var rest = index + 1; rest < plan.Clips.Count; rest++)
-                {
-                    results.Add(NotStarted(plan.Clips[rest], ExportErrorCodes.Cancelled, "キャンセルにより未処理"));
-                }
-
-                break;
+                progress?.Report(ExportProgress.Preparing(primingUnavailable));
             }
         }
 
-        return new ExportRunResult(plan.PlanId, results, cancelled, DateTimeOffset.Now);
+        try
+        {
+            for (var index = 0; index < plan.Clips.Count; index++)
+            {
+                var clip = plan.Clips[index];
+                if (cancellationToken.IsCancellationRequested)
+                {
+                    cancelled = true;
+                    for (var rest = index; rest < plan.Clips.Count; rest++)
+                    {
+                        results.Add(NotStarted(plan.Clips[rest], ExportErrorCodes.Cancelled, "キャンセルにより未処理"));
+                    }
+
+                    break;
+                }
+
+                var result = await ExportClipWithPrimingFallbackAsync(
+                        plan, clip, ffmpeg, sourceProbe, primingAudio, primingUnavailable, index, total, progress, cancellationToken)
+                    .ConfigureAwait(false);
+                results.Add(result);
+                if (string.Equals(result.ErrorCode, ExportErrorCodes.Cancelled, StringComparison.Ordinal))
+                {
+                    cancelled = true;
+                    for (var rest = index + 1; rest < plan.Clips.Count; rest++)
+                    {
+                        results.Add(NotStarted(plan.Clips[rest], ExportErrorCodes.Cancelled, "キャンセルにより未処理"));
+                    }
+
+                    break;
+                }
+            }
+        }
+        finally
+        {
+            DeletePrimingAudio(primingAudio, progress);
+        }
+
+        return new ExportRunResult(plan.PlanId, WithPrimingModes(results), cancelled, DateTimeOffset.Now);
     }
+
+    /// <summary>
+    /// 各結果に音声 priming の経路を付ける（technical-spec §7-2 の記録）。
+    /// 計画が要求していても物理保持できなかった場合は "fallback-single-input" になる。
+    /// </summary>
+    private IReadOnlyList<ExportClipResult> WithPrimingModes(IReadOnlyList<ExportClipResult> results)
+    {
+        var enriched = new List<ExportClipResult>(results.Count);
+        foreach (var result in results)
+        {
+            var route = _audioPrimingRoutes.TryGetValue(result.RangeId, out var value)
+                ? value
+                : AudioPrimingRoute.NotRequested;
+            enriched.Add(result with { AudioPrimingMode = AudioPrimingModeText(route) });
+        }
+
+        return enriched;
+    }
+
+    private static string AudioPrimingModeText(AudioPrimingRoute route) => route switch
+    {
+        AudioPrimingRoute.PrimingUsed => "used",
+        AudioPrimingRoute.FallbackSingleInput => "fallback-single-input",
+        _ => "not-requested",
+    };
 
     /// <summary>
     /// ffmpeg の引数列。保存経路は -c copy 固定で、再エンコードのオプションを含めない。
@@ -163,6 +267,182 @@ public sealed class FfmpegExportService : IExportService
         arguments.Add(partialPath);
         return arguments;
     }
+
+    /// <summary>
+    /// AAC の直前 access unit を物理保持する場合の ffmpeg 引数（technical-spec §7-2）。
+    /// <para>
+    /// 映像は元動画から、音声は事前に複製した「音声のみの MP4」から取る。音声のみのファイルは
+    /// 映像キーフレームの制約が無いので、区間開始の 1 アクセスユニット前から正確に取り出せる。
+    /// -itsoffset で「非提示にするサンプル数」だけ手前に置き、提示は編集情報で原点から始める。
+    /// </para>
+    /// </summary>
+    public static IReadOnlyList<string> BuildFfmpegArgumentsWithPriming(
+        ExportPlan plan,
+        ExportClip clip,
+        FfprobeDocument sourceProbe,
+        string partialPath,
+        IReadOnlyDictionary<int, PrimingAudioSource> primingAudio)
+    {
+        ArgumentNullException.ThrowIfNull(plan);
+        ArgumentNullException.ThrowIfNull(clip);
+        ArgumentNullException.ThrowIfNull(sourceProbe);
+        ArgumentNullException.ThrowIfNull(primingAudio);
+        var videoTimeBase = sourceProbe.PrimaryVideo!.TimeBase;
+        var seekSeconds = FormatSeconds(clip.VideoInPts, videoTimeBase, roundUp: true);
+        var durationTicks = checked(clip.VideoOutPtsExclusive - clip.VideoInPts);
+        var durationSeconds = FormatSeconds(durationTicks, videoTimeBase, roundUp: false);
+
+        var arguments = new List<string>
+        {
+            "-hide_banner",
+            "-nostdin",
+            "-v", "error",
+            "-y",
+            "-progress", "pipe:1",
+            "-stats_period", "0.5",
+            "-ss", seekSeconds,
+            "-i", plan.Source.CanonicalPath,
+        };
+
+        var audioInputs = new List<AudioTrackSelection>(clip.Audio.Count);
+        foreach (var audio in clip.Audio)
+        {
+            if (audio.PrimingOrdinal < 0 || !primingAudio.TryGetValue(audio.StreamIndex, out var source))
+            {
+                throw new VerificationToolException(
+                    $"音声 stream {audio.StreamIndex} の先行パケット保持用の入力がありません。",
+                    string.Empty);
+            }
+
+            var stream = sourceProbe.Streams.FirstOrDefault(candidate => candidate.Index == audio.StreamIndex)
+                         ?? throw new VerificationToolException($"音声 stream {audio.StreamIndex} が元動画にありません。", string.Empty);
+            var origin = MediaMath.Rescale(clip.VideoInPts, videoTimeBase, stream.TimeBase);
+            var hiddenTicks = origin - audio.PrimingPts;
+            if (hiddenTicks <= 0)
+            {
+                throw new VerificationToolException(
+                    $"音声 stream {audio.StreamIndex} の先行サンプル数が不正です（origin={origin} priming={audio.PrimingPts}）。",
+                    string.Empty);
+            }
+
+            // 音声のみの入力は元動画の音声タイムラインをそのまま持つ（先頭パケットの PTS が 0 になる）。
+            var primingTicks = audio.PrimingPts - source.StartPts;
+            arguments.Add("-ss");
+            arguments.Add(FormatSeconds(primingTicks, source.TimeBase, roundUp: false));
+            arguments.Add("-itsoffset");
+            arguments.Add("-" + FormatSeconds(hiddenTicks, source.TimeBase, roundUp: false));
+            arguments.Add("-i");
+            arguments.Add(source.Path);
+            audioInputs.Add(audio);
+        }
+
+        arguments.Add("-map");
+        arguments.Add("0:" + clip.Video.StreamIndex.ToString(CultureInfo.InvariantCulture));
+        for (var audioIndex = 0; audioIndex < audioInputs.Count; audioIndex++)
+        {
+            arguments.Add("-map");
+            arguments.Add((audioIndex + 1).ToString(CultureInfo.InvariantCulture) + ":0");
+        }
+
+        arguments.Add("-c");
+        arguments.Add("copy");
+        arguments.Add("-t");
+        arguments.Add(durationSeconds);
+        arguments.Add(partialPath);
+        return arguments;
+    }
+
+    /// <summary>計画が AAC の先行パケット物理保持を要求しているか。</summary>
+    public static bool RequiresAudioPriming(ExportPlan plan) =>
+        plan.Clips.Any(clip => clip.Audio.Any(audio => audio.PrimingOrdinal >= 0));
+
+    private static IEnumerable<int> PlanPrimingStreams(ExportPlan plan) =>
+        plan.Clips
+            .SelectMany(clip => clip.Audio)
+            .Where(audio => audio.PrimingOrdinal >= 0)
+            .Select(audio => audio.StreamIndex)
+            .Distinct()
+            .OrderBy(index => index);
+
+    /// <summary>
+    /// 音声のみの MP4 を作る（codec config を保つため raw/ADTS にしない）。
+    /// 置き場所はキャッシュ配下の一時領域で、名前は一意にする（同時実行や残骸と衝突させない）。
+    /// </summary>
+    private async Task<PrimingAudioSource> ExtractPrimingAudioAsync(
+        ExportPlan plan,
+        FfprobeDocument sourceProbe,
+        int streamIndex,
+        MediaTool ffmpeg,
+        IProgress<ExportProgress>? progress,
+        CancellationToken cancellationToken)
+    {
+        var stream = sourceProbe.Streams.FirstOrDefault(candidate => candidate.Index == streamIndex)
+                     ?? throw new SourceChangedException($"保存計画の音声ストリーム {streamIndex} が元動画にありません。");
+        Directory.CreateDirectory(_primingTempDirectory);
+        var path = Path.Combine(
+            _primingTempDirectory,
+            "priming." + plan.PlanId + "." + Guid.NewGuid().ToString("N")[..8]
+            + ".cliptrim-audio" + streamIndex.ToString(CultureInfo.InvariantCulture) + ".m4a");
+        var arguments = new List<string>
+        {
+            "-hide_banner",
+            "-nostdin",
+            "-v", "error",
+            "-y",
+            "-i", plan.Source.CanonicalPath,
+            "-map", "0:" + streamIndex.ToString(CultureInfo.InvariantCulture),
+            "-c", "copy",
+            path,
+        };
+        var run = await ExportProcess
+            .RunAsync(ffmpeg.ExecutablePath, arguments, cancellationToken: cancellationToken)
+            .ConfigureAwait(false);
+        if (run.Canceled) throw new OperationCanceledException(cancellationToken);
+        if (!run.Succeeded)
+        {
+            TryDelete(path, progress);
+            throw new VerificationToolException(
+                $"音声のみの複製に失敗しました（終了コード {run.ExitCode}）",
+                run.StandardError);
+        }
+
+        if (!File.Exists(path) || new FileInfo(path).Length == 0)
+        {
+            TryDelete(path, progress);
+            throw new VerificationToolException("音声のみの複製が空です。", string.Empty);
+        }
+
+        var startPts = stream.StartPts ?? 0;
+        return new PrimingAudioSource(path, startPts, stream.TimeBase);
+    }
+
+    private static void DeletePrimingAudio(
+        IReadOnlyDictionary<int, PrimingAudioSource> primingAudio,
+        IProgress<ExportProgress>? progress)
+    {
+        foreach (var source in primingAudio.Values) TryDelete(source.Path, progress);
+    }
+
+    /// <summary>
+    /// 一時ファイルの後始末。成功・失敗・キャンセルのいずれでも必ず呼ぶ。
+    /// 消せなかった場合は黙って捨てず、利用者に出せる形（進捗メッセージ）で残す。
+    /// 残ったファイルはキャッシュ配下の一時領域なので、次回の <see cref="CleanStalePrimingAudio"/> で片づく。
+    /// </summary>
+    private static void TryDelete(string path, IProgress<ExportProgress>? progress)
+    {
+        try
+        {
+            if (File.Exists(path)) File.Delete(path);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            progress?.Report(ExportProgress.Preparing(
+                $"先行パケット保持用の一時ファイルを削除できませんでした（次回起動時に整理します）: {Truncate(path)} / {exception.Message}"));
+        }
+    }
+
+    /// <summary>事前に複製した音声のみの入力（元動画の音声タイムラインを持つ）。</summary>
+    public sealed record PrimingAudioSource(string Path, long StartPts, TimeBase TimeBase);
 
     /// <summary>秒の文字列。10進10桁で丸め、開始は切り上げ・時間は切り下げる（境界の取り違えを防ぐ）。</summary>
     public static string FormatSeconds(long ticks, TimeBase timeBase, bool roundUp)
@@ -238,6 +518,7 @@ public sealed class FfmpegExportService : IExportService
         ExportClip clip,
         MediaTool ffmpeg,
         FfprobeDocument sourceProbe,
+        IReadOnlyDictionary<int, PrimingAudioSource> primingAudio,
         int index,
         int total,
         IProgress<ExportProgress>? progress,
@@ -253,7 +534,9 @@ public sealed class FfmpegExportService : IExportService
                 .BeginAsync(plan.OutputDirectory, plan.PlanId, clip.RangeId, clip.OutputFileName, cancellationToken)
                 .ConfigureAwait(false);
 
-            var arguments = BuildFfmpegArguments(plan, clip, sourceProbe, transaction.PartialPath);
+            var arguments = primingAudio.Count == 0
+                ? BuildFfmpegArguments(plan, clip, sourceProbe, transaction.PartialPath)
+                : BuildFfmpegArgumentsWithPriming(plan, clip, sourceProbe, transaction.PartialPath, primingAudio);
             progress?.Report(ClipProgress(ExportStage.Writing, clip, index, total, 0));
             var stderr = new StringBuilder();
             ExportProcessResult run;
@@ -374,6 +657,140 @@ public sealed class FfmpegExportService : IExportService
         }
     }
 
+    /// <summary>
+    /// 1 クリップを保存する。先行パケット保持が指定されていれば 2 入力で試し、
+    /// 保存か検証が不合格なら単一入力経路（従来の合格方式）へ戻して保存を成立させる。
+    /// </summary>
+    private async Task<ExportClipResult> ExportClipWithPrimingFallbackAsync(
+        ExportPlan plan,
+        ExportClip clip,
+        MediaTool ffmpeg,
+        FfprobeDocument sourceProbe,
+        IReadOnlyDictionary<int, PrimingAudioSource> primingAudio,
+        string? primingUnavailable,
+        int index,
+        int total,
+        IProgress<ExportProgress>? progress,
+        CancellationToken cancellationToken)
+    {
+        if (!RequiresAudioPriming(clip))
+        {
+            _audioPrimingRoutes[clip.RangeId] = AudioPrimingRoute.NotRequested;
+            return await ExportClipAsync(plan, clip, ffmpeg, sourceProbe, EmptyPrimingAudio, index, total, progress, cancellationToken)
+                .ConfigureAwait(false);
+        }
+
+        var singleInputClip = WithoutAudioPriming(clip);
+        if (primingUnavailable is not null || primingAudio.Count == 0)
+        {
+            progress?.Report(ClipMessage(ExportStage.Preparing, clip, index, total,
+                $"先行パケットは保持せず単一入力で保存します{(primingUnavailable is null ? string.Empty : ": " + primingUnavailable)}"));
+            var fallback = await ExportClipAsync(plan, singleInputClip, ffmpeg, sourceProbe, EmptyPrimingAudio, index, total, progress, cancellationToken)
+                .ConfigureAwait(false);
+            if (fallback is { Succeeded: true })
+            {
+                _audioPrimingRoutes[clip.RangeId] = AudioPrimingRoute.FallbackSingleInput;
+            }
+
+            return fallback;
+        }
+
+        var primed = await ExportClipAsync(plan, clip, ffmpeg, sourceProbe, primingAudio, index, total, progress, cancellationToken)
+            .ConfigureAwait(false);
+        if (primed.Succeeded)
+        {
+            _audioPrimingRoutes[clip.RangeId] = AudioPrimingRoute.PrimingUsed;
+            return primed;
+        }
+
+        if (string.Equals(primed.ErrorCode, ExportErrorCodes.Cancelled, StringComparison.Ordinal))
+        {
+            return primed;
+        }
+
+        // 2 入力では合格しなかった（時間制御が合わない素材など）。保存を失敗させず現行方式へ戻す。
+        progress?.Report(ClipMessage(ExportStage.Preparing, clip, index, total,
+            $"先行パケット保持では合格しなかったため単一入力へ戻します: {primed.ErrorMessage}"));
+        var retried = await ExportClipAsync(plan, singleInputClip, ffmpeg, sourceProbe, EmptyPrimingAudio, index, total, progress, cancellationToken)
+            .ConfigureAwait(false);
+        if (retried is { Succeeded: true })
+        {
+            _audioPrimingRoutes[clip.RangeId] = AudioPrimingRoute.FallbackSingleInput;
+        }
+
+        return retried;
+    }
+
+    private static readonly IReadOnlyDictionary<int, PrimingAudioSource> EmptyPrimingAudio =
+        new Dictionary<int, PrimingAudioSource>();
+
+    /// <summary>先行パケットを要求しない形にしたクリップ（単一入力経路の検証・引数生成に使う）。</summary>
+    public static ExportClip WithoutAudioPriming(ExportClip clip) => clip with
+    {
+        Audio = clip.Audio
+            .Select(audio => audio with { PrimingOrdinal = -1, PrimingPts = 0, PrimingIsPresented = false })
+            .ToList(),
+    };
+
+    private static bool RequiresAudioPriming(ExportClip clip) => clip.Audio.Any(audio => audio.PrimingOrdinal >= 0);
+
+    /// <summary>
+    /// 元動画の編集情報が提示内容を変えている（AAC priming を隠している）場合、こちらの
+    /// 先行パケット保持は前提が合わない（音声のみの複製の先頭も非提示になる）ため、
+    /// 2 入力を試さず単一入力経路へ回す。MP4 以外や判定できない場合は試す（不合格なら戻す）。
+    /// </summary>
+    private static string? DescribePrimingUnavailable(ExportPlan plan, FfprobeDocument sourceProbe)
+    {
+        Mp4SampleTable? table;
+        try
+        {
+            table = Mp4SampleTableReader.TryRead(plan.Source.CanonicalPath);
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+
+        if (table is null) return null;
+        var audioStreams = sourceProbe.AudioStreams;
+        var audioTracks = table.AudioTracks;
+        foreach (var audio in plan.Clips.SelectMany(clip => clip.Audio).Where(audio => audio.PrimingOrdinal >= 0))
+        {
+            var position = -1;
+            for (var index = 0; index < audioStreams.Count; index++)
+            {
+                if (audioStreams[index].Index != audio.StreamIndex) continue;
+                position = index;
+                break;
+            }
+
+            if (position < 0 || position >= audioTracks.Count) return null;
+            if (table.HasNoOpEditList(audioTracks[position])) continue;
+            return "元動画の編集情報が提示範囲を変えているため、先行パケットは保持せず単一入力で保存します";
+        }
+
+        return null;
+    }
+
+    /// <summary>前回の異常終了などで残った複製を片づける（既定 1 日より古いものだけ）。</summary>
+    private void CleanStalePrimingAudio(IProgress<ExportProgress>? progress)
+    {
+        try
+        {
+            if (!Directory.Exists(_primingTempDirectory)) return;
+            var threshold = DateTime.UtcNow.AddDays(-1);
+            foreach (var path in Directory.EnumerateFiles(_primingTempDirectory, "*.cliptrim-audio*.m4a"))
+            {
+                if (File.GetLastWriteTimeUtc(path) > threshold) continue;
+                File.Delete(path);
+            }
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            progress?.Report(ExportProgress.Preparing($"古い先行パケット用の複製を片づけられませんでした: {exception.Message}"));
+        }
+    }
+
     private static void ReportWriteProgress(
         string line,
         double durationSeconds,
@@ -397,6 +814,9 @@ public sealed class FfmpegExportService : IExportService
 
     private static ExportProgress ClipProgress(ExportStage stage, ExportClip clip, int index, int total, double? fraction = null) =>
         new(stage, new ExportClipProgress(index + 1, total, stage, clip.OutputFileName, fraction), null);
+
+    private static ExportProgress ClipMessage(ExportStage stage, ExportClip clip, int index, int total, string message) =>
+        new(stage, new ExportClipProgress(index + 1, total, stage, clip.OutputFileName), message);
 
     private static ExportClipResult Failed(ExportClip clip, string code, string message) =>
         new(clip.RangeId, string.Empty, false, 0, null, code, message);

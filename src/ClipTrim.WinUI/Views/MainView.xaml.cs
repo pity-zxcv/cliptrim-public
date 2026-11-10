@@ -27,16 +27,17 @@ namespace ClipTrim.WinUI.Views;
 /// 映像は描画せず、プレビュー placeholder の実矩形をホストへ通知する。
 /// キー入力はこの画面で処理し、入力欄では奪わない（ui-spec §10）。
 /// </summary>
-public sealed partial class MainView : UserControl, IAppShellView
+public sealed partial class MainView : UserControl, IAppShellView, IExternalNoticeSink
 {
-    private const double TickBandHeight = 20;
-    private const double ThumbnailBandTop = 20;
-    private const double ThumbnailBandHeight = 44;
-    private const double ClipBandTop = 64;
-    private const double ClipBandHeight = 44;
-    private const double WaveformBandTop = 108;
-    private const double WaveformBandHeight = 36;
-    private const double HandleHitWidth = 14;
+    // 帯の高さは TimelineLayout を正本にする（描画データの生成側と同じ値を使う）。
+    private const double TickBandHeight = TimelineLayout.TickBandHeight;
+    private const double ThumbnailBandTop = TimelineLayout.ThumbnailBandTop;
+    private const double ThumbnailBandHeight = TimelineLayout.ThumbnailBandHeight;
+    private const double ClipBandTop = TimelineLayout.ClipBandTop;
+    private const double ClipBandHeight = TimelineLayout.ClipBandHeight;
+    private const double WaveformBandTop = TimelineLayout.WaveformBandTop;
+    private const double WaveformBandHeight = TimelineLayout.WaveformBandHeight;
+    private const double HandleHitWidth = TimelineLayout.HandleHitWidth;
 
     private readonly PreviewRectTracker _previewTracker = new();
     private IPreviewSurfaceHost? _previewHost;
@@ -64,6 +65,14 @@ public sealed partial class MainView : UserControl, IAppShellView
     private double _resizeStartHeight;
     private double _resizeStartY;
     private FrameworkElement? _dragGuide;
+
+    // タイムラインの子要素はキーで使い回す（スクロール・ズームで全消し＋全作成をしない）。
+    private readonly Dictionary<string, FrameworkElement> _sceneElements = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, SolidColorBrush> _brushCache = new(StringComparer.Ordinal);
+    private IReadOnlyList<TimelineSceneItem> _sceneItems = Array.Empty<TimelineSceneItem>();
+    private int _lastSceneCreated;
+    private int _lastSceneUpdated;
+    private int _lastSceneRemoved;
 
     // 再生位置とホバーは作り直さず、要素を使い回して毎フレーム更新する（240fps の素材で作り直すと重い）。
     private Line? _playheadLine;
@@ -105,6 +114,12 @@ public sealed partial class MainView : UserControl, IAppShellView
 
     /// <summary>ホストが入力を受け取る状態か（OS ダイアログからの復帰時などに参照）。</summary>
     public bool WantsKeyboardFocus => IsLoaded && !_disposed;
+
+    /// <summary>
+    /// ホスト側の問題（元動画を読み取り専用で保持できなかった等）を通知帯へ出す。
+    /// UI スレッド以外から呼ばれるので、配送は ViewModel 側で行う（<see cref="MainViewModel.ShowExternalProblem"/>）。
+    /// </summary>
+    public void ShowProblem(string title, string detail) => ViewModel.ShowExternalProblem(title, detail);
 
     /// <summary>映像 HWND を置く先を渡す。Loaded 前に呼ばれる（Desktop が接続する）。</summary>
     public void AttachPreviewSurface(IPreviewSurfaceHost host)
@@ -231,18 +246,8 @@ public sealed partial class MainView : UserControl, IAppShellView
     private void OnPreviewAreaSizeChanged(object sender, SizeChangedEventArgs e)
     {
         // 素材のアスペクト比（16:9）を保って placeholder を中央に置く。
-        var width = PreviewArea.ActualWidth;
-        var height = PreviewArea.ActualHeight;
-        if (width <= 0 || height <= 0) return;
-
-        const double aspect = 16.0 / 9.0;
-        var targetWidth = height * aspect;
-        var targetHeight = height;
-        if (targetWidth > width)
-        {
-            targetWidth = width;
-            targetHeight = width / aspect;
-        }
+        var (targetWidth, targetHeight) = LayoutMetrics.FitPreview(PreviewArea.ActualWidth, PreviewArea.ActualHeight);
+        if (targetWidth <= 0 || targetHeight <= 0) return;
 
         PreviewSurface.Width = Math.Max(1, targetWidth);
         PreviewSurface.Height = Math.Max(1, targetHeight);
@@ -380,6 +385,10 @@ public sealed partial class MainView : UserControl, IAppShellView
         RebuildTimeline();
     }
 
+    /// <summary>
+    /// タイムラインを作り直す。毎回すべての子要素を作り直すのではなく、キーで要素を使い回し、
+    /// 変わった属性だけを更新する（ui-spec §5。スクロール・ズーム・再生位置で全消ししない）。
+    /// </summary>
     private void RebuildTimeline()
     {
         if (_isRebuildingTimeline || !IsLoaded) return;
@@ -395,28 +404,11 @@ public sealed partial class MainView : UserControl, IAppShellView
         _isRebuildingTimeline = true;
         try
         {
-            TimelineCanvas.Children.Clear();
-            _playheadLine = null;
-            _hoverBubble = null;
-            _hoverPanel = null;
-            _hoverClock = null;
-            _hoverBoundary = null;
-            _hoverImage = null;
             TimelineCanvas.Clip = new RectangleGeometry { Rect = new Rect(0, 0, width, height) };
 
             var snapshot = ViewModel.Timeline.BuildSnapshot(width, height, ViewModel.ClipsState, ViewModel.ClipsState.TargetClipId, ViewModel.PlayheadPts);
-            if (!snapshot.HasContent)
-            {
-                AddEmptyTimelineHint(width, height);
-                return;
-            }
-
-            DrawTicks(snapshot);
-            DrawThumbnailBand(snapshot, width);
-            DrawClipBars(snapshot);
-            if (snapshot.ClipBars.Count == 0) DrawEmptyClipLaneHint(width);
-            DrawWaveform(snapshot);
-            DrawPlayhead(snapshot, height);
+            var scene = TimelineSceneBuilder.Build(snapshot, ViewModel.ClipsState.Clips.Count == 0);
+            ApplyScene(scene);
             DrawHover(snapshot, width);
             DrawDragGuide();
         }
@@ -427,211 +419,215 @@ public sealed partial class MainView : UserControl, IAppShellView
         }
     }
 
-    private void AddEmptyTimelineHint(double width, double height)
+    /// <summary>前回との差分だけを Canvas へ反映する。</summary>
+    private void ApplyScene(TimelineScene scene)
     {
-        var text = new TextBlock
+        var items = new List<TimelineSceneItem>(scene.Items.Count + 1);
+        if (scene.EmptyHint is { } hint) items.Add(hint);
+        items.AddRange(scene.Items);
+
+        var change = TimelineSceneBuilder.Compare(_sceneItems, items);
+        _lastSceneCreated = change.Created;
+        _lastSceneUpdated = change.Updated;
+        _lastSceneRemoved = change.Removed;
+
+        foreach (var key in change.Remove)
         {
-            Text = "動画を開くとタイムラインが表示されます",
-            FontSize = 12,
-            Opacity = 0.6,
-            Foreground = new SolidColorBrush(Colors.White),
+            if (_sceneElements.Remove(key, out var element)) TimelineCanvas.Children.Remove(element);
+        }
+
+        foreach (var item in change.Create)
+        {
+            var element = CreateSceneElement(item);
+            if (element is null) continue;
+            _sceneElements[item.Key] = element;
+            TimelineCanvas.Children.Add(element);
+            ApplySceneItem(element, item);
+            if (item.Kind == TimelineSceneKind.Playhead) _playheadLine = element as Line;
+        }
+
+        foreach (var item in change.Update)
+        {
+            if (_sceneElements.TryGetValue(item.Key, out var element)) ApplySceneItem(element, item);
+        }
+
+        _sceneItems = items;
+    }
+
+    private FrameworkElement? CreateSceneElement(TimelineSceneItem item)
+    {
+        var brush = Brush(item.ColorHex);
+        FrameworkElement element = item.Kind switch
+        {
+            TimelineSceneKind.TickLine => new Line { Stroke = brush, StrokeThickness = item.Thickness },
+            TimelineSceneKind.BoundaryMark => new Line { Stroke = brush, StrokeThickness = item.Thickness },
+            TimelineSceneKind.BandSeparator => new Line { Stroke = brush, StrokeThickness = item.Thickness },
+            TimelineSceneKind.Playhead => new Line { Stroke = brush, StrokeThickness = item.Thickness },
+            TimelineSceneKind.TickLabel => new TextBlock { FontSize = 10, Opacity = item.Opacity },
+            TimelineSceneKind.EmptyHint => new TextBlock
+            {
+                FontSize = item.Kind == TimelineSceneKind.EmptyHint && item.ZIndex > 0 ? 11 : 12,
+                Opacity = item.Opacity,
+                Foreground = brush,
+            },
+            TimelineSceneKind.ThumbnailCell => new Rectangle { Fill = brush },
+            TimelineSceneKind.ClipBar => new Border { CornerRadius = new CornerRadius(3) },
+            TimelineSceneKind.ClipHandle => new Border { CornerRadius = new CornerRadius(3) },
+            TimelineSceneKind.Waveform => new Polyline { Stroke = brush, StrokeThickness = item.Thickness },
+            _ => null!,
         };
-        Canvas.SetLeft(text, 12);
-        Canvas.SetTop(text, Math.Max(4, (height / 2) - 10));
-        TimelineCanvas.Children.Add(text);
+        if (element is null) return null;
+        Canvas.SetZIndex(element, item.ZIndex);
+        return element;
     }
 
-    private void DrawTicks(TimelineSnapshot snapshot)
+    private void ApplySceneItem(FrameworkElement element, TimelineSceneItem item)
     {
-        foreach (var tick in snapshot.Ticks)
+        var brush = Brush(item.ColorHex);
+        switch (item.Kind)
         {
-            var line = new Line
+            case TimelineSceneKind.TickLine:
+            case TimelineSceneKind.BoundaryMark:
             {
-                X1 = tick.X,
-                X2 = tick.X,
-                Y1 = TickBandHeight - 5,
-                Y2 = TickBandHeight,
-                Stroke = new SolidColorBrush(Color.FromArgb(0xB0, 0xA0, 0xA0, 0xA0)),
-                StrokeThickness = 1,
-            };
-            TimelineCanvas.Children.Add(line);
-
-            var label = new TextBlock
+                var line = (Line)element;
+                line.X1 = item.X;
+                line.X2 = item.X;
+                line.Y1 = item.Y;
+                line.Y2 = item.Y + item.Height;
+                line.Stroke = brush;
+                return;
+            }
+            case TimelineSceneKind.BandSeparator:
             {
-                Text = tick.Label,
-                FontSize = 10,
-                Opacity = 0.75,
-                Foreground = new SolidColorBrush(Colors.White),
-            };
-            Canvas.SetLeft(label, tick.X + 2);
-            Canvas.SetTop(label, 0);
-            TimelineCanvas.Children.Add(label);
-        }
-
-        // 安全境界の目盛り（ui-spec §5）
-        foreach (var mark in snapshot.BoundaryMarks)
-        {
-            var line = new Line
+                var line = (Line)element;
+                line.X1 = item.X;
+                line.X2 = item.X + item.Width;
+                line.Y1 = item.Y;
+                line.Y2 = item.Y;
+                line.Stroke = brush;
+                return;
+            }
+            case TimelineSceneKind.Playhead:
             {
-                X1 = mark.X,
-                X2 = mark.X,
-                Y1 = TickBandHeight,
-                Y2 = ThumbnailBandTop + ThumbnailBandHeight,
-                Stroke = new SolidColorBrush(Color.FromArgb(0x70, 0xFF, 0xD0, 0x70)),
-                StrokeThickness = 1,
-            };
-            TimelineCanvas.Children.Add(line);
-        }
-    }
-
-    private void DrawThumbnailBand(TimelineSnapshot snapshot, double width)
-    {
-        foreach (var cell in snapshot.ThumbnailCells)
-        {
-            var rectangle = new Rectangle
+                var line = (Line)element;
+                line.X1 = item.X;
+                line.X2 = item.X;
+                line.Y1 = item.Y;
+                line.Y2 = item.Y + item.Height;
+                line.Stroke = brush;
+                return;
+            }
+            case TimelineSceneKind.TickLabel:
             {
-                Width = Math.Max(1, cell.Width - 1),
-                Height = ThumbnailBandHeight,
-                Fill = new SolidColorBrush(ParseColor(cell.ColorHex)),
-                Opacity = 0.85,
-            };
-            Canvas.SetLeft(rectangle, cell.X);
-            Canvas.SetTop(rectangle, ThumbnailBandTop);
-            TimelineCanvas.Children.Add(rectangle);
-        }
-
-        var separator = new Line
-        {
-            X1 = 0,
-            X2 = width,
-            Y1 = ThumbnailBandTop + ThumbnailBandHeight,
-            Y2 = ThumbnailBandTop + ThumbnailBandHeight,
-            Stroke = new SolidColorBrush(Color.FromArgb(0x40, 0xFF, 0xFF, 0xFF)),
-            StrokeThickness = 1,
-        };
-        TimelineCanvas.Children.Add(separator);
-    }
-
-    private void DrawClipBars(TimelineSnapshot snapshot)
-    {
-        foreach (var bar in snapshot.ClipBars)
-        {
-            var brush = new SolidColorBrush(ParseColor(TimelineColors.ForOrdinal(bar.Ordinal)));
-            var border = new Border
+                var text = (TextBlock)element;
+                if (text.Text != item.Text) text.Text = item.Text ?? string.Empty;
+                text.Foreground = brush;
+                text.Opacity = item.Opacity;
+                Canvas.SetLeft(text, item.X);
+                Canvas.SetTop(text, item.Y);
+                return;
+            }
+            case TimelineSceneKind.EmptyHint:
             {
-                Width = Math.Max(2, bar.Width),
-                Height = ClipBandHeight - 8,
-                CornerRadius = new CornerRadius(3),
-                Background = brush,
-                Opacity = bar.IsComplete ? 0.92 : 0.55,
-                BorderThickness = new Thickness(bar.IsTarget ? 2 : 1),
-                BorderBrush = new SolidColorBrush(bar.IsTarget ? Colors.White : Color.FromArgb(0x80, 0xFF, 0xFF, 0xFF)),
-                Tag = bar.ClipId,
-            };
-
-            if (bar.ShowLabel)
+                var text = (TextBlock)element;
+                if (text.Text != item.Text) text.Text = item.Text ?? string.Empty;
+                text.Foreground = brush;
+                text.Opacity = item.Opacity;
+                Canvas.SetLeft(text, item.X);
+                Canvas.SetTop(text, item.Y);
+                return;
+            }
+            case TimelineSceneKind.ThumbnailCell:
             {
-                var label = new TextBlock
+                var rectangle = (Rectangle)element;
+                rectangle.Width = item.Width;
+                rectangle.Height = item.Height;
+                rectangle.Fill = brush;
+                rectangle.Opacity = item.Opacity;
+                Canvas.SetLeft(rectangle, item.X);
+                Canvas.SetTop(rectangle, item.Y);
+                return;
+            }
+            case TimelineSceneKind.ClipBar:
+            {
+                var bar = (Border)element;
+                bar.Width = item.Width;
+                bar.Height = item.Height;
+                bar.Background = brush;
+                bar.Opacity = item.Opacity;
+                bar.BorderThickness = new Thickness(item.Thickness);
+                bar.BorderBrush = Brush(item.SecondaryColorHex);
+                var label = item.Text ?? string.Empty;
+                if (bar.Child is TextBlock existing)
                 {
-                    Text = bar.IsComplete ? bar.Label : bar.Label + "（未完成）",
-                    FontSize = 11,
-                    Foreground = new SolidColorBrush(Colors.White),
-                    Margin = new Thickness(HandleHitWidth, 0, HandleHitWidth, 0),
-                    TextTrimming = TextTrimming.CharacterEllipsis,
-                    VerticalAlignment = VerticalAlignment.Center,
-                };
-                border.Child = label;
+                    if (existing.Text != label) existing.Text = label;
+                }
+                else if (label.Length > 0)
+                {
+                    bar.Child = new TextBlock
+                    {
+                        Text = label,
+                        FontSize = 11,
+                        Foreground = new SolidColorBrush(Colors.White),
+                        Margin = new Thickness(HandleHitWidth, 0, HandleHitWidth, 0),
+                        TextTrimming = TextTrimming.CharacterEllipsis,
+                        VerticalAlignment = VerticalAlignment.Center,
+                    };
+                }
+                Canvas.SetLeft(bar, item.X);
+                Canvas.SetTop(bar, item.Y);
+                return;
             }
-
-            Canvas.SetLeft(border, bar.X);
-            Canvas.SetTop(border, ClipBandTop + 4);
-            TimelineCanvas.Children.Add(border);
-
-            // 境界ハンドル（当たり判定は見た目より広い。ui-spec §4.2）
-            if (bar.IsComplete)
+            case TimelineSceneKind.ClipHandle:
             {
-                AddHandle(bar.X, ClipBandTop + 4, brush);
-                AddHandle(bar.X + Math.Max(2, bar.Width) - 8, ClipBandTop + 4, brush);
+                var handle = (Border)element;
+                handle.Width = item.Width;
+                handle.Height = item.Height;
+                handle.Background = brush;
+                handle.BorderBrush = Brush(item.SecondaryColorHex);
+                handle.BorderThickness = new Thickness(1);
+                Canvas.SetLeft(handle, item.X);
+                Canvas.SetTop(handle, item.Y);
+                return;
+            }
+            case TimelineSceneKind.Waveform:
+            {
+                var polyline = (Polyline)element;
+                polyline.Stroke = brush;
+                var points = polyline.Points;
+                var source = item.Points ?? Array.Empty<(double X, double Y)>();
+                if (points.Count != source.Count)
+                {
+                    points.Clear();
+                    foreach (var (x, y) in source) points.Add(new Point(x, y));
+                }
+                else
+                {
+                    for (var i = 0; i < source.Count; i++)
+                    {
+                        var point = points[i];
+                        var (x, y) = source[i];
+                        if (point.X != x) points[i] = new Point(x, point.Y);
+                        if (point.Y != y) points[i] = new Point(points[i].X, y);
+                    }
+                }
+                return;
             }
         }
     }
 
-    /// <summary>クリップが0件の間だけ出す案内（最初のクリップができたら消す）。</summary>
-    private void DrawEmptyClipLaneHint(double width)
+    /// <summary>色文字列のブラシをキャッシュする（要素ごとに new しない）。</summary>
+    private SolidColorBrush Brush(string? hex)
     {
-        var hint = new TextBlock
-        {
-            Text = "I で開始・O で終了、またはここをドラッグ",
-            FontSize = 11,
-            Opacity = 0.7,
-            Foreground = new SolidColorBrush(Colors.White),
-        };
-        Canvas.SetLeft(hint, 10);
-        Canvas.SetTop(hint, ClipBandTop + 12);
-        Canvas.SetZIndex(hint, 5);
-        TimelineCanvas.Children.Add(hint);
-        _ = width;
+        var key = string.IsNullOrEmpty(hex) ? "#00000000" : hex;
+        if (_brushCache.TryGetValue(key, out var cached)) return cached;
+        var created = new SolidColorBrush(ParseColor(key));
+        _brushCache[key] = created;
+        return created;
     }
 
-    private void AddHandle(double x, double top, Brush brush)
-    {
-        var handle = new Border
-        {
-            Width = 8,
-            Height = ClipBandHeight - 8,
-            CornerRadius = new CornerRadius(3),
-            Background = new SolidColorBrush(Color.FromArgb(0xF0, 0xFF, 0xFF, 0xFF)),
-            BorderBrush = brush,
-            BorderThickness = new Thickness(1),
-        };
-        Canvas.SetLeft(handle, x);
-        Canvas.SetTop(handle, top);
-        TimelineCanvas.Children.Add(handle);
-    }
-
-    private void DrawWaveform(TimelineSnapshot snapshot)
-    {
-        var separator = new Line
-        {
-            X1 = 0,
-            X2 = snapshot.WidthDip,
-            Y1 = WaveformBandTop,
-            Y2 = WaveformBandTop,
-            Stroke = new SolidColorBrush(Color.FromArgb(0x40, 0xFF, 0xFF, 0xFF)),
-            StrokeThickness = 1,
-        };
-        TimelineCanvas.Children.Add(separator);
-
-        if (snapshot.WaveformPoints.Count == 0) return;
-
-        var polyline = new Polyline
-        {
-            Stroke = new SolidColorBrush(Color.FromArgb(0xC0, 0x7A, 0xC0, 0xE0)),
-            StrokeThickness = 1,
-        };
-        foreach (var (x, yTop, yBottom) in snapshot.WaveformPoints)
-        {
-            polyline.Points.Add(new Point(x, WaveformBandTop + yTop));
-            polyline.Points.Add(new Point(x, WaveformBandTop + yBottom));
-        }
-        TimelineCanvas.Children.Add(polyline);
-    }
-
-    private void DrawPlayhead(TimelineSnapshot snapshot, double height)
-    {
-        var line = new Line
-        {
-            X1 = snapshot.PlayheadX,
-            X2 = snapshot.PlayheadX,
-            Y1 = 0,
-            Y2 = height,
-            Stroke = new SolidColorBrush(Color.FromArgb(0xFF, 0xFF, 0x6B, 0x6B)),
-            StrokeThickness = 2,
-        };
-        _playheadLine = line;
-        Canvas.SetZIndex(line, 30);
-        TimelineCanvas.Children.Add(line);
-    }
+    /// <summary>直前の描画で作成・更新・削除した要素の数（実機での確認用）。</summary>
+    public string TimelineSceneStats => "作成 " + _lastSceneCreated + " / 更新 " + _lastSceneUpdated + " / 削除 " + _lastSceneRemoved;
 
     /// <summary>再生位置の線だけを動かす（タイムライン全体は作り直さない）。</summary>
     private void UpdatePlayheadVisual()
@@ -715,9 +711,15 @@ public sealed partial class MainView : UserControl, IAppShellView
 
     private void DrawDragGuide()
     {
+        // ドラッグ中の目印はシーン管理の外にある。作り直す前に必ず外す（残骸を溜めない）。
+        if (_dragGuide is not null)
+        {
+            TimelineCanvas.Children.Remove(_dragGuide);
+            _dragGuide = null;
+        }
+
         if (_dragMode is not (DragMode.MoveStart or DragMode.MoveEnd or DragMode.CreateClip))
         {
-            _dragGuide = null;
             return;
         }
 

@@ -1,41 +1,61 @@
+using ClipTrim.Storage;
+
 namespace ClipTrim.Desktop.Interop;
 
-/// <summary>起動・終了の切り分け用の最小ログ。%LOCALAPPDATA%\ClipTrim\logs\desktop.log へ追記する。</summary>
+/// <summary>
+/// 起動・終了と実行時情報の最小ログ。%LOCALAPPDATA%\ClipTrim\logs\desktop.log へ追記し、
+/// technical-spec §10 の上限（logs 合計 20 MiB）でローテーションする。
+/// <para>
+/// 書き込みは <see cref="RotatingLogWriter"/> が行う。プロセス内の複数スレッドと、
+/// 同じ保存領域を使う他プロセスからの書き込みに耐える。ログの失敗はアプリの動作に影響させない。
+/// </para>
+/// </summary>
 internal static class Log
 {
-    private static readonly object Gate = new();
-    private static readonly string FilePath = CreatePath();
+    private static readonly RotatingLogWriter Writer = CreateWriter();
 
-    private static string CreatePath()
+    private static RotatingLogWriter CreateWriter()
     {
         try
         {
-            var dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ClipTrim", "logs");
-            Directory.CreateDirectory(dir);
-            return Path.Combine(dir, "desktop.log");
+            var directory = ClipTrimPaths.Default.LogsDirectory;
+            Directory.CreateDirectory(directory);
+            return new RotatingLogWriter(directory);
         }
         catch (Exception)
         {
-            return Path.Combine(Path.GetTempPath(), "cliptrim-desktop.log");
-        }
-    }
-
-    public static string LogPath => FilePath;
-
-    public static void Write(string message)
-    {
-        try
-        {
-            lock (Gate)
+            // 保存領域が使えない環境では一時ディレクトリへ。ログのために起動を止めない。
+            var fallback = Path.Combine(Path.GetTempPath(), "cliptrim-logs");
+            try
             {
-                File.AppendAllText(FilePath, $"{DateTime.Now:HH:mm:ss.fff} {message}{Environment.NewLine}");
+                Directory.CreateDirectory(fallback);
             }
-        }
-        catch (Exception)
-        {
-            // ログ失敗は致命的ではない。
+            catch (Exception)
+            {
+                // 書けなければ Write 側で握りつぶされる。
+            }
+
+            return new RotatingLogWriter(fallback);
         }
     }
 
-    public static void WriteException(string message, Exception ex) => Write($"{message}: {ex.GetType().Name}: {ex.Message}{Environment.NewLine}{ex.StackTrace}");
+    /// <summary>現在のログファイルのパス（バグ報告に添付するファイル）。</summary>
+    public static string LogPath => Writer.CurrentFilePath;
+
+    /// <summary>logs 合計の現在のサイズ。</summary>
+    public static long TotalBytes => Writer.GetTotalBytes();
+
+    /// <summary>直近の書き込み失敗の説明（成功していれば null）。</summary>
+    public static string? LastError => Writer.LastError;
+
+    public static void Write(string message) => Writer.Write(message);
+
+    public static void WriteException(string message, Exception ex) =>
+        Write($"{message}: {ex.GetType().Name}: {ex.Message}{Environment.NewLine}{ex.StackTrace}");
+
+    /// <summary>
+    /// 合計が上限を超えている分を古いログから削除する。起動時に呼ぶ（書き込み時にも自動で確認する）。
+    /// 削除した件数を返す。
+    /// </summary>
+    public static int TrimToLimit() => Writer.EnsureWithinLimits();
 }

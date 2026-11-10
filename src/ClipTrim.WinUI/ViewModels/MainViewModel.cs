@@ -1,4 +1,5 @@
 using System.Collections.ObjectModel;
+using System.Diagnostics;
 using System.Windows.Input;
 using ClipTrim.Core;
 using ClipTrim.Core.Abstractions;
@@ -27,6 +28,24 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
 {
     private const long FrameTicksFallback = 64;
 
+    /// <summary>再生位置の UI 更新の間隔。240fps 素材（4.17ms 間隔）でも画面は 60Hz 程度で十分。</summary>
+    private const double PositionApplyIntervalMs = 1000.0 / 60.0;
+
+    /// <summary>ホバー用サムネイルの保持数。超えたら古い順に捨てる（メモリー上限）。</summary>
+    private const int HoverThumbnailCacheLimit = 96;
+
+    /// <summary>見えている範囲から先回りして作るサムネイルの最大数（1枚ずつ取る場合）。</summary>
+    private const int ThumbnailPrefetchMax = 12;
+
+    /// <summary>バッチでまとめて取れる場合の最大数（1画面分。バッチは固定費が1回で済む）。</summary>
+    private const int ThumbnailPrefetchBatchMax = 40;
+
+    /// <summary>最近使った動画の表示件数（ui-spec §3）。</summary>
+    private const int MaxRecentVideos = 10;
+
+    /// <summary>ホバー吹き出しのサムネイル幅（ピクセル指定）。</summary>
+    private const int HoverThumbnailPixelWidth = 128;
+
     private static readonly double[] SpeedValues = { 0.25, 0.5, 1.0, 2.0 };
     private static readonly string[] SpeedLabels = { "0.25×", "0.5×", "1×", "2×" };
 
@@ -35,6 +54,7 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
     private readonly TimeProvider _time;
     private readonly NotificationState _notification = new();
     private readonly Dictionary<long, (byte[] Bgra, int Width, int Height)> _hoverThumbnails = new();
+    private readonly Queue<long> _hoverThumbnailOrder = new();
     private readonly Dictionary<Guid, string> _clipStatus = new();
 
     private readonly ObservableCollection<ExportResultItemViewModel> _exportResults = new();
@@ -42,6 +62,34 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
     private ITimer? _notificationTimer;
     private ITimer? _autosaveTimer;
     private bool _disposed;
+
+    // 再生位置の間引き（240fps 素材の通知を UI 上は 60Hz 程度にまとめる）
+    private PlaybackPosition? _latestPosition;
+    private bool _positionApplyQueued;
+    private long _lastPositionApplyTimestamp;
+
+    // 実測カウンタ（ヘッドレス検証と実機ログで同じ値を出す）
+    private long _positionEventCount;
+    private long _positionApplyCount;
+    private long _hoverCacheHits;
+    private long _hoverCacheMisses;
+    private long _hoverPrefetched;
+    private CancellationTokenSource? _thumbnailPrefetchCts;
+    private long _prefetchAnchorPts = -1;
+    private int _hoverGeneration;
+
+    // 再生の失敗（GPU 再生に失敗したときの導線。ui-spec §9）
+    private bool _playbackFailed;
+    private string _playbackFailureDetail = string.Empty;
+
+    // 保存結果の「再生」で開いている出力（ui-spec §5）
+    private OutputPlaybackSnapshot? _outputPlayback;
+    private bool _outputCheckFailed;
+    private string _outputPlaybackText = string.Empty;
+
+    // 起動時の未完成出力の案内（technical-spec §8）
+    private IReadOnlyList<string> _residualOutputs = Array.Empty<string>();
+    private long _residualBytes;
 
     // 画面
     private UiScreenState _screen = UiScreenState.Empty;
@@ -158,6 +206,14 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
         BeginPositionInputCommand = new RelayCommand(BeginPositionInput);
         CommitPositionInputCommand = new RelayCommand(CommitPositionInput);
         CancelPositionInputCommand = new RelayCommand(CancelPositionInput);
+        RetryPlaybackCommand = new RelayCommand(() => _ = RecoverPlaybackAsync(useCpu: false), () => PlaybackFailureVisible);
+        PlayWithCpuCommand = new RelayCommand(() => _ = RecoverPlaybackAsync(useCpu: true), () => PlaybackFailureVisible && PlaybackCpuAvailable);
+        OpenRecentCommand = new RelayCommand<string>(path =>
+        {
+            if (!string.IsNullOrEmpty(path)) _ = OpenAsync(path);
+        });
+        RestoreSourcePlaybackCommand = new RelayCommand(() => _ = RestoreSourcePlaybackAsync(), () => IsPlayingOutput);
+        CleanupResidualsCommand = new RelayCommand(() => _ = CleanupResidualsAsync(), () => ResidualNoticeVisible);
 
         // タイマーはスレッドプール上で発火する。XAML へ通知する処理は必ず UI スレッドへ渡す
         // （渡さないと PropertyChanged が RPC_E_WRONG_THREAD で落ちる）。
@@ -431,7 +487,11 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
         }
     }
 
-    public bool CanRequestDelete => UiRules.CanDeleteSource(_screen, _strongVerification?.Ready == true, _exportRun?.AllSucceeded == true);
+    public bool CanRequestDelete => UiRules.CanDeleteSource(
+        _screen,
+        _strongVerification?.Ready == true,
+        _exportRun?.AllSucceeded == true,
+        _outputCheckFailed);
 
     public bool IsStrongVerificationVisible => _screen is UiScreenState.Saved or UiScreenState.PartialSuccess or UiScreenState.ConfirmDelete;
 
@@ -471,6 +531,44 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
         set => SetProperty(ref _helpVisible, value);
     }
 
+    // ---- 再生の失敗（ui-spec §9「GPU再生に失敗」） ----
+
+    public bool PlaybackFailureVisible => _playbackFailed;
+
+    public string PlaybackFailureText => "GPU再生を開始できませんでした";
+
+    public string PlaybackFailureDetail => _playbackFailureDetail;
+
+    /// <summary>CPU 再生へ切り替えられる実装か（IPlaybackRecovery を実装しているか）。</summary>
+    public bool PlaybackCpuAvailable => _services.Playback is ClipTrim.Core.Abstractions.IPlaybackRecovery;
+
+    // ---- 保存結果の再生（出力ファイルを開く。ui-spec §5） ----
+
+    public bool IsPlayingOutput => _outputPlayback is not null;
+
+    public string OutputPlaybackText => _outputPlaybackText;
+
+    // ---- 最近使った動画（ui-spec §3。最大10件・端末内のみ） ----
+
+    public ObservableCollection<RecentVideoItemViewModel> RecentVideos { get; } = new();
+
+    public bool HasRecentVideos => RecentVideos.Count > 0;
+
+    public string RecentVideosTitle => "最近使った動画";
+
+    // ---- 実測値（ヘッドレス検証・実機ログ用） ----
+
+    /// <summary>位置通知の間引きとホバーのキャッシュの累計。</summary>
+    public UiPerfCounters PerfCounters => new(
+        Interlocked.Read(ref _positionEventCount),
+        Interlocked.Read(ref _positionApplyCount),
+        Interlocked.Read(ref _hoverCacheHits),
+        Interlocked.Read(ref _hoverCacheMisses),
+        Interlocked.Read(ref _hoverPrefetched));
+
+    /// <summary>直近に開いた動画の段階ごとの所要（ms）。</summary>
+    public OpenStageTrace? LastOpenTrace { get; private set; }
+
     public string HelpText => string.Join(Environment.NewLine, new[]
     {
         "Space: 再生/停止",
@@ -503,6 +601,7 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
             if (value <= 0) return;
             if (!SetProperty(ref _timelineWidthDip, value)) return;
             RaiseTimelineChanged();
+            ScheduleThumbnailPrefetch();
         }
     }
 
@@ -601,17 +700,169 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
 
     public ICommand CancelPositionInputCommand { get; }
 
+    /// <summary>GPU 再生に失敗したときの「再試行」（ui-spec §9）。</summary>
+    public ICommand RetryPlaybackCommand { get; }
+
+    /// <summary>GPU 再生に失敗したときの「CPUで再生」（ui-spec §9）。</summary>
+    public ICommand PlayWithCpuCommand { get; }
+
+    /// <summary>最近使った動画を開く。</summary>
+    public ICommand OpenRecentCommand { get; }
+
+    /// <summary>出力の確認再生をやめて元動画の編集位置へ戻る。</summary>
+    public ICommand RestoreSourcePlaybackCommand { get; }
+
+    /// <summary>起動時に見つかった未完成出力の整理（利用者の操作時だけ実行する）。</summary>
+    public ICommand CleanupResidualsCommand { get; }
+
     private bool StorageUsable => _outputDirectory.Length > 0 && (_storage?.IsUsable ?? true);
 
     private string FreedByDeletingText => _probe is null || _estimate is null
         ? "--"
         : UiText.SignedBytes(-(_probe.Identity.Size - _estimate.TotalEstimatedBytes));
 
-    /// <summary>起動直後の状態。空画面の案内だけを出す（ui-spec §3）。</summary>
-    public Task InitializeAsync()
+    /// <summary>起動直後の状態。空画面の案内と最近使った動画を出し、開く操作だけを待つ（ui-spec §3）。</summary>
+    public async Task InitializeAsync()
     {
         Screen = UiScreenState.Empty;
-        return Task.CompletedTask;
+        await RefreshRecentVideosAsync().ConfigureAwait(true);
+        await EnsureUiThreadAsync().ConfigureAwait(false);
+    }
+
+    // ---- 外部からの通知（Desktop ホスト用。UI スレッド以外から呼ばれても安全に配送する） ----
+
+    /// <summary>
+    /// ホスト側で起きた問題を通知帯へ出す（<see cref="ClipTrim.Core.Abstractions.IExternalNoticeSink"/> の本体）。
+    /// 元動画を読み取り専用で保持できなかったときなどに呼ばれる。
+    /// </summary>
+    public void ShowExternalProblem(string title, string detail)
+    {
+        if (string.IsNullOrWhiteSpace(title)) return;
+        void Apply()
+        {
+            if (_disposed) return;
+            _notification.SetProblem(title, detail);
+            OnPropertiesChanged(nameof(NotificationText), nameof(NotificationDetail), nameof(NotificationVisible), nameof(NotificationHasDetail), nameof(NotificationIsProblem));
+        }
+
+        if (_ui.IsOnUiThread) Apply();
+        else _ui.Post(Apply);
+    }
+
+    // ---- 起動時の未完成出力の案内（technical-spec §8・design §7） ----
+
+    /// <summary>
+    /// 保存領域に残っている未完成出力の案内。ファイルは勝手に消さず、利用者の操作（<see cref="CleanupResidualsCommand"/>）
+    /// のときだけ <see cref="ResidualCleanupHandler"/> を呼ぶ。
+    /// </summary>
+    public void SetResidualOutputs(IReadOnlyList<string> paths, long totalBytes)
+    {
+        _residualOutputs = paths ?? Array.Empty<string>();
+        _residualBytes = totalBytes;
+        OnPropertiesChanged(
+            nameof(ResidualNoticeVisible),
+            nameof(ResidualNoticeText),
+            nameof(ResidualCleanupButtonText));
+        UpdateCommandStates();
+    }
+
+    public bool ResidualNoticeVisible => _residualOutputs.Count > 0;
+
+    public string ResidualNoticeText => _residualOutputs.Count == 0
+        ? string.Empty
+        : "前回の保存が完了していない出力が " + _residualOutputs.Count + " 件あります（合計 " + UiText.Bytes(_residualBytes) + "）";
+
+    public string ResidualCleanupButtonText => "整理する";
+
+    /// <summary>
+    /// 未完成出力の整理。Desktop が StartupMaintenance.CleanupResidualsAsync を差し込む。
+    /// 未設定なら整理しない（画面から勝手にファイルを消さない）。
+    /// </summary>
+    public Func<IReadOnlyList<string>, CancellationToken, Task<bool>>? ResidualCleanupHandler { get; set; }
+
+    /// <summary>利用者の操作で未完成出力を整理する。成功したら案内を消す。</summary>
+    public async Task<bool> CleanupResidualsAsync(CancellationToken cancellationToken = default)
+    {
+        if (_residualOutputs.Count == 0) return false;
+        if (ResidualCleanupHandler is not { } handler)
+        {
+            _notification.SetProblem("未完成の出力を整理できません", "この画面では整理する機能が接続されていません");
+            return false;
+        }
+
+        var targets = _residualOutputs;
+        try
+        {
+            var removed = await handler(targets, cancellationToken).ConfigureAwait(false);
+            await EnsureUiThreadAsync().ConfigureAwait(false);
+            if (!removed)
+            {
+                _notification.SetProblem("未完成の出力を整理できませんでした", "ファイルが使用中か、内容が変わった可能性があります");
+                return false;
+            }
+
+            SetResidualOutputs(Array.Empty<string>(), 0);
+            _notification.SetResult("未完成の出力を整理しました");
+            return true;
+        }
+        catch (Exception ex)
+        {
+            await EnsureUiThreadAsync().ConfigureAwait(false);
+            _notification.SetProblem("未完成の出力を整理できませんでした", ex.Message);
+            return false;
+        }
+    }
+
+    // ---- 最近使った動画（ui-spec §3。最大10件・端末内のみ） ----
+
+    /// <summary>
+    /// 最近使った動画をセッション記録から読む。端末内の一覧だけを使い、外部へは何も送らない。
+    /// 記録が無い・読めない場合は空のまま（開く操作は使える）。
+    /// </summary>
+    public async Task RefreshRecentVideosAsync(CancellationToken cancellationToken = default)
+    {
+        try
+        {
+            var states = await _services.Session.LoadRecentAsync(MaxRecentVideos, cancellationToken).ConfigureAwait(true);
+            await EnsureUiThreadAsync().ConfigureAwait(false);
+            ApplyRecentVideos(states.Select(state => state.SourcePath));
+        }
+        catch (Exception)
+        {
+            // 一覧が出なくても「開く」で操作は続けられる。
+        }
+    }
+
+    private void ApplyRecentVideos(IEnumerable<string> paths)
+    {
+        var unique = new List<string>(MaxRecentVideos);
+        foreach (var path in paths)
+        {
+            if (string.IsNullOrWhiteSpace(path)) continue;
+            if (unique.Any(existing => string.Equals(existing, path, StringComparison.OrdinalIgnoreCase))) continue;
+            unique.Add(path);
+            if (unique.Count >= MaxRecentVideos) break;
+        }
+
+        RecentVideos.Clear();
+        foreach (var path in unique) RecentVideos.Add(new RecentVideoItemViewModel(path));
+        OnPropertiesChanged(nameof(HasRecentVideos));
+    }
+
+    /// <summary>開いた動画を最近の一覧へ記録する（小さい JSON 1 件。失敗しても操作は止めない）。</summary>
+    private async Task RecordRecentVideoAsync()
+    {
+        if (_sourcePath is null || _index is null) return;
+        var state = BuildSessionState();
+        if (state is null) return;
+        try
+        {
+            await _services.Session.SaveAsync(state).ConfigureAwait(false);
+        }
+        catch (Exception)
+        {
+            // 記録できなくても編集は続けられる。
+        }
     }
 
     /// <summary>動画を開く。表示 → 対応可否 → 再生可 → 索引完成 → サムネイルの順に進める（ui-spec §3）。</summary>
@@ -619,11 +870,22 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
     {
         if (string.IsNullOrWhiteSpace(path)) return;
 
+        // 段階ごとの所要を残す（どこで待たされるかを切り分ける。ui-spec §3）。
+        var openWatch = Stopwatch.StartNew();
+        var probeDoneMs = 0.0;
+        var firstFrameMs = 0.0;
+
         await FlushSessionAsync().ConfigureAwait(true);
         await EnsureUiThreadAsync().ConfigureAwait(false);
         await StopPlaybackAsync().ConfigureAwait(true);
         await EnsureUiThreadAsync().ConfigureAwait(false);
 
+        _outputPlayback = null;
+        _outputCheckFailed = false;
+        _playbackFailed = false;
+        _playbackFailureDetail = string.Empty;
+        _thumbnailPrefetchCts?.Cancel();
+        _hoverGeneration++;
         _pendingClips.Clear();
         _indexCts?.Cancel();
         _indexCts?.Dispose();
@@ -660,6 +922,7 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
         {
             var probe = await _services.Probe.ProbeAsync(path, cancellationToken).ConfigureAwait(true);
             await EnsureUiThreadAsync().ConfigureAwait(false);
+            probeDoneMs = openWatch.Elapsed.TotalMilliseconds;
             _probe = probe;
             _videoTimeBase = probe.Video?.TimeBase ?? FakeMediaProbe.SampleVideoTimeBase;
             _sourceInfoText = BuildSourceInfoText(probe);
@@ -695,19 +958,41 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
             _playheadPts = 0;
             try
             {
-                await _services.Playback.LoadAsync(path, 0, paused: true, cancellationToken).ConfigureAwait(true);
+                await _services.Playback.LoadAsync(path, 0, paused: true, cancellationToken).ConfigureAwait(false);
                 await EnsureUiThreadAsync().ConfigureAwait(false);
                 _canPlay = true;
+                firstFrameMs = openWatch.Elapsed.TotalMilliseconds;
+
+                // 索引の完成を待たずに再生・I/O を使えるようにする（ui-spec §3-3）。
+                // ここで通知しないと、再生ボタンとコマンドが索引完成まで無効のままになる。
+                OnPropertiesChanged(nameof(CanPlay));
+                UpdateCommandStates();
             }
             catch (Exception ex)
             {
-                _notification.SetProblem("GPU再生を開始できませんでした", ex.Message);
+                ShowPlaybackFailure();
+                _playbackFailureDetail = ex.Message;
+                _notification.SetProblem(PlaybackFailureText, ex.Message);
             }
 
             await LoadRecordingsAsync(path, cancellationToken).ConfigureAwait(true);
             await EnsureUiThreadAsync().ConfigureAwait(false);
 
             await BuildIndexAsync(cancellationToken).ConfigureAwait(true);
+            await EnsureUiThreadAsync().ConfigureAwait(false);
+
+            openWatch.Stop();
+            LastOpenTrace = new OpenStageTrace(
+                probeDoneMs,
+                firstFrameMs,
+                IndexDoneMs: openWatch.Elapsed.TotalMilliseconds,
+                TotalMs: openWatch.Elapsed.TotalMilliseconds);
+            OnPropertyChanged(nameof(LastOpenTrace));
+
+            // 開いた動画を「最近使った動画」へ記録する（編集が無くても一覧に出すため）。
+            await RecordRecentVideoAsync().ConfigureAwait(true);
+            await EnsureUiThreadAsync().ConfigureAwait(false);
+            await RefreshRecentVideosAsync().ConfigureAwait(true);
             await EnsureUiThreadAsync().ConfigureAwait(false);
         }
         catch (OperationCanceledException)
@@ -772,6 +1057,8 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
 
             // サムネイル・波形は低優先度で、編集操作を待たせない（ui-spec §0-6）。
             _ = LoadExtrasAsync(_indexCts.Token);
+            // 表示範囲のサムネイルはホバーより先に先回りして作る（ui-spec §5・§13）。
+            ScheduleThumbnailPrefetch();
         }
         catch (OperationCanceledException)
         {
@@ -940,9 +1227,61 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
         await EnsureUiThreadAsync().ConfigureAwait(false);
     }
 
-    private void OnPlaybackPosition(object? sender, PlaybackPosition position) =>
-        _ui.Post(() => HandlePosition(position));
+    /// <summary>
+    /// mpv は 240fps 素材だと 1 フレームごと（約 4.17ms 間隔）に位置を返す。UI の更新は 60Hz 程度へ間引く。
+    /// 間引いても最後の値は必ず反映する（再生中以外は即時反映、再生中も末尾に1回だけ追い適用する）。
+    /// </summary>
+    private void OnPlaybackPosition(object? sender, PlaybackPosition position)
+    {
+        Interlocked.Increment(ref _positionEventCount);
+        _latestPosition = position; // 合流点。常に最新の1件だけを残す
+        if (_disposed) return;
 
+        if (_ui.IsOnUiThread)
+        {
+            ApplyPendingPosition();
+            return;
+        }
+
+        if (_positionApplyQueued) return;
+        _positionApplyQueued = true;
+        _ui.Post(() =>
+        {
+            _positionApplyQueued = false;
+            ApplyPendingPosition();
+        });
+    }
+
+    private void ApplyPendingPosition(bool force = false)
+    {
+        if (_disposed) return;
+        if (_latestPosition is not { } position) return;
+
+        if (position.IsPlaying && !force)
+        {
+            var now = _time.GetTimestamp();
+            if (_lastPositionApplyTimestamp != 0)
+            {
+                var since = _time.GetElapsedTime(_lastPositionApplyTimestamp, now);
+                // 間引く。値は _latestPosition に残るので、次の機会（次フレーム・状態変化・通知タイマー）で必ず出る。
+                if (since.TotalMilliseconds < PositionApplyIntervalMs) return;
+            }
+            _lastPositionApplyTimestamp = now;
+        }
+        else
+        {
+            // 停止・コマ送り・シーク後・強制反映は間引かない。
+            _lastPositionApplyTimestamp = 0;
+        }
+
+        Interlocked.Increment(ref _positionApplyCount);
+        HandlePosition(position);
+    }
+
+    /// <summary>間引いて残っている位置をすぐ反映する（状態変化・タイマーから呼ぶ。最後の値を落とさない）。</summary>
+    private void FlushPendingPosition() => ApplyPendingPosition(force: true);
+
+    /// <summary>UI へ反映する位置の更新。呼ぶ頻度は間引き済み。</summary>
     private void HandlePosition(PlaybackPosition position)
     {
         if (_disposed) return;
@@ -954,8 +1293,8 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
             OnPropertiesChanged(nameof(IsPlaying), nameof(PlayPauseGlyph));
         }
 
-        Timeline.FollowPlayhead(_playheadPts);
-        UpdateTimelineScrollProperties();
+        // 表示窓が動いたときだけスクロールバーの値を通知する（毎フレームは通知しない）。
+        if (Timeline.FollowPlayhead(_playheadPts)) UpdateTimelineScrollProperties();
 
         // 境界確認再生（先頭2秒 → 末尾2秒）
         if (_boundaryCheckPhase == 1 && _clips.Target is { IsComplete: true } target && _playheadPts >= target.StartPts!.Value + BoundaryCheckSpan)
@@ -978,7 +1317,90 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
             if (_disposed) return;
             _isPlaying = state == PlaybackState.Playing;
             OnPropertiesChanged(nameof(IsPlaying), nameof(PlayPauseGlyph));
+
+            // 間引いて残っている位置をここで必ず反映する（停止・一時停止の位置が抜けない）。
+            FlushPendingPosition();
+
+            // GPU 再生に失敗したら、通知帯に「CPUで再生 / 再試行」を出す（ui-spec §9）。
+            if (state == PlaybackState.Failed) ShowPlaybackFailure();
+            else if (state is PlaybackState.Playing or PlaybackState.Paused) ClearPlaybackFailure();
+
+            // 出力の確認再生が終わったら、元動画と編集位置へ戻す（ui-spec §5）。
+            if (_outputPlayback is not null && state == PlaybackState.Paused) _ = RestoreSourcePlaybackAsync();
         });
+
+    private void ShowPlaybackFailure()
+    {
+        _playbackFailed = true;
+        _playbackFailureDetail = _services.Playback is ClipTrim.Core.Abstractions.IPlaybackRecovery
+            ? "CPUで再生するか、再試行してください"
+            : "再試行してください";
+        _notification.SetProblem(PlaybackFailureText, _playbackFailureDetail);
+        OnPropertiesChanged(nameof(PlaybackFailureVisible), nameof(PlaybackFailureText), nameof(PlaybackFailureDetail), nameof(PlaybackCpuAvailable));
+        UpdateCommandStates();
+    }
+
+    private void ClearPlaybackFailure()
+    {
+        if (!_playbackFailed) return;
+        _playbackFailed = false;
+        _playbackFailureDetail = string.Empty;
+        _notification.Clear();
+        OnPropertiesChanged(nameof(PlaybackFailureVisible), nameof(PlaybackFailureText), nameof(PlaybackFailureDetail));
+        UpdateCommandStates();
+    }
+
+    /// <summary>
+    /// 再生の復旧（ui-spec §9）。IPlaybackRecovery があれば再生プロセスを起動し直し、
+    /// 無ければ読み直しへ退避する。編集状態は破棄しない。
+    /// </summary>
+    private async Task RecoverPlaybackAsync(bool useCpu)
+    {
+        if (_sourcePath is null || _disposed) return;
+
+        _notification.SetResult(useCpu ? "CPU再生で再試行しています" : "再生を再試行しています");
+        try
+        {
+            if (_services.Playback is ClipTrim.Core.Abstractions.IPlaybackRecovery recovery)
+            {
+                if (useCpu)
+                {
+                    var switched = await recovery.RestartWithoutHardwareDecodeAsync().ConfigureAwait(true);
+                    await EnsureUiThreadAsync().ConfigureAwait(false);
+                    if (!switched)
+                    {
+                        _notification.SetProblem("CPU再生に切り替えられませんでした", "再試行するか、GPU ドライバーを確認してください");
+                        return;
+                    }
+                }
+                else
+                {
+                    await recovery.RestartAsync().ConfigureAwait(true);
+                    await EnsureUiThreadAsync().ConfigureAwait(false);
+                }
+            }
+            else
+            {
+                if (useCpu)
+                {
+                    _notification.SetProblem("この再生環境ではCPU再生に切り替えられません", "再試行で復旧してください");
+                    return;
+                }
+                await _services.Playback.LoadAsync(_sourcePath, _playheadPts, paused: true).ConfigureAwait(true);
+                await EnsureUiThreadAsync().ConfigureAwait(false);
+            }
+
+            _canPlay = true;
+            ClearPlaybackFailure();
+            _notification.SetResult(useCpu ? "CPU再生に切り替えました" : "再生を再試行しました");
+            UpdateDerived();
+        }
+        catch (Exception ex)
+        {
+            await EnsureUiThreadAsync().ConfigureAwait(false);
+            _notification.SetProblem(PlaybackFailureText, ex.Message);
+        }
+    }
 
     private async Task StopPlaybackAsync()
     {
@@ -1158,6 +1580,7 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
                 Timeline.ToggleFit(_clips.Clips, _clips.TargetClipId);
                 UpdateTimelineScrollProperties();
                 RaiseTimelineChanged();
+                ScheduleThumbnailPrefetch();
                 break;
 
             case UiCommand.Undo:
@@ -1881,6 +2304,8 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
 
     private void BackToEditing()
     {
+        // 出力を再生したまま「編集に戻る」を押しても、元動画の編集位置へ戻す（ui-spec §5）。
+        if (_outputPlayback is not null) _ = RestoreSourcePlaybackAsync();
         if (_screen is UiScreenState.Saved or UiScreenState.PartialSuccess)
         {
             Screen = UiScreenState.Editing;
@@ -2176,28 +2601,135 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
         }
     }
 
-    private async Task LoadHoverThumbnailAsync(long boundaryPts)
+    /// <summary>
+    /// ホバー位置のサムネイル。キャッシュに無ければ1枚だけ要求する。
+    /// ポインターが動き続けたときに古い応答が新しい表示を上書きしないよう、世代番号で捨てる。
+    /// </summary>
+    private async Task LoadHoverThumbnailAsync(long boundaryPts, int generation)
     {
         if (_sourcePath is null) return;
         if (_hoverThumbnails.TryGetValue(boundaryPts, out var cached))
         {
-            ApplyHoverThumbnail(cached);
+            Interlocked.Increment(ref _hoverCacheHits);
+            if (generation == _hoverGeneration) ApplyHoverThumbnail(cached);
             return;
         }
+
+        Interlocked.Increment(ref _hoverCacheMisses);
         try
         {
             var thumb = await _services.Thumbnails
-                .GetAsync(new ThumbnailRequest(_sourcePath, boundaryPts, _videoTimeBase, 128))
+                .GetAsync(new ThumbnailRequest(_sourcePath, boundaryPts, _videoTimeBase, HoverThumbnailPixelWidth))
                 .ConfigureAwait(true);
             await EnsureUiThreadAsync().ConfigureAwait(false);
-            if (thumb.IsEmpty) return;
+            if (thumb.IsEmpty || _disposed) return;
             var entry = (thumb.BgraPixels, thumb.Width, thumb.Height);
-            _hoverThumbnails[boundaryPts] = entry;
-            ApplyHoverThumbnail(entry);
+            StoreHoverThumbnail(boundaryPts, entry);
+            if (generation == _hoverGeneration) ApplyHoverThumbnail(entry);
         }
         catch (Exception)
         {
             // ホバーのサムネイルが無くても時刻は表示する。
+        }
+    }
+
+    /// <summary>キャッシュへ入れる。上限を超えたら古い順に捨てる（メモリー上限を守る）。</summary>
+    private void StoreHoverThumbnail(long boundaryPts, (byte[] Bgra, int Width, int Height) entry)
+    {
+        if (!_hoverThumbnails.ContainsKey(boundaryPts)) _hoverThumbnailOrder.Enqueue(boundaryPts);
+        _hoverThumbnails[boundaryPts] = entry;
+        while (_hoverThumbnails.Count > HoverThumbnailCacheLimit && _hoverThumbnailOrder.Count > 0)
+        {
+            var oldest = _hoverThumbnailOrder.Dequeue();
+            if (oldest != boundaryPts) _hoverThumbnails.Remove(oldest);
+        }
+    }
+
+    /// <summary>
+    /// 見えている範囲の安全境界サムネイルを先回りして作る（ui-spec §5・§13 のホバー 100ms 目標）。
+    /// anchor を渡すとその位置の近く（ホバー中）、渡さないと再生位置の近く（表示窓が変わったとき）を作る。
+    /// スクロール・ズームの直後は操作を邪魔しないよう少し待ってから、1枚ずつ低優先度で進める。
+    /// </summary>
+    private void ScheduleThumbnailPrefetch(long? anchorPts = null)
+    {
+        if (_sourcePath is null || _index is null || _disposed) return;
+
+        if (anchorPts is { } anchor)
+        {
+            // ホバー中: 直前の基準から大きく飛んだときだけ作り直す（細かい移動で何度も作り直さない）。
+            if (_prefetchAnchorPts >= 0 && Math.Abs(anchor - _prefetchAnchorPts) < _frameDuration * 40) return;
+            _prefetchAnchorPts = anchor;
+        }
+        else
+        {
+            _prefetchAnchorPts = -1;
+        }
+
+        _thumbnailPrefetchCts?.Cancel();
+        _thumbnailPrefetchCts?.Dispose();
+        var cts = new CancellationTokenSource();
+        _thumbnailPrefetchCts = cts;
+        _ = PrefetchThumbnailsAsync(cts.Token, anchorPts);
+    }
+
+    private async Task PrefetchThumbnailsAsync(CancellationToken cancellationToken, long? anchorPts)
+    {
+        if (_sourcePath is not { } sourcePath) return;
+
+        // バッチ実装がある環境では多めに（表示範囲1画面分）先回りする。
+        var max = _services.ThumbnailBatch is not null ? ThumbnailPrefetchBatchMax : ThumbnailPrefetchMax;
+        var targets = Timeline.BoundariesNear(anchorPts ?? _playheadPts, max);
+        if (targets.Count == 0) return;
+
+        try
+        {
+            await Task.Delay(anchorPts is null ? 60 : 20, cancellationToken).ConfigureAwait(true);
+            await EnsureUiThreadAsync().ConfigureAwait(false);
+
+            if (_services.ThumbnailBatch is { } batch)
+            {
+                var requests = new List<ThumbnailRequest>(targets.Count);
+                foreach (var pts in targets)
+                {
+                    if (_hoverThumbnails.ContainsKey(pts)) continue;
+                    requests.Add(new ThumbnailRequest(sourcePath, pts, _videoTimeBase, HoverThumbnailPixelWidth));
+                }
+                if (requests.Count == 0) return;
+
+                var items = await batch.BatchAsync(requests, null, cancellationToken).ConfigureAwait(true);
+                await EnsureUiThreadAsync().ConfigureAwait(false);
+                if (cancellationToken.IsCancellationRequested || _disposed) return;
+                foreach (var item in items)
+                {
+                    if (item.Result.IsEmpty) continue;
+                    StoreHoverThumbnail(item.Request.VideoPts, (item.Result.BgraPixels, item.Result.Width, item.Result.Height));
+                    Interlocked.Increment(ref _hoverPrefetched);
+                }
+                return;
+            }
+
+            foreach (var pts in targets)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (_hoverThumbnails.ContainsKey(pts)) continue;
+
+                var thumb = await _services.Thumbnails
+                    .GetAsync(new ThumbnailRequest(sourcePath, pts, _videoTimeBase, HoverThumbnailPixelWidth), cancellationToken)
+                    .ConfigureAwait(true);
+                await EnsureUiThreadAsync().ConfigureAwait(false);
+                if (cancellationToken.IsCancellationRequested || _disposed) return;
+                if (thumb.IsEmpty) continue;
+                StoreHoverThumbnail(pts, (thumb.BgraPixels, thumb.Width, thumb.Height));
+                Interlocked.Increment(ref _hoverPrefetched);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // 表示窓が変わったら中断する。
+        }
+        catch (Exception)
+        {
+            // 先回り取得に失敗しても編集は続けられる。
         }
     }
 
@@ -2228,6 +2760,9 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
         _hoverTopDip = 0;
         _hoverColor = hover.ColorHex;
         _hoverVisible = true;
+        _hoverGeneration++;
+        // ポインターの近くを先回りして作る（次の移動でキャッシュヒットにする）。
+        ScheduleThumbnailPrefetch(hover.NearestBoundaryPts);
         OnPropertiesChanged(
             nameof(HoverClockText),
             nameof(HoverBoundaryText),
@@ -2235,11 +2770,12 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
             nameof(HoverTopDip),
             nameof(HoverColor),
             nameof(HoverVisible));
-        _ = LoadHoverThumbnailAsync(hover.NearestBoundaryPts);
+        _ = LoadHoverThumbnailAsync(hover.NearestBoundaryPts, _hoverGeneration);
     }
 
     public void ClearHover()
     {
+        _hoverGeneration++;
         if (!_hoverVisible) return;
         _hoverVisible = false;
         OnPropertiesChanged(nameof(HoverVisible));
@@ -2248,22 +2784,28 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
     public void PanTimelineTo(double startSeconds)
     {
         Timeline.SetWindow(new TimelineWindow(startSeconds, Timeline.Window.SpanSeconds));
+        _prefetchAnchorPts = -1;
         UpdateTimelineScrollProperties();
         RaiseTimelineChanged();
+        ScheduleThumbnailPrefetch();
     }
 
     public void ZoomTimeline(double anchorXDip, double factor)
     {
         Timeline.ZoomAt(anchorXDip, _timelineWidthDip, factor);
+        _prefetchAnchorPts = -1;
         UpdateTimelineScrollProperties();
         RaiseTimelineChanged();
+        ScheduleThumbnailPrefetch();
     }
 
     public void ZoomTimelineToWhole()
     {
         Timeline.ShowWhole();
+        _prefetchAnchorPts = -1;
         UpdateTimelineScrollProperties();
         RaiseTimelineChanged();
+        ScheduleThumbnailPrefetch();
     }
 
     /// <summary>スクラブ。確定前も同じ要求を出し、離したときに正確な位置を改めて適用する。</summary>
@@ -2454,7 +2996,18 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
             nameof(IsLoopEnabled),
             nameof(IsLoopChecked),
             nameof(IsPositionInputVisible),
-            nameof(SessionStatusText));
+            nameof(SessionStatusText),
+            nameof(PlaybackFailureVisible),
+            nameof(PlaybackFailureText),
+            nameof(PlaybackFailureDetail),
+            nameof(PlaybackCpuAvailable),
+            nameof(IsPlayingOutput),
+            nameof(OutputPlaybackText),
+            nameof(HasRecentVideos),
+            nameof(CanRequestDelete),
+            nameof(ResidualNoticeVisible),
+            nameof(ResidualNoticeText),
+            nameof(ResidualCleanupButtonText));
         UpdateTimelineScrollProperties();
         UpdateCommandStates();
         RaiseTimelineChanged();
@@ -2473,6 +3026,10 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
         (NextRecordingFromResultCommand as RelayCommand)?.RaiseCanExecuteChanged();
         (RequestDeleteCommand as RelayCommand)?.RaiseCanExecuteChanged();
         (ConfirmDeleteCommand as RelayCommand)?.RaiseCanExecuteChanged();
+        (RetryPlaybackCommand as RelayCommand)?.RaiseCanExecuteChanged();
+        (PlayWithCpuCommand as RelayCommand)?.RaiseCanExecuteChanged();
+        (RestoreSourcePlaybackCommand as RelayCommand)?.RaiseCanExecuteChanged();
+        (CleanupResidualsCommand as RelayCommand)?.RaiseCanExecuteChanged();
     }
 
     /// <summary>通知帯の期限切れ処理と、保存中の経過時間の更新。タイマーからは必ず UI スレッド経由で呼ぶ。</summary>
@@ -2486,6 +3043,9 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
         }
 
         _notification.Tick(_time.GetUtcNow());
+
+        // 再生位置の間引きで残った最後の値を、250ms のタイマーでも確実に反映する。
+        FlushPendingPosition();
 
         if (_screen == UiScreenState.Exporting)
         {
@@ -2549,6 +3109,10 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
 
     // ---- 保存結果からの操作（IExportResultActions） ----
 
+    /// <summary>
+    /// 保存結果の「再生」。実際の出力ファイルを開く（ui-spec §5「元動画の区間再生を出力の確認とは呼ばない」）。
+    /// 開く前の状態を保持し、終了時・「編集に戻る」で元動画と位置へ戻す。
+    /// </summary>
     public void PlayOutput(Guid rangeId)
     {
         var result = _exportRun?.Clips.FirstOrDefault(c => c.RangeId == rangeId);
@@ -2557,15 +3121,75 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
             _notification.SetResult("このクリップの出力はありません");
             return;
         }
+        if (!_services.OutputFileExists(result.OutputPath))
+        {
+            MarkOutputCheckFailed("出力が見つかりません: " + result.OutputPath);
+            return;
+        }
 
-        // 保存結果の確認は出力ファイルを開く（ui-spec §5）。
-        // 画面の検証では元動画の区間を再生して代用する（実装では出力パスを再生コントローラへ渡す）。
-        var clip = _clips.Find(rangeId);
-        if (clip is not { IsComplete: true }) return;
+        _outputCheckFailed = false;
+        OnPropertiesChanged(nameof(CanRequestDelete));
+        UpdateCommandStates();
+        _ = PlayOutputAsync(result);
+    }
+
+    private async Task PlayOutputAsync(ExportClipResult result)
+    {
+        if (_sourcePath is null || _disposed) return;
+        var snapshot = new OutputPlaybackSnapshot(_sourcePath, _playheadPts, _isPlaying);
         _boundaryCheckPhase = 0;
-        _ = SeekAsync(clip.StartPts!.Value);
-        _ = _services.Playback.PlayAsync();
-        _notification.SetResult("出力を確認します（実装では出力ファイルを開きます）");
+        _outputPlaybackText = "出力を再生中: " + Path.GetFileName(result.OutputPath);
+
+        try
+        {
+            await _services.Playback.LoadAsync(result.OutputPath, 0, paused: false).ConfigureAwait(false);
+            await EnsureUiThreadAsync().ConfigureAwait(false);
+            _outputPlayback = snapshot;
+            OnPropertiesChanged(nameof(IsPlayingOutput), nameof(OutputPlaybackText));
+            UpdateCommandStates();
+            _notification.SetResult("出力を再生します（" + Path.GetFileName(result.OutputPath) + "）");
+        }
+        catch (Exception ex)
+        {
+            await EnsureUiThreadAsync().ConfigureAwait(false);
+            MarkOutputCheckFailed(ex.Message);
+        }
+    }
+
+    /// <summary>出力の確認再生をやめて、元動画の編集位置へ戻る（ui-spec §5）。</summary>
+    public async Task RestoreSourcePlaybackAsync()
+    {
+        var snapshot = _outputPlayback;
+        if (snapshot is null) return;
+        _outputPlayback = null;
+        _outputPlaybackText = string.Empty;
+        OnPropertiesChanged(nameof(IsPlayingOutput), nameof(OutputPlaybackText));
+        UpdateCommandStates();
+
+        try
+        {
+            await _services.Playback
+                .LoadAsync(snapshot.Path, snapshot.PlayheadPts, paused: !_isPlaying)
+                .ConfigureAwait(false);
+            await EnsureUiThreadAsync().ConfigureAwait(false);
+            _playheadPts = snapshot.PlayheadPts;
+            OnPropertiesChanged(nameof(PositionText), nameof(FrameText), nameof(PlayheadSeconds));
+            _notification.SetResult("元動画の編集位置へ戻りました");
+        }
+        catch (Exception ex)
+        {
+            await EnsureUiThreadAsync().ConfigureAwait(false);
+            _notification.SetProblem("元動画へ戻れませんでした", ex.Message);
+        }
+    }
+
+    /// <summary>出力が見つからない・変わっていた。削除を止めて知らせる（ui-spec §9）。</summary>
+    private void MarkOutputCheckFailed(string detail)
+    {
+        _outputCheckFailed = true;
+        _notification.SetProblem("保存したクリップを再確認してください", detail);
+        OnPropertiesChanged(nameof(CanRequestDelete), nameof(IsPlayingOutput));
+        UpdateCommandStates();
     }
 
     public void ShowOutputInFolder(Guid rangeId)
@@ -2592,6 +3216,9 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
         _notificationTimer = null;
         _autosaveTimer?.Dispose();
         _autosaveTimer = null;
+        _thumbnailPrefetchCts?.Cancel();
+        _thumbnailPrefetchCts?.Dispose();
+        _thumbnailPrefetchCts = null;
 
         _indexCts?.Cancel();
         _indexCts?.Dispose();
@@ -2600,6 +3227,9 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
         _exportCts?.Dispose();
         _exportCts = null;
     }
+
+    /// <summary>出力の確認再生を始める前の状態（戻す先）。</summary>
+    private sealed record OutputPlaybackSnapshot(string Path, long PlayheadPts, bool WasPlaying);
 
     /// <summary>進捗を UI スレッドへ渡す IProgress。</summary>
     private sealed class UiProgress<T> : IProgress<T>

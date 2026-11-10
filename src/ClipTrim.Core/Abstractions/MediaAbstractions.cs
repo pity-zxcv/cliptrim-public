@@ -178,3 +178,52 @@ public interface IPlaybackTimeBaseConfigurator
 {
     void Configure(TimeBase videoTimeBase, long frameDurationTicks = 0);
 }
+
+/// <summary>
+/// 再生プロセスの復旧（technical-spec §2 / design §8「mpv の起動失敗・crash・hang から編集状態を失わず復旧」）。
+/// <see cref="IPlaybackController"/> の必須契約ではない任意の拡張。
+/// 実装していない場合は、呼び出し側は再読み込み（LoadAsync）へ退避する。
+/// </summary>
+public interface IPlaybackRecovery
+{
+    /// <summary>直前に読み込んだファイルと再生位置を保ったまま、再生プロセスを起動し直す。</summary>
+    Task RestartAsync(CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// ハードウェアデコードを使わずに起動し直す（ui-spec §9「GPU再生に失敗 → CPUで再生」）。
+    /// 切り替えられない実装は false を返す。
+    /// </summary>
+    Task<bool> RestartWithoutHardwareDecodeAsync(CancellationToken cancellationToken = default);
+}
+
+/// <summary>
+/// ホスト（Desktop）から UI へ問題を通知するための口。UI スレッド以外から呼ばれても安全に実装する。
+/// 例: 元動画を読み取り専用で保持できなかった（録画中）、保存先の空き不足の検出など。
+/// </summary>
+public interface IExternalNoticeSink
+{
+    void ShowProblem(string title, string detail);
+}
+
+/// <summary>まとめて生成したサムネイル 1 件の結果。</summary>
+public sealed record ThumbnailBatchItem(
+    ThumbnailRequest Request,
+    ThumbnailResult Result,
+    long ActualVideoPts,
+    bool FromCache,
+    TimeSpan Elapsed);
+
+public sealed record ThumbnailBatchProgress(int Completed, int Total);
+
+/// <summary>
+/// 複数のサムネイルをまとめて生成する（タイムライン・ホバーの先回り取得用）。
+/// 1 枚ずつ ffmpeg を起動すると固定費が積み上がるため、安全境界のフレームを 1 回の起動でまとめて取り出す。
+/// 要求 PTS と実際に復号したフレームの PTS が異なる場合は <see cref="ThumbnailBatchItem.ActualVideoPts"/> に実値を返す。
+/// </summary>
+public interface IThumbnailBatchService
+{
+    Task<IReadOnlyList<ThumbnailBatchItem>> BatchAsync(
+        IReadOnlyList<ThumbnailRequest> requests,
+        IProgress<ThumbnailBatchProgress>? progress = null,
+        CancellationToken cancellationToken = default);
+}

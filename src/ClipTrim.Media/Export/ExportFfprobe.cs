@@ -42,13 +42,28 @@ internal sealed class ExportFfprobe
         return FfprobeDocument.Parse(capture.StandardOutput);
     }
 
-    /// <summary>パケット一覧を読む。検証では data_hash と -ignore_editlist を併用する。</summary>
+    /// <summary>
+    /// パケット一覧を読む。
+    /// <para>
+    /// data_hash が不要な経路（検証の本体）は compact 形式で読む。JSON は 5 万パケットで
+    /// 十数 MB になり、その生成と解析が検証時間の大半を占めていたため。
+    /// 想定と違う出力（キーの欠落・数値でない値など）では JSON 経路へ戻す
+    /// （値の取り違えを黙って通さない）。
+    /// </para>
+    /// </summary>
     public async Task<IReadOnlyList<ExportPacket>> ReadPacketsAsync(
         string path,
         bool withDataHash,
         bool ignoreEditList,
         CancellationToken cancellationToken = default)
     {
+        if (!withDataHash)
+        {
+            var compact = await ReadPacketsCompactAsync(path, ignoreEditList, cancellationToken).ConfigureAwait(false);
+            var parsed = compact is null ? null : ExportPacket.TryParsePacketsCompact(compact, GetFileLength(path));
+            if (parsed is not null) return parsed;
+        }
+
         var tool = await ResolveAsync(cancellationToken).ConfigureAwait(false);
         var arguments = new List<string>
         {
@@ -73,6 +88,52 @@ internal sealed class ExportFfprobe
         arguments.Add(path);
         var capture = await RunToEndAsync(tool, arguments, cancellationToken).ConfigureAwait(false);
         return ExportPacket.ParsePackets(capture.StandardOutput);
+    }
+
+    /// <summary>パケット一覧を compact 形式で読む。この経路を使えない事情があれば null。</summary>
+    private async Task<string?> ReadPacketsCompactAsync(string path, bool ignoreEditList, CancellationToken cancellationToken)
+    {
+        var tool = await ResolveAsync(cancellationToken).ConfigureAwait(false);
+        var arguments = new List<string>
+        {
+            "-hide_banner",
+            "-v", "error",
+            "-print_format", "compact",
+            "-show_packets",
+            "-show_entries", "packet=stream_index,pts,dts,duration,size,pos,flags",
+        };
+        if (ignoreEditList)
+        {
+            arguments.Add("-ignore_editlist");
+            arguments.Add("1");
+        }
+
+        arguments.Add(path);
+        try
+        {
+            var capture = await RunToEndAsync(tool, arguments, cancellationToken).ConfigureAwait(false);
+            return capture.StandardOutput;
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception exception) when (exception is VerificationToolException)
+        {
+            return null;
+        }
+    }
+
+    private static long GetFileLength(string path)
+    {
+        try
+        {
+            return new FileInfo(path).Length;
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            return long.MaxValue;
+        }
     }
 
     /// <summary>復号した映像フレーム数を数える（Strong 検証）。</summary>

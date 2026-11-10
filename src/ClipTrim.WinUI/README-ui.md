@@ -16,7 +16,7 @@ $env:PATH = "$env:DOTNET_ROOT;$env:PATH"
 .\.dotnet\dotnet.exe run --project src\ClipTrim.WinUI\UiHarness\UiHarness.csproj
 ~~~
 
-直近の実測: ビルド 0 警告 / 0 エラー、ヘッドレス検証 14 項目すべて成功。
+直近の実測: ビルド 0 警告 / 0 エラー、ヘッドレス検証 26 項目すべて成功（うち性能測定 6 項目）。
 
 ## Desktop ホストとの接続
 
@@ -41,19 +41,19 @@ island.Content = view;
 
 | パス | 内容 |
 | --- | --- |
-| Views/MainView.xaml(.cs) | 1画面レイアウト、キー処理、プレビュー矩形通知、タイムライン描画 |
+| Views/MainView.xaml(.cs) | 1画面レイアウト、キー処理、プレビュー矩形通知、タイムライン描画（要素をキーで使い回す） |
 | Views/ClipCard.xaml(.cs) | 一覧カード（先頭/末尾サムネイル、境界の◀▶、名前変更） |
 | ViewModels/MainViewModel.cs | 画面状態（ui-spec §8）、全コマンド、保存・削除・自動保存 |
 | ViewModels/ClipItemViewModel.cs | 一覧カードの表示値（編集の正本は Core の CutRange） |
 | Editing/ | IEditSession と CoreEditSession（Core の ClipListEditor へ委譲） |
 | Input/ | UiKey・KeyChord・ShortcutTable（ui-spec §10 の表と入力欄/部品の優先規則） |
-| Timeline/ | TimelineMetrics（目盛り・拡大・追従）と TimelineModel（描画データ） |
+| Timeline/ | TimelineMetrics（目盛り・拡大・追従）、TimelineModel（描画データ）、TimelineScene（描画要素と差分） |
 | Notifications/ | 通知帯3種の状態（操作結果4秒 / 継続する問題 / 保存失敗は右パネル） |
 | Rules/・Screens/ | 保存・削除の可否と理由、画面状態の列挙 |
 | Formatting/ | m:ss.mmm、#frame、容量（design.md の表記に合わせ 10^9 基準） |
-| Hosting/ | IUiDispatcher、PreviewRectTracker |
+| Hosting/ | IUiDispatcher、PreviewRectTracker、LayoutMetrics（960/1120 DIP の境界）、UiPerfCounters |
 | Imaging/ | BGRA → 32bit BMP → BitmapImage（WinUI 3 では IBuffer のストリーム拡張が無いため） |
-| Services/ | Fake 実装一式と UiServices（CreateFake() で単体起動可） |
+| Services/ | Fake 実装一式と UiServices（CreateFake() で単体起動可。バッチ取得は ThumbnailBatch に差し込む） |
 | UiHarness/ | 上記のヘッドレス検証。本体のコンパイル対象からは除外している |
 
 ## Fake で動かしている範囲（実装が入ったら差し替える）
@@ -63,12 +63,66 @@ IRecordingFolderService / IExportService / IStorageService / ISessionStore /
 ISourceDeletionService / ISourceRemovalService / IFileDialogService。
 
 - 数値は実素材の実測値（2560×1440 / 240fps / 42,976 パケット / 172 安全境界 / AAC-LC 48kHz）に合わせている。
-- Fake は元動画を読み書きしない。保存結果の「再生」は元動画の区間再生で代用している。
+- Fake は元動画を読み書きしない。保存結果の「再生」は、実装（103行目参照）では実際の出力ファイルを開く。
+  Fake の出力は実在しないため、検証では UiServices.OutputFileExists を差し替えて実在扱いにする。
 - 保存計画の組み立て（FakeExportPlanFactory）は検証用の簡易版。本番は Export 側の計画ビルダーを使う。
+
+## 性能（最適化フェーズの実測）
+
+測定はいずれもヘッドレス（`dotnet run --project src\ClipTrim.WinUI\UiHarness`）で、
+同じ条件の前後比較。待ち時間は実測に合わせて Fake に与える
+（probe 88ms / mpv の起動＋最初のフレーム 400ms / 索引 1026ms）。
+
+| 対象 | 変更前 | 変更後 | 測り方 |
+| --- | --- | --- | --- |
+| 開く→最初のフレーム | 489ms | 487ms（同条件） | playback の StateChanged が Paused/Playing になった時刻 |
+| 開く→索引完成 | 1505ms | 1504ms | IsIndexing が true→false になった時刻 |
+| **開く→再生操作が有効** | **1505ms** | **487ms** | CanPlay が true になった時刻。索引の完成を待たない（ui-spec §3-3） |
+| 位置通知 240回/秒 → UI の適用回数 | 240 | 65〜68（60Hz） | PropertyChanged(PositionText) の回数 |
+| 位置更新の PropertyChanged/秒 | 1920 | 220 | 全プロパティの PropertyChanged 回数 |
+| 位置更新の割り当て/秒 | 206.9 KB | 66〜67 KB | GC.GetTotalAllocatedBytes(precise)。先回り取得が落ち着いてから測定 |
+| 停止時の最終位置の反映 | 0.0ms | 0.0ms | 一時停止→StateChanged で即時反映（間引きの取りこぼし無し） |
+| シーク後 0.3 秒以内の追従 | — | 0.1ms | 一時停止中の SeekAsync から PlayheadPts が一致するまで |
+| タイムライン要素の作成/破棄（パン1フレーム） | 322 / 322 | 0 / 0 | TimelineScene の差分（作成・更新・削除の件数） |
+| タイムライン要素の作成/破棄（拡大・縮小） | 322 / 322 | 平均 33 / 31 | 同上（220 回の往復の合計） |
+| タイムラインの描画データ生成 p95 | 0.13ms | 0.27ms | BuildSnapshot + TimelineScene + 差分の 220 回。要素を作らない分を差し引いても 1 フレーム 16.7ms に対し十分小さい |
+| ホバー（キャッシュミス） | 16.3ms | 15.7ms | UpdateHover から HoverThumbnailChanged まで（うちサムネイル生成 12ms） |
+| ホバー（キャッシュヒット） | 0.09ms | 0.14ms | 同上（同期で反映） |
+| 先回りサムネイル 1画面分 40 枚 | 単発 487ms | バッチ 66ms / 索引完成後の先回り完了 151ms | Fake の待ち時間は実測比（単発 12ms/枚 ≒ 実測 150ms、バッチ 1.5ms/枚 ≒ 実測約 19ms） |
+
+- `Timeline/TimelineScene.cs`: 描画要素をキー付きの値として作り、
+  View は前回との差分だけを作成・更新・削除する。スクロール・ズームで `Children.Clear()` をしない。
+- 色ブラシは色文字列ごとにキャッシュする（要素ごとに `new SolidColorBrush` しない）。
+- 再生位置の更新は 60Hz に間引き、停止・コマ送り・シーク・状態変化では間引かずに反映する。
+  間引いて残った値は状態変化と 250ms の通知タイマーで必ず反映する（最終値を落とさない）。
+- ホバーは世代番号で古い応答を捨て、キャッシュは 96 枚を上限に古い順に捨てる。
+  見えている範囲の安全境界（`IThumbnailBatchService` があれば最大 40 枚）を先回りして作る。
+
+## 追加した機能と Desktop からの配線
+
+| 機能 | 入口 | Desktop 側の配線 |
+| --- | --- | --- |
+| 保存結果の「再生」で実際の出力を開く（ui-spec §5） | `MainViewModel.PlayOutput` → `IPlaybackController.LoadAsync(出力, 0, paused:false)` | なし（`UiServices.OutputFileExists` の既定は File.Exists） |
+| 出力の確認再生から元動画へ戻る | `RestoreSourcePlaybackCommand`、出力の再生終了時・「編集に戻る」で自動 | なし |
+| 出力が消えた/変わった | 通知帯「保存したクリップを再確認してください」＋元動画削除を停止 | なし |
+| GPU再生の失敗 →「CPUで再生」「再試行」（ui-spec §9） | `PlayWithCpuCommand` / `RetryPlaybackCommand`、`ClipTrim.Core.Abstractions.IPlaybackRecovery` | Media の `MpvPlaybackController` が `IPlaybackRecovery` を実装（未実装なら LoadAsync で読み直す経路に退避） |
+| 最近使った動画（最大10件・起動時一覧） | `RecentVideos` / `OpenRecentCommand`、起動時と開くたびに更新 | なし（`ISessionStore.LoadRecentAsync` を使う。端末内のみ） |
+| ホストからの問題通知 | `MainView.ShowProblem`（`IExternalNoticeSink`）→ `MainViewModel.ShowExternalProblem` | `(_view as IExternalNoticeSink)?.ShowProblem(...)` |
+| 起動時の未完成出力の案内（technical-spec §8） | `SetResidualOutputs(paths, totalBytes)` ＋ `ResidualCleanupHandler` ＋通知帯の「整理する」 | 例: `vm.SetResidualOutputs(report.Residuals のパス, 合計 bytes);` と `vm.ResidualCleanupHandler = (paths, ct) => StartupMaintenance.CleanupResidualsAsync(paths, null, ct) を bool へ変換;` |
+| タイムラインのサムネイルをまとめて先回り取得 | `UiServices.ThumbnailBatch`（`IThumbnailBatchService?`） | `Services = Services with { ThumbnailBatch = thumbnailService as IThumbnailBatchService };`（null なら従来経路） |
+
+- 未完成出力の整理は、利用者が通知帯の「整理する」を押したときだけ実行する。案内を出しただけでは
+  ファイルを触らない。ハンドラ未設定の画面では何もしない（勝手に消さない）。
+- 元動画の読み取り保持（SourceFileLeaseManager）は Desktop 側の責務。UI は「保持したから書き換えられない」
+  という断定表示をしない（ネットワーク共有・exFAT では弱い）。
 
 ## 未実装・未確認
 
-- 実際の Desktop 上での表示確認（レイアウトの微調整、DPI、狭い幅での見え方）。
+- 実際の Desktop 上での目視確認（レイアウトの微調整、狭い幅での見え方）。DPI と 960/1120 DIP の
+  境界は `Hosting/LayoutMetrics.cs` と `PreviewRectTracker` の数値検証までで、実ウィンドウでの目視は未完了。
+- タイムラインのサムネイル帯は、安全境界ごとの色分け（実画像ではない）のまま。実画像の帯表示は未実装。
+- バッチのサムネイル生成は `IThumbnailBatchService` の実装（perfmedia）待ち。実装が入れば
+  `UiServices.ThumbnailBatch` に差し込むだけで先回り取得がまとめて動く（未実装の間は 1 枚ずつ）。
 - 実サービス結線後の再生・保存の実測（UI 側の準備は完了している）。
 - Core 側の不具合: ApplyIn→ApplyOut の I/O 経路で既存クリップと完全一致する範囲が作れる
   （ui-spec §4.5「完全重複は作成時に止める」）。UI 側では二重判定せず Core に委ねている。

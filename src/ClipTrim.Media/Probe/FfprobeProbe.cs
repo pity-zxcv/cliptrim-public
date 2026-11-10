@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 using ClipTrim.Core;
 using ClipTrim.Core.Abstractions;
 using ClipTrim.Core.Time;
@@ -10,8 +11,15 @@ using ClipTrim.Media.Win32;
 
 namespace ClipTrim.Media.Probe;
 
-/// <summary>ffprobe の生データと、アプリが使う <see cref="ProbeResult"/> の組。</summary>
-public sealed record ProbeOutcome(ProbeResult Result, FfprobeDocument Document);
+/// <summary>
+/// ffprobe の生データと、アプリが使う <see cref="ProbeResult"/> の組。
+/// <para>
+/// <paramref name="RawJson"/> は ffprobe が返した JSON 文書そのもの。ディスクキャッシュ
+/// （<see cref="Cache.MediaIndexCache"/>）へ保存し、次回起動時に同じ文書から同じ解析結果を
+/// 作り直すために使う。手元で組み立てた文書ではない場合は空。
+/// </para>
+/// </summary>
+public sealed record ProbeOutcome(ProbeResult Result, FfprobeDocument Document, string RawJson = "");
 
 /// <summary>
 /// ffprobe による基本解析（<see cref="IMediaProbe"/> の実装）。
@@ -32,6 +40,18 @@ public sealed class FfprobeProbe : IMediaProbe
         _timeout = timeout ?? TimeSpan.FromSeconds(60);
     }
 
+    /// <summary>
+    /// 解析結果のディスクキャッシュを使うか。既定は有効。
+    /// 同じ内容（ボリューム通し番号＋ファイル ID＋サイズ＋更新時刻）と、同じ ffprobe の実体のときだけ再利用する。
+    /// </summary>
+    public bool EnableDiskCache { get; set; } = true;
+
+    /// <summary>ディスクキャッシュの置き場所。null なら既定（%LOCALAPPDATA%\ClipTrim\cache\index）。</summary>
+    public string? DiskCacheDirectory { get; set; }
+
+    /// <summary>キャッシュのヒット・ミスを記録する先（ログ用）。null なら何もしない。</summary>
+    public Action<string>? CacheLog { get; set; }
+
     /// <summary>この解析器が使うツール解決。</summary>
     public MediaToolLocator Locator => _locator;
 
@@ -45,6 +65,41 @@ public sealed class FfprobeProbe : IMediaProbe
     public async Task<ProbeOutcome> ProbeDocumentAsync(string path, CancellationToken cancellationToken = default)
     {
         var fullPath = ResolveInputPath(path);
+
+        // 同じ内容・同じ ffprobe の実体であれば、前回の ffprobe 出力から同じ解析結果を作れる。
+        var cache = EnableDiskCache ? Cache.MediaIndexCache.CreateDefault(DiskCacheDirectory) : null;
+        var toolIdentity = cache is null ? null : Cache.MediaToolIdentity.TryRead(_locator.FindExecutable(MediaToolKind.Ffprobe));
+        var fileIdentity = cache is null || toolIdentity is null ? null : Win32FileIdentityReader.TryRead(fullPath);
+
+        string? cacheMissReason = null;
+        if (cache is not null && toolIdentity is not null && fileIdentity is not null)
+        {
+            if (cache.TryReadProbe(fileIdentity, toolIdentity, out var cachedDocument, out var cachedToolVersion, out cacheMissReason))
+            {
+                try
+                {
+                    var cachedOutcome = BuildOutcome(
+                        fullPath,
+                        FfprobeDocument.Parse(cachedDocument),
+                        MediaToolLocator.GetToolName(MediaToolKind.Ffprobe),
+                        cachedToolVersion,
+                        cachedDocument);
+                    CacheLog?.Invoke($"probe キャッシュ: ヒット（{fullPath}）");
+                    return cachedOutcome;
+                }
+                catch (Exception exception) when (exception is JsonException or InvalidOperationException or FormatException)
+                {
+                    cacheMissReason = "保存された文書を解析できません（" + exception.Message + "）";
+                }
+            }
+        }
+        else
+        {
+            cacheMissReason = "キャッシュを使えません";
+        }
+
+        CacheLog?.Invoke("probe キャッシュ: ミス（" + (cacheMissReason ?? "内容が一致しません") + "）");
+
         var tool = await _locator.ResolveAsync(MediaToolKind.Ffprobe, cancellationToken).ConfigureAwait(false);
 
         var arguments = new[]
@@ -78,6 +133,22 @@ public sealed class FfprobeProbe : IMediaProbe
         }
 
         var document = FfprobeDocument.Parse(capture.StandardOutput);
+        var outcome = BuildOutcome(fullPath, document, tool.Name, tool.Version, capture.StandardOutput);
+
+        if (cache is not null && toolIdentity is not null && fileIdentity is not null)
+        {
+            cache.TryWriteProbe(fileIdentity, toolIdentity, capture.StandardOutput, tool.Name, tool.Version, CacheLog);
+        }
+
+        return outcome;
+    }
+
+    /// <summary>
+    /// ffprobe 文書から <see cref="ProbeOutcome"/> を組み立てる。実行経路とキャッシュ経路で
+    /// 同じ関数を通すことで、適格性判定・時刻基準・ストリーム情報が経路で変わらないことを保証する。
+    /// </summary>
+    private static ProbeOutcome BuildOutcome(string fullPath, FfprobeDocument document, string toolName, string toolVersion, string rawJson)
+    {
         var identity = CreateIdentity(fullPath);
         var movieTimeBase = ComputeMovieTimeBase(document.Streams);
         var eligibility = EligibilityValidator.Combine(
@@ -91,10 +162,10 @@ public sealed class FfprobeProbe : IMediaProbe
             streams,
             movieTimeBase,
             eligibility,
-            tool.Name,
-            tool.Version);
+            toolName,
+            toolVersion);
 
-        return new ProbeOutcome(result, document);
+        return new ProbeOutcome(result, document, rawJson);
     }
 
     /// <summary>
