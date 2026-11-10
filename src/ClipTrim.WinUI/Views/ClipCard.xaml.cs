@@ -5,6 +5,7 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Input;
+using Microsoft.UI.Xaml.Media.Animation;
 
 namespace ClipTrim.WinUI.Views;
 
@@ -20,6 +21,29 @@ public sealed partial class ClipCard : UserControl
     {
         InitializeComponent();
         DataContextChanged += OnDataContextChanged;
+        // ホバーでアクセントの縁をフェードさせる（当たり判定には影響させない）。
+        PointerEntered += OnPointerEntered;
+        PointerExited += OnPointerExited;
+    }
+
+    private void OnPointerEntered(object sender, PointerRoutedEventArgs args) => AnimateHoverRing(0.9);
+
+    private void OnPointerExited(object sender, PointerRoutedEventArgs args) => AnimateHoverRing(0);
+
+    /// <summary>ホバーのアクセント枠を 150ms でフェードする（レイアウト・当たり判定には影響させない）。</summary>
+    private void AnimateHoverRing(double to)
+    {
+        var animation = new DoubleAnimation
+        {
+            To = to,
+            Duration = new Duration(TimeSpan.FromMilliseconds(150)),
+            EnableDependentAnimation = true,
+        };
+        Storyboard.SetTarget(animation, HoverRing);
+        Storyboard.SetTargetProperty(animation, "Opacity");
+        var storyboard = new Storyboard();
+        storyboard.Children.Add(animation);
+        storyboard.Begin();
     }
 
     private void OnDataContextChanged(FrameworkElement sender, DataContextChangedEventArgs args)

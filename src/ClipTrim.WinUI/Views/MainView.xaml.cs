@@ -7,6 +7,7 @@ using ClipTrim.WinUI.Services;
 using ClipTrim.WinUI.Timeline;
 using ClipTrim.WinUI.ViewModels;
 using Microsoft.UI;
+using Microsoft.UI.Composition.SystemBackdrops;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Input;
 using Microsoft.UI.Xaml;
@@ -154,6 +155,7 @@ public sealed partial class MainView : UserControl, IAppShellView, IExternalNoti
     private void OnLoaded(object sender, RoutedEventArgs e)
     {
         _dispatcherQueue = DispatcherQueue;
+        ApplyBackdropFallback();
 
         // この画面の await 継続が必ず UI スレッドへ戻るようにする。
         // 無いと背景スレッドから XAML のバインディングを触り、RPC_E_WRONG_THREAD でプロセスが落ちる。
@@ -165,6 +167,47 @@ public sealed partial class MainView : UserControl, IAppShellView, IExternalNoti
         _ = Focus(FocusState.Programmatic);
         UpdatePreviewSurface();
         RebuildTimeline();
+    }
+
+    /// <summary>
+    /// ルートは透明にして Mica を活かす（Desktop が XAML Island に Mica を敷いている）。
+    /// Mica が使えない環境では透明なままだと黒くなるため、直下の不透明な層を出す。
+    /// 判定は Desktop と同じ <see cref="MicaController.IsSupported"/>（同一プロセスなので結果も同じ）。
+    /// </summary>
+    private void ApplyBackdropFallback()
+    {
+        var supported = false;
+        try
+        {
+            supported = MicaController.IsSupported();
+        }
+        catch (Exception)
+        {
+            // 判定できない環境はフォールバック（不透明なテーマ背景）にする。
+            supported = false;
+        }
+
+        FallbackBackground.Visibility = supported ? Visibility.Collapsed : Visibility.Visible;
+        ApplyThemeOverride();
+    }
+
+    /// <summary>
+    /// 検証用のテーマ切り替え（既定は OS のテーマに従う）。
+    /// 環境変数 CLIPTRIM_UI_THEME=Light / Dark のときだけ、この画面のテーマを固定する。
+    /// ライト/ダーク両方でコントラストを実測するために使う（製品の動作には影響しない）。
+    /// </summary>
+    private void ApplyThemeOverride()
+    {
+        var requested = Environment.GetEnvironmentVariable("CLIPTRIM_UI_THEME");
+        // テーマ辞書はこの UserControl の Resources にあるため、切り替えも UserControl 自身に指定する。
+        if (string.Equals(requested, "Light", StringComparison.OrdinalIgnoreCase))
+        {
+            RequestedTheme = ElementTheme.Light;
+        }
+        else if (string.Equals(requested, "Dark", StringComparison.OrdinalIgnoreCase))
+        {
+            RequestedTheme = ElementTheme.Dark;
+        }
     }
 
     private void OnUnloaded(object sender, RoutedEventArgs e)

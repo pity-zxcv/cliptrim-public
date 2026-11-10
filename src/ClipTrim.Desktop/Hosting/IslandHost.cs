@@ -2,6 +2,8 @@ using ClipTrim.Desktop.Interop;
 using Microsoft.UI;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Hosting;
+using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Composition.SystemBackdrops;
 using Windows.Foundation;
 using Windows.Graphics;
 
@@ -44,13 +46,48 @@ internal sealed class IslandHost : NativeWindow
         }
     }
 
+    /// <summary>Mica が使える環境か。起動ログと UI のフォールバック判断に使う。</summary>
+    public static bool MicaSupported { get; private set; }
+
+    private static void ApplyBackdrop(DesktopWindowXamlSource source)
+    {
+        try
+        {
+            MicaSupported = MicaController.IsSupported();
+            if (MicaSupported)
+            {
+                source.SystemBackdrop = new MicaBackdrop { Kind = MicaKind.BaseAlt };
+                Interop.Log.Write("backdrop: MicaBackdrop(BaseAlt) applied");
+                return;
+            }
+
+            Interop.Log.Write("backdrop: Mica 未対応のため不透明なテーマ背景を使います");
+            source.SystemBackdrop = null;
+        }
+        catch (Exception ex)
+        {
+            MicaSupported = false;
+            Interop.Log.Write("backdrop: Mica の適用に失敗しました: " + ex.Message);
+        }
+    }
+
     public void SetContent(FrameworkElement content)
     {
         _content = content;
-        if (_xamlSource is not null)
-        {
-            _xamlSource.Content = content;
-        }
+        if (_xamlSource is null) return;
+
+        _xamlSource.Content = content;
+
+        // WinUI の Window を持たないホスト（XAML Island）なので、Window.SystemBackdrop の代わりに
+        // DesktopWindowXamlSource.SystemBackdrop に Mica を設定する。
+        // コンテンツを設定した後に呼ぶ必要がある（先に呼ぶとネイティブ側でアクセス違反になる）。
+        ApplyBackdrop(_xamlSource);
+    }
+
+    /// <summary>Mica を再適用する（テーマ変更・DPI 変更後の復帰用）。</summary>
+    public void RefreshBackdrop()
+    {
+        if (_xamlSource is not null) ApplyBackdrop(_xamlSource);
     }
 
     public void Resize(int width, int height)

@@ -11,17 +11,26 @@
     Unloaded="OnUnloaded">
 
     <UserControl.Resources>
-        <conv:BoolToVisibilityConverter x:Key="BoolToVisible" />
-        <conv:BoolToVisibilityConverter x:Key="InverseBoolToVisible" Invert="True" />
-        <conv:TextToVisibilityConverter x:Key="TextToVisible" />
-        <Style x:Key="SmallButtonStyle" TargetType="Button">
-            <Setter Property="FontSize" Value="11" />
-            <Setter Property="Padding" Value="8,4" />
-            <Setter Property="MinWidth" Value="0" />
-        </Style>
+        <ResourceDictionary>
+            <ResourceDictionary.MergedDictionaries>
+                <!-- 色・角丸・余白・文字・ボタン・カードのトークン（Themes/ClipTrimTheme.xaml）。 -->
+                <ResourceDictionary Source="ms-appx:///ClipTrim.WinUI/Themes/ClipTrimTheme.xaml" />
+            </ResourceDictionary.MergedDictionaries>
+
+            <conv:BoolToVisibilityConverter x:Key="BoolToVisible" />
+            <conv:BoolToVisibilityConverter x:Key="InverseBoolToVisible" Invert="True" />
+            <conv:TextToVisibilityConverter x:Key="TextToVisible" />
+
+            <!-- 既存の名前（コードビハインド・他 XAML から使っている）を新しいスタイルへ繋ぐ。 -->
+            <Style x:Key="SmallButtonStyle" TargetType="Button" BasedOn="{StaticResource CT.ButtonSmall}" />
+        </ResourceDictionary>
     </UserControl.Resources>
 
-    <Grid x:Name="RootLayer" Background="{ThemeResource SolidBackgroundFillColorBaseBrush}">
+    <!--
+        ルートは透明。Desktop が XAML Island に Mica を敷いているので、余白部分は Mica が見える。
+        Mica が使えない環境では、直下の不透明なフォールバック層を表示する（コードビハインドで切り替え）。
+    -->
+    <Grid x:Name="RootLayer" Background="Transparent">
         <VisualStateManager.VisualStateGroups>
             <VisualStateGroup x:Name="WidthStates">
                 <VisualState x:Name="NarrowState">
@@ -45,489 +54,573 @@
             </VisualStateGroup>
         </VisualStateManager.VisualStateGroups>
 
-        <Grid.RowDefinitions>
-            <RowDefinition Height="Auto" />
-            <RowDefinition Height="*" />
-            <RowDefinition Height="Auto" />
-            <RowDefinition Height="Auto" />
-            <RowDefinition Height="Auto" />
-            <RowDefinition Height="Auto" />
-            <RowDefinition Height="Auto" />
-        </Grid.RowDefinitions>
+        <Border x:Name="FallbackBackground"
+                Background="{ThemeResource SolidBackgroundFillColorBaseBrush}"
+                IsHitTestVisible="False" />
+        <Border BorderBrush="{ThemeResource CT.WindowEdgeBrush}" BorderThickness="1" IsHitTestVisible="False" />
 
-        <!-- 0: ヘッダ -->
-        <Grid Grid.Row="0" Padding="10,8" ColumnSpacing="10" Background="{ThemeResource LayerFillColorDefaultBrush}">
-            <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="Auto" />
-                <ColumnDefinition Width="*" />
-                <ColumnDefinition Width="Auto" />
-                <ColumnDefinition Width="Auto" />
-                <ColumnDefinition Width="Auto" />
-            </Grid.ColumnDefinitions>
-            <Button Grid.Column="0" Content="開く" Command="{Binding OpenCommand}" />
-            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-                <TextBlock Text="{Binding SourceFileName}" FontWeight="SemiBold" VerticalAlignment="Center" />
-                <TextBlock Text="{Binding SourceInfoText}" Opacity="0.8" FontSize="12" VerticalAlignment="Center" />
-                <TextBlock Text="{Binding SessionStatusText}" FontSize="11" Opacity="0.7" VerticalAlignment="Center" />
-            </StackPanel>
-            <Button Grid.Column="2" Style="{StaticResource SmallButtonStyle}" Content="◀ 前の録画"
-                    Command="{Binding PreviousRecordingCommand}" />
-            <TextBlock Grid.Column="3" Text="{Binding RecordingPositionText}" VerticalAlignment="Center" FontSize="12" Opacity="0.85" />
-            <StackPanel Grid.Column="4" Orientation="Horizontal" Spacing="6">
-                <Button Style="{StaticResource SmallButtonStyle}" Content="次の録画 ▶" Command="{Binding NextRecordingCommand}" />
-                <Button Style="{StaticResource SmallButtonStyle}" Content="?" Command="{Binding ToggleHelpCommand}" ToolTipService.ToolTip="ショートカット一覧 (?)" />
-            </StackPanel>
-        </Grid>
-
-        <!-- 1: プレビュー + 右パネル -->
-        <Grid Grid.Row="1">
-            <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="*" />
-                <ColumnDefinition Width="Auto" />
-            </Grid.ColumnDefinitions>
-
-            <!-- プレビュー领域: 映像は XAML で描かず、placeholder の矩形だけをホストへ通知する -->
-            <Grid x:Name="PreviewArea" Grid.Column="0" Background="Black" MinHeight="180" SizeChanged="OnPreviewAreaSizeChanged">
-                <Border x:Name="PreviewSurface" Background="#101010" HorizontalAlignment="Center" VerticalAlignment="Center" />
-                <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="6">
-                    <TextBlock Text="プレビュー" FontSize="14" Opacity="0.55" HorizontalAlignment="Center"
-                               Foreground="White" />
-                    <TextBlock Text="映像はホストの HWND に表示されます（XAML では描画しません）"
-                               FontSize="11" Opacity="0.45" HorizontalAlignment="Center" Foreground="White" />
-                </StackPanel>
-                <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="10"
-                            Visibility="{Binding IsEmptyScreen, Converter={StaticResource BoolToVisible}}">
-                    <TextBlock Text="動画を開いて、残す範囲を選びます" FontSize="16" Foreground="White" HorizontalAlignment="Center" />
-                    <Button Content="動画を開く" HorizontalAlignment="Center" Command="{Binding OpenCommand}" />
-                    <TextBlock Text="このウィンドウに MP4 をドロップしても開けます" FontSize="11" Opacity="0.7"
-                               Foreground="White" HorizontalAlignment="Center" />
-                </StackPanel>
-
-                <!-- 最近使った動画（ui-spec §3。最大10件・端末内のみ） -->
-                <Border VerticalAlignment="Top" HorizontalAlignment="Right" Margin="10" Padding="8"
-                        CornerRadius="4" Background="#B0000000" MaxWidth="320"
-                        Visibility="{Binding IsEmptyScreen, Converter={StaticResource BoolToVisible}}">
-                    <StackPanel Spacing="4"
-                                Visibility="{Binding HasRecentVideos, Converter={StaticResource BoolToVisible}}">
-                        <TextBlock Text="{Binding RecentVideosTitle}" FontSize="12" FontWeight="SemiBold" Foreground="White" />
-                        <ItemsControl ItemsSource="{Binding RecentVideos}">
-                            <ItemsControl.ItemTemplate>
-                                <DataTemplate>
-                                    <Button HorizontalAlignment="Stretch" HorizontalContentAlignment="Left"
-                                            Padding="6,2" Margin="0,1"
-                                            ToolTipService.ToolTip="{Binding TooltipText}"
-                                            Command="{Binding DataContext.OpenRecentCommand, ElementName=RootLayer}"
-                                            CommandParameter="{Binding Path}">
-                                        <TextBlock Text="{Binding FileName}" FontSize="11" TextTrimming="CharacterEllipsis" />
-                                    </Button>
-                                </DataTemplate>
-                            </ItemsControl.ItemTemplate>
-                        </ItemsControl>
-                    </StackPanel>
-                </Border>
-                <Border VerticalAlignment="Top" HorizontalAlignment="Left" Margin="10"
-                        Padding="8,4" CornerRadius="4" Background="#B0000000"
-                        Visibility="{Binding IsLoadingScreen, Converter={StaticResource BoolToVisible}}">
-                    <StackPanel Spacing="4" Width="220">
-                        <TextBlock Text="{Binding LoadingStageText}" Foreground="White" FontSize="12" />
-                        <ProgressBar Value="{Binding IndexProgress}" Maximum="100" Height="4" />
-                    </StackPanel>
-                </Border>
-            </Grid>
-
-            <!-- 右パネル（1120 DIP 未満では畳む） -->
-            <Border x:Name="RightPanel" Grid.Column="1" Width="320"
-                    BorderThickness="1,0,0,0"
-                    BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}"
-                    Background="{ThemeResource LayerFillColorDefaultBrush}">
-                <Grid Padding="10">
-                    <Grid.RowDefinitions>
-                        <RowDefinition Height="Auto" />
-                        <RowDefinition Height="*" />
-                    </Grid.RowDefinitions>
-
-                    <StackPanel Grid.Row="0" Spacing="2" Margin="0,0,0,8">
-                        <TextBlock Text="{Binding ClipCountText}" FontWeight="SemiBold" />
-                        <TextBlock Text="{Binding TotalText}" FontSize="12" Opacity="0.8" />
-                    </StackPanel>
-
-                    <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto"
-                                  Visibility="{Binding IsConfirmDeleteScreen, Converter={StaticResource InverseBoolToVisible}}">
-                        <StackPanel>
-                            <!-- 編集中の一覧 -->
-                            <ItemsControl ItemsSource="{Binding Clips}"
-                                          Visibility="{Binding IsResultScreen, Converter={StaticResource InverseBoolToVisible}}">
-                                <ItemsControl.ItemTemplate>
-                                    <DataTemplate>
-                                        <views:ClipCard />
-                                    </DataTemplate>
-                                </ItemsControl.ItemTemplate>
-                            </ItemsControl>
-
-                            <TextBlock Text="I で開始・O で終了、またはタイムラインをドラッグ"
-                                       TextWrapping="Wrap"
-                                       FontSize="12"
-                                       Opacity="0.7"
-                                       Visibility="{Binding ShowEmptyClipsHint, Converter={StaticResource BoolToVisible}}" />
-
-                            <!-- 保存中の進捗 -->
-                            <StackPanel Spacing="4" Margin="0,8,0,0"
-                                        Visibility="{Binding ExportProgressVisible, Converter={StaticResource BoolToVisible}}">
-                                <TextBlock Text="保存中" FontWeight="SemiBold" FontSize="12" />
-                                <TextBlock Text="{Binding ExportStageText}" FontSize="12" />
-                                <TextBlock Text="{Binding ExportClipProgressText}" FontSize="11" Opacity="0.8" />
-                                <ProgressBar Value="{Binding ExportProgressValue}" Maximum="100" Height="4" />
-                                <TextBlock Text="{Binding ExportElapsedText}" FontSize="11" Opacity="0.7" />
-                                <Button Content="キャンセル" Style="{StaticResource SmallButtonStyle}"
-                                        HorizontalAlignment="Left" Command="{Binding CancelExportCommand}" />
-                            </StackPanel>
-
-                            <!-- 保存結果 -->
-                            <StackPanel Spacing="6"
-                                        Visibility="{Binding IsResultScreen, Converter={StaticResource BoolToVisible}}">
-                                <TextBlock Text="保存結果" FontWeight="SemiBold" FontSize="12" />
-                                <TextBlock Text="{Binding ResultsSummaryText}" TextWrapping="Wrap" FontSize="12" />
-                                <ItemsControl ItemsSource="{Binding ExportResults}">
-                                    <ItemsControl.ItemTemplate>
-                                        <DataTemplate>
-                                            <Border Margin="0,0,0,6" Padding="6" CornerRadius="4"
-                                                    Background="{ThemeResource CardBackgroundFillColorDefaultBrush}">
-                                                <StackPanel Spacing="2">
-                                                    <TextBlock Text="{Binding OutputFileName}" FontSize="12" FontWeight="SemiBold" />
-                                                    <TextBlock Text="{Binding SummaryLine}" FontSize="11" Opacity="0.8" />
-                                                    <StackPanel Orientation="Horizontal" Spacing="4">
-                                                        <Button Content="再生" Style="{StaticResource SmallButtonStyle}" Command="{Binding PlayCommand}" />
-                                                        <Button Content="フォルダーで表示" Style="{StaticResource SmallButtonStyle}" Command="{Binding ShowInFolderCommand}" />
-                                                    </StackPanel>
-                                                </StackPanel>
-                                            </Border>
-                                        </DataTemplate>
-                                    </ItemsControl.ItemTemplate>
-                                </ItemsControl>
-
-                                <Button Content="{Binding RetryFailedText}" Style="{StaticResource SmallButtonStyle}"
-                                        HorizontalAlignment="Left" Command="{Binding RetryFailedCommand}"
-                                        Visibility="{Binding HasFailedClips, Converter={StaticResource BoolToVisible}}" />
-
-                                <TextBlock Text="元動画は保持しています" FontSize="11" Opacity="0.8" />
-
-                                <!-- 出力の確認再生（ui-spec §5。実際の出力ファイルを開いて確認する） -->
-                                <StackPanel Orientation="Horizontal" Spacing="6"
-                                            Visibility="{Binding IsPlayingOutput, Converter={StaticResource BoolToVisible}}">
-                                    <TextBlock Text="{Binding OutputPlaybackText}" FontSize="11" VerticalAlignment="Center"
-                                               TextTrimming="CharacterEllipsis" MaxWidth="150" />
-                                    <Button Content="元動画に戻る" Style="{StaticResource SmallButtonStyle}"
-                                            Command="{Binding RestoreSourcePlaybackCommand}" />
-                                </StackPanel>
-
-                                <!-- 削除前の強検証の進行（ui-spec §7） -->
-                                <StackPanel Spacing="2" Margin="0,4,0,0">
-                                    <TextBlock Text="{Binding StrongVerificationText}" FontSize="11" />
-                                    <ProgressBar Value="{Binding StrongVerificationPercent}" Maximum="100" Height="4" />
-                                    <TextBlock Text="{Binding StrongVerificationMessage}" FontSize="10" Opacity="0.7" TextWrapping="Wrap" />
-                                </StackPanel>
-
-                                <Button Content="{Binding DeleteSourceButtonText}"
-                                        Command="{Binding RequestDeleteCommand}"
-                                        HorizontalAlignment="Stretch"
-                                        IsEnabled="{Binding CanRequestDelete}" />
-
-                                <StackPanel Orientation="Horizontal" Spacing="6">
-                                    <Button Content="編集に戻る" Style="{StaticResource SmallButtonStyle}" Command="{Binding BackToEditingCommand}" />
-                                    <Button Content="次の録画へ" Style="{StaticResource SmallButtonStyle}" Command="{Binding NextRecordingFromResultCommand}" />
-                                </StackPanel>
-                            </StackPanel>
-
-                            <!-- 元動画を削除した後（ui-spec §8 SourceRemoved） -->
-                            <StackPanel Spacing="6"
-                                        Visibility="{Binding IsSourceRemovedScreen, Converter={StaticResource BoolToVisible}}">
-                                <TextBlock Text="元動画を削除しました" FontWeight="SemiBold" FontSize="12" />
-                                <TextBlock Text="保存したクリップは残っています。次の録画へ進めます。"
-                                           FontSize="11" TextWrapping="Wrap" Opacity="0.8" />
-                                <ItemsControl ItemsSource="{Binding ExportResults}">
-                                    <ItemsControl.ItemTemplate>
-                                        <DataTemplate>
-                                            <StackPanel Margin="0,0,0,4">
-                                                <TextBlock Text="{Binding OutputFileName}" FontSize="11" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
-                                                <TextBlock Text="{Binding SummaryLine}" FontSize="10" Opacity="0.8" />
-                                            </StackPanel>
-                                        </DataTemplate>
-                                    </ItemsControl.ItemTemplate>
-                                </ItemsControl>
-                                <Button Content="次の録画へ" Style="{StaticResource SmallButtonStyle}"
-                                        Command="{Binding NextRecordingFromResultCommand}" HorizontalAlignment="Left" />
-                            </StackPanel>
-                        </StackPanel>
-                    </ScrollViewer>
-
-                    <!-- 削除確認の上に重ねる（確認中だけ） -->
-                    <Border Grid.Row="1" Background="{ThemeResource LayerFillColorDefaultBrush}"
-                            Visibility="{Binding IsConfirmDeleteScreen, Converter={StaticResource BoolToVisible}}">
-                        <StackPanel Spacing="6" Padding="2">
-                            <TextBlock Text="元動画を削除しますか" FontWeight="SemiBold" />
-                            <TextBlock Text="{Binding ConfirmSourceName}" FontSize="12" TextWrapping="Wrap" />
-                            <TextBlock Text="{Binding ConfirmFreedText}" FontSize="12" FontWeight="SemiBold" />
-                            <TextBlock Text="{Binding ConfirmClipsText}" FontSize="11" Opacity="0.8" />
-                            <TextBlock Text="{Binding ConfirmWarningText}" FontSize="11" TextWrapping="Wrap"
-                                       Foreground="{ThemeResource SystemFillColorCriticalBrush}" />
-                            <TextBlock Text="{Binding ConfirmProgressText}" FontSize="11" TextWrapping="Wrap" Opacity="0.8" />
-                            <ProgressBar Value="{Binding StrongVerificationPercent}" Maximum="100" Height="4"
-                                         Visibility="{Binding IsConfirmProgressVisible, Converter={StaticResource BoolToVisible}}" />
-                            <Button Content="{Binding ConfirmDeleteButtonText}" HorizontalAlignment="Stretch"
-                                    Command="{Binding ConfirmDeleteCommand}" IsEnabled="{Binding CanConfirmDelete}" />
-                            <Button x:Name="CancelDeleteButton" Content="戻る" HorizontalAlignment="Stretch"
-                                    Command="{Binding CancelDeleteCommand}" />
-                        </StackPanel>
-                    </Border>
-
-                    <!-- ショートカット一覧 -->
-                    <Border Grid.RowSpan="2" Background="{ThemeResource LayerFillColorDefaultBrush}" Padding="8"
-                            Visibility="{Binding IsHelpVisible, Converter={StaticResource BoolToVisible}}">
-                        <ScrollViewer>
-                            <StackPanel Spacing="4">
-                                <TextBlock Text="ショートカット一覧" FontWeight="SemiBold" />
-                                <TextBlock Text="{Binding HelpText}" FontSize="11" TextWrapping="Wrap" FontFamily="Consolas" />
-                                <Button Content="閉じる" Style="{StaticResource SmallButtonStyle}"
-                                        HorizontalAlignment="Left" Command="{Binding CloseHelpCommand}" />
-                            </StackPanel>
-                        </ScrollViewer>
-                    </Border>
-                </Grid>
-            </Border>
-        </Grid>
-
-        <!-- 2: 再生バー -->
-        <Grid Grid.Row="2" Padding="10,6" ColumnSpacing="10"
-              Background="{ThemeResource LayerFillColorDefaultBrush}"
-              BorderThickness="0,1,0,0" BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}">
-            <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="Auto" />
-                <ColumnDefinition Width="Auto" />
-                <ColumnDefinition Width="Auto" />
-                <ColumnDefinition Width="Auto" />
-                <ColumnDefinition Width="*" />
-            </Grid.ColumnDefinitions>
-
-            <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="4">
-                <Button Command="{Binding PlayPauseCommand}" IsEnabled="{Binding CanPlay}"
-                        ToolTipService.ToolTip="再生/停止 (Space)">
-                    <FontIcon Glyph="{Binding PlayPauseGlyph}" FontSize="12" />
-                </Button>
-            </StackPanel>
-
-            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
-                <Button Style="{StaticResource SmallButtonStyle}" Content="{Binding PositionText}"
-                        FontFamily="Consolas" Command="{Binding BeginPositionInputCommand}"
-                        ToolTipService.ToolTip="クリックで時刻を入力" />
-                <TextBlock Text="{Binding FrameText}" FontFamily="Consolas" FontSize="12" VerticalAlignment="Center" Opacity="0.8" />
-                <TextBox x:Name="PositionInputBox"
-                         Text="{Binding PositionInputText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
-                         Width="110" FontFamily="Consolas" FontSize="12"
-                         Visibility="{Binding IsPositionInputVisible, Converter={StaticResource BoolToVisible}}"
-                         KeyDown="OnPositionInputKeyDown" />
-            </StackPanel>
-
-            <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
-                <TextBlock Text="速度" FontSize="11" Opacity="0.7" VerticalAlignment="Center" />
-                <ComboBox ItemsSource="{Binding SpeedItems}" SelectedIndex="{Binding SelectedSpeedIndex, Mode=TwoWay}"
-                          MinWidth="76" FontSize="12" />
-                <CheckBox Content="ループ" IsChecked="{Binding IsLoopChecked, Mode=TwoWay}" FontSize="12" />
-            </StackPanel>
-
-            <TextBlock Grid.Column="4" Text="{Binding TargetText}" FontSize="12" FontWeight="SemiBold"
-                       VerticalAlignment="Center" HorizontalAlignment="Right" />
-        </Grid>
-
-        <!-- 3: 通知帯（1行。ui-spec §9）。GPU再生の失敗と未完成出力の案内は操作ボタンを添える -->
-        <Border Grid.Row="3" Padding="10,4" Background="{ThemeResource SolidBackgroundFillColorTertiaryBrush}"
-                Visibility="{Binding NotificationVisible, Converter={StaticResource BoolToVisible}}">
-            <StackPanel Orientation="Horizontal" Spacing="8">
-                <TextBlock Text="●" FontSize="10" VerticalAlignment="Center"
-                           Foreground="{ThemeResource SystemFillColorCautionBrush}"
-                           Visibility="{Binding NotificationIsProblem, Converter={StaticResource BoolToVisible}}" />
-                <TextBlock Text="{Binding NotificationText}" FontSize="12" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
-                <TextBlock Text="{Binding NotificationDetail}" FontSize="11" Opacity="0.7" VerticalAlignment="Center"
-                           TextTrimming="CharacterEllipsis" />
-                <Button Content="CPUで再生" Style="{StaticResource SmallButtonStyle}"
-                        Command="{Binding PlayWithCpuCommand}"
-                        Visibility="{Binding PlaybackFailureVisible, Converter={StaticResource BoolToVisible}}" />
-                <Button Content="再試行" Style="{StaticResource SmallButtonStyle}"
-                        Command="{Binding RetryPlaybackCommand}"
-                        Visibility="{Binding PlaybackFailureVisible, Converter={StaticResource BoolToVisible}}" />
-            </StackPanel>
-        </Border>
-
-        <!-- 3': 起動時の未完成出力の案内（technical-spec §8）。利用者が押したときだけ整理する -->
-        <Border Grid.Row="3" Padding="10,4" Background="{ThemeResource SolidBackgroundFillColorTertiaryBrush}"
-                Visibility="{Binding ResidualNoticeVisible, Converter={StaticResource BoolToVisible}}">
-            <StackPanel Orientation="Horizontal" Spacing="8">
-                <TextBlock Text="●" FontSize="10" VerticalAlignment="Center"
-                           Foreground="{ThemeResource SystemFillColorCautionBrush}" />
-                <TextBlock Text="{Binding ResidualNoticeText}" FontSize="12" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
-                <Button Content="{Binding ResidualCleanupButtonText}" Style="{StaticResource SmallButtonStyle}"
-                        Command="{Binding CleanupResidualsCommand}" />
-            </StackPanel>
-        </Border>
-
-        <!-- 4: タイムライン -->
-        <Grid Grid.Row="4" x:Name="TimelineRoot" Background="{ThemeResource LayerFillColorDefaultBrush}" BorderThickness="0,1,0,0" BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}">
+        <Grid Padding="10" RowSpacing="0">
             <Grid.RowDefinitions>
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="*" />
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
                 <RowDefinition Height="Auto" />
                 <RowDefinition Height="Auto" />
                 <RowDefinition Height="Auto" />
             </Grid.RowDefinitions>
 
-            <!-- 高さ調節のつまみ（ui-spec §2） -->
-            <Grid Grid.Row="0" Height="6" Background="Transparent" ManipulationMode="TranslateY"
-                  PointerPressed="OnTimelineResizePressed" PointerMoved="OnTimelineResizeMoved" PointerReleased="OnTimelineResizeReleased"
-                  PointerEntered="OnTimelineResizeEntered">
-                <Border Height="2" VerticalAlignment="Center" Background="{ThemeResource DividerStrokeColorDefaultBrush}" />
-            </Grid>
+            <!-- 0: ヘッダ（ファイル情報と録画の切り替え） -->
+            <views:CardSurface Grid.Row="0" Margin="0,0,0,10" Padding="16,12,14,12">
+                <Grid ColumnSpacing="12">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
 
-            <Grid Grid.Row="1" x:Name="TimelineClipHost" Height="172">
-                <Canvas x:Name="TimelineCanvas" Background="Transparent" SizeChanged="OnTimelineSizeChanged"
-                        PointerMoved="OnTimelinePointerMoved"
-                        PointerPressed="OnTimelinePointerPressed"
-                        PointerReleased="OnTimelinePointerReleased"
-                        PointerExited="OnTimelinePointerExited"
-                        PointerWheelChanged="OnTimelinePointerWheel"
-                        DoubleTapped="OnTimelineDoubleTapped"
-                        RightTapped="OnTimelineRightTapped" />
-            </Grid>
+                    <Button Grid.Column="0" Style="{StaticResource CT.ButtonPrimary}" Content="開く"
+                            VerticalAlignment="Center" Command="{Binding OpenCommand}" />
 
-            <Grid Grid.Row="2" Padding="0,2,0,0">
-                <ScrollBar x:Name="TimelineScrollBar" Orientation="Horizontal" Height="16"
-                           IndicatorMode="MouseIndicator" ValueChanged="OnTimelineScrollChanged" />
-            </Grid>
-        </Grid>
+                    <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
+                        <StackPanel Orientation="Horizontal" Spacing="8">
+                            <TextBlock Text="{Binding SourceFileName}" Style="{StaticResource CT.BodyStrong}"
+                                       TextTrimming="CharacterEllipsis" MaxWidth="360" VerticalAlignment="Center" />
+                            <Border Style="{StaticResource CT.Chip}"
+                                    Visibility="{Binding SessionStatusText, Converter={StaticResource TextToVisible}}">
+                                <TextBlock Text="{Binding SessionStatusText}" Style="{StaticResource CT.Caption}" />
+                            </Border>
+                        </StackPanel>
+                        <TextBlock Text="{Binding SourceInfoText}" Style="{StaticResource CT.Caption}"
+                                   TextTrimming="CharacterEllipsis" />
+                    </StackPanel>
 
-        <!-- 5: 狭いときの横並びクリップ一覧と、保存結果・削除確認（ui-spec §2・§7） -->
-        <ScrollViewer Grid.Row="5" x:Name="NarrowClipPanel" Visibility="Collapsed"
-                      HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Auto"
-                      MaxHeight="260"
-                      Padding="10,6" Background="{ThemeResource LayerFillColorDefaultBrush}">
-            <StackPanel Spacing="8">
-                <ItemsControl ItemsSource="{Binding Clips}"
-                              Visibility="{Binding IsResultScreen, Converter={StaticResource InverseBoolToVisible}}">
-                    <ItemsControl.ItemsPanel>
-                        <ItemsPanelTemplate>
-                            <StackPanel Orientation="Horizontal" Spacing="8" />
-                        </ItemsPanelTemplate>
-                    </ItemsControl.ItemsPanel>
-                    <ItemsControl.ItemTemplate>
-                        <DataTemplate>
-                            <views:ClipCard Width="260" />
-                        </DataTemplate>
-                    </ItemsControl.ItemTemplate>
-                </ItemsControl>
+                    <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                        <Button Style="{StaticResource CT.Button}" Content="◀ 前の録画"
+                                Command="{Binding PreviousRecordingCommand}" />
+                        <TextBlock Text="{Binding RecordingPositionText}" Style="{StaticResource CT.Caption}"
+                                   VerticalAlignment="Center" MinWidth="34" TextAlignment="Center" />
+                        <Button Style="{StaticResource CT.Button}" Content="次の録画 ▶"
+                                Command="{Binding NextRecordingCommand}" />
+                    </StackPanel>
 
-                <!-- 保存中の進捗 -->
-                <StackPanel Spacing="2" Visibility="{Binding ExportProgressVisible, Converter={StaticResource BoolToVisible}}">
-                    <TextBlock Text="{Binding ExportStageText}" FontSize="12" FontWeight="SemiBold" />
-                    <TextBlock Text="{Binding ExportClipProgressText}" FontSize="11" Opacity="0.8" />
-                    <ProgressBar Value="{Binding ExportProgressValue}" Maximum="100" Height="4" />
-                    <Button Content="キャンセル" Style="{StaticResource SmallButtonStyle}" HorizontalAlignment="Left"
-                            Command="{Binding CancelExportCommand}" />
-                </StackPanel>
+                    <TextBlock Grid.Column="3" />
+                    <Button Grid.Column="4" Style="{StaticResource CT.ButtonIcon}" Content="?"
+                            VerticalAlignment="Center" Command="{Binding ToggleHelpCommand}"
+                            ToolTipService.ToolTip="ショートカット一覧 (?)" />
+                </Grid>
+            </views:CardSurface>
 
-                <!-- 保存結果 -->
-                <StackPanel Spacing="6" Visibility="{Binding IsResultScreen, Converter={StaticResource BoolToVisible}}">
-                    <TextBlock Text="保存結果" FontWeight="SemiBold" FontSize="12" />
-                    <TextBlock Text="{Binding ResultsSummaryText}" FontSize="12" TextWrapping="Wrap" />
-                    <ItemsControl ItemsSource="{Binding ExportResults}">
-                        <ItemsControl.ItemsPanel>
-                            <ItemsPanelTemplate>
-                                <StackPanel Orientation="Horizontal" Spacing="8" />
-                            </ItemsPanelTemplate>
-                        </ItemsControl.ItemsPanel>
-                        <ItemsControl.ItemTemplate>
-                            <DataTemplate>
-                                <Border Width="240" Padding="6" CornerRadius="4"
-                                        Background="{ThemeResource CardBackgroundFillColorDefaultBrush}">
-                                    <StackPanel Spacing="2">
-                                        <TextBlock Text="{Binding OutputFileName}" FontSize="12" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
-                                        <TextBlock Text="{Binding SummaryLine}" FontSize="11" Opacity="0.8" />
-                                        <StackPanel Orientation="Horizontal" Spacing="4">
-                                            <Button Content="再生" Style="{StaticResource SmallButtonStyle}" Command="{Binding PlayCommand}" />
-                                            <Button Content="フォルダーで表示" Style="{StaticResource SmallButtonStyle}" Command="{Binding ShowInFolderCommand}" />
-                                        </StackPanel>
+            <!-- 1: プレビュー + 右パネル -->
+            <Grid Grid.Row="1" Margin="0,0,0,10" ColumnSpacing="10">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+
+                <!-- プレビュー: 映像は XAML で描かず、placeholder の矩形だけをホストへ通知する。
+                     placeholder は角丸にせず（HWND は矩形）、カードの内側に余白を残して置く。 -->
+                <views:CardSurface Grid.Column="0" Padding="12">
+                    <Border CornerRadius="10" Background="{ThemeResource CT.PreviewWellBrush}" Padding="8">
+                        <Grid x:Name="PreviewArea" MinHeight="0" SizeChanged="OnPreviewAreaSizeChanged">
+                            <Border x:Name="PreviewSurface" Background="Transparent"
+                                    HorizontalAlignment="Center" VerticalAlignment="Center" />
+
+                            <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="6">
+                                <TextBlock Text="プレビュー" FontSize="14" Opacity="0.6" HorizontalAlignment="Center"
+                                           Foreground="White" />
+                                <TextBlock Text="映像はホストの HWND に表示されます（XAML では描画しません）"
+                                           FontSize="11" Opacity="0.5" HorizontalAlignment="Center" Foreground="White" />
+                            </StackPanel>
+
+                            <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="12"
+                                        Visibility="{Binding IsEmptyScreen, Converter={StaticResource BoolToVisible}}">
+                                <TextBlock Text="動画を開いて、残す範囲を選びます" Style="{StaticResource CT.Title}"
+                                           Foreground="White" HorizontalAlignment="Center" />
+                                <Button Content="動画を開く" Style="{StaticResource CT.ButtonPrimary}"
+                                        HorizontalAlignment="Center" Command="{Binding OpenCommand}" />
+                                <TextBlock Text="このウィンドウに MP4 をドロップしても開けます" Style="{StaticResource CT.Caption}"
+                                           Foreground="White" Opacity="0.7" HorizontalAlignment="Center" />
+                            </StackPanel>
+
+                            <!-- 最近使った動画（ui-spec §3。最大10件・端末内のみ） -->
+                            <Border VerticalAlignment="Top" HorizontalAlignment="Right" Margin="4" Padding="12,10,12,10"
+                                    CornerRadius="12" MaxWidth="320"
+                                    Background="{ThemeResource CT.InnerPanelBrush}"
+                                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1"
+                                    Visibility="{Binding IsEmptyScreen, Converter={StaticResource BoolToVisible}}">
+                                <StackPanel Spacing="6"
+                                            Visibility="{Binding HasRecentVideos, Converter={StaticResource BoolToVisible}}">
+                                    <TextBlock Text="{Binding RecentVideosTitle}" Style="{StaticResource CT.SectionTitle}"
+                                               Foreground="White" />
+                                    <ItemsControl ItemsSource="{Binding RecentVideos}">
+                                        <ItemsControl.ItemTemplate>
+                                            <DataTemplate>
+                                                <Button Style="{StaticResource CT.ButtonGhost}"
+                                                        HorizontalAlignment="Stretch" HorizontalContentAlignment="Left"
+                                                        Foreground="White" Margin="0,1"
+                                                        ToolTipService.ToolTip="{Binding TooltipText}"
+                                                        Command="{Binding DataContext.OpenRecentCommand, ElementName=RootLayer}"
+                                                        CommandParameter="{Binding Path}">
+                                                    <TextBlock Text="{Binding FileName}" Style="{StaticResource CT.Caption}"
+                                                               Foreground="White" TextTrimming="CharacterEllipsis" />
+                                                </Button>
+                                            </DataTemplate>
+                                        </ItemsControl.ItemTemplate>
+                                    </ItemsControl>
+                                </StackPanel>
+                            </Border>
+
+                            <!-- 読み込みの段階と進捗 -->
+                            <Border VerticalAlignment="Top" HorizontalAlignment="Left" Margin="4" Padding="12,10,12,10"
+                                    CornerRadius="12" Background="{ThemeResource CT.InnerPanelBrush}"
+                                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1"
+                                    Visibility="{Binding IsLoadingScreen, Converter={StaticResource BoolToVisible}}">
+                                <StackPanel Spacing="8" Width="240">
+                                    <TextBlock Text="{Binding LoadingStageText}" Style="{StaticResource CT.Caption}"
+                                               Foreground="White" />
+                                    <ProgressBar Value="{Binding IndexProgress}" Maximum="100"
+                                                 Style="{StaticResource CT.ProgressThin}" />
+                                </StackPanel>
+                            </Border>
+                        </Grid>
+                    </Border>
+                </views:CardSurface>
+
+                <!-- 右パネル（1120 DIP 未満では畳む） -->
+                <views:CardSurface x:Name="RightPanel" Grid.Column="1" Width="320" Padding="16,14,16,14">
+                    <Grid>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="*" />
+                        </Grid.RowDefinitions>
+
+                        <StackPanel Grid.Row="0" Spacing="4" Margin="0,0,0,10">
+                            <TextBlock Text="クリップ" Style="{StaticResource CT.SectionTitle}" />
+                            <StackPanel Orientation="Horizontal" Spacing="8">
+                                <TextBlock Text="{Binding ClipCountText}" Style="{StaticResource CT.Body}" />
+                                <TextBlock Text="{Binding TotalText}" Style="{StaticResource CT.Caption}" />
+                            </StackPanel>
+                        </StackPanel>
+
+                        <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto"
+                                      Visibility="{Binding IsConfirmDeleteScreen, Converter={StaticResource InverseBoolToVisible}}">
+                            <StackPanel Spacing="10">
+                                <!-- 編集中の一覧 -->
+                                <ItemsControl ItemsSource="{Binding Clips}"
+                                              Visibility="{Binding IsResultScreen, Converter={StaticResource InverseBoolToVisible}}">
+                                    <ItemsControl.ItemTemplate>
+                                        <DataTemplate>
+                                            <views:ClipCard />
+                                        </DataTemplate>
+                                    </ItemsControl.ItemTemplate>
+                                </ItemsControl>
+
+                                <TextBlock Text="I で開始・O で終了、またはタイムラインをドラッグ"
+                                           Style="{StaticResource CT.Caption}" TextWrapping="Wrap"
+                                           Visibility="{Binding ShowEmptyClipsHint, Converter={StaticResource BoolToVisible}}" />
+
+                                <!-- 保存中の進捗 -->
+                                <Border Style="{StaticResource CT.InnerPanel}"
+                                        Visibility="{Binding ExportProgressVisible, Converter={StaticResource BoolToVisible}}">
+                                    <StackPanel Spacing="6">
+                                        <TextBlock Text="保存中" Style="{StaticResource CT.SectionTitle}" />
+                                        <TextBlock Text="{Binding ExportStageText}" Style="{StaticResource CT.Body}" />
+                                        <TextBlock Text="{Binding ExportClipProgressText}" Style="{StaticResource CT.Caption}" />
+                                        <ProgressBar Value="{Binding ExportProgressValue}" Maximum="100"
+                                                     Style="{StaticResource CT.ProgressThin}" />
+                                        <TextBlock Text="{Binding ExportElapsedText}" Style="{StaticResource CT.Caption}" />
+                                        <Button Content="キャンセル" Style="{StaticResource CT.ButtonSmall}"
+                                                HorizontalAlignment="Left" Command="{Binding CancelExportCommand}" />
                                     </StackPanel>
                                 </Border>
-                            </DataTemplate>
-                        </ItemsControl.ItemTemplate>
-                    </ItemsControl>
-                    <StackPanel Orientation="Horizontal" Spacing="6">
-                        <TextBlock Text="元動画は保持しています" FontSize="11" Opacity="0.8" VerticalAlignment="Center" />
-                        <TextBlock Text="{Binding StrongVerificationText}" FontSize="11" VerticalAlignment="Center" />
-                        <ProgressBar Value="{Binding StrongVerificationPercent}" Maximum="100" Width="120" Height="4" VerticalAlignment="Center" />
-                    </StackPanel>
-                    <StackPanel Orientation="Horizontal" Spacing="6"
-                                Visibility="{Binding IsPlayingOutput, Converter={StaticResource BoolToVisible}}">
-                        <TextBlock Text="{Binding OutputPlaybackText}" FontSize="11" VerticalAlignment="Center"
-                                   TextTrimming="CharacterEllipsis" MaxWidth="240" />
-                        <Button Content="元動画に戻る" Style="{StaticResource SmallButtonStyle}"
-                                Command="{Binding RestoreSourcePlaybackCommand}" />
-                    </StackPanel>
-                    <StackPanel Orientation="Horizontal" Spacing="6">
-                        <Button Content="{Binding RetryFailedText}" Style="{StaticResource SmallButtonStyle}"
-                                Command="{Binding RetryFailedCommand}"
-                                Visibility="{Binding HasFailedClips, Converter={StaticResource BoolToVisible}}" />
-                        <Button Content="{Binding DeleteSourceButtonText}" Style="{StaticResource SmallButtonStyle}"
-                                Command="{Binding RequestDeleteCommand}" IsEnabled="{Binding CanRequestDelete}" />
-                        <Button Content="編集に戻る" Style="{StaticResource SmallButtonStyle}" Command="{Binding BackToEditingCommand}" />
-                        <Button Content="次の録画へ" Style="{StaticResource SmallButtonStyle}" Command="{Binding NextRecordingFromResultCommand}" />
-                    </StackPanel>
-                </StackPanel>
 
-                <!-- 削除確認（初期フォーカスは「戻る」） -->
-                <Border Padding="8" CornerRadius="4" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
-                        Visibility="{Binding IsConfirmDeleteScreen, Converter={StaticResource BoolToVisible}}">
-                    <StackPanel Spacing="4" MaxWidth="520" HorizontalAlignment="Left">
-                        <TextBlock Text="元動画を削除しますか" FontWeight="SemiBold" />
-                        <TextBlock Text="{Binding ConfirmSourceName}" FontSize="12" TextWrapping="Wrap" />
-                        <TextBlock Text="{Binding ConfirmFreedText}" FontSize="12" FontWeight="SemiBold" />
-                        <TextBlock Text="{Binding ConfirmClipsText}" FontSize="11" Opacity="0.8" />
-                        <TextBlock Text="{Binding ConfirmWarningText}" FontSize="11" TextWrapping="Wrap"
-                                   Foreground="{ThemeResource SystemFillColorCriticalBrush}" />
-                        <TextBlock Text="{Binding ConfirmProgressText}" FontSize="11" TextWrapping="Wrap" Opacity="0.8" />
-                        <ProgressBar Value="{Binding StrongVerificationPercent}" Maximum="100" Height="4"
-                                     Visibility="{Binding IsConfirmProgressVisible, Converter={StaticResource BoolToVisible}}" />
+                                <!-- 保存結果 -->
+                                <StackPanel Spacing="10"
+                                            Visibility="{Binding IsResultScreen, Converter={StaticResource BoolToVisible}}">
+                                    <TextBlock Text="保存結果" Style="{StaticResource CT.SectionTitle}" />
+                                    <TextBlock Text="{Binding ResultsSummaryText}" Style="{StaticResource CT.Body}"
+                                               TextWrapping="Wrap" />
+                                    <ItemsControl ItemsSource="{Binding ExportResults}">
+                                        <ItemsControl.ItemTemplate>
+                                            <DataTemplate>
+                                                <Border Style="{StaticResource CT.InnerPanel}" Margin="0,0,0,8">
+                                                    <StackPanel Spacing="4">
+                                                        <TextBlock Text="{Binding OutputFileName}" Style="{StaticResource CT.BodyStrong}"
+                                                                   TextTrimming="CharacterEllipsis" />
+                                                        <TextBlock Text="{Binding SummaryLine}" Style="{StaticResource CT.Caption}" />
+                                                        <StackPanel Orientation="Horizontal" Spacing="6" Margin="0,2,0,0">
+                                                            <Button Content="再生" Style="{StaticResource CT.ButtonSmall}"
+                                                                    Command="{Binding PlayCommand}" />
+                                                            <Button Content="フォルダーで表示" Style="{StaticResource CT.ButtonSmall}"
+                                                                    Command="{Binding ShowInFolderCommand}" />
+                                                        </StackPanel>
+                                                    </StackPanel>
+                                                </Border>
+                                            </DataTemplate>
+                                        </ItemsControl.ItemTemplate>
+                                    </ItemsControl>
+
+                                    <Button Content="{Binding RetryFailedText}" Style="{StaticResource CT.ButtonSmall}"
+                                            HorizontalAlignment="Left" Command="{Binding RetryFailedCommand}"
+                                            Visibility="{Binding HasFailedClips, Converter={StaticResource BoolToVisible}}" />
+
+                                    <TextBlock Text="元動画は保持しています" Style="{StaticResource CT.Caption}" />
+
+                                    <!-- 出力の確認再生（ui-spec §5。実際の出力ファイルを開いて確認する） -->
+                                    <StackPanel Orientation="Horizontal" Spacing="8"
+                                                Visibility="{Binding IsPlayingOutput, Converter={StaticResource BoolToVisible}}">
+                                        <TextBlock Text="{Binding OutputPlaybackText}" Style="{StaticResource CT.Caption}"
+                                                   VerticalAlignment="Center" TextTrimming="CharacterEllipsis" MaxWidth="150" />
+                                        <Button Content="元動画に戻る" Style="{StaticResource CT.ButtonSmall}"
+                                                Command="{Binding RestoreSourcePlaybackCommand}" />
+                                    </StackPanel>
+
+                                    <!-- 削除前の強検証の進行（ui-spec §7） -->
+                                    <StackPanel Spacing="4">
+                                        <TextBlock Text="{Binding StrongVerificationText}" Style="{StaticResource CT.Caption}" />
+                                        <ProgressBar Value="{Binding StrongVerificationPercent}" Maximum="100"
+                                                     Style="{StaticResource CT.ProgressThin}" />
+                                        <TextBlock Text="{Binding StrongVerificationMessage}" Style="{StaticResource CT.Caption}"
+                                                   TextWrapping="Wrap" Opacity="0.8" />
+                                    </StackPanel>
+
+                                    <Button Content="{Binding DeleteSourceButtonText}" Style="{StaticResource CT.Button}"
+                                            HorizontalAlignment="Stretch" Command="{Binding RequestDeleteCommand}"
+                                            IsEnabled="{Binding CanRequestDelete}" />
+
+                                    <StackPanel Orientation="Horizontal" Spacing="8">
+                                        <Button Content="編集に戻る" Style="{StaticResource CT.ButtonSmall}"
+                                                Command="{Binding BackToEditingCommand}" />
+                                        <Button Content="次の録画へ" Style="{StaticResource CT.ButtonSmall}"
+                                                Command="{Binding NextRecordingFromResultCommand}" />
+                                    </StackPanel>
+                                </StackPanel>
+
+                                <!-- 元動画を削除した後（ui-spec §8 SourceRemoved） -->
+                                <StackPanel Spacing="10"
+                                            Visibility="{Binding IsSourceRemovedScreen, Converter={StaticResource BoolToVisible}}">
+                                    <TextBlock Text="元動画を削除しました" Style="{StaticResource CT.SectionTitle}" />
+                                    <TextBlock Text="保存したクリップは残っています。次の録画へ進めます。"
+                                               Style="{StaticResource CT.Caption}" TextWrapping="Wrap" />
+                                    <ItemsControl ItemsSource="{Binding ExportResults}">
+                                        <ItemsControl.ItemTemplate>
+                                            <DataTemplate>
+                                                <StackPanel Margin="0,0,0,8">
+                                                    <TextBlock Text="{Binding OutputFileName}" Style="{StaticResource CT.BodyStrong}"
+                                                               TextTrimming="CharacterEllipsis" />
+                                                    <TextBlock Text="{Binding SummaryLine}" Style="{StaticResource CT.Caption}" />
+                                                </StackPanel>
+                                            </DataTemplate>
+                                        </ItemsControl.ItemTemplate>
+                                    </ItemsControl>
+                                    <Button Content="次の録画へ" Style="{StaticResource CT.ButtonSmall}"
+                                            Command="{Binding NextRecordingFromResultCommand}" HorizontalAlignment="Left" />
+                                </StackPanel>
+                            </StackPanel>
+                        </ScrollViewer>
+
+                        <!-- 削除確認（確認中だけ上に重ねる） -->
+                        <Border Grid.Row="1" CornerRadius="12" Background="{ThemeResource LayerFillColorDefaultBrush}"
+                                Visibility="{Binding IsConfirmDeleteScreen, Converter={StaticResource BoolToVisible}}">
+                            <StackPanel Spacing="10" Padding="2">
+                                <TextBlock Text="元動画を削除しますか" Style="{StaticResource CT.SectionTitle}" />
+                                <TextBlock Text="{Binding ConfirmSourceName}" Style="{StaticResource CT.Body}" TextWrapping="Wrap" />
+                                <TextBlock Text="{Binding ConfirmFreedText}" Style="{StaticResource CT.BodyStrong}" />
+                                <TextBlock Text="{Binding ConfirmClipsText}" Style="{StaticResource CT.Caption}" />
+                                <TextBlock Text="{Binding ConfirmWarningText}" Style="{StaticResource CT.Caption}" TextWrapping="Wrap"
+                                           Foreground="{ThemeResource SystemFillColorCriticalBrush}" />
+                                <TextBlock Text="{Binding ConfirmProgressText}" Style="{StaticResource CT.Caption}" TextWrapping="Wrap" />
+                                <ProgressBar Value="{Binding StrongVerificationPercent}" Maximum="100"
+                                             Style="{StaticResource CT.ProgressThin}"
+                                             Visibility="{Binding IsConfirmProgressVisible, Converter={StaticResource BoolToVisible}}" />
+                                <Button Content="{Binding ConfirmDeleteButtonText}" HorizontalAlignment="Stretch"
+                                        Style="{StaticResource CT.ButtonPrimary}" Command="{Binding ConfirmDeleteCommand}"
+                                        IsEnabled="{Binding CanConfirmDelete}" />
+                                <Button x:Name="CancelDeleteButton" Content="戻る" HorizontalAlignment="Stretch"
+                                        Style="{StaticResource CT.Button}" Command="{Binding CancelDeleteCommand}" />
+                            </StackPanel>
+                        </Border>
+
+                        <!-- ショートカット一覧 -->
+                        <Border Grid.RowSpan="2" CornerRadius="12" Padding="12"
+                                Background="{ThemeResource LayerFillColorDefaultBrush}"
+                                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1"
+                                Visibility="{Binding IsHelpVisible, Converter={StaticResource BoolToVisible}}">
+                            <ScrollViewer>
+                                <StackPanel Spacing="8">
+                                    <TextBlock Text="ショートカット一覧" Style="{StaticResource CT.SectionTitle}" />
+                                    <TextBlock Text="{Binding HelpText}" Style="{StaticResource CT.Caption}"
+                                               TextWrapping="Wrap" FontFamily="Consolas" />
+                                    <Button Content="閉じる" Style="{StaticResource CT.ButtonSmall}"
+                                            HorizontalAlignment="Left" Command="{Binding CloseHelpCommand}" />
+                                </StackPanel>
+                            </ScrollViewer>
+                        </Border>
+                    </Grid>
+                </views:CardSurface>
+            </Grid>
+
+            <!-- 2: 再生バー -->
+            <views:CardSurface Grid.Row="2" Margin="0,0,0,10" Padding="16,10,14,10">
+                <Grid ColumnSpacing="12">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+
+                    <Button Grid.Column="0" Style="{StaticResource CT.ButtonIconAccent}"
+                            Command="{Binding PlayPauseCommand}" IsEnabled="{Binding CanPlay}"
+                            ToolTipService.ToolTip="再生/停止 (Space)">
+                        <FontIcon Glyph="{Binding PlayPauseGlyph}" FontSize="14" />
+                    </Button>
+
+                    <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                        <Button Style="{StaticResource CT.Button}" Content="{Binding PositionText}"
+                                FontFamily="Consolas" Command="{Binding BeginPositionInputCommand}"
+                                ToolTipService.ToolTip="クリックで時刻を入力" />
+                        <TextBlock Text="{Binding FrameText}" Style="{StaticResource CT.Caption}"
+                                   FontFamily="Consolas" VerticalAlignment="Center" />
+                        <TextBox x:Name="PositionInputBox"
+                                 Text="{Binding PositionInputText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                 Width="120" FontFamily="Consolas" Style="{StaticResource CT.TextBox}"
+                                 Visibility="{Binding IsPositionInputVisible, Converter={StaticResource BoolToVisible}}"
+                                 KeyDown="OnPositionInputKeyDown" />
+                    </StackPanel>
+
+                    <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                        <TextBlock Text="速度" Style="{StaticResource CT.Caption}" VerticalAlignment="Center" />
+                        <ComboBox ItemsSource="{Binding SpeedItems}" SelectedIndex="{Binding SelectedSpeedIndex, Mode=TwoWay}"
+                                  MinWidth="84" FontSize="12" CornerRadius="8" />
+                        <CheckBox Content="ループ" IsChecked="{Binding IsLoopChecked, Mode=TwoWay}" FontSize="12" />
+                    </StackPanel>
+
+                    <Border Grid.Column="3" Style="{StaticResource CT.ChipAccent}" HorizontalAlignment="Right">
                         <StackPanel Orientation="Horizontal" Spacing="6">
-                            <Button Content="{Binding ConfirmDeleteButtonText}"
-                                    Command="{Binding ConfirmDeleteCommand}" IsEnabled="{Binding CanConfirmDelete}" />
-                            <Button x:Name="CancelDeleteButtonNarrow" Content="戻る" Command="{Binding CancelDeleteCommand}" />
+                            <TextBlock Text="対象" FontSize="10" Foreground="{ThemeResource TextOnAccentFillColorPrimaryBrush}" />
+                            <TextBlock Text="{Binding TargetText}" Style="{StaticResource CT.Caption}"
+                                       Foreground="{ThemeResource TextOnAccentFillColorPrimaryBrush}" />
+                        </StackPanel>
+                    </Border>
+                </Grid>
+            </views:CardSurface>
+
+            <!-- 3: 通知帯（ui-spec §9）。GPU 再生の失敗と未完成出力の案内は操作ボタンを添える -->
+            <StackPanel Grid.Row="3" Spacing="10">
+                <views:CardSurface Padding="16,10,14,10" Margin="0,0,0,10"
+                                   Background="{ThemeResource SolidBackgroundFillColorTertiaryBrush}"
+                                   Visibility="{Binding NotificationVisible, Converter={StaticResource BoolToVisible}}">
+                    <StackPanel Orientation="Horizontal" Spacing="10">
+                        <TextBlock Text="●" Style="{StaticResource CT.NoticeDot}"
+                                   Visibility="{Binding NotificationIsProblem, Converter={StaticResource BoolToVisible}}" />
+                        <TextBlock Text="{Binding NotificationText}" Style="{StaticResource CT.Body}"
+                                   VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+                        <TextBlock Text="{Binding NotificationDetail}" Style="{StaticResource CT.Caption}"
+                                   VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+                        <Button Content="CPUで再生" Style="{StaticResource CT.ButtonSmall}"
+                                Command="{Binding PlayWithCpuCommand}"
+                                Visibility="{Binding PlaybackFailureVisible, Converter={StaticResource BoolToVisible}}" />
+                        <Button Content="再試行" Style="{StaticResource CT.ButtonSmall}"
+                                Command="{Binding RetryPlaybackCommand}"
+                                Visibility="{Binding PlaybackFailureVisible, Converter={StaticResource BoolToVisible}}" />
+                    </StackPanel>
+                </views:CardSurface>
+
+                <!-- 起動時の未完成出力の案内（technical-spec §8）。利用者が押したときだけ整理する -->
+                <views:CardSurface Padding="16,10,14,10" Margin="0,0,0,10"
+                                   Background="{ThemeResource SolidBackgroundFillColorTertiaryBrush}"
+                                   Visibility="{Binding ResidualNoticeVisible, Converter={StaticResource BoolToVisible}}">
+                    <StackPanel Orientation="Horizontal" Spacing="10">
+                        <TextBlock Text="●" Style="{StaticResource CT.NoticeDot}" />
+                        <TextBlock Text="{Binding ResidualNoticeText}" Style="{StaticResource CT.Body}"
+                                   VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+                        <Button Content="{Binding ResidualCleanupButtonText}" Style="{StaticResource CT.ButtonSmall}"
+                                Command="{Binding CleanupResidualsCommand}" />
+                    </StackPanel>
+                </views:CardSurface>
+            </StackPanel>
+
+            <!-- 4: タイムライン（角丸カードの内側。Canvas の座標系は変えない） -->
+            <views:CardSurface Grid.Row="4" x:Name="TimelineRoot" Margin="0,0,0,10" Padding="10,8,10,8">
+                <Grid>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                    </Grid.RowDefinitions>
+
+                    <!-- 高さ調節のつまみ（ui-spec §2） -->
+                    <Grid Grid.Row="0" Height="6" Background="Transparent" ManipulationMode="TranslateY"
+                          PointerPressed="OnTimelineResizePressed" PointerMoved="OnTimelineResizeMoved"
+                          PointerReleased="OnTimelineResizeReleased" PointerEntered="OnTimelineResizeEntered">
+                        <Border Height="2" Width="48" CornerRadius="1" VerticalAlignment="Center"
+                                Background="{ThemeResource DividerStrokeColorDefaultBrush}" />
+                    </Grid>
+
+                    <Grid Grid.Row="1" x:Name="TimelineClipHost" Height="144">
+                        <Canvas x:Name="TimelineCanvas" Background="Transparent" SizeChanged="OnTimelineSizeChanged"
+                                PointerMoved="OnTimelinePointerMoved"
+                                PointerPressed="OnTimelinePointerPressed"
+                                PointerReleased="OnTimelinePointerReleased"
+                                PointerExited="OnTimelinePointerExited"
+                                PointerWheelChanged="OnTimelinePointerWheel"
+                                DoubleTapped="OnTimelineDoubleTapped"
+                                RightTapped="OnTimelineRightTapped" />
+                    </Grid>
+
+                    <Grid Grid.Row="2" Padding="0,4,0,0">
+                        <ScrollBar x:Name="TimelineScrollBar" Orientation="Horizontal" Height="14"
+                                   IndicatorMode="MouseIndicator" ValueChanged="OnTimelineScrollChanged" />
+                    </Grid>
+                </Grid>
+            </views:CardSurface>
+
+            <!-- 5: 狭いときの横並びクリップ一覧と、保存結果・削除確認（ui-spec §2・§7） -->
+            <views:CardSurface Grid.Row="5" x:Name="NarrowClipPanel" Margin="0,0,0,10" MaxHeight="140"
+                               Padding="14,12,14,12" Visibility="Collapsed">
+                <ScrollViewer HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Auto">
+                    <StackPanel Spacing="10">
+                        <ItemsControl ItemsSource="{Binding Clips}"
+                                      Visibility="{Binding IsResultScreen, Converter={StaticResource InverseBoolToVisible}}">
+                            <ItemsControl.ItemsPanel>
+                                <ItemsPanelTemplate>
+                                    <StackPanel Orientation="Horizontal" Spacing="10" />
+                                </ItemsPanelTemplate>
+                            </ItemsControl.ItemsPanel>
+                            <ItemsControl.ItemTemplate>
+                                <DataTemplate>
+                                    <views:ClipCard Width="270" />
+                                </DataTemplate>
+                            </ItemsControl.ItemTemplate>
+                        </ItemsControl>
+
+                        <!-- 保存中の進捗 -->
+                        <StackPanel Spacing="4" Visibility="{Binding ExportProgressVisible, Converter={StaticResource BoolToVisible}}">
+                            <TextBlock Text="{Binding ExportStageText}" Style="{StaticResource CT.BodyStrong}" />
+                            <TextBlock Text="{Binding ExportClipProgressText}" Style="{StaticResource CT.Caption}" />
+                            <ProgressBar Value="{Binding ExportProgressValue}" Maximum="100"
+                                         Style="{StaticResource CT.ProgressThin}" />
+                            <Button Content="キャンセル" Style="{StaticResource CT.ButtonSmall}" HorizontalAlignment="Left"
+                                    Command="{Binding CancelExportCommand}" />
+                        </StackPanel>
+
+                        <!-- 保存結果 -->
+                        <StackPanel Spacing="10" Visibility="{Binding IsResultScreen, Converter={StaticResource BoolToVisible}}">
+                            <TextBlock Text="保存結果" Style="{StaticResource CT.SectionTitle}" />
+                            <TextBlock Text="{Binding ResultsSummaryText}" Style="{StaticResource CT.Body}" TextWrapping="Wrap" />
+                            <ItemsControl ItemsSource="{Binding ExportResults}">
+                                <ItemsControl.ItemsPanel>
+                                    <ItemsPanelTemplate>
+                                        <StackPanel Orientation="Horizontal" Spacing="10" />
+                                    </ItemsPanelTemplate>
+                                </ItemsControl.ItemsPanel>
+                                <ItemsControl.ItemTemplate>
+                                    <DataTemplate>
+                                        <Border Style="{StaticResource CT.InnerPanel}" Width="250">
+                                            <StackPanel Spacing="4">
+                                                <TextBlock Text="{Binding OutputFileName}" Style="{StaticResource CT.BodyStrong}"
+                                                           TextTrimming="CharacterEllipsis" />
+                                                <TextBlock Text="{Binding SummaryLine}" Style="{StaticResource CT.Caption}" />
+                                                <StackPanel Orientation="Horizontal" Spacing="6">
+                                                    <Button Content="再生" Style="{StaticResource CT.ButtonSmall}"
+                                                            Command="{Binding PlayCommand}" />
+                                                    <Button Content="フォルダーで表示" Style="{StaticResource CT.ButtonSmall}"
+                                                            Command="{Binding ShowInFolderCommand}" />
+                                                </StackPanel>
+                                            </StackPanel>
+                                        </Border>
+                                    </DataTemplate>
+                                </ItemsControl.ItemTemplate>
+                            </ItemsControl>
+                            <StackPanel Orientation="Horizontal" Spacing="8">
+                                <TextBlock Text="元動画は保持しています" Style="{StaticResource CT.Caption}" VerticalAlignment="Center" />
+                                <TextBlock Text="{Binding StrongVerificationText}" Style="{StaticResource CT.Caption}" VerticalAlignment="Center" />
+                                <ProgressBar Value="{Binding StrongVerificationPercent}" Maximum="100" Width="140"
+                                             Style="{StaticResource CT.ProgressThin}" VerticalAlignment="Center" />
+                            </StackPanel>
+                            <StackPanel Orientation="Horizontal" Spacing="8"
+                                        Visibility="{Binding IsPlayingOutput, Converter={StaticResource BoolToVisible}}">
+                                <TextBlock Text="{Binding OutputPlaybackText}" Style="{StaticResource CT.Caption}"
+                                           VerticalAlignment="Center" TextTrimming="CharacterEllipsis" MaxWidth="240" />
+                                <Button Content="元動画に戻る" Style="{StaticResource CT.ButtonSmall}"
+                                        Command="{Binding RestoreSourcePlaybackCommand}" />
+                            </StackPanel>
+                            <StackPanel Orientation="Horizontal" Spacing="8">
+                                <Button Content="{Binding RetryFailedText}" Style="{StaticResource CT.ButtonSmall}"
+                                        Command="{Binding RetryFailedCommand}"
+                                        Visibility="{Binding HasFailedClips, Converter={StaticResource BoolToVisible}}" />
+                                <Button Content="{Binding DeleteSourceButtonText}" Style="{StaticResource CT.ButtonSmall}"
+                                        Command="{Binding RequestDeleteCommand}" IsEnabled="{Binding CanRequestDelete}" />
+                                <Button Content="編集に戻る" Style="{StaticResource CT.ButtonSmall}"
+                                        Command="{Binding BackToEditingCommand}" />
+                                <Button Content="次の録画へ" Style="{StaticResource CT.ButtonSmall}"
+                                        Command="{Binding NextRecordingFromResultCommand}" />
+                            </StackPanel>
+                        </StackPanel>
+
+                        <!-- 削除確認（初期フォーカスは「戻る」） -->
+                        <Border Style="{StaticResource CT.InnerPanel}" MaxWidth="560" HorizontalAlignment="Left"
+                                Visibility="{Binding IsConfirmDeleteScreen, Converter={StaticResource BoolToVisible}}">
+                            <StackPanel Spacing="8">
+                                <TextBlock Text="元動画を削除しますか" Style="{StaticResource CT.SectionTitle}" />
+                                <TextBlock Text="{Binding ConfirmSourceName}" Style="{StaticResource CT.Body}" TextWrapping="Wrap" />
+                                <TextBlock Text="{Binding ConfirmFreedText}" Style="{StaticResource CT.BodyStrong}" />
+                                <TextBlock Text="{Binding ConfirmClipsText}" Style="{StaticResource CT.Caption}" />
+                                <TextBlock Text="{Binding ConfirmWarningText}" Style="{StaticResource CT.Caption}" TextWrapping="Wrap"
+                                           Foreground="{ThemeResource SystemFillColorCriticalBrush}" />
+                                <TextBlock Text="{Binding ConfirmProgressText}" Style="{StaticResource CT.Caption}" TextWrapping="Wrap" />
+                                <ProgressBar Value="{Binding StrongVerificationPercent}" Maximum="100"
+                                             Style="{StaticResource CT.ProgressThin}"
+                                             Visibility="{Binding IsConfirmProgressVisible, Converter={StaticResource BoolToVisible}}" />
+                                <StackPanel Orientation="Horizontal" Spacing="8">
+                                    <Button Content="{Binding ConfirmDeleteButtonText}" Style="{StaticResource CT.ButtonPrimary}"
+                                            Command="{Binding ConfirmDeleteCommand}" IsEnabled="{Binding CanConfirmDelete}" />
+                                    <Button x:Name="CancelDeleteButtonNarrow" Content="戻る" Style="{StaticResource CT.Button}"
+                                            Command="{Binding CancelDeleteCommand}" />
+                                </StackPanel>
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+                </ScrollViewer>
+            </views:CardSurface>
+
+            <!-- 6: 保存バー -->
+            <views:CardSurface Grid.Row="6" Padding="16,12,16,12">
+                <Grid ColumnSpacing="14">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+
+                    <StackPanel Grid.Column="0" Spacing="6">
+                        <StackPanel Orientation="Horizontal" Spacing="10">
+                            <TextBlock Text="保存先" Style="{StaticResource CT.Caption}" VerticalAlignment="Center" />
+                            <TextBlock Text="{Binding OutputDirectoryText}" Style="{StaticResource CT.Body}"
+                                       VerticalAlignment="Center" TextTrimming="CharacterEllipsis" MaxWidth="360" />
+                            <Button Content="変更" Style="{StaticResource CT.ButtonSmall}"
+                                    Command="{Binding ChangeOutputFolderCommand}" />
+                            <TextBlock Text="{Binding FreeSpaceText}" Style="{StaticResource CT.Body}"
+                                       VerticalAlignment="Center" Opacity="0.85" />
+                            <TextBlock Text="{Binding EstimatedIncreaseText}" Style="{StaticResource CT.Body}"
+                                       VerticalAlignment="Center" />
+                        </StackPanel>
+                        <StackPanel Orientation="Horizontal" Spacing="10">
+                            <TextBlock Text="{Binding SourceDeletionText}" Style="{StaticResource CT.Caption}" />
+                            <TextBlock Text="{Binding ExportDisabledReasonText}" Style="{StaticResource CT.Caption}"
+                                       Foreground="{ThemeResource SystemFillColorCautionBrush}"
+                                       Visibility="{Binding ExportDisabledReasonVisible, Converter={StaticResource BoolToVisible}}" />
                         </StackPanel>
                     </StackPanel>
-                </Border>
-            </StackPanel>
-        </ScrollViewer>
 
-        <!-- 6: 保存バー -->
-        <Grid Grid.Row="6" Padding="10,6" ColumnSpacing="10"
-              Background="{ThemeResource LayerFillColorDefaultBrush}"
-              BorderThickness="0,1,0,0" BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}">
-            <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="*" />
-                <ColumnDefinition Width="Auto" />
-            </Grid.ColumnDefinitions>
-            <StackPanel Grid.Column="0" Spacing="2">
-                <StackPanel Orientation="Horizontal" Spacing="8">
-                    <TextBlock Text="保存先" FontSize="11" Opacity="0.7" VerticalAlignment="Center" />
-                    <TextBlock Text="{Binding OutputDirectoryText}" FontSize="12" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" MaxWidth="360" />
-                    <Button Content="変更" Style="{StaticResource SmallButtonStyle}" Command="{Binding ChangeOutputFolderCommand}" />
-                    <TextBlock Text="{Binding FreeSpaceText}" FontSize="12" VerticalAlignment="Center" Opacity="0.85" />
-                    <TextBlock Text="{Binding EstimatedIncreaseText}" FontSize="12" VerticalAlignment="Center" />
-                </StackPanel>
-                <StackPanel Orientation="Horizontal" Spacing="8">
-                    <TextBlock Text="{Binding SourceDeletionText}" FontSize="11" Opacity="0.8" />
-                    <TextBlock Text="{Binding ExportDisabledReasonText}" FontSize="11"
-                               Foreground="{ThemeResource SystemFillColorCautionBrush}"
-                               Visibility="{Binding ExportDisabledReasonVisible, Converter={StaticResource BoolToVisible}}" />
-                </StackPanel>
-            </StackPanel>
-            <Button Grid.Column="1" Content="{Binding SaveButtonText}" Command="{Binding ExportCommand}"
-                    IsEnabled="{Binding CanExport}" VerticalAlignment="Center"
-                    ToolTipService.ToolTip="保存 (Ctrl+Enter)" />
+                    <Button Grid.Column="1" Content="{Binding SaveButtonText}" Command="{Binding ExportCommand}"
+                            Style="{StaticResource CT.ButtonPrimary}" IsEnabled="{Binding CanExport}"
+                            VerticalAlignment="Center" ToolTipService.ToolTip="保存 (Ctrl+Enter)" />
+                </Grid>
+            </views:CardSurface>
         </Grid>
     </Grid>
 </UserControl>

@@ -77,6 +77,14 @@ internal static class NativeMethods
         public readonly int Height => Bottom - Top;
     }
 
+    [DllImport("dwmapi.dll")]
+    public static extern int DwmSetWindowAttribute(IntPtr hwnd, int attribute, ref int value, int size);
+
+    /// <summary>DWMWA_USE_IMMERSIVE_DARK_MODE（Windows 10 20H1 以降）。</summary>
+    public const int DWMWA_USE_IMMERSIVE_DARK_MODE = 20;
+
+    public const int WM_SETTINGCHANGE = 0x001A;
+
     [StructLayout(LayoutKind.Sequential)]
     public struct MINMAXINFO
     {

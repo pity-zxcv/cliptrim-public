@@ -65,6 +65,8 @@ internal sealed class MainWindow : NativeWindow, IPreviewSurfaceHost
 
     protected override void OnCreated()
     {
+        ApplyTitleBarTheme();
+
         // 診断用: 起動直後に映像 HWND を仮の矩形へ置く（MainView からの通知が来たら上書きされる）。
 
         NativeMethods.GetClientRect(Handle, out var client);
@@ -152,10 +154,47 @@ internal sealed class MainWindow : NativeWindow, IPreviewSurfaceHost
         }
     }
 
+    /// <summary>
+    /// タイトルバーをシステムのテーマ（ライト/ダーク）へ合わせる。Mica の見た目と揃えるための最小限の調整で、
+    /// ネイティブのタイトルバー自体は差し替えない（ui-spec §2）。
+    /// </summary>
+    private void ApplyTitleBarTheme()
+    {
+        if (!IsHandleCreated) return;
+        try
+        {
+            var dark = IsSystemDarkTheme();
+            var value = dark ? 1 : 0;
+            NativeMethods.DwmSetWindowAttribute(Handle, NativeMethods.DWMWA_USE_IMMERSIVE_DARK_MODE, ref value, sizeof(int));
+        }
+        catch (Exception ex)
+        {
+            Log.Write("title bar theme failed: " + ex.Message);
+        }
+    }
+
+    private static bool IsSystemDarkTheme()
+    {
+        try
+        {
+            using var key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(
+                @"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+            return key?.GetValue("AppsUseLightTheme") is int value && value == 0;
+        }
+        catch (Exception)
+        {
+            return true;
+        }
+    }
+
     protected override IntPtr OnMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam)
     {
         switch (msg)
         {
+            case NativeMethods.WM_SETTINGCHANGE:
+                // ライト/ダーク切り替えに追従する。
+                ApplyTitleBarTheme();
+                return IntPtr.Zero;
             case NativeMethods.WM_SIZE:
                 LayoutClientArea();
                 return IntPtr.Zero;

@@ -1,0 +1,335 @@
+<ResourceDictionary
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:views="using:ClipTrim.WinUI.Views">
+
+    <!--
+        ClipTrim の表示トークン（色・角丸・余白・文字・ボタン・カード・影）。
+        色は WinUI の ThemeResource を正本にし、この辞書で足すのは
+        「テーマごとに変える必要がある半透明の色」だけにする（ライト/ダーク両対応）。
+        数値（角丸・余白・文字サイズ）は、ここを直せば画面全体へ効くようにまとめる。
+    -->
+    <ResourceDictionary.ThemeDictionaries>
+        <!-- Default はダークテーマ（Windows の既定の ThemeDictionaries の慣習に合わせる）。 -->
+        <ResourceDictionary x:Key="Default">
+            <SolidColorBrush x:Key="CT.ShadowBrush" Color="#59000000" />
+            <SolidColorBrush x:Key="CT.ShadowBrushSoft" Color="#33000000" />
+            <SolidColorBrush x:Key="CT.PreviewWellBrush" Color="#32000000" />
+            <SolidColorBrush x:Key="CT.ButtonHoverBrush" Color="#1FFFFFFF" />
+            <SolidColorBrush x:Key="CT.ButtonPressedBrush" Color="#33FFFFFF" />
+            <SolidColorBrush x:Key="CT.InnerPanelBrush" Color="#14FFFFFF" />
+            <SolidColorBrush x:Key="CT.WindowEdgeBrush" Color="#26FFFFFF" />
+        </ResourceDictionary>
+        <ResourceDictionary x:Key="Light">
+            <SolidColorBrush x:Key="CT.ShadowBrush" Color="#14000000" />
+            <SolidColorBrush x:Key="CT.ShadowBrushSoft" Color="#0A000000" />
+            <SolidColorBrush x:Key="CT.PreviewWellBrush" Color="#14000000" />
+            <SolidColorBrush x:Key="CT.ButtonHoverBrush" Color="#0F000000" />
+            <SolidColorBrush x:Key="CT.ButtonPressedBrush" Color="#1F000000" />
+            <SolidColorBrush x:Key="CT.InnerPanelBrush" Color="#0A000000" />
+            <SolidColorBrush x:Key="CT.WindowEdgeBrush" Color="#14000000" />
+        </ResourceDictionary>
+        <ResourceDictionary x:Key="HighContrast">
+            <SolidColorBrush x:Key="CT.ShadowBrush" Color="Transparent" />
+            <SolidColorBrush x:Key="CT.ShadowBrushSoft" Color="Transparent" />
+            <SolidColorBrush x:Key="CT.PreviewWellBrush" Color="Transparent" />
+            <SolidColorBrush x:Key="CT.ButtonHoverBrush" Color="Transparent" />
+            <SolidColorBrush x:Key="CT.ButtonPressedBrush" Color="Transparent" />
+            <SolidColorBrush x:Key="CT.InnerPanelBrush" Color="Transparent" />
+            <SolidColorBrush x:Key="CT.WindowEdgeBrush" Color="Transparent" />
+        </ResourceDictionary>
+    </ResourceDictionary.ThemeDictionaries>
+
+    <!-- ===== 角丸 ===== -->
+    <x:Double x:Key="CT.RadiusCardDouble">16</x:Double>
+    <x:Double x:Key="CT.RadiusInnerDouble">12</x:Double>
+    <x:Double x:Key="CT.RadiusControlDouble">9</x:Double>
+    <x:Double x:Key="CT.RadiusChipDouble">6</x:Double>
+
+    <!-- ===== 余白 ===== -->
+    <Thickness x:Key="CT.PadCard">18,16,18,16</Thickness>
+    <Thickness x:Key="CT.PadCardTight">14,12,14,12</Thickness>
+    <Thickness x:Key="CT.PadInner">14</Thickness>
+    <Thickness x:Key="CT.PadControl">14,7,14,7</Thickness>
+    <Thickness x:Key="CT.PadControlSmall">10,5,10,5</Thickness>
+    <Thickness x:Key="CT.GapCard">6</Thickness>
+
+    <!-- ===== 文字 ===== -->
+    <x:Double x:Key="CT.FontCaption">11</x:Double>
+    <x:Double x:Key="CT.FontBody">12</x:Double>
+    <x:Double x:Key="CT.FontBodyLarge">13</x:Double>
+    <x:Double x:Key="CT.FontTitle">15</x:Double>
+
+    <Style x:Key="CT.Title" TargetType="TextBlock">
+        <Setter Property="FontSize" Value="{StaticResource CT.FontTitle}" />
+        <Setter Property="FontWeight" Value="SemiBold" />
+        <Setter Property="Foreground" Value="{ThemeResource TextFillColorPrimaryBrush}" />
+        <Setter Property="LineHeight" Value="22" />
+        <Setter Property="TextWrapping" Value="NoWrap" />
+    </Style>
+
+    <Style x:Key="CT.SectionTitle" TargetType="TextBlock">
+        <Setter Property="FontSize" Value="{StaticResource CT.FontBodyLarge}" />
+        <Setter Property="FontWeight" Value="SemiBold" />
+        <Setter Property="Foreground" Value="{ThemeResource TextFillColorPrimaryBrush}" />
+        <Setter Property="LineHeight" Value="20" />
+        <Setter Property="CharacterSpacing" Value="10" />
+    </Style>
+
+    <Style x:Key="CT.BodyStrong" TargetType="TextBlock">
+        <Setter Property="FontSize" Value="{StaticResource CT.FontBody}" />
+        <Setter Property="FontWeight" Value="SemiBold" />
+        <Setter Property="Foreground" Value="{ThemeResource TextFillColorPrimaryBrush}" />
+        <Setter Property="LineHeight" Value="18" />
+    </Style>
+
+    <Style x:Key="CT.Body" TargetType="TextBlock">
+        <Setter Property="FontSize" Value="{StaticResource CT.FontBody}" />
+        <Setter Property="Foreground" Value="{ThemeResource TextFillColorPrimaryBrush}" />
+        <Setter Property="LineHeight" Value="18" />
+    </Style>
+
+    <Style x:Key="CT.Caption" TargetType="TextBlock">
+        <Setter Property="FontSize" Value="{StaticResource CT.FontCaption}" />
+        <Setter Property="Foreground" Value="{ThemeResource TextFillColorSecondaryBrush}" />
+        <Setter Property="LineHeight" Value="16" />
+    </Style>
+
+    <Style x:Key="CT.Numeric" TargetType="TextBlock">
+        <Setter Property="FontFamily" Value="Consolas" />
+        <Setter Property="FontSize" Value="{StaticResource CT.FontBody}" />
+        <Setter Property="Foreground" Value="{ThemeResource TextFillColorPrimaryBrush}" />
+        <Setter Property="LineHeight" Value="18" />
+    </Style>
+
+    <!-- ===== カード ===== -->
+    <!--
+        角丸カード + 軽い影。影はカードの背後に半透明の角丸を 2 層置いて表す
+        （Translation で下へずらすだけなのでレイアウトに影響せず、ThemeShadow の対応状況に左右されない）。
+        影の層は IsHitTestVisible=False。カード間は 12 DIP 以上あける前提で重なりを避ける。
+    -->
+    <Style TargetType="views:CardSurface">
+        <Setter Property="HorizontalAlignment" Value="Stretch" />
+        <Setter Property="VerticalAlignment" Value="Stretch" />
+        <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+        <Setter Property="VerticalContentAlignment" Value="Stretch" />
+        <Setter Property="Padding" Value="{StaticResource CT.PadCard}" />
+        <Setter Property="Background" Value="{ThemeResource LayerFillColorDefaultBrush}" />
+        <Setter Property="BorderBrush" Value="{ThemeResource CardStrokeColorDefaultBrush}" />
+        <Setter Property="BorderThickness" Value="1" />
+        <Setter Property="CornerRadius" Value="16" />
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="views:CardSurface">
+                    <Grid>
+                        <Border x:Name="ShadowFar"
+                                Background="{ThemeResource CT.ShadowBrushSoft}"
+                                CornerRadius="{TemplateBinding CornerRadius}"
+                                Translation="0,7,0"
+                                IsHitTestVisible="False" />
+                        <Border x:Name="ShadowNear"
+                                Background="{ThemeResource CT.ShadowBrush}"
+                                CornerRadius="{TemplateBinding CornerRadius}"
+                                Translation="0,3,0"
+                                IsHitTestVisible="False" />
+                        <Border x:Name="Surface"
+                                Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                CornerRadius="{TemplateBinding CornerRadius}">
+                            <ContentPresenter
+                                Content="{TemplateBinding Content}"
+                                ContentTemplate="{TemplateBinding ContentTemplate}"
+                                Padding="{TemplateBinding Padding}"
+                                HorizontalContentAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                VerticalContentAlignment="{TemplateBinding VerticalContentAlignment}" />
+                        </Border>
+                    </Grid>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
+    <!-- カード内の小パネル（保存結果の行など） -->
+    <Style x:Key="CT.InnerPanel" TargetType="Border">
+        <Setter Property="CornerRadius" Value="12" />
+        <Setter Property="Background" Value="{ThemeResource CT.InnerPanelBrush}" />
+        <Setter Property="BorderThickness" Value="1" />
+        <Setter Property="BorderBrush" Value="{ThemeResource DividerStrokeColorDefaultBrush}" />
+        <Setter Property="Padding" Value="12,10,12,10" />
+    </Style>
+
+    <!-- バッジ（「対象」「余白 +1.5秒」など） -->
+    <Style x:Key="CT.Chip" TargetType="Border">
+        <Setter Property="CornerRadius" Value="6" />
+        <Setter Property="Background" Value="{ThemeResource SubtleFillColorSecondaryBrush}" />
+        <Setter Property="BorderThickness" Value="1" />
+        <Setter Property="BorderBrush" Value="{ThemeResource CardStrokeColorDefaultBrush}" />
+        <Setter Property="Padding" Value="7,2,7,2" />
+        <Setter Property="VerticalAlignment" Value="Center" />
+    </Style>
+
+    <Style x:Key="CT.ChipAccent" TargetType="Border" BasedOn="{StaticResource CT.Chip}">
+        <Setter Property="Background" Value="{ThemeResource AccentFillColorDefaultBrush}" />
+        <Setter Property="BorderBrush" Value="{ThemeResource AccentFillColorDefaultBrush}" />
+    </Style>
+
+    <!-- ===== ボタン ===== -->
+    <!--
+        角丸 9。ホバーで 1.03 倍（140ms）と背景の色変化、押下で 0.985 倍。
+        変形は RenderTransform なのでレイアウトに影響しない。毎フレーム動く要素には使わない。
+    -->
+    <ControlTemplate x:Key="CT.ButtonTemplate" TargetType="Button">
+        <Grid x:Name="ButtonRoot" RenderTransformOrigin="0.5,0.5" Background="Transparent">
+            <Grid.RenderTransform>
+                <ScaleTransform x:Name="ButtonScale" ScaleX="1" ScaleY="1" />
+            </Grid.RenderTransform>
+            <Border x:Name="ButtonSurface"
+                    Background="{TemplateBinding Background}"
+                    BorderBrush="{TemplateBinding BorderBrush}"
+                    BorderThickness="{TemplateBinding BorderThickness}"
+                    CornerRadius="{TemplateBinding CornerRadius}" />
+            <ContentPresenter
+                x:Name="ButtonContent"
+                Content="{TemplateBinding Content}"
+                ContentTemplate="{TemplateBinding ContentTemplate}"
+                Padding="{TemplateBinding Padding}"
+                HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
+                VerticalAlignment="{TemplateBinding VerticalContentAlignment}" />
+            <VisualStateManager.VisualStateGroups>
+                <VisualStateGroup x:Name="CommonStates">
+                    <VisualState x:Name="Normal">
+                        <Storyboard>
+                            <DoubleAnimation Storyboard.TargetName="ButtonScale" Storyboard.TargetProperty="ScaleX"
+                                             To="1" Duration="0:0:0.14" EnableDependentAnimation="True" />
+                            <DoubleAnimation Storyboard.TargetName="ButtonScale" Storyboard.TargetProperty="ScaleY"
+                                             To="1" Duration="0:0:0.14" EnableDependentAnimation="True" />
+                        </Storyboard>
+                    </VisualState>
+                    <VisualState x:Name="PointerOver">
+                        <VisualState.Setters>
+                            <Setter Target="ButtonSurface.Background" Value="{ThemeResource CT.ButtonHoverBrush}" />
+                        </VisualState.Setters>
+                        <Storyboard>
+                            <DoubleAnimation Storyboard.TargetName="ButtonScale" Storyboard.TargetProperty="ScaleX"
+                                             To="1.03" Duration="0:0:0.14" EnableDependentAnimation="True" />
+                            <DoubleAnimation Storyboard.TargetName="ButtonScale" Storyboard.TargetProperty="ScaleY"
+                                             To="1.03" Duration="0:0:0.14" EnableDependentAnimation="True" />
+                        </Storyboard>
+                    </VisualState>
+                    <VisualState x:Name="Pressed">
+                        <VisualState.Setters>
+                            <Setter Target="ButtonSurface.Background" Value="{ThemeResource CT.ButtonPressedBrush}" />
+                        </VisualState.Setters>
+                        <Storyboard>
+                            <DoubleAnimation Storyboard.TargetName="ButtonScale" Storyboard.TargetProperty="ScaleX"
+                                             To="0.985" Duration="0:0:0.1" EnableDependentAnimation="True" />
+                            <DoubleAnimation Storyboard.TargetName="ButtonScale" Storyboard.TargetProperty="ScaleY"
+                                             To="0.985" Duration="0:0:0.1" EnableDependentAnimation="True" />
+                        </Storyboard>
+                    </VisualState>
+                    <VisualState x:Name="Disabled">
+                        <VisualState.Setters>
+                            <Setter Target="ButtonSurface.Opacity" Value="0.35" />
+                            <Setter Target="ButtonContent.Opacity" Value="0.45" />
+                        </VisualState.Setters>
+                    </VisualState>
+                </VisualStateGroup>
+            </VisualStateManager.VisualStateGroups>
+        </Grid>
+    </ControlTemplate>
+
+    <!-- 通常のボタン（控えめ） -->
+    <Style x:Key="CT.Button" TargetType="Button">
+        <Setter Property="FontSize" Value="{StaticResource CT.FontBodyLarge}" />
+        <Setter Property="FontWeight" Value="Normal" />
+        <Setter Property="Foreground" Value="{ThemeResource TextFillColorPrimaryBrush}" />
+        <Setter Property="Background" Value="{ThemeResource SubtleFillColorSecondaryBrush}" />
+        <Setter Property="BorderBrush" Value="{ThemeResource CardStrokeColorDefaultBrush}" />
+        <Setter Property="BorderThickness" Value="1" />
+        <Setter Property="CornerRadius" Value="9" />
+        <Setter Property="Padding" Value="{StaticResource CT.PadControl}" />
+        <Setter Property="MinWidth" Value="0" />
+        <Setter Property="UseSystemFocusVisuals" Value="True" />
+        <Setter Property="HorizontalContentAlignment" Value="Center" />
+        <Setter Property="VerticalContentAlignment" Value="Center" />
+        <Setter Property="Template" Value="{StaticResource CT.ButtonTemplate}" />
+    </Style>
+
+    <!-- プライマリ（保存など） -->
+    <Style x:Key="CT.ButtonPrimary" TargetType="Button" BasedOn="{StaticResource CT.Button}">
+        <Setter Property="Background" Value="{ThemeResource AccentFillColorDefaultBrush}" />
+        <Setter Property="BorderBrush" Value="{ThemeResource AccentFillColorDefaultBrush}" />
+        <Setter Property="Foreground" Value="{ThemeResource TextOnAccentFillColorPrimaryBrush}" />
+        <Setter Property="FontWeight" Value="SemiBold" />
+        <Setter Property="Padding" Value="20,9,20,9" />
+        <Setter Property="CornerRadius" Value="10" />
+    </Style>
+
+    <!-- 小さめのボタン（一覧・通知帯） -->
+    <Style x:Key="CT.ButtonSmall" TargetType="Button" BasedOn="{StaticResource CT.Button}">
+        <Setter Property="FontSize" Value="{StaticResource CT.FontBody}" />
+        <Setter Property="Padding" Value="{StaticResource CT.PadControlSmall}" />
+        <Setter Property="CornerRadius" Value="8" />
+    </Style>
+
+    <!-- アイコンだけのボタン（再生など） -->
+    <Style x:Key="CT.ButtonIcon" TargetType="Button">
+        <Setter Property="Width" Value="38" />
+        <Setter Property="Height" Value="38" />
+        <Setter Property="Padding" Value="0" />
+        <Setter Property="CornerRadius" Value="10" />
+        <Setter Property="FontSize" Value="14" />
+        <Setter Property="Foreground" Value="{ThemeResource TextFillColorPrimaryBrush}" />
+        <Setter Property="Background" Value="{ThemeResource SubtleFillColorSecondaryBrush}" />
+        <Setter Property="BorderBrush" Value="{ThemeResource CardStrokeColorDefaultBrush}" />
+        <Setter Property="BorderThickness" Value="1" />
+        <Setter Property="UseSystemFocusVisuals" Value="True" />
+        <Setter Property="HorizontalContentAlignment" Value="Center" />
+        <Setter Property="VerticalContentAlignment" Value="Center" />
+        <Setter Property="Template" Value="{StaticResource CT.ButtonTemplate}" />
+    </Style>
+
+    <!-- 再生バーの主ボタン（アクセント） -->
+    <Style x:Key="CT.ButtonIconAccent" TargetType="Button" BasedOn="{StaticResource CT.ButtonIcon}">
+        <Setter Property="Width" Value="42" />
+        <Setter Property="Height" Value="42" />
+        <Setter Property="Background" Value="{ThemeResource AccentFillColorDefaultBrush}" />
+        <Setter Property="BorderBrush" Value="{ThemeResource AccentFillColorDefaultBrush}" />
+        <Setter Property="Foreground" Value="{ThemeResource TextOnAccentFillColorPrimaryBrush}" />
+        <Setter Property="CornerRadius" Value="12" />
+    </Style>
+
+    <!-- 文字だけのボタン（リンク風） -->
+    <Style x:Key="CT.ButtonGhost" TargetType="Button" BasedOn="{StaticResource CT.Button}">
+        <Setter Property="Background" Value="{ThemeResource SubtleFillColorTransparentBrush}" />
+        <Setter Property="BorderBrush" Value="{ThemeResource SubtleFillColorTransparentBrush}" />
+        <Setter Property="Foreground" Value="{ThemeResource TextFillColorSecondaryBrush}" />
+        <Setter Property="FontSize" Value="{StaticResource CT.FontBody}" />
+        <Setter Property="Padding" Value="8,4,8,4" />
+    </Style>
+
+    <!-- 入力欄 -->
+    <Style x:Key="CT.TextBox" TargetType="TextBox">
+        <Setter Property="FontSize" Value="{StaticResource CT.FontBody}" />
+        <Setter Property="CornerRadius" Value="8" />
+        <Setter Property="Padding" Value="10,6,10,6" />
+        <Setter Property="Background" Value="{ThemeResource ControlFillColorDefaultBrush}" />
+        <Setter Property="BorderBrush" Value="{ThemeResource ControlStrokeColorDefaultBrush}" />
+        <Setter Property="UseSystemFocusVisuals" Value="True" />
+    </Style>
+
+    <!-- 通知帯のアイコン丸 -->
+    <Style x:Key="CT.NoticeDot" TargetType="TextBlock">
+        <Setter Property="FontSize" Value="10" />
+        <Setter Property="VerticalAlignment" Value="Center" />
+        <Setter Property="Foreground" Value="{ThemeResource SystemFillColorCautionBrush}" />
+    </Style>
+
+    <!-- 進捗バー（細く） -->
+    <Style x:Key="CT.ProgressThin" TargetType="ProgressBar">
+        <Setter Property="Height" Value="4" />
+        <Setter Property="CornerRadius" Value="2" />
+        <Setter Property="Foreground" Value="{ThemeResource AccentFillColorDefaultBrush}" />
+    </Style>
+</ResourceDictionary>

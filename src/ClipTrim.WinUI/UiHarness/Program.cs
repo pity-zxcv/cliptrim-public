@@ -1129,9 +1129,10 @@ internal static class Program
         Check(!LayoutMetrics.IsNarrow(1120), "1120 DIP ちょうどは畳まない");
         Check(!LayoutMetrics.IsNarrow(1280), "1280 DIP は通常表示");
         Check(LayoutMetrics.IsNarrowClipPanelVisible(960), "狭いときは横並びのクリップ一覧");
-        CheckEqual(LayoutMetrics.PreviewAreaWidthDip(960), 960.0, "960 DIP のプレビュー幅");
-        CheckEqual(LayoutMetrics.PreviewAreaWidthDip(1120), 800.0, "1120 DIP のプレビュー幅（右パネル320）");
-        CheckEqual(LayoutMetrics.PreviewAreaWidthDip(1280), 960.0, "1280 DIP のプレビュー幅");
+        // 外周 10×2 と、右パネルのカード 320 + カード間 10 を除いた幅。
+        CheckEqual(LayoutMetrics.PreviewAreaWidthDip(960), 940.0, "960 DIP のプレビュー幅（右パネルを畳む）");
+        CheckEqual(LayoutMetrics.PreviewAreaWidthDip(1120), 770.0, "1120 DIP のプレビュー幅（右パネル320＋カード間10）");
+        CheckEqual(LayoutMetrics.PreviewAreaWidthDip(1280), 930.0, "1280 DIP のプレビュー幅");
 
         var (fitWidth, fitHeight) = LayoutMetrics.FitPreview(960, 520);
         Check(Math.Abs((fitWidth / fitHeight) - (16.0 / 9.0)) < 1e-9, "プレビューは 16:9 を保つ");
@@ -1157,11 +1158,39 @@ internal static class Program
             }
         }
 
-        // 960x640 の最小ウィンドウでも、タイムラインと操作バーを除いたプレビューが残る。
-        var previewHeight = LayoutMetrics.MinimumHeightDip - LayoutMetrics.TimelineHeightDip - 120;
-        Check(previewHeight >= 180, "960x640 でプレビューの高さが残る: " + previewHeight);
-        Check(LayoutMetrics.MinimumWidthDip > LayoutMetrics.RightPanelWidthDip, "最小幅でも右パネルより広い");
+        // カード構成（MainView.xaml の余白・角丸・帯の高さ）で 960×640 に収まるか。
+        var chromeCompact = LayoutMetrics.ChromeHeightDip(noticeVisible: false, narrowPanelVisible: false);
+        var chromeNarrow = LayoutMetrics.ChromeHeightDip(noticeVisible: false, narrowPanelVisible: true);
+        var chromeWorst = LayoutMetrics.ChromeHeightDip(noticeVisible: true, narrowPanelVisible: true);
+        Check(chromeCompact <= LayoutMetrics.MinimumHeightDip, "960x640: 通常のカード構成が収まる: " + chromeCompact + " DIP");
+        Check(chromeNarrow <= LayoutMetrics.MinimumHeightDip, "960x640: 狭い幅の一覧を出しても収まる: " + chromeNarrow + " DIP");
+        Check(chromeWorst <= LayoutMetrics.MinimumHeightDip, "960x640: 通知帯と一覧が同時でもはみ出さない: " + chromeWorst + " DIP");
+
+        var preview640 = LayoutMetrics.PreviewRowHeightDip(LayoutMetrics.MinimumHeightDip, noticeVisible: false, narrowPanelVisible: true);
+        var preview820 = LayoutMetrics.PreviewRowHeightDip(820, noticeVisible: false, narrowPanelVisible: false);
+        var preview820WithNotice = LayoutMetrics.PreviewRowHeightDip(820, noticeVisible: true, narrowPanelVisible: false);
+        Check(preview640 >= 60, "960x640（折り畳み＋一覧）でもプレビューが 60 DIP 以上: " + preview640);
+        Check(preview820 >= 300, "1280x820: プレビューが 300 DIP 以上: " + preview820);
+        Check(preview820WithNotice >= 240, "1280x820: 通知帯が出てもプレビューが 240 DIP 以上: " + preview820WithNotice);
+
+        // プレビューは 16:9 を保ったまま、その行と列に収まる。
+        foreach (var windowWidth in new[] { 960.0, 1120.0, 1280.0 })
+        {
+            var areaWidth = LayoutMetrics.PreviewAreaWidthDip(windowWidth);
+            var (previewWidth, previewHeightDip) = LayoutMetrics.FitPreview(areaWidth, preview820);
+            Check(Math.Abs((previewWidth / previewHeightDip) - (16.0 / 9.0)) < 1e-9, windowWidth + " DIP: プレビューが 16:9");
+            Check(previewWidth <= areaWidth + 1e-9, windowWidth + " DIP: 幅に収まる: " + previewWidth);
+            Check(previewHeightDip <= preview820 + 1e-9, windowWidth + " DIP: 高さに収まる: " + previewHeightDip);
+        }
+
+        Check(LayoutMetrics.PreviewAreaWidthDip(1120) >= 700, "1120 DIP でプレビューが 700 DIP 以上: " + LayoutMetrics.PreviewAreaWidthDip(1120));
+        Check(LayoutMetrics.PreviewAreaWidthDip(960) >= 900, "960 DIP（右パネルを畳む）でプレビューが 900 DIP 以上: " + LayoutMetrics.PreviewAreaWidthDip(960));
+        Check(LayoutMetrics.CardRadiusDip >= 12, "カードの角丸が 12 DIP 以上: " + LayoutMetrics.CardRadiusDip);
+        Check(LayoutMetrics.CardGapDip >= 10, "カード間が 10 DIP 以上: " + LayoutMetrics.CardGapDip);
+        Check(LayoutMetrics.TimelineCanvasHeightDip >= 144, "タイムラインの帯（0〜144）が入る: " + LayoutMetrics.TimelineCanvasHeightDip);
         Console.WriteLine("      " + string.Join(" / ", lines));
+        Console.WriteLine($"      高さ: 通常 {chromeCompact} / 一覧あり {chromeNarrow} / 通知＋一覧 {chromeWorst}（最小 {LayoutMetrics.MinimumHeightDip}）" +
+                          $" → プレビュー行 640: {preview640}・820: {preview820}（通知あり {preview820WithNotice}）");
         return Task.CompletedTask;
     }
 

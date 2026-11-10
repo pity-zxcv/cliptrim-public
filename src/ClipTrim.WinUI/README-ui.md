@@ -116,6 +116,48 @@ ISourceDeletionService / ISourceRemovalService / IFileDialogService。
 - 元動画の読み取り保持（SourceFileLeaseManager）は Desktop 側の責務。UI は「保持したから書き換えられない」
   という断定表示をしない（ネットワーク共有・exFAT では弱い）。
 
+## 見た目（モダンなデザインへの刷新）
+
+方針: 背景は Mica を活かして透明、その上に角丸カードを浮かべる。影は弱く、境界線は細く、
+アクセントはシステムアクセント。色はテーマ辞書、数値（角丸・余白・文字）はトークンに集約する。
+
+### トークン（`Themes/ClipTrimTheme.xaml`）
+
+| 種類 | 内容 |
+| --- | --- |
+| 色（テーマ辞書） | `CT.ShadowBrush`（ライト #14000000 / ダーク #59000000）、`CT.ShadowBrushSoft`、`CT.PreviewWellBrush`、`CT.InnerPanelBrush`、`CT.ButtonHoverBrush`、`CT.ButtonPressedBrush`、`CT.WindowEdgeBrush`（HighContrast では透明）。その他の色は WinUI の `LayerFillColorDefaultBrush` `CardStrokeColorDefaultBrush` `TextFillColorPrimary/SecondaryBrush` `AccentFillColorDefaultBrush` `SystemFillColorCritical/CautionBrush` を使う（ハードコードしない）。 |
+| 角丸 | カード 16 / カード内パネル 12 / ボタン 9（大きいボタン 10）/ バッジ 6 |
+| 余白 | ウィンドウ外周 10 / カード間 10 / カード内 18,16（帶は 16,10）/ 行間 8〜10 |
+| 文字 | Title 15 SemiBold / SectionTitle 13 SemiBold（CharacterSpacing 10）/ Body 12 / BodyStrong 12 SemiBold / Caption 11（Secondary）/ 数値は Consolas 12。行間 16〜22 |
+| ボタン | CT.Button（控えめ）/ CT.ButtonPrimary（アクセント・保存）/ CT.ButtonIcon（38×38）/ CT.ButtonIconAccent（42×42・再生）/ CT.ButtonSmall / CT.ButtonGhost。共通テンプレートで角丸・ホバー 1.03（140ms）・押下 0.985・無効は不透明度 0.4 |
+| カード | `views:CardSurface`（ContentControl）。既定スタイルで角丸 16・1px 枠・`LayerFillColorDefaultBrush`。影はカード背後に半透明の角丸を 2 層（`Translation="0,3,0"` と `"0,7,0"`）置く方式で、ThemeShadow の対応状況に依存せず、影の層は `IsHitTestVisible=False` |
+
+### 画面構成（MainView.xaml）
+
+- ルート `RootLayer` は `Background="Transparent"`。直下に不透明なフォールバック層（`FallbackBackground`）を置き、
+  起動時に `MicaController.IsSupported()` が false のときだけ表示する（Desktop の `IslandHost` と同じ判定）。
+- 7 つのカード: ヘッダ / プレビュー + 右パネル / 再生バー / 通知帯（2 種） / タイムライン / 狭い幅の一覧 / 保存バー。
+- プレビューはカード内の「井戸」（角丸 10）に placeholder を置く。placeholder 自体は角丸にしない
+  （mpv の HWND は矩形のため）。矩形は従来どおり DIP→物理ピクセルへ変換して Desktop へ渡す。
+- タイムラインはカードの内側。Canvas の座標系は変えていない（余白は Canvas の外側のカードに付ける）。
+  つまみ 6 + キャンバス 144 + スクロールバー 14 = 旧 172 DIP と同じ帯の高さ。
+- 選択中のクリップはアクセントの枠 + 「対象」バッジ、ホバーではアクセントの縁を 150ms でフェード
+  （`ClipCard.xaml.cs` の `AnimateHoverRing`）。色だけで区別しない原則は維持。
+
+### 検証
+
+- ビルド 0 警告 / 0 エラー、UiHarness 26 項目すべて成功。
+- 起動ログ: `backdrop: MicaBackdrop(BaseAlt) applied`。
+- レイアウト（`LayoutMetrics` の数値。UiHarness で検証）:
+  通常 422 DIP / 狭い幅の一覧あり 572 / 通知帯 + 一覧 626（最小 640）→ はみ出さない。
+  プレビュー行は 640 で 68（狭い幅 + 一覧）〜232、820 で 398。プレビューは 16:9 を保ち領域に収まる。
+  1120 DIP で右パネルを出し、プレビュー幅 770 DIP を確保。960 DIP では畳んで 940 DIP。
+- 画素サンプリング（`out/ui/*.png`。商品のウィンドウを最前面にしてクライアント領域を取得）:
+  - カード面の代表色: ダーク (21,21,23)・ライト (231,231,231) で、いずれも面内の色数 1（文字が読める程度に不透明）。
+  - 文字のコントラスト比: ダーク 6.58:1 / ライト 7.65:1（≥ 4.5）。
+  - 外周の帯: ダーク top 12 色 / left 45 色、ライト top 4 色 / left 12 色（単色ではない = Mica のグラデーション）。
+- 検証用に環境変数 `CLIPTRIM_UI_THEME=Light|Dark` でこの画面のテーマを固定できる（既定は OS に従う）。
+
 ## 未実装・未確認
 
 - 実際の Desktop 上での目視確認（レイアウトの微調整、狭い幅での見え方）。DPI と 960/1120 DIP の
