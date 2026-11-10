@@ -85,9 +85,6 @@ public sealed class OutputReceiptStore : IOutputReceiptSink
             if (committed is null || committed >= olderThan) continue;
             if (File.Exists(record.OutputPath)) continue;
 
-            var sourceSha = record.SourceSha256;
-            if (!string.IsNullOrEmpty(record.OutputPath) && File.Exists(record.OutputPath)) continue;
-            _ = sourceSha;
             try
             {
                 File.Delete(path);

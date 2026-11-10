@@ -56,7 +56,7 @@ internal sealed class AppHost
 
         // --- 保存と検証（Media/Export） ---
         var verifier = new OutputVerifier(Tools);
-        var exporter = new FfmpegExportService(Tools, verifier, new ExportTransactionFactory(journal), receipts);
+        var exporter = new LoggingExportService(new FfmpegExportService(Tools, verifier, new ExportTransactionFactory(journal), receipts));
         var strongVerification = new ReceiptVerificationService(new StrongVerificationService(verifier), receipts);
         var removal = new VerifiedSourceRemovalService(new SourceRemovalService(_paths), receipts);
 

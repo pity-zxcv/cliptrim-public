@@ -80,9 +80,17 @@ internal static class AutomationDriver
             log("export finished: " + viewModel.SaveButtonText);
             foreach (var result in viewModel.ExportResults)
             {
-                log($"output: {result.OutputFileName} {result.LengthText} / {result.SizeText} / {result.StatusText} / succeeded={result.Succeeded} / {result.OutputPath}");
+                log($"output: {result.OutputFileName} len={result.LengthText} size={result.SizeText} status={result.StatusText} succeeded={result.Succeeded} path={result.OutputPath} error={result.ErrorText}");
             }
 
+            // 保存成功後に裏で始まる強検証の完了を待つ（削除は実行しない）。
+            var verifyDeadline = DateTimeOffset.UtcNow.AddMinutes(4);
+            while (!viewModel.CanRequestDelete && DateTimeOffset.UtcNow < verifyDeadline)
+            {
+                await Task.Delay(500, cancellationToken).ConfigureAwait(true);
+            }
+
+            log($"strong verification: ready={viewModel.CanRequestDelete} text={viewModel.StrongVerificationText} message={viewModel.StrongVerificationMessage}");
             return 0;
         }
         catch (Exception ex)

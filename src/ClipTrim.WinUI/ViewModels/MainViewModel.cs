@@ -1635,8 +1635,8 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
             return;
         }
 
-        var names = BuildOutputNames(complete);
-        _currentPlan = FakeExportPlanFactory.Build(_index, _clips, _outputDirectory, names);
+        // 保存計画は Core の ExportPlanBuilder で作る（UI 側の簡易計画は使わない）。
+        _currentPlan = ExportPlanBuilder.Build(_index, _clips, _sourceFileName, _outputDirectory, ReadExistingOutputNames());
         _exportResults.Clear();
         _clipStatus.Clear();
         OnPropertiesChanged(nameof(HasExportResults), nameof(ResultsSummaryText), nameof(HasFailedClips));
@@ -1758,6 +1758,21 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
         OnPropertiesChanged(nameof(ExportStageText), nameof(ExportClipProgressText), nameof(ExportProgressValue));
     }
 
+    /// <summary>保存先に既にあるファイル名。上書きしないための一意化に使う。</summary>
+    private IReadOnlyCollection<string> ReadExistingOutputNames()
+    {
+        try
+        {
+            return Directory.Exists(_outputDirectory)
+                ? ClipTrim.Core.Naming.ClipNaming.ReadExistingNames(_outputDirectory)
+                : Array.Empty<string>();
+        }
+        catch (Exception)
+        {
+            return Array.Empty<string>();
+        }
+    }
+
     private void CancelExport()
     {
         if (_exportCts is { IsCancellationRequested: false } cts) cts.Cancel();
@@ -1770,8 +1785,7 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
         if (failed.Count == 0) return;
 
         var subset = new ClipSet(_clips.Clips.Where(c => failed.Contains(c.Id)).ToList(), _clips.TargetClipId, _clips.Revision);
-        var names = BuildOutputNames(subset.OrderedClips);
-        var plan = FakeExportPlanFactory.Build(_index, subset, _outputDirectory, names);
+        var plan = ExportPlanBuilder.Build(_index, subset, _sourceFileName, _outputDirectory, ReadExistingOutputNames());
         _currentPlan = plan;
         _exportCts?.Dispose();
         _exportCts = new CancellationTokenSource();

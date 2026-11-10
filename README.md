@@ -40,13 +40,23 @@ tests/
 # ビルド
 $env:DOTNET_ROOT = (Resolve-Path .\.dotnet).Path
 $env:PATH = "$env:DOTNET_ROOT;$env:PATH"
-.\.dotnet\dotnet.exe build ClipTrim.sln -c Release
+.\.dotnet\dotnet.exe build ClipTrim.slnx
 ```
 
 ## 実行
 
 ```powershell
+# 空画面で起動
 .\.dotnet\dotnet.exe run --project src\ClipTrim.Desktop
+
+# 指定の動画を開いて起動
+.\.dotnet\dotnet.exe run --project src\ClipTrim.Desktop -- --open "<動画パス>"
+
+# 実装の結合確認（解析 → 索引 → mpv 埋め込み再生）
+.\.dotnet\dotnet.exe run --project src\ClipTrim.Desktop -- --selftest "<動画パス>"
+
+# 画面を動かして保存まで通す自動確認（開発用）
+.\.dotnet\dotnet.exe run --project src\ClipTrim.Desktop -- --open "<動画パス>" --autotest
 ```
 
 必要なツール（同梱物を優先、無ければ PATH / 既知のインストール先を探索する）:

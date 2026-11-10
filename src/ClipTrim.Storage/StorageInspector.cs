@@ -66,10 +66,6 @@ public sealed class StorageInspector : IStorageService
 
         var canWrite = CanWrite(directory);
         if (!canWrite) problem ??= "保存先に書き込めません（権限または読み取り専用の可能性があります）";
-        else if (!File.Exists(Path.Combine(fullPath, ".")) && problem is null && freeBytes < requiredBytes)
-        {
-            problem = null; // 容量不足は HasEnoughSpace で判定させる。
-        }
 
         return Task.FromResult(new StorageStatus(fullPath, freeBytes, requiredBytes, canWrite, problem));
     }

@@ -1,2 +1,19 @@
 <Solution>
+  <Folder Name="/src/">
+    <Project Path="src/ClipTrim.Cli/ClipTrim.Cli.csproj" />
+    <Project Path="src/ClipTrim.Core/ClipTrim.Core.csproj" />
+    <Project Path="src/ClipTrim.Desktop/ClipTrim.Desktop.csproj" />
+    <Project Path="src/ClipTrim.Media/ClipTrim.Media.csproj" />
+    <Project Path="src/ClipTrim.Storage/ClipTrim.Storage.csproj" />
+    <Project Path="src/ClipTrim.WinUI/ClipTrim.WinUI.csproj" />
+  </Folder>
+  <Folder Name="/src/ClipTrim.WinUI/">
+    <Project Path="src/ClipTrim.WinUI/UiHarness/UiHarness.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/ClipTrim.Core.Tests/ClipTrim.Core.Tests.csproj" />
+    <Project Path="tests/ClipTrim.IntegrationTests/ClipTrim.IntegrationTests.csproj" />
+    <Project Path="tests/ClipTrim.Media.Tests/ClipTrim.Media.Tests.csproj" />
+    <Project Path="tests/ClipTrim.Storage.Tests/ClipTrim.Storage.Tests.csproj" />
+  </Folder>
 </Solution>
