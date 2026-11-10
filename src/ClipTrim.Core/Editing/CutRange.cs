@@ -112,6 +112,15 @@ public enum EditNotificationCode
     RedoApplied,
     NothingToUndo,
     NothingToRedo,
+
+    /// <summary>開始または終了が未設定（未完成）。保存対象から除外する（ui-spec §4.5）。</summary>
+    RangeIncomplete,
+
+    /// <summary>開始と終了が同一または逆転していて長さが無い。保存できない。</summary>
+    RangeEmptyOrReversed,
+
+    /// <summary>実効範囲が安全境界の上に無い（復元後に境界集合が変わった場合など）。保存できない。</summary>
+    RangeOffBoundary,
 }
 
 public sealed record EditNotification(EditNotificationCode Code, Guid? ClipId = null, string? Detail = null)

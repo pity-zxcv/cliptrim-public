@@ -1,0 +1,254 @@
+using ClipTrim.Core;
+using Xunit;
+using ClipTrim.Core.Editing;
+using ClipTrim.Core.Planning;
+
+namespace ClipTrim.Core.Tests;
+
+/// <summary>
+/// technical-spec §6/§7/§8.1 の保存計画。実素材の数値（2750フレーム、音声538+priming1）を固定する。
+/// </summary>
+public sealed class ExportPlanBuilderTests
+{
+    private const string SourceFileName = "Replay 2026-11-07 15-13-25.mp4";
+    private const string OutputDirectory = @"D:\obs\Clips";
+
+    [Fact]
+    public void 実素材の10_20から20_10秒は連続2750パケットの映像選択になる()
+    {
+        var plan = Build(TestMedia.Real, SingleClip(144000, 320000));
+
+        var clip = Assert.Single(plan.Clips);
+        Assert.Equal(2250, clip.Video.FirstOrdinal);
+        Assert.Equal(2750, clip.Video.Count);
+        Assert.Equal(144000, clip.Video.FirstPts);
+        Assert.Equal(320000, clip.Video.LastEndPts);
+        Assert.Equal(0, clip.Video.StreamIndex);
+        Assert.Equal(2750, clip.VideoFrameCount);
+        Assert.Equal(144000, clip.VideoInPts);
+        Assert.Equal(320000, clip.VideoOutPtsExclusive);
+    }
+
+    [Fact]
+    public void 実素材の音声は重なり538パケットと直前priming1つを保持する()
+    {
+        var plan = Build(TestMedia.Real, SingleClip(144000, 320000));
+
+        var audio = Assert.Single(plan.Clips[0].Audio);
+        Assert.Equal(1, audio.StreamIndex);
+        Assert.Equal(439, audio.FirstOrdinal);
+        Assert.Equal(538, audio.Count);
+        Assert.Equal(438, audio.PrimingOrdinal);
+        Assert.Equal(448512, audio.PrimingPts);
+        Assert.Equal(449536, audio.FirstPts);
+        Assert.Equal(1000448, audio.LastEndPts);
+        Assert.False(audio.PrimingIsPresented);
+    }
+
+    [Fact]
+    public void primingを含めない指定では直前パケットを物理保存しない()
+    {
+        var plan = Build(
+            TestMedia.Real,
+            SingleClip(144000, 320000),
+            options: new ExportPlanOptions { IncludeAudioPriming = false });
+
+        var audio = Assert.Single(plan.Clips[0].Audio);
+        Assert.Equal(-1, audio.PrimingOrdinal);
+        Assert.Equal(0, audio.PrimingPts);
+        Assert.Equal(538, audio.Count);
+        Assert.False(audio.PrimingIsPresented);
+    }
+
+    [Fact]
+    public void 先頭から始まるクリップにはprimingが無い()
+    {
+        var plan = Build(TestMedia.Real, SingleClip(0, 16000));
+
+        var audio = Assert.Single(plan.Clips[0].Audio);
+        Assert.Equal(0, audio.FirstOrdinal);
+        Assert.Equal(-1, audio.PrimingOrdinal);
+        Assert.Equal(0, audio.PrimingPts);
+    }
+
+    [Fact]
+    public void 見積もりは選択パケットの実バイトと管理余裕から出る()
+    {
+        var plan = Build(TestMedia.Real, SingleClip(144000, 320000));
+
+        var clip = Assert.Single(plan.Clips);
+        var expectedSample = (2750L * 55_000) + ((538L + 1) * 420);
+        Assert.Equal(expectedSample, clip.SampleBytes);
+        Assert.Equal(expectedSample + (4L * 1024 * 1024), clip.EstimatedBytes);
+        Assert.Equal(expectedSample, plan.TotalSampleBytes);
+        Assert.Equal(clip.EstimatedBytes, plan.TotalEstimatedBytes);
+    }
+
+    [Fact]
+    public void 計画は索引とrevisionと出力先と作成時刻を固定する()
+    {
+        var clips = SingleClip(144000, 320000);
+        var createdAt = DateTimeOffset.Parse("2026-11-10T19:00:00+09:00", System.Globalization.CultureInfo.InvariantCulture);
+
+        var plan = ExportPlanBuilder.Build(TestMedia.Real, clips, SourceFileName, OutputDirectory, Array.Empty<string>(), createdAt);
+
+        Assert.Equal(TestMedia.MovieTimeBase, plan.MovieTimeBase);
+        Assert.Equal(TestMedia.Real.Version, plan.IndexVersion);
+        Assert.Equal(clips.Revision, plan.EditRevision);
+        Assert.Equal(OutputDirectory, plan.OutputDirectory);
+        Assert.Equal(createdAt, plan.CreatedAt);
+        Assert.True(plan.Source.SameContentAs(TestMedia.Source()));
+        Assert.True(Guid.TryParse(plan.PlanId, out _));
+    }
+
+    [Fact]
+    public void 同じ入力からは同じPlanIdになり内容が変われば別になる()
+    {
+        var createdAt = DateTimeOffset.UnixEpoch;
+        var clips = SingleClip(144000, 320000);
+
+        var first = ExportPlanBuilder.Build(TestMedia.Real, clips, SourceFileName, OutputDirectory, Array.Empty<string>(), createdAt);
+        var second = ExportPlanBuilder.Build(TestMedia.Real, clips, SourceFileName, OutputDirectory, Array.Empty<string>(), createdAt);
+        var changed = ExportPlanBuilder.Build(TestMedia.Real, SingleClip(144000, 320000, revision: 8), SourceFileName, OutputDirectory, Array.Empty<string>(), createdAt);
+
+        Assert.Equal(first.PlanId, second.PlanId);
+        Assert.NotEqual(first.PlanId, changed.PlanId);
+    }
+
+    [Fact]
+    public void 保存名は元の名前と並び順の番号から作る()
+    {
+        var plan = Build(TestMedia.Real, SingleClip(144000, 320000));
+
+        Assert.Equal("Replay 2026-11-07 15-13-25_clip01.mp4", plan.Clips[0].OutputFileName);
+        Assert.Equal("clip01", plan.Clips[0].DisplayName);
+    }
+
+    [Fact]
+    public void 名前付きクリップは名前を保存名と表示名に使う()
+    {
+        var plan = Build(TestMedia.Real, SingleClip(144000, 320000, name: "シーンA"));
+
+        Assert.Equal("Replay 2026-11-07 15-13-25_シーンA.mp4", plan.Clips[0].OutputFileName);
+        Assert.Equal("シーンA", plan.Clips[0].DisplayName);
+    }
+
+    [Fact]
+    public void 既存名と衝突する場合は連番を付ける()
+    {
+        var plan = Build(
+            TestMedia.Real,
+            SingleClip(144000, 320000),
+            existingNames: new[] { "Replay 2026-11-07 15-13-25_clip01.mp4" });
+
+        Assert.Equal("Replay 2026-11-07 15-13-25_clip01_2.mp4", plan.Clips[0].OutputFileName);
+    }
+
+    [Fact]
+    public void 同じ計画の中で保存名が重ならない()
+    {
+        var timeBase = TestMedia.VideoTimeBase;
+        var first = new CutRange(Guid.NewGuid(), "同じ名前", null, null, 0, 16000, timeBase);
+        var second = new CutRange(Guid.NewGuid(), "同じ名前", null, null, 16000, 32000, timeBase);
+        var clips = new ClipSet(new[] { first, second }, null, 1);
+
+        var plan = Build(TestMedia.Small(), clips);
+
+        Assert.Equal(2, plan.Clips.Count);
+        Assert.NotEqual(plan.Clips[0].OutputFileName, plan.Clips[1].OutputFileName);
+        Assert.Equal("Replay 2026-11-07 15-13-25_同じ名前.mp4", plan.Clips[0].OutputFileName);
+        Assert.Equal("Replay 2026-11-07 15-13-25_同じ名前_2.mp4", plan.Clips[1].OutputFileName);
+    }
+
+    [Fact]
+    public void 並び順で番号を振り直す()
+    {
+        var timeBase = TestMedia.VideoTimeBase;
+        var late = new CutRange(Guid.NewGuid(), null, null, null, 48000, 64000, timeBase);
+        var early = new CutRange(Guid.NewGuid(), null, null, null, 0, 16000, timeBase);
+        var clips = new ClipSet(new[] { late, early }, null, 1);
+
+        var plan = Build(TestMedia.Small(), clips);
+
+        Assert.Equal(2, plan.Clips.Count);
+        Assert.Equal(early.Id, plan.Clips[0].RangeId);
+        Assert.Equal(1, plan.Clips[0].OrdinalInList);
+        Assert.Equal("Replay 2026-11-07 15-13-25_clip01.mp4", plan.Clips[0].OutputFileName);
+        Assert.Equal(late.Id, plan.Clips[1].RangeId);
+        Assert.Equal(2, plan.Clips[1].OrdinalInList);
+        Assert.Equal("Replay 2026-11-07 15-13-25_clip02.mp4", plan.Clips[1].OutputFileName);
+    }
+
+    [Fact]
+    public void 未完成と空のクリップは計画に含めない()
+    {
+        var timeBase = TestMedia.VideoTimeBase;
+        var complete = new CutRange(Guid.NewGuid(), null, null, null, 0, 16000, timeBase);
+        var incomplete = new CutRange(Guid.NewGuid(), null, null, null, 32000, null, timeBase);
+        var empty = new CutRange(Guid.NewGuid(), null, null, null, 64000, 64000, timeBase);
+        var clips = new ClipSet(new[] { complete, incomplete, empty }, null, 3);
+
+        var plan = Build(TestMedia.Small(), clips);
+
+        var clip = Assert.Single(plan.Clips);
+        Assert.Equal(complete.Id, clip.RangeId);
+        Assert.Equal(1, clip.OrdinalInList);
+    }
+
+    [Fact]
+    public void 複数の音声トラックをすべて保持する()
+    {
+        var index = TestMedia.Small(audioTrackCount: 2);
+        var timeBase = index.Video.TimeBase;
+        var clip = new CutRange(Guid.NewGuid(), null, null, null, 16000, 32000, timeBase);
+
+        var plan = Build(index, new ClipSet(new[] { clip }, null, 1));
+
+        var audio = plan.Clips[0].Audio;
+        Assert.Equal(2, audio.Count);
+        Assert.Equal(new[] { 1, 2 }, audio.Select(a => a.StreamIndex).ToArray());
+        Assert.Equal(48, audio[0].FirstOrdinal);
+        Assert.Equal(47, audio[0].PrimingOrdinal);
+        Assert.Equal(audio[0].FirstOrdinal, audio[1].FirstOrdinal);
+    }
+
+    [Fact]
+    public void 音声区間と重なる完全なアクセスユニットを保持する()
+    {
+        var index = TestMedia.Small();
+        var timeBase = index.Video.TimeBase;
+        var clip = new CutRange(Guid.NewGuid(), null, null, null, 16000, 32000, timeBase);
+
+        var plan = Build(index, new ClipSet(new[] { clip }, null, 1));
+
+        var audio = Assert.Single(plan.Clips[0].Audio);
+        // 映像 16000..32000 tick は音声 50000..100000 サンプル。50000 に重なる unit 48 から、
+        // 100000 より前に始まる unit 97 まで。
+        Assert.Equal(48, audio.FirstOrdinal);
+        Assert.Equal(50, audio.Count);
+        Assert.Equal(49152, audio.FirstPts);
+        Assert.Equal(100352, audio.LastEndPts);
+        Assert.Equal(47, audio.PrimingOrdinal);
+        Assert.Equal(48128, audio.PrimingPts);
+    }
+
+    private static ExportPlan Build(
+        PacketIndex index,
+        ClipSet clips,
+        IReadOnlyCollection<string>? existingNames = null,
+        ExportPlanOptions? options = null) =>
+        ExportPlanBuilder.Build(
+            index,
+            clips,
+            SourceFileName,
+            OutputDirectory,
+            existingNames ?? Array.Empty<string>(),
+            DateTimeOffset.UnixEpoch,
+            options);
+
+    private static ClipSet SingleClip(long startPts, long endPts, string? name = null, int revision = 7)
+    {
+        var clip = new CutRange(Guid.NewGuid(), name, null, null, startPts, endPts, TestMedia.VideoTimeBase);
+        return new ClipSet(new[] { clip }, clip.Id, revision);
+    }
+}

@@ -13,6 +13,11 @@
     <Nullable>enable</Nullable>
   </PropertyGroup>
   <ItemGroup>
+    <!-- ヘッドレス検証用のハーネスはライブラリへ含めない（UiHarness からソースを参照する）。 -->
+    <Compile Remove="UiHarness/**" />
+    <None Include="UiHarness/**" />
+  </ItemGroup>
+  <ItemGroup>
     <PackageReference Include="Microsoft.WindowsAppSDK" Version="1.8.260921001" />
     <PackageReference Include="Microsoft.Windows.SDK.BuildTools" Version="10.0.26100.9457" />
   </ItemGroup>

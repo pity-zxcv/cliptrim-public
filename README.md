@@ -1,0 +1,72 @@
+# ClipTrim（仮称）
+
+OBS の録画 MP4 から必要な場面だけを残し、**再エンコードせずに**圧縮パケットをそのままコピーして
+別の MP4 として保存する Windows アプリ。UI は WinUI 3 / C# / .NET 10 / x64。
+
+設計は以下を正本とする（食い違う場合は詳細仕様が優先）。
+
+- [docs/design.md](docs/design.md) — 設計案 v3（要件・保存方式・範囲仕様・構成・受け入れ基準）
+- [docs/technical-spec.md](docs/technical-spec.md) — 内部契約・保存検証・P0 の合格条件
+- [docs/ui-spec.md](docs/ui-spec.md) — 画面・操作・状態・キーボードの詳細
+
+実装状況と実測値は [docs/implementation-notes.md](docs/implementation-notes.md) を参照。
+
+## 構成
+
+```text
+src/
+  ClipTrim.Core/       境界計算、有理数時刻、範囲編集、ExportPlan、検証レポート、UI 向け抽象
+  ClipTrim.Media/      ffprobe 解析、パケット索引、適格性、mpv JSON IPC、サムネイル、波形
+  ClipTrim.Media/Export/  FFmpeg CLI による保存、出力検証（パケット照合・境界復号・全復号）
+  ClipTrim.Storage/    保存トランザクション、receipt、セッション、容量、キャッシュ
+  ClipTrim.Cli/        ヘッドレス検証用 CLI（cliptrim.exe）
+  ClipTrim.WinUI/      1 画面 UI（XAML + ViewModel）。Window は作らない
+  ClipTrim.Desktop/    Win32 ホスト。XAML Island と動画用 HWND を並べる
+tests/
+  ClipTrim.Core.Tests/       境界計算・範囲編集・命名・容量の単体試験
+  ClipTrim.Media.Tests/      解析・索引・IPC の試験（実素材系は CLIPTRIM_MEDIA_TESTS=1 で有効）
+  ClipTrim.Storage.Tests/    保存トランザクション・receipt・セッションの試験
+  ClipTrim.IntegrationTests/ 実素材/合成素材による保存契約の試験
+```
+
+## ビルド
+
+このリポジトリは .NET 10 SDK を `.dotnet/` にローカル導入して動かす（システムには入れない）。
+
+```powershell
+# 初回のみ: SDK を .dotnet へ導入
+.\tools\install-dotnet.ps1
+
+# ビルド
+$env:DOTNET_ROOT = (Resolve-Path .\.dotnet).Path
+$env:PATH = "$env:DOTNET_ROOT;$env:PATH"
+.\.dotnet\dotnet.exe build ClipTrim.sln -c Release
+```
+
+## 実行
+
+```powershell
+.\.dotnet\dotnet.exe run --project src\ClipTrim.Desktop
+```
+
+必要なツール（同梱物を優先、無ければ PATH / 既知のインストール先を探索する）:
+
+- ffmpeg / ffprobe 8.1.1 以上（保存と解析）
+- mpv 0.42 以上（D3D11VA での再生。`C:\Program Files\MPV Player` も探索する）
+
+## ヘッドレス CLI
+
+```powershell
+cliptrim probe  "<動画>"
+cliptrim index  "<動画>"
+cliptrim export --source "<動画>" --out "<出力先>" --range 10.20-20.10
+cliptrim verify "<plan.json>"
+```
+
+## 開発の原則
+
+- 再エンコード禁止。通常保存は圧縮パケットのコピーだけで行う（`-c copy` 固定）。
+- 境界は安全境界（映像の独立復号開始点）へ吸着させ、画面に表示した範囲＝保存される範囲にする。
+- 外部プロセスの引数は `ProcessStartInfo.ArgumentList` で渡す（日本語・空白入りパス）。
+- ffmpeg の終了コードだけで成功と判定せず、出力の全パケットを照合する。
+- 検証を省略して元動画を削除できる状態にしない。

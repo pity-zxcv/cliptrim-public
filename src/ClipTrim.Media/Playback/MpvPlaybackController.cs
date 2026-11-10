@@ -1,0 +1,797 @@
+using System.Diagnostics;
+using System.Globalization;
+using System.Text.Json;
+using ClipTrim.Core.Abstractions;
+using ClipTrim.Core.Time;
+using ClipTrim.Media.Internal;
+using ClipTrim.Media.Tools;
+
+namespace ClipTrim.Media.Playback;
+
+/// <summary>
+/// 別プロセス mpv を JSON IPC で操作する <see cref="IPlaybackController"/> の実装
+/// （technical-spec §2、design §6）。
+/// <para>
+/// アプリ側が操作の正本であり、mpv の OSD・標準キーバインド・端末入力は無効にする。
+/// すべての要求は非同期で行い、UI スレッドで応答を待たない。要求の応答期限は既定 2 秒で、
+/// 期限を超えた要求は <see cref="MediaToolException"/> として失敗させる（hang を検出できる）。
+/// </para>
+/// <para>
+/// スレッド: <see cref="PositionChanged"/> と <see cref="StateChanged"/> は IPC の読み取りスレッドから
+/// 発火する。UI の購読側は必ずディスパッチャーへ切り替えること。
+/// </para>
+/// </summary>
+public sealed class MpvPlaybackController : IPlaybackController, IVideoHostAttacher
+{
+    private const int ObserveTimePosition = 1;
+    private const int ObservePause = 2;
+    private const int ObserveEofReached = 3;
+
+    /// <summary>seek 後に観測した位置がこの範囲内なら「目標に到達した」とみなす。</summary>
+    private const double SeekPositionToleranceSeconds = 0.1;
+
+    private const int ToolOutputTailCharacters = 8000;
+
+    private readonly MpvLaunchOptions _options;
+    private readonly MediaToolLocator _locator;
+    private readonly object _sync = new();
+    private readonly List<char> _toolOutputTail = new();
+
+    private TimeBase _videoTimeBase;
+    private Process? _process;
+    private MpvIpcClient? _client;
+    private PlaybackState _state = PlaybackState.Idle;
+    private IntPtr _videoHostHandle;
+    private int _disposed;
+    private volatile bool _paused = true;
+    private volatile bool _eofReached;
+    private double? _pendingSeekTarget;
+    private long _seekGeneration;
+    private double _lastMediaSeconds;
+    private string? _lastFailureMessage;
+    private LoadRequest? _lastLoadRequest;
+    private TaskCompletionSource<bool>? _fileLoadedCompletion;
+    private string? _pipePath;
+    private bool _shuttingDown;
+
+    public MpvPlaybackController(MpvLaunchOptions? options = null, TimeBase? videoTimeBase = null, MediaToolLocator? locator = null)
+    {
+        _options = options ?? new MpvLaunchOptions();
+        _videoHostHandle = _options.VideoWindowHandle;
+        _videoTimeBase = videoTimeBase ?? TimeBase.Seconds;
+        _locator = locator ?? MediaToolLocator.CreateDefault();
+    }
+
+    public PlaybackState State => _state;
+
+    /// <summary>
+    /// 映像 PTS の time_base。Desktop は <c>ProbeResult</c> の映像ストリームの time_base
+    /// （本素材では 1/15360）を <see cref="Configure"/> で設定してから使う。
+    /// 未設定のままだと PTS を秒として扱う。
+    /// </summary>
+    public TimeBase VideoTimeBase
+    {
+        get => _videoTimeBase;
+        set => _videoTimeBase = value;
+    }
+
+    /// <summary>
+    /// 映像の1フレーム分の tick。0 以外にすると、観測した秒から求めた PTS を
+    /// この間隔の格子へ丸める。索引のフレーム PTS と表示を一致させたいときに使う。
+    /// </summary>
+    public long FrameDurationTicks { get; set; }
+
+    public IntPtr VideoHostHandle => _videoHostHandle;
+
+    /// <summary>起動した mpv のプロセス ID。未起動なら null。</summary>
+    public int? ProcessId => _process is { HasExited: false } process ? process.Id : null;
+
+    /// <summary>この起動専用の IPC パイプのパス。</summary>
+    public string? PipePath => _pipePath;
+
+    /// <summary>直近の失敗理由（日本語）。State が Failed のときの説明に使う。</summary>
+    public string? LastFailureMessage => _lastFailureMessage;
+
+    /// <summary>mpv の標準出力・標準エラーの末尾（起動失敗の原因調査用、最大 8000 文字）。</summary>
+    public string ToolOutputTail
+    {
+        get
+        {
+            lock (_sync) return new string(_toolOutputTail.ToArray());
+        }
+    }
+
+    public event EventHandler<PlaybackPosition>? PositionChanged;
+
+    public event EventHandler<PlaybackState>? StateChanged;
+
+    /// <summary>probe の結果から PTS の time_base とフレーム間隔を設定する。</summary>
+    public void Configure(TimeBase videoTimeBase, long frameDurationTicks = 0)
+    {
+        _videoTimeBase = videoTimeBase;
+        FrameDurationTicks = frameDurationTicks;
+    }
+
+    public void AttachVideoHost(IntPtr videoHostHandle)
+    {
+        ThrowIfDisposed();
+        _videoHostHandle = videoHostHandle;
+        // 起動済みの場合は --wid を変えられないため、次の RestartAsync で反映する。
+    }
+
+    public async Task LoadAsync(string path, long startPts, bool paused, CancellationToken cancellationToken = default)
+    {
+        ThrowIfDisposed();
+        if (string.IsNullOrWhiteSpace(path)) throw new ArgumentException("パスが空です", nameof(path));
+        var fullPath = Path.GetFullPath(path);
+        if (!File.Exists(fullPath)) throw new MediaInputException($"ファイルが見つかりません: {fullPath}");
+
+        _lastLoadRequest = new LoadRequest(fullPath, startPts, paused);
+        _eofReached = false;
+        SetState(PlaybackState.Loading);
+
+        var loaded = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        lock (_sync) _fileLoadedCompletion = loaded;
+
+        try
+        {
+            await EnsureStartedAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            Fail("mpv を起動できませんでした。" + ex.Message, ex);
+            throw;
+        }
+
+        try
+        {
+            await _client!.SendCommandAsync(new object?[] { "loadfile", fullPath, "replace" }, cancellationToken).ConfigureAwait(false);
+            await loaded.Task.WaitAsync(_options.StartupTimeout, cancellationToken).ConfigureAwait(false);
+        }
+        catch (MpvCommandException ex)
+        {
+            Fail("mpv がファイルを受け付けませんでした: " + ex.Error, ex);
+            throw new MediaToolException($"mpv がファイルを読み込めませんでした: {fullPath}", ex);
+        }
+        catch (TimeoutException ex)
+        {
+            Fail("mpv がファイルの読み込みを完了しませんでした。", ex);
+            throw new MediaToolException(
+                $"mpv が {_options.StartupTimeout.TotalSeconds:0.#} 秒以内に '{fullPath}' を読み込めませんでした。",
+                ex);
+        }
+
+        await SetPauseAsync(paused, cancellationToken).ConfigureAwait(false);
+        if (startPts != 0)
+        {
+            await SeekAsync(startPts, cancellationToken).ConfigureAwait(false);
+        }
+        else if (await TryGetDoubleAsync("time-pos", cancellationToken).ConfigureAwait(false) is { } position)
+        {
+            EmitPosition(position, !_paused);
+        }
+
+        SetState(paused ? PlaybackState.Paused : PlaybackState.Playing);
+    }
+
+    public async Task PlayAsync(CancellationToken cancellationToken = default)
+    {
+        EnsureReady();
+        await SetPauseAsync(false, cancellationToken).ConfigureAwait(false);
+        SetState(PlaybackState.Playing);
+    }
+
+    public async Task PauseAsync(CancellationToken cancellationToken = default)
+    {
+        EnsureReady();
+        await SetPauseAsync(true, cancellationToken).ConfigureAwait(false);
+        SetState(PlaybackState.Paused);
+    }
+
+    public async Task TogglePauseAsync(CancellationToken cancellationToken = default)
+    {
+        EnsureReady();
+        var current = await TryGetPropertyAsync("pause", cancellationToken).ConfigureAwait(false);
+        var isPaused = current is { ValueKind: JsonValueKind.True } || current is null;
+        await SetPauseAsync(!isPaused, cancellationToken).ConfigureAwait(false);
+        SetState(isPaused ? PlaybackState.Playing : PlaybackState.Paused);
+    }
+
+    /// <summary>
+    /// 映像 PTS（<see cref="VideoTimeBase"/> の tick）へ正確に移動する。
+    /// 内部で秒へ換算し、mpv の <c>absolute+exact</c> シークを使う。世代番号が古い応答は捨てる。
+    /// </summary>
+    public async Task SeekAsync(long videoPts, CancellationToken cancellationToken = default)
+    {
+        EnsureReady();
+        var seconds = _videoTimeBase.ToSeconds(videoPts);
+
+        long generation;
+        lock (_sync)
+        {
+            generation = ++_seekGeneration;
+            _pendingSeekTarget = seconds;
+        }
+
+        try
+        {
+            await _client!.SendCommandAsync(new object?[] { "seek", seconds, "absolute+exact" }, cancellationToken).ConfigureAwait(false);
+        }
+        catch
+        {
+            lock (_sync)
+            {
+                if (_seekGeneration == generation) _pendingSeekTarget = null;
+            }
+
+            throw;
+        }
+
+        // 最後の要求を正確に適用する: シーク完了後の実位置を問い合わせ、古い世代なら結果を捨てる。
+        var actual = await TryGetDoubleAsync("time-pos", cancellationToken).ConfigureAwait(false);
+        var isLatest = false;
+        lock (_sync)
+        {
+            if (_seekGeneration == generation)
+            {
+                _pendingSeekTarget = null;
+                if (actual is not null) _lastMediaSeconds = actual.Value;
+                isLatest = true;
+            }
+        }
+
+        if (isLatest && actual is not null)
+        {
+            EmitPosition(actual.Value, !_paused);
+        }
+    }
+
+    /// <summary>
+    /// フレーム単位のコマ送り。正で前進、負で後退。先に一時停止する。
+    /// シーク直後でも使える（mpv の frame-step / frame-back-step は待機状態と一時停止状態の両方で有効）。
+    /// </summary>
+    public async Task StepFramesAsync(int frames, CancellationToken cancellationToken = default)
+    {
+        EnsureReady();
+        if (frames == 0) return;
+
+        await SetPauseAsync(true, cancellationToken).ConfigureAwait(false);
+        SetState(PlaybackState.Paused);
+
+        var command = frames > 0 ? "frame-step" : "frame-back-step";
+        var count = frames == int.MinValue ? int.MaxValue : Math.Abs(frames);
+        for (var i = 0; i < count; i++)
+        {
+            await _client!.SendCommandAsync(new object?[] { command }, cancellationToken).ConfigureAwait(false);
+        }
+
+        if (await TryGetDoubleAsync("time-pos", cancellationToken).ConfigureAwait(false) is { } position)
+        {
+            EmitPosition(position, false);
+        }
+    }
+
+    public async Task SetSpeedAsync(double speed, CancellationToken cancellationToken = default)
+    {
+        EnsureReady();
+        if (speed <= 0 || double.IsNaN(speed) || double.IsInfinity(speed))
+        {
+            throw new ArgumentOutOfRangeException(nameof(speed), speed, "再生速度は正の有限値で指定してください");
+        }
+
+        await _client!.SendCommandAsync(new object?[] { "set", "speed", speed }, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// クリップ範囲のループ。mpv の ab-loop-a / ab-loop-b は A 地点で再生を始め、B 地点に達したら A へ戻る
+    /// ため、[inPts, outPtsExclusive) の意味になる。範囲は <see cref="VideoTimeBase"/> の tick で受け取る。
+    /// </summary>
+    public async Task SetLoopAsync(bool enabled, long inPts, long outPtsExclusive, CancellationToken cancellationToken = default)
+    {
+        EnsureReady();
+        if (!enabled)
+        {
+            await _client!.SendCommandAsync(new object?[] { "set", "ab-loop-a", "no" }, cancellationToken).ConfigureAwait(false);
+            await _client.SendCommandAsync(new object?[] { "set", "ab-loop-b", "no" }, cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
+        if (outPtsExclusive <= inPts)
+        {
+            throw new ArgumentOutOfRangeException(nameof(outPtsExclusive), "ループ終了は開始より後である必要があります");
+        }
+
+        var startSeconds = _videoTimeBase.ToSeconds(inPts);
+        var endSeconds = _videoTimeBase.ToSeconds(outPtsExclusive);
+        await _client!.SendCommandAsync(new object?[] { "set", "ab-loop-a", startSeconds }, cancellationToken).ConfigureAwait(false);
+        await _client.SendCommandAsync(new object?[] { "set", "ab-loop-b", endSeconds }, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// 試聴する音声トラックを切り替える。引数は ffprobe のストリーム番号だが、mpv の track id とは
+    /// 別物なので track-list の ff-index で対応付ける。null で既定（auto）、見つからなければ no。
+    /// </summary>
+    public async Task SetAudioTrackAsync(int? audioStreamIndex, CancellationToken cancellationToken = default)
+    {
+        EnsureReady();
+        if (audioStreamIndex is null)
+        {
+            await _client!.SendCommandAsync(new object?[] { "set", "aid", "auto" }, cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
+        var trackList = await TryGetPropertyAsync("track-list", cancellationToken).ConfigureAwait(false);
+        if (trackList is { ValueKind: JsonValueKind.Array })
+        {
+            foreach (var track in trackList.Value.EnumerateArray())
+            {
+                if (!track.TryGetProperty("type", out var typeElement) || typeElement.ValueKind != JsonValueKind.String) continue;
+                if (!string.Equals(typeElement.GetString(), "audio", StringComparison.OrdinalIgnoreCase)) continue;
+                if (!track.TryGetProperty("ff-index", out var ffIndexElement)) continue;
+                if (!ffIndexElement.TryGetInt32(out var ffIndex) || ffIndex != audioStreamIndex.Value) continue;
+                if (!track.TryGetProperty("id", out var idElement) || !idElement.TryGetInt32(out var trackId)) continue;
+                await _client!.SendCommandAsync(new object?[] { "set", "aid", trackId }, cancellationToken).ConfigureAwait(false);
+                return;
+            }
+        }
+
+        await _client!.SendCommandAsync(new object?[] { "set", "aid", "no" }, cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<int> GetVideoWidthAsync(CancellationToken cancellationToken = default)
+    {
+        EnsureReady();
+        return await TryGetIntAsync("width", cancellationToken).ConfigureAwait(false) ?? 0;
+    }
+
+    public async Task<int> GetVideoHeightAsync(CancellationToken cancellationToken = default)
+    {
+        EnsureReady();
+        return await TryGetIntAsync("height", cancellationToken).ConfigureAwait(false) ?? 0;
+    }
+
+    public async Task<PlaybackDiagnostics> GetDiagnosticsAsync(CancellationToken cancellationToken = default)
+    {
+        EnsureReady();
+        var hwdec = await TryGetStringAsync("hwdec-current", cancellationToken).ConfigureAwait(false);
+        var gpuContext = await TryGetStringAsync("current-gpu-context", cancellationToken).ConfigureAwait(false)
+            ?? await TryGetStringAsync("gpu-context", cancellationToken).ConfigureAwait(false);
+        var videoOutput = await TryGetStringAsync("current-vo", cancellationToken).ConfigureAwait(false);
+        var audioDevice = await TryGetStringAsync("audio-device", cancellationToken).ConfigureAwait(false);
+        var version = await TryGetStringAsync("mpv-version", cancellationToken).ConfigureAwait(false);
+        return new PlaybackDiagnostics(hwdec, gpuContext, videoOutput, audioDevice, version);
+    }
+
+    /// <summary>IPC が応答するか。hang の検出に使う。</summary>
+    public async Task<bool> IsResponsiveAsync(TimeSpan timeout, CancellationToken cancellationToken = default)
+    {
+        if (_client is null) return false;
+        using var timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeoutSource.CancelAfter(timeout);
+        try
+        {
+            await _client.SendCommandAsync(new object?[] { "get_property", "time-pos" }, timeoutSource.Token).ConfigureAwait(false);
+            return true;
+        }
+        catch (OperationCanceledException)
+        {
+            return false;
+        }
+        catch (MpvCommandException)
+        {
+            // プロパティが一時的に取れないだけならプロセスは生きている。
+            return true;
+        }
+        catch (MediaToolException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// mpv の異常終了・hang から復旧する。自分が起動したプロセスだけを終了して起動し直し、
+    /// 直前の読み込み位置へ戻す（design §8「mpv の起動失敗・crash・hang から編集状態を失わず復旧」）。
+    /// </summary>
+    public async Task RestartAsync(CancellationToken cancellationToken = default)
+    {
+        ThrowIfDisposed();
+        LoadRequest? request;
+        double resumeSeconds;
+        lock (_sync)
+        {
+            request = _lastLoadRequest;
+            resumeSeconds = _lastMediaSeconds;
+        }
+
+        await ShutdownProcessAsync(cancellationToken).ConfigureAwait(false);
+        _lastFailureMessage = null;
+        SetState(PlaybackState.Idle);
+
+        if (request is null) return;
+
+        await LoadAsync(request.Path, request.StartPts, paused: true, cancellationToken).ConfigureAwait(false);
+        if (resumeSeconds > 0)
+        {
+            await SeekAsync(_videoTimeBase.FromSeconds(resumeSeconds), cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        _shuttingDown = true;
+        SetState(PlaybackState.Disposed);
+        await ShutdownProcessAsync(CancellationToken.None).ConfigureAwait(false);
+    }
+
+    private async Task EnsureStartedAsync(CancellationToken cancellationToken)
+    {
+        if (_client is not null && _process is { HasExited: false } && !_shuttingDown) return;
+
+        await ShutdownProcessAsync(CancellationToken.None).ConfigureAwait(false);
+        _shuttingDown = false;
+
+        var executablePath = await ResolveExecutableAsync(cancellationToken).ConfigureAwait(false);
+        var pipeName = string.Create(CultureInfo.InvariantCulture, $"cliptrim-{Environment.ProcessId}-{Guid.NewGuid():N}");
+        var pipePath = @"\.pipe" + pipeName;
+        var arguments = MpvLaunchOptions.BuildArguments(_options, pipePath, _videoHostHandle);
+
+        lock (_sync)
+        {
+            _toolOutputTail.Clear();
+        }
+
+        var startInfo = ProcessRunner.CreateStartInfo(executablePath, arguments);
+        Process process;
+        try
+        {
+            process = ProcessRunner.StartProcess(startInfo);
+        }
+        catch (MediaToolException ex)
+        {
+            throw new MediaToolException("mpv を起動できませんでした。" + ex.Message, ex);
+        }
+
+        _process = process;
+        _pipePath = pipePath;
+        _ = CaptureToolOutputAsync(process);
+
+        try
+        {
+            _client = await MpvIpcClient.ConnectAsync(pipePath, _options.StartupTimeout, _options.RequestTimeout, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception)
+        {
+            ProcessRunner.Kill(process);
+            throw;
+        }
+
+        _client.EventReceived += OnMpvEvent;
+        _client.Closed += OnMpvClosed;
+
+        try
+        {
+            await _client.SendCommandAsync(new object?[] { "observe_property", ObserveTimePosition, "time-pos" }, cancellationToken).ConfigureAwait(false);
+            await _client.SendCommandAsync(new object?[] { "observe_property", ObservePause, "pause" }, cancellationToken).ConfigureAwait(false);
+            await _client.SendCommandAsync(new object?[] { "observe_property", ObserveEofReached, "eof-reached" }, cancellationToken).ConfigureAwait(false);
+        }
+        catch (MediaToolException ex)
+        {
+            Fail("mpv の IPC を初期化できませんでした。", ex);
+            throw;
+        }
+    }
+
+    private async Task<string> ResolveExecutableAsync(CancellationToken cancellationToken)
+    {
+        if (!string.IsNullOrWhiteSpace(_options.ExecutablePath))
+        {
+            if (!File.Exists(_options.ExecutablePath)) throw new MediaToolException($"mpv が見つかりません: {_options.ExecutablePath}");
+            return _options.ExecutablePath;
+        }
+
+        var path = _locator.FindExecutable(MediaToolKind.Mpv);
+        if (path is not null) return path;
+
+        // 見つからない場合だけ、詳細な日本語メッセージ付きの例外を作る。
+        var tool = await _locator.ResolveAsync(MediaToolKind.Mpv, cancellationToken).ConfigureAwait(false);
+        return tool.ExecutablePath;
+    }
+
+    private void OnMpvEvent(MpvEvent mpvEvent)
+    {
+        switch (mpvEvent.Name)
+        {
+            case "file-loaded":
+                lock (_sync) _fileLoadedCompletion?.TrySetResult(true);
+                break;
+
+            case "end-file":
+                HandleEndFile(mpvEvent.Data);
+                break;
+
+            case "property-change":
+                HandlePropertyChange(mpvEvent);
+                break;
+
+            case "shutdown":
+                if (!_shuttingDown) Fail("mpv が終了しました。", null);
+                break;
+        }
+    }
+
+    private void HandleEndFile(JsonElement? data)
+    {
+        var reason = data is { ValueKind: JsonValueKind.Object } payload
+            && payload.TryGetProperty("reason", out var reasonElement)
+            && reasonElement.ValueKind == JsonValueKind.String
+            ? reasonElement.GetString()
+            : null;
+
+        if (string.Equals(reason, "error", StringComparison.OrdinalIgnoreCase))
+        {
+            string? detail = null;
+            if (data is { } value && value.TryGetProperty("file_error", out var errorElement) && errorElement.ValueKind == JsonValueKind.String)
+            {
+                detail = errorElement.GetString();
+            }
+
+            var exception = detail is null ? null : new MediaToolException(detail);
+            Fail("mpv がファイルを再生できませんでした。" + (detail ?? string.Empty), exception);
+            lock (_sync) _fileLoadedCompletion?.TrySetException(new MediaToolException("mpv がファイルを読み込めませんでした。"));
+            return;
+        }
+
+        if (string.Equals(reason, "eof", StringComparison.OrdinalIgnoreCase))
+        {
+            _eofReached = true;
+            if (_state is PlaybackState.Playing or PlaybackState.Paused) SetState(PlaybackState.Paused);
+        }
+    }
+
+    private void HandlePropertyChange(MpvEvent mpvEvent)
+    {
+        switch (mpvEvent.ObserveId)
+        {
+            case ObserveTimePosition:
+                if (mpvEvent.Data is { ValueKind: JsonValueKind.Number } timeValue && timeValue.TryGetDouble(out var seconds))
+                {
+                    HandleObservedTimePosition(seconds);
+                }
+
+                break;
+
+            case ObservePause:
+                if (mpvEvent.Data is { ValueKind: JsonValueKind.True } or { ValueKind: JsonValueKind.False })
+                {
+                    _paused = mpvEvent.Data.Value.ValueKind == JsonValueKind.True;
+                    if (_state is PlaybackState.Playing or PlaybackState.Paused)
+                    {
+                        SetState(_paused ? PlaybackState.Paused : PlaybackState.Playing);
+                    }
+                }
+
+                break;
+
+            case ObserveEofReached:
+                _eofReached = mpvEvent.Data is { ValueKind: JsonValueKind.True };
+                if (_eofReached && _state == PlaybackState.Playing) SetState(PlaybackState.Paused);
+                break;
+        }
+    }
+
+    private void HandleObservedTimePosition(double seconds)
+    {
+        double? pending;
+        lock (_sync) pending = _pendingSeekTarget;
+        if (pending is not null)
+        {
+            // シーク中に届いた、シーク前の位置を表す値は捨てる（古い応答で表示を巻き戻さない）。
+            if (Math.Abs(seconds - pending.Value) > SeekPositionToleranceSeconds) return;
+            lock (_sync)
+            {
+                if (_pendingSeekTarget == pending) _pendingSeekTarget = null;
+            }
+        }
+
+        EmitPosition(seconds, !_paused);
+    }
+
+    private void OnMpvClosed(Exception? failure)
+    {
+        if (_shuttingDown || Volatile.Read(ref _disposed) != 0) return;
+        var reason = failure is null ? "mpv との接続が切れました。" : "mpv との接続が切れました: " + failure.Message;
+        Fail(reason + " 再起動で復旧できます。", failure);
+    }
+
+    private void EmitPosition(double seconds, bool isPlaying)
+    {
+        _lastMediaSeconds = seconds;
+        var pts = _videoTimeBase.FromSeconds(seconds);
+        var frameDuration = FrameDurationTicks;
+        if (frameDuration > 1)
+        {
+            var frame = (long)Math.Round((double)pts / frameDuration, MidpointRounding.AwayFromZero);
+            pts = frame * frameDuration;
+        }
+
+        try
+        {
+            PositionChanged?.Invoke(this, new PlaybackPosition(pts, _videoTimeBase, seconds, isPlaying));
+        }
+        catch (Exception)
+        {
+            // 購読側の例外で読み取りループを壊さない。
+        }
+    }
+
+    private void SetState(PlaybackState state, string? failureMessage = null)
+    {
+        if (_state == state && failureMessage is null) return;
+        _state = state;
+        if (failureMessage is not null)
+        {
+            _lastFailureMessage = failureMessage;
+            lock (_sync) _fileLoadedCompletion?.TrySetException(new MediaToolException(failureMessage));
+        }
+
+        try
+        {
+            StateChanged?.Invoke(this, state);
+        }
+        catch (Exception)
+        {
+            // 購読側の例外を無視する。
+        }
+    }
+
+    private void Fail(string message, Exception? exception)
+    {
+        _lastFailureMessage = message;
+        SetState(PlaybackState.Failed, message);
+        if (exception is not null)
+        {
+            lock (_sync) _fileLoadedCompletion?.TrySetException(exception);
+        }
+    }
+
+    private async Task SetPauseAsync(bool paused, CancellationToken cancellationToken)
+    {
+        _paused = paused;
+        await _client!.SendCommandAsync(new object?[] { "set", "pause", paused }, cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task<JsonElement?> TryGetPropertyAsync(string name, CancellationToken cancellationToken)
+    {
+        if (_client is null) return null;
+        var data = await _client.TrySendCommandAsync(new object?[] { "get_property", name }, cancellationToken).ConfigureAwait(false);
+        return data;
+    }
+
+    private async Task<double?> TryGetDoubleAsync(string name, CancellationToken cancellationToken)
+    {
+        var value = await TryGetPropertyAsync(name, cancellationToken).ConfigureAwait(false);
+        return value is { ValueKind: JsonValueKind.Number } number && number.TryGetDouble(out var seconds) ? seconds : null;
+    }
+
+    private async Task<int?> TryGetIntAsync(string name, CancellationToken cancellationToken)
+    {
+        var value = await TryGetPropertyAsync(name, cancellationToken).ConfigureAwait(false);
+        return value is { ValueKind: JsonValueKind.Number } number && number.TryGetInt32(out var result) ? result : null;
+    }
+
+    private async Task<string?> TryGetStringAsync(string name, CancellationToken cancellationToken)
+    {
+        var value = await TryGetPropertyAsync(name, cancellationToken).ConfigureAwait(false);
+        return value is { ValueKind: JsonValueKind.String } text ? text.GetString() : null;
+    }
+
+    private async Task ShutdownProcessAsync(CancellationToken cancellationToken)
+    {
+        var client = _client;
+        var process = _process;
+        _client = null;
+        _process = null;
+        _pipePath = null;
+
+        if (client is not null)
+        {
+            client.EventReceived -= OnMpvEvent;
+            client.Closed -= OnMpvClosed;
+            try
+            {
+                using var quitSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                quitSource.CancelAfter(_options.ShutdownTimeout);
+                await client.SendCommandAsync(new object?[] { "quit" }, quitSource.Token).ConfigureAwait(false);
+            }
+            catch (Exception)
+            {
+                // quit が送れない場合は Kill へ進む。
+            }
+        }
+
+        if (process is not null)
+        {
+            try
+            {
+                using var exitSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                exitSource.CancelAfter(_options.ShutdownTimeout);
+                await process.WaitForExitAsync(exitSource.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                // 期限内に終了しない場合は強制終了する（孤児を残さない）。
+                ProcessRunner.Kill(process);
+                try
+                {
+                    await process.WaitForExitAsync(CancellationToken.None).ConfigureAwait(false);
+                }
+                catch (Exception)
+                {
+                    // 以降は破棄だけ行う。
+                }
+            }
+            catch (InvalidOperationException)
+            {
+            }
+
+            process.Dispose();
+        }
+
+        if (client is not null)
+        {
+            await client.DisposeAsync().ConfigureAwait(false);
+        }
+    }
+
+    private async Task CaptureToolOutputAsync(Process process)
+    {
+        var stdout = ReadTailAsync(process.StandardOutput);
+        var stderr = ReadTailAsync(process.StandardError);
+        await Task.WhenAll(stdout, stderr).ConfigureAwait(false);
+
+        async Task ReadTailAsync(StreamReader reader)
+        {
+            try
+            {
+                while (true)
+                {
+                    var line = await reader.ReadLineAsync().ConfigureAwait(false);
+                    if (line is null) break;
+                    lock (_sync)
+                    {
+                        foreach (var character in line)
+                        {
+                            _toolOutputTail.Add(character);
+                        }
+
+                        _toolOutputTail.Add('\n');
+                        var excess = _toolOutputTail.Count - ToolOutputTailCharacters;
+                        if (excess > 0) _toolOutputTail.RemoveRange(0, excess);
+                    }
+                }
+            }
+            catch (Exception)
+            {
+                // 出力の取りこぼしは致命的ではない。
+            }
+        }
+    }
+
+    private void EnsureReady()
+    {
+        ThrowIfDisposed();
+        if (_client is null) throw new MediaToolException("mpv が起動していません。先に LoadAsync を呼んでください。");
+        if (_state is PlaybackState.Failed or PlaybackState.Disposed)
+        {
+            throw new MediaToolException("mpv が動作していません。" + (_lastFailureMessage ?? "RestartAsync で復旧できます。"));
+        }
+    }
+
+    private void ThrowIfDisposed()
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+    }
+
+    private sealed record LoadRequest(string Path, long StartPts, bool Paused);
+}

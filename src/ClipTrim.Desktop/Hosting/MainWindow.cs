@@ -1,0 +1,170 @@
+using ClipTrim.Desktop.Interop;
+using ClipTrim.Core.Abstractions;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Media;
+
+namespace ClipTrim.Desktop.Hosting;
+
+/// <summary>
+/// トップレベル Win32 ウィンドウ。XAML Island と動画 HWND を並べるだけの薄いホスト（technical-spec §2）。
+/// レイアウト・DPI・フォーカス・ライフサイクルを仲介する。
+/// </summary>
+internal sealed class MainWindow : NativeWindow, IPreviewSurfaceHost
+{
+    private const int DefaultWidthDip = 1280;
+    private const int DefaultHeightDip = 820;
+    private const int MinWidthDip = 960;
+    private const int MinHeightDip = 640;
+
+    private IslandHost? _island;
+    private VideoHostWindow? _videoHost;
+    private PreviewOverlayWindow? _overlay;
+    private FrameworkElement? _content;
+    private bool _videoVisible = true;
+
+    public MainWindow()
+        : base("ClipTrim.MainWindow")
+    {
+    }
+
+    public IntPtr VideoHostHandle => _videoHost?.Handle ?? IntPtr.Zero;
+
+    public void Create(FrameworkElement content, IPreviewSurfaceHost? previewSurface = null)
+    {
+        _content = content;
+
+        var dpi = (int)NativeMethods.GetDpiForSystem();
+        if (dpi <= 0) dpi = 96;
+        var width = DefaultWidthDip * dpi / 96;
+        var height = DefaultHeightDip * dpi / 96;
+
+        CreateWindow(
+            NativeMethods.WS_OVERLAPPEDWINDOW | NativeMethods.WS_CLIPCHILDREN,
+            NativeMethods.CW_USEDEFAULT,
+            NativeMethods.CW_USEDEFAULT,
+            width,
+            height,
+            IntPtr.Zero,
+            "ClipTrim");
+    }
+
+    protected override void OnCreated()
+    {
+        // 診断用: 起動直後に映像 HWND を仮の矩形へ置く（MainView からの通知が来たら上書きされる）。
+
+        NativeMethods.GetClientRect(Handle, out var client);
+
+        _island = new IslandHost();
+        _island.Create(Handle, Math.Max(client.Width, 1), Math.Max(client.Height, 1));
+        if (_content is not null) _island.SetContent(_content);
+
+        _videoHost = new VideoHostWindow();
+        _videoHost.Create(Handle, 0, 0, 16, 16);
+
+        _overlay = new PreviewOverlayWindow();
+        _overlay.Create(Handle, 0, 0, 16, 16);
+        _overlay.PointerPressed = OnPreviewPointerPressed;
+        _overlay.PointerWheel = OnPreviewPointerWheel;
+
+        Interop.Log.Write($"hwnd main=0x{Handle.ToInt64():X} island=0x{_island.Handle.ToInt64():X} video=0x{_videoHost.Handle.ToInt64():X} overlay=0x{_overlay.Handle.ToInt64():X} dpi={(int)NativeMethods.GetDpiForWindow(Handle)}");
+    }
+
+    public void LayoutClientArea()
+    {
+        if (!IsHandleCreated || _island is null) return;
+        NativeMethods.GetClientRect(Handle, out var client);
+        _island.Resize(client.Width, client.Height);
+        if (!_hasPreviewRect)
+        {
+            // MainView からプレビュー矩形が来るまでの仮配置（診断用）。
+            var margin = (int)(12 * GetScale());
+            SetPreviewRect(client.Left + margin, client.Top + margin, Math.Max(client.Width - margin * 2, 1), Math.Max(client.Height - margin * 2, 1));
+        }
+    }
+
+    private bool _hasPreviewRect;
+
+    private double GetScale()
+    {
+        var dpi = (int)NativeMethods.GetDpiForWindow(Handle);
+        return dpi <= 0 ? 1.0 : dpi / 96.0;
+    }
+
+    /// <summary>UI から通知された映像矩形（XAML Island クライアント座標の物理ピクセル）へ動画 HWND を移す。</summary>
+    public void SetPreviewRect(int x, int y, int width, int height)
+    {
+        _hasPreviewRect = true;
+        if (_videoHost is null || _overlay is null) return;
+        _videoHost.Move(x, y, width, height);
+        _overlay.Move(x, y, width, height);
+        _videoHost.SetVisible(_videoVisible);
+        _overlay.SetVisible(_videoVisible && width > 0 && height > 0);
+    }
+
+    public void SetPreviewVisible(bool visible)
+    {
+        _videoVisible = visible;
+        _videoHost?.SetVisible(visible);
+        _overlay?.SetVisible(visible);
+    }
+
+    public void FocusXaml()
+    {
+        _island?.FocusContent();
+    }
+
+    private void OnPreviewPointerPressed()
+    {
+        FocusXaml();
+        if (_content is IPreviewInputTarget input)
+        {
+            input.NotifyPreviewPointerPressed();
+        }
+    }
+
+    private void OnPreviewPointerWheel(int delta, bool control)
+    {
+        FocusXaml();
+        if (_content is IPreviewInputTarget input)
+        {
+            input.NotifyPreviewPointerWheel(delta, control);
+        }
+    }
+
+    protected override IntPtr OnMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam)
+    {
+        switch (msg)
+        {
+            case NativeMethods.WM_SIZE:
+                LayoutClientArea();
+                return IntPtr.Zero;
+            case NativeMethods.WM_DPICHANGED:
+                LayoutClientArea();
+                return IntPtr.Zero;
+            case NativeMethods.WM_SETFOCUS:
+                _island?.FocusContent();
+                return IntPtr.Zero;
+            case NativeMethods.WM_CLOSE:
+                DisposeHosts();
+                NativeMethods.DestroyWindow(hWnd);
+                return IntPtr.Zero;
+            case NativeMethods.WM_DESTROY:
+                NativeMethods.PostQuitMessage(0);
+                return IntPtr.Zero;
+            default:
+                return NativeMethods.DefWindowProc(hWnd, msg, wParam, lParam);
+        }
+    }
+
+    public void DisposeHosts()
+    {
+        _overlay?.Dispose();
+        _overlay = null;
+        _videoHost?.Dispose();
+        _videoHost = null;
+        _island?.DisposeIsland();
+        _island?.Dispose();
+        _island = null;
+    }
+}

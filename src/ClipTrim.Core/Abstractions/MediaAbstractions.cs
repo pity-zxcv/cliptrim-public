@@ -124,3 +124,48 @@ public interface IRecordingFolderService
 {
     Task<IReadOnlyList<RecordingListItem>> ListAsync(string currentPath, CancellationToken cancellationToken = default);
 }
+
+/// <summary>
+/// ホストが XAML のプレビュー placeholder の位置に映像 HWND を置くための契約。
+/// 座標は XAML Island のクライアント座標（物理ピクセル）。technical-spec §2。
+/// </summary>
+public interface IPreviewSurfaceHost
+{
+    void SetPreviewRect(int x, int y, int width, int height);
+
+    void SetPreviewVisible(bool visible);
+}
+
+/// <summary>
+/// 映像領域（mpv の HWND）上で発生した入力のうち、UI 側へ返す必要があるもの。
+/// Host がフォーカスを XAML へ戻したうえで呼ぶ。
+/// </summary>
+public interface IPreviewInputTarget
+{
+    void NotifyPreviewPointerPressed();
+
+    void NotifyPreviewPointerWheel(int delta, bool control);
+}
+
+/// <summary>
+/// OS のファイル/フォルダー選択。動画 HWND を隠す必要があるのはこの操作だけ（ui-spec §0）。
+/// 実装はホスト側（Desktop）が持ち、選択中は再生を一時停止して映像 HWND を隠す。
+/// </summary>
+public interface IFileDialogService
+{
+    Task<string?> PickVideoAsync(CancellationToken cancellationToken = default);
+
+    Task<string?> PickOutputFolderAsync(string? initialDirectory, CancellationToken cancellationToken = default);
+}
+
+/// <summary>
+/// UI ルートがホストに対して満たす契約。Desktop ホストはこの型で画面を操作する。
+/// </summary>
+public interface IAppShellView : IPreviewInputTarget
+{
+    /// <summary>映像 HWND を置く先を渡す。Loaded 前に呼ばれる。</summary>
+    void AttachPreviewSurface(IPreviewSurfaceHost host);
+
+    /// <summary>アプリ全体のキー入力を受け取る状態かどうか（OS ダイアログからの復帰時などに参照）。</summary>
+    bool WantsKeyboardFocus { get; }
+}
