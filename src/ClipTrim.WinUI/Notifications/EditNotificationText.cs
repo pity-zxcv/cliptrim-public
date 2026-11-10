@@ -32,6 +32,9 @@ public static class EditNotificationText
             EditNotificationCode.RedoApplied => "やり直しました",
             EditNotificationCode.NothingToUndo => "元に戻す操作はありません",
             EditNotificationCode.NothingToRedo => "やり直す操作はありません",
+            EditNotificationCode.RangeIncomplete => "未完成のクリップです（保存対象外）",
+            EditNotificationCode.RangeEmptyOrReversed => "長さがありません",
+            EditNotificationCode.RangeOffBoundary => "安全境界の上にありません",
             _ => detail,
         };
     }

@@ -292,6 +292,24 @@ public sealed class ClipListEditorTests
     }
 
     [Fact]
+    public void 分割した後半が既存と完全重複になる場合は分割しない()
+    {
+        var editor = CreateEditor();
+        var timeBase = editor.Planner.VideoTimeBase;
+        var wide = new CutRange(Guid.NewGuid(), null, null, null, 32000, 80000, timeBase);   // 分割対象
+        var existing = new CutRange(Guid.NewGuid(), null, null, null, 64000, 80000, timeBase);
+        editor.Load(new ClipSet(new[] { wide, existing }, wide.Id, 1));
+
+        var result = editor.Split(64000);   // 後半が [64000, 80000) で既存と同一になる
+
+        Assert.False(result.Changed);
+        Assert.Equal(EditNotificationCode.RangeFullyDuplicate, result.Notification.Code);
+        Assert.Equal(2, editor.State.Clips.Count);
+        Assert.Equal(32000, editor.State.Find(wide.Id)!.StartPts);
+        Assert.Equal(80000, editor.State.Find(wide.Id)!.EndPts);
+    }
+
+    [Fact]
     public void 対象が無いときの分割は何もしない()
     {
         var editor = CreateEditor();
@@ -653,6 +671,21 @@ public sealed class ClipListEditorTests
     }
 
     [Fact]
+    public void 復元した状態に重複があっても他の編集は妨げない()
+    {
+        var editor = CreateEditor();
+        var timeBase = editor.Planner.VideoTimeBase;
+        var first = new CutRange(Guid.NewGuid(), null, null, null, 32000, 64000, timeBase);
+        var second = new CutRange(Guid.NewGuid(), null, null, null, 32000, 64000, timeBase);
+        editor.Load(new ClipSet(new[] { first, second }, null, 1));
+        Assert.Single(editor.ValidateBeforeExport());   // 復元時点で完全重複として報告される
+
+        // 重複を増やさない編集（削除）は通る
+        Assert.True(editor.Remove(second.Id).Changed);
+        Assert.Empty(editor.ValidateBeforeExport());
+    }
+
+    [Fact]
     public void 空と逆転を検出する()
     {
         var editor = CreateEditor();
@@ -708,6 +741,59 @@ public sealed class ClipListEditorTests
 
         Assert.Single(issues);
         Assert.Equal(EditNotificationCode.RangeIncomplete, issues[0].Code);
+    }
+
+    [Fact]
+    public void UI報告の再現_IからOで作る途中の完全重複は拒否される()
+    {
+        var index = TestMedia.Real;
+        var editor = new ClipListEditor(index, new CutPlanner(index));
+
+        // 1. 既存クリップ 64000-160000 を同じ I→O 経路で作る（5.0秒開始・10.0秒＋1フレーム終了）
+        Assert.True(editor.ApplyIn(76800, TestMedia.FrameDuration).Changed);
+        Assert.True(editor.ApplyOut(153664, TestMedia.FrameDuration).Changed);
+        var existing = Assert.Single(editor.State.Clips);
+        Assert.Equal(64000, existing.StartPts);
+        Assert.Equal(160000, existing.EndPts);
+
+        // 2. 対象を「新しいクリップ」へ戻して同じ範囲を作ろうとする
+        Assert.Equal(EditNotificationCode.TargetCleared, editor.SetTarget(null).Notification.Code);
+        Assert.True(editor.ApplyIn(76800, TestMedia.FrameDuration).Changed);
+        Assert.Equal(2, editor.State.Clips.Count);
+
+        var duplicate = editor.ApplyOut(153664, TestMedia.FrameDuration);
+
+        // 3. 完成した時点で既存と完全同値なので作らない（ui-spec §4.5）
+        Assert.False(duplicate.Changed);
+        Assert.Equal(EditNotificationCode.RangeFullyDuplicate, duplicate.Notification.Code);
+        Assert.Equal(2, editor.State.Clips.Count);
+        Assert.Single(editor.State.CompleteClips);
+        var created = editor.State.Clips.Single(c => c.Id != existing.Id);
+        Assert.Null(created.EndPts);
+    }
+
+    [Fact]
+    public void 実素材の希望10_20から20_10秒をIとOで作ると9_375から20_833333秒の2750フレームになる()
+    {
+        var index = TestMedia.Real;
+        var editor = new ClipListEditor(index, new CutPlanner(index));
+
+        var started = editor.ApplyIn(TestMedia.RequestedInPts, TestMedia.FrameDuration);   // 10.20s
+        var ended = editor.ApplyOut(TestMedia.RequestedOutPts, TestMedia.FrameDuration);   // 20.10s
+
+        Assert.True(started.Changed);
+        Assert.True(ended.Changed);
+        var clip = Assert.Single(editor.State.Clips);
+        Assert.Equal(TestMedia.ExpectedStartPts, clip.StartPts);
+        Assert.Equal(TestMedia.ExpectedEndPts, clip.EndPts);
+        Assert.True(clip.IsComplete);
+        Assert.Equal(TestMedia.ExpectedFrameCount, editor.Planner.CountFrames(clip.StartPts!.Value, clip.EndPts!.Value));
+        Assert.Equal(9.375, clip.VideoTimeBase.ToSeconds(clip.StartPts!.Value), 12);
+        Assert.Equal(20.833333333, clip.VideoTimeBase.ToSeconds(clip.EndPts!.Value), 9);
+        // 希望より前後へ伸びた余白（10.20 - 9.375 = 0.825s、20.833333 - 20.10 = 0.733333s）
+        Assert.Equal(12672, clip.StartPaddingTicks);
+        Assert.Equal(11264, clip.EndPaddingTicks);
+        Assert.Empty(editor.ValidateBeforeExport());
     }
 
     private static ClipListEditor CreateEditor()

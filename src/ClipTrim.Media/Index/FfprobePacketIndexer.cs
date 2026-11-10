@@ -18,7 +18,8 @@ public sealed record PacketIndexBuildResult(
     int UnknownStreamPackets,
     bool FirstVideoPacketIsKey,
     bool HeadFrameBoundaryFallback,
-    IReadOnlyList<string> Diagnostics)
+    IReadOnlyList<string> Diagnostics,
+    bool FromCache = false)
 {
     /// <summary>索引から分かる事実を含めた総合的な適格性。</summary>
     public EligibilityResult Eligibility => EligibilityValidator.Combine(
@@ -58,15 +59,36 @@ public sealed class FfprobePacketIndexer : IPacketIndexer
     private const int ProgressIntervalPackets = 2048;
     private static readonly TimeSpan ProgressIntervalTime = TimeSpan.FromMilliseconds(100);
 
+    /// <summary>メモリー内に保持する索引の最大件数。</summary>
+    private const int MaximumCachedIndexes = 4;
+
     private readonly MediaToolLocator _locator;
     private readonly FfprobeProbe _probe;
     private readonly TimeSpan _timeout;
+    private readonly object _cacheLock = new();
+    private readonly Dictionary<string, CacheEntry> _cache = new(StringComparer.OrdinalIgnoreCase);
 
     public FfprobePacketIndexer(MediaToolLocator? locator = null, FfprobeProbe? probe = null, TimeSpan? timeout = null)
     {
         _locator = locator ?? MediaToolLocator.CreateDefault();
         _probe = probe ?? new FfprobeProbe(_locator);
         _timeout = timeout ?? TimeSpan.FromMinutes(10);
+    }
+
+    /// <summary>
+    /// 同一内容の索引をメモリー内で再利用するか。既定は有効。
+    /// <para>
+    /// technical-spec §5 の「同一内容と分かる場合にだけ索引を再利用する」に対応する。
+    /// 判定はパスではなく、ボリューム通し番号＋ファイル ID＋サイズ＋更新時刻の一致で行う。
+    /// ディスクへの永続キャッシュは Storage 側の責務（キャッシュ上限 256 MiB の管理も含む）。
+    /// </para>
+    /// </summary>
+    public bool EnableInMemoryReuse { get; set; } = true;
+
+    /// <summary>保持している索引を捨てる。</summary>
+    public void ClearCache()
+    {
+        lock (_cacheLock) _cache.Clear();
     }
 
     public async Task<PacketIndex> BuildAsync(string path, IProgress<IndexProgress>? progress = null, CancellationToken cancellationToken = default)
@@ -86,6 +108,14 @@ public sealed class FfprobePacketIndexer : IPacketIndexer
         if (!File.Exists(fullPath)) throw new MediaInputException($"ファイルが見つかりません: {fullPath}");
 
         var stopwatch = Stopwatch.StartNew();
+
+        // 外部プロセスを起動する前に、同一内容の索引を再利用できないか確かめる（Win32 のファイル ID だけを見る）。
+        if (EnableInMemoryReuse && TryReuse(fullPath, out var reused))
+        {
+            stopwatch.Stop();
+            return reused with { FromCache = true, Elapsed = stopwatch.Elapsed };
+        }
+
         var probeOutcome = await _probe.ProbeDocumentAsync(fullPath, cancellationToken).ConfigureAwait(false);
         var totalBytes = new FileInfo(fullPath).Length;
         var tool = await _locator.ResolveAsync(MediaToolKind.Ffprobe, cancellationToken).ConfigureAwait(false);
@@ -146,7 +176,47 @@ public sealed class FfprobePacketIndexer : IPacketIndexer
 
         accumulator.ReportFinal();
         stopwatch.Stop();
-        return accumulator.CreateResult(probeOutcome, stopwatch.Elapsed);
+        var result = accumulator.CreateResult(probeOutcome, stopwatch.Elapsed);
+        Remember(fullPath, result);
+        return result;
+    }
+
+    private bool TryReuse(string fullPath, out PacketIndexBuildResult result)
+    {
+        result = null!;
+        CacheEntry entry;
+        lock (_cacheLock)
+        {
+            if (!_cache.TryGetValue(fullPath, out entry!)) return false;
+        }
+
+        var identity = Win32.Win32FileIdentityReader.TryRead(fullPath);
+        if (!entry.Matches(identity)) return false;
+
+        result = entry.Result;
+        return true;
+    }
+
+    private void Remember(string fullPath, PacketIndexBuildResult result)
+    {
+        var identity = Win32.Win32FileIdentityReader.TryRead(fullPath);
+        if (identity is null) return;
+
+        lock (_cacheLock)
+        {
+            if (_cache.Count >= MaximumCachedIndexes) _cache.Clear();
+            _cache[fullPath] = new CacheEntry(identity, result);
+        }
+    }
+
+    private sealed record CacheEntry(Win32.Win32FileIdentity Identity, PacketIndexBuildResult Result)
+    {
+        public bool Matches(Win32.Win32FileIdentity? other) =>
+            other is not null
+            && string.Equals(Identity.VolumeSerial, other.VolumeSerial, StringComparison.OrdinalIgnoreCase)
+            && string.Equals(Identity.FileId, other.FileId, StringComparison.OrdinalIgnoreCase)
+            && Identity.Size == other.Size
+            && Identity.LastWriteTimeUtc == other.LastWriteTimeUtc;
     }
 
     /// <summary>パケットをストリーム別に積み上げ、索引と事実を組み立てる。</summary>

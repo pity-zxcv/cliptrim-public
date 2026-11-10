@@ -9,8 +9,8 @@ namespace ClipTrim.Core.Planning;
 /// <remarks>
 /// <para>契約（technical-spec §6）: 安全境界集合 K を映像の独立復号開始点の PTS 集合とする。</para>
 /// <list type="bullet">
-/// <item><description>Sin = max{{k in K | k &lt;= 表示PTS}}。該当が無ければ動画先頭。</description></item>
-/// <item><description>Sout = min{{k in K or 映像終端 | k &gt;= 表示PTS + duration}}。該当が無ければ映像終端。</description></item>
+/// <item><description>Sin = max{k in K | k &lt;= 表示PTS}。該当が無ければ動画先頭。</description></item>
+/// <item><description>Sout = min{k in K or 映像終端 | k &gt;= 表示PTS + duration}。該当が無ければ映像終端。</description></item>
 /// <item><description>出力映像は Sin &lt;= PTS &lt; Sout の提示フレーム。希望値と一致すればその境界をそのまま使う。</description></item>
 /// </list>
 /// <para>

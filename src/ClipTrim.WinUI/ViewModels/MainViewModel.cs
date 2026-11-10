@@ -2,7 +2,9 @@ using System.Collections.ObjectModel;
 using System.Windows.Input;
 using ClipTrim.Core;
 using ClipTrim.Core.Abstractions;
+using ClipTrim.Core.Capacity;
 using ClipTrim.Core.Editing;
+using ClipTrim.Core.Naming;
 using ClipTrim.Core.Planning;
 using ClipTrim.Core.Time;
 using ClipTrim.WinUI.Editing;
@@ -39,7 +41,6 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
 
     private ITimer? _notificationTimer;
     private ITimer? _autosaveTimer;
-    private Task? _autosaveTask;
     private bool _disposed;
 
     // 画面
@@ -65,8 +66,6 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
 
     // 索引完成前の印（斜線付きの「境界を計算中」）
     private readonly List<(long? StartPts, long? EndPts)> _pendingClips = new();
-    private long? _pendingInPts;
-    private long? _pendingOutPts;
 
     // 再生
     private long _playheadPts;
@@ -85,7 +84,7 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
     // 保存先・容量
     private string _outputDirectory = string.Empty;
     private StorageStatus? _storage;
-    private UiCapacity.Estimate? _estimate;
+    private CapacityEstimator.Estimate? _estimate;
 
     // 保存
     private ExportPlan? _currentPlan;
@@ -101,7 +100,6 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
 
     // 強検証・削除
     private StrongVerificationState? _strongVerification;
-    private bool _isConfirmingDelete;
 
     // 汎用
     private bool _helpVisible;
@@ -161,10 +159,24 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
         CommitPositionInputCommand = new RelayCommand(CommitPositionInput);
         CancelPositionInputCommand = new RelayCommand(CancelPositionInput);
 
-        _notificationTimer = _time.CreateTimer(_ => TickNotification(), null, TimeSpan.FromMilliseconds(250), TimeSpan.FromMilliseconds(250));
-        _autosaveTimer = _time.CreateTimer(_ => _ = SaveSessionDebouncedAsync(), null, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+        // タイマーはスレッドプール上で発火する。XAML へ通知する処理は必ず UI スレッドへ渡す
+        // （渡さないと PropertyChanged が RPC_E_WRONG_THREAD で落ちる）。
+        _notificationTimer = _time.CreateTimer(_ => _ui.Post(TickNotification), null, TimeSpan.FromMilliseconds(250), TimeSpan.FromMilliseconds(250));
+        _autosaveTimer = _time.CreateTimer(_ => _ui.Post(() => _ = SaveSessionDebouncedAsync()), null, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
 
         UpdateDerived();
+    }
+
+    /// <summary>
+    /// await の継続を必ず UI スレッドで続ける。呼び出し元の SynchronizationContext に依存しない
+    /// （無いスレッドから戻ると XAML のバインディングを別スレッドから叩いて落ちる）。
+    /// </summary>
+    private Task EnsureUiThreadAsync()
+    {
+        if (_ui.IsOnUiThread) return Task.CompletedTask;
+        var completion = new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _ui.Post(() => completion.TrySetResult(null));
+        return completion.Task;
     }
 
     /// <summary>タイムラインの描画データが変わった。View はここで子要素を作り直す。</summary>
@@ -173,7 +185,50 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
     /// <summary>名前変更の入力欄へフォーカスを移す。</summary>
     public event EventHandler<Guid>? RenameRequested;
 
+    /// <summary>PropertyChanged は必ず UI スレッドで発火させる（ObservableObject の防御）。</summary>
+    protected override IUiDispatcher? NotificationDispatcher => _ui;
+
     public TimelineModel Timeline { get; }
+
+    /// <summary>描画用の編集状態（View は読み取りだけ）。</summary>
+    public ClipSet ClipsState => _clips;
+
+    /// <summary>描画用の現在位置（映像 time_base の tick）。</summary>
+    public long PlayheadPts => _playheadPts;
+
+    /// <summary>タイムライン表示窓の開始秒。</summary>
+    public double TimelineWindowStart => Timeline.Window.StartSeconds;
+
+    /// <summary>タイムライン表示窓の幅（秒）。</summary>
+    public double TimelineWindowSpan => Timeline.Window.SpanSeconds;
+
+    /// <summary>秒をタイムライン上の DIP へ変換する。</summary>
+    public double SecondsToTimelineX(double seconds) => Timeline.Window.ToX(seconds, _timelineWidthDip);
+
+    /// <summary>タイムライン上の DIP を秒へ変換する。</summary>
+    public double TimelineXToSeconds(double xDip) => Timeline.Window.ToSeconds(xDip, _timelineWidthDip);
+
+    /// <summary>ヘッダに出す未保存の印（ui-spec §3）。</summary>
+    public string SessionStatusText
+    {
+        get
+        {
+            if (_screen is UiScreenState.Empty) return string.Empty;
+            var unsaved = _clips.CompleteClips.Count(clip => !_savedClipKeys.Contains(KeyOf(clip)));
+            return unsaved > 0 ? "未保存" + unsaved + "件" : string.Empty;
+        }
+    }
+
+    /// <summary>ループのチェック状態（表示用）。</summary>
+    public bool IsLoopChecked
+    {
+        get => _loop;
+        set
+        {
+            if (value == _loop) return;
+            ToggleLoop();
+        }
+    }
 
     public UiServices Services => _services;
 
@@ -565,11 +620,11 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
         if (string.IsNullOrWhiteSpace(path)) return;
 
         await FlushSessionAsync().ConfigureAwait(true);
+        await EnsureUiThreadAsync().ConfigureAwait(false);
         await StopPlaybackAsync().ConfigureAwait(true);
+        await EnsureUiThreadAsync().ConfigureAwait(false);
 
         _pendingClips.Clear();
-        _pendingInPts = null;
-        _pendingOutPts = null;
         _indexCts?.Cancel();
         _indexCts?.Dispose();
         _indexCts = null;
@@ -604,9 +659,15 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
         try
         {
             var probe = await _services.Probe.ProbeAsync(path, cancellationToken).ConfigureAwait(true);
+            await EnsureUiThreadAsync().ConfigureAwait(false);
             _probe = probe;
             _videoTimeBase = probe.Video?.TimeBase ?? FakeMediaProbe.SampleVideoTimeBase;
             _sourceInfoText = BuildSourceInfoText(probe);
+
+            // 再生側へ time_base を渡す。渡さないと秒基準になり、240fps の 1 フレーム精度が出ない。
+            ConfigurePlaybackTimeBase(probe.Video?.TimeBase, probe.Video?.DurationTicks is { } probeDuration && probe.Video is { } probeStream
+                ? GuessFrameDuration(probeDuration, probeStream)
+                : 0);
 
             if (!probe.Eligibility.IsSupported)
             {
@@ -620,6 +681,13 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
                 return;
             }
 
+            // 索引前でもタイムラインの長さとスクラブ範囲を確定させる（probe の duration を使う）。
+            if (probe.Video?.DurationTicks is { } videoDurationTicks && videoDurationTicks > 0)
+            {
+                _videoEndPts = videoDurationTicks;
+                _durationSeconds = _videoTimeBase.ToSeconds(_videoEndPts);
+            }
+
             _outputDirectory = _services.Storage.GetDefaultOutputDirectory(path);
             OnPropertiesChanged(nameof(OutputDirectoryText));
 
@@ -628,6 +696,7 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
             try
             {
                 await _services.Playback.LoadAsync(path, 0, paused: true, cancellationToken).ConfigureAwait(true);
+                await EnsureUiThreadAsync().ConfigureAwait(false);
                 _canPlay = true;
             }
             catch (Exception ex)
@@ -636,8 +705,10 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
             }
 
             await LoadRecordingsAsync(path, cancellationToken).ConfigureAwait(true);
+            await EnsureUiThreadAsync().ConfigureAwait(false);
 
             await BuildIndexAsync(cancellationToken).ConfigureAwait(true);
+            await EnsureUiThreadAsync().ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
@@ -673,12 +744,14 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
         try
         {
             var index = await _services.Indexer.BuildAsync(_sourcePath, progress, _indexCts.Token).ConfigureAwait(true);
+            await EnsureUiThreadAsync().ConfigureAwait(false);
             _index = index;
             _planner = new CutPlanner(index);
             _videoTimeBase = index.Video.TimeBase;
             _videoEndPts = index.Video.EndPts;
             _durationSeconds = _videoTimeBase.ToSeconds(_videoEndPts);
             _frameDuration = index.NominalFrameDuration > 0 ? index.NominalFrameDuration : FrameTicksFallback;
+            ConfigurePlaybackTimeBase(_videoTimeBase, _frameDuration);
 
             var initial = RestoreClipsBeforeIndex();
             _session = _services.CreateEditSession(index, _planner, initial);
@@ -692,7 +765,9 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
             RaiseTimelineChanged();
 
             await EnsureStorageAsync().ConfigureAwait(true);
+            await EnsureUiThreadAsync().ConfigureAwait(false);
             await RestoreSessionAsync().ConfigureAwait(true);
+            await EnsureUiThreadAsync().ConfigureAwait(false);
             UpdateDerived();
 
             // サムネイル・波形は低優先度で、編集操作を待たせない（ui-spec §0-6）。
@@ -713,13 +788,60 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
         UpdateDerived();
     }
 
+    /// <summary>mpv 側へ映像の time_base とフレーム間隔を渡す（technical-spec §2）。後勝ち。</summary>
+    private void ConfigurePlaybackTimeBase(TimeBase? videoTimeBase, long frameDurationTicks)
+    {
+        if (videoTimeBase is not { } timeBase) return;
+        if (_services.Playback is IPlaybackTimeBaseConfigurator configurator)
+        {
+            try
+            {
+                configurator.Configure(timeBase, frameDurationTicks);
+            }
+            catch (Exception)
+            {
+                // 設定できなくても編集状態は失わない（表示の精度だけの問題）。
+            }
+        }
+    }
+
+    /// <summary>probe 時点では索引が無いので、映像の長さと平均フレームレートから1フレームを推定する。</summary>
+    private static long GuessFrameDuration(long durationTicks, StreamDescriptor video)
+    {
+        if (video.Video is not { } info) return 0;
+        var text = info.AverageFrameRate;
+        var slash = text.IndexOf('/');
+        if (slash <= 0) return 0;
+        if (!double.TryParse(text.AsSpan(0, slash), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var numerator)) return 0;
+        if (!double.TryParse(text.AsSpan(slash + 1), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var denominator)) return 0;
+        if (numerator <= 0 || denominator <= 0) return 0;
+        var fps = numerator / denominator;
+        if (fps <= 0) return 0;
+        return (long)Math.Round(1.0 / fps * video.TimeBase.Denominator / video.TimeBase.Numerator, MidpointRounding.AwayFromZero);
+    }
+
+    /// <summary>ffprobe の平均フレームレート（"240/1" など）を表示用にする。</summary>
+    private static string FormatFrameRate(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return "?";
+        var slash = text.IndexOf('/');
+        if (slash <= 0) return text;
+        if (!double.TryParse(text.AsSpan(0, slash), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var numerator)) return text;
+        if (!double.TryParse(text.AsSpan(slash + 1), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var denominator)) return text;
+        if (denominator <= 0) return text;
+        var fps = numerator / denominator;
+        return Math.Abs(fps - Math.Round(fps)) < 1e-6
+            ? ((int)Math.Round(fps)).ToString(System.Globalization.CultureInfo.InvariantCulture)
+            : fps.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture);
+    }
+
     private static string BuildSourceInfoText(ProbeResult probe)
     {
         var parts = new List<string>();
         if (probe.Video is { } video && video.Video is { } info)
         {
             parts.Add(info.Width + "×" + info.Height);
-            parts.Add(info.AverageFrameRate + "fps");
+            parts.Add(FormatFrameRate(info.AverageFrameRate) + "fps");
             parts.Add(video.CodecName.ToUpperInvariant() + " " + info.Profile + " " + info.PixelFormat);
         }
         if (probe.AudioStreams.Count > 0 && probe.AudioStreams[0].Audio is { } audio)
@@ -745,6 +867,7 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
         {
             // 動画 HWND を隠してよいのは OS のファイル選択だけ（ui-spec §0）。
             path = await _services.Dialogs.PickVideoAsync().ConfigureAwait(true);
+            await EnsureUiThreadAsync().ConfigureAwait(false);
         }
         catch (Exception ex)
         {
@@ -752,6 +875,7 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
             return;
         }
         if (!string.IsNullOrEmpty(path)) await OpenAsync(path).ConfigureAwait(true);
+        await EnsureUiThreadAsync().ConfigureAwait(false);
     }
 
     private async Task ChangeOutputFolderAsync()
@@ -759,6 +883,7 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
         try
         {
             var folder = await _services.Dialogs.PickOutputFolderAsync(_outputDirectory).ConfigureAwait(true);
+            await EnsureUiThreadAsync().ConfigureAwait(false);
             if (!string.IsNullOrEmpty(folder)) _outputDirectory = folder;
         }
         catch (Exception ex)
@@ -767,6 +892,7 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
             return;
         }
         await EnsureStorageAsync().ConfigureAwait(true);
+        await EnsureUiThreadAsync().ConfigureAwait(false);
         UpdateDerived();
     }
 
@@ -775,6 +901,7 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
         try
         {
             var items = await _services.Recordings.ListAsync(path, cancellationToken).ConfigureAwait(true);
+            await EnsureUiThreadAsync().ConfigureAwait(false);
             _recordings = items;
             _recordingIndex = -1;
             for (var i = 0; i < items.Count; i++)
@@ -802,6 +929,7 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
         if (_recordingIndex < 0 || next < 0 || next >= _recordings.Count) return;
 
         await FlushSessionAsync().ConfigureAwait(true);
+        await EnsureUiThreadAsync().ConfigureAwait(false);
         var target = _recordings[next];
         if (target.IsWriting)
         {
@@ -809,6 +937,7 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
             return;
         }
         await OpenAsync(target.Path).ConfigureAwait(true);
+        await EnsureUiThreadAsync().ConfigureAwait(false);
     }
 
     private void OnPlaybackPosition(object? sender, PlaybackPosition position) =>
@@ -856,6 +985,7 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
         try
         {
             await _services.Playback.PauseAsync().ConfigureAwait(true);
+            await EnsureUiThreadAsync().ConfigureAwait(false);
         }
         catch (Exception)
         {
@@ -875,6 +1005,7 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
         try
         {
             await _services.Playback.SeekAsync(clamped).ConfigureAwait(true);
+            await EnsureUiThreadAsync().ConfigureAwait(false);
         }
         catch (Exception)
         {
@@ -889,6 +1020,7 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
         try
         {
             await _services.Playback.SetSpeedAsync(SpeedValues[Math.Clamp(_speedIndex, 0, SpeedValues.Length - 1)]).ConfigureAwait(true);
+            await EnsureUiThreadAsync().ConfigureAwait(false);
         }
         catch (Exception)
         {
@@ -899,7 +1031,7 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
     private void ToggleLoop()
     {
         _loop = !_loop;
-        OnPropertiesChanged(nameof(IsLoopEnabled));
+        OnPropertiesChanged(nameof(IsLoopEnabled), nameof(IsLoopChecked));
         _ = ApplyLoopAsync();
     }
 
@@ -911,6 +1043,7 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
             var inPts = target?.StartPts ?? 0;
             var outPts = target?.EndPts ?? Math.Max(_videoEndPts, 1);
             await _services.Playback.SetLoopAsync(_loop, inPts, outPts).ConfigureAwait(true);
+            await EnsureUiThreadAsync().ConfigureAwait(false);
         }
         catch (Exception)
         {
@@ -926,36 +1059,45 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
             case UiCommand.TogglePlay:
                 if (!CanPlay) return;
                 await _services.Playback.TogglePauseAsync().ConfigureAwait(true);
+                await EnsureUiThreadAsync().ConfigureAwait(false);
                 break;
 
             case UiCommand.StepBackward:
             case UiCommand.StepForward:
                 await _services.Playback.PauseAsync().ConfigureAwait(true);
+                await EnsureUiThreadAsync().ConfigureAwait(false);
                 await _services.Playback.StepFramesAsync(command == UiCommand.StepForward ? 1 : -1).ConfigureAwait(true);
+                await EnsureUiThreadAsync().ConfigureAwait(false);
                 break;
 
             case UiCommand.SeekBackwardOneSecond:
                 await SeekSecondsAsync(Math.Max(0, PlayheadSeconds - 1)).ConfigureAwait(true);
+                await EnsureUiThreadAsync().ConfigureAwait(false);
                 break;
 
             case UiCommand.SeekForwardOneSecond:
                 await SeekSecondsAsync(Math.Min(_durationSeconds, PlayheadSeconds + 1)).ConfigureAwait(true);
+                await EnsureUiThreadAsync().ConfigureAwait(false);
                 break;
 
             case UiCommand.BoundaryPrevious:
                 await MoveToBoundaryAsync(-1).ConfigureAwait(true);
+                await EnsureUiThreadAsync().ConfigureAwait(false);
                 break;
 
             case UiCommand.BoundaryNext:
                 await MoveToBoundaryAsync(1).ConfigureAwait(true);
+                await EnsureUiThreadAsync().ConfigureAwait(false);
                 break;
 
             case UiCommand.GoToStart:
                 await SeekAsync(VideoStartPts).ConfigureAwait(true);
+                await EnsureUiThreadAsync().ConfigureAwait(false);
                 break;
 
             case UiCommand.GoToEnd:
                 await SeekAsync(Math.Max(0, _videoEndPts - _frameDuration)).ConfigureAwait(true);
+                await EnsureUiThreadAsync().ConfigureAwait(false);
                 break;
 
             case UiCommand.SetIn:
@@ -972,18 +1114,22 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
 
             case UiCommand.GoToTargetStart:
                 if (_clips.Target?.StartPts is { } targetStart) await SeekAsync(targetStart).ConfigureAwait(true);
+                await EnsureUiThreadAsync().ConfigureAwait(false);
                 break;
 
             case UiCommand.GoToTargetEnd:
                 if (_clips.Target?.EndPts is { } targetEnd) await SeekAsync(Math.Max(0, targetEnd - _frameDuration)).ConfigureAwait(true);
+                await EnsureUiThreadAsync().ConfigureAwait(false);
                 break;
 
             case UiCommand.PlayTargetClip:
                 await PlayTargetClipAsync(loop: _loop).ConfigureAwait(true);
+                await EnsureUiThreadAsync().ConfigureAwait(false);
                 break;
 
             case UiCommand.PlayBoundaryCheck:
                 await PlayBoundaryCheckAsync().ConfigureAwait(true);
+                await EnsureUiThreadAsync().ConfigureAwait(false);
                 break;
 
             case UiCommand.Split:
@@ -992,10 +1138,12 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
 
             case UiCommand.TargetPreviousClip:
                 await MoveTargetClipAsync(-1).ConfigureAwait(true);
+                await EnsureUiThreadAsync().ConfigureAwait(false);
                 break;
 
             case UiCommand.TargetNextClip:
                 await MoveTargetClipAsync(1).ConfigureAwait(true);
+                await EnsureUiThreadAsync().ConfigureAwait(false);
                 break;
 
             case UiCommand.Rename:
@@ -1022,18 +1170,22 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
 
             case UiCommand.Open:
                 await OpenFromPickerAsync().ConfigureAwait(true);
+                await EnsureUiThreadAsync().ConfigureAwait(false);
                 break;
 
             case UiCommand.PreviousRecording:
                 await SwitchRecordingAsync(-1).ConfigureAwait(true);
+                await EnsureUiThreadAsync().ConfigureAwait(false);
                 break;
 
             case UiCommand.NextRecording:
                 await SwitchRecordingAsync(1).ConfigureAwait(true);
+                await EnsureUiThreadAsync().ConfigureAwait(false);
                 break;
 
             case UiCommand.Export:
                 await StartExportAsync().ConfigureAwait(true);
+                await EnsureUiThreadAsync().ConfigureAwait(false);
                 break;
 
             case UiCommand.ToggleHelp:
@@ -1059,6 +1211,7 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
             return;
         }
         await SeekAsync(Math.Min(pts, Math.Max(0, _videoEndPts - _frameDuration))).ConfigureAwait(true);
+        await EnsureUiThreadAsync().ConfigureAwait(false);
     }
 
     private async Task PlayTargetClipAsync(bool loop)
@@ -1070,8 +1223,11 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
             return;
         }
         await SeekAsync(target.StartPts!.Value).ConfigureAwait(true);
+        await EnsureUiThreadAsync().ConfigureAwait(false);
         await ApplyLoopAsync().ConfigureAwait(true);
+        await EnsureUiThreadAsync().ConfigureAwait(false);
         await _services.Playback.PlayAsync().ConfigureAwait(true);
+        await EnsureUiThreadAsync().ConfigureAwait(false);
     }
 
     private async Task PlayBoundaryCheckAsync()
@@ -1083,9 +1239,12 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
             return;
         }
         if (!_loop) await ApplyLoopAsync().ConfigureAwait(true);
+        await EnsureUiThreadAsync().ConfigureAwait(false);
         _boundaryCheckPhase = 1;
         await SeekAsync(target.StartPts!.Value).ConfigureAwait(true);
+        await EnsureUiThreadAsync().ConfigureAwait(false);
         await _services.Playback.PlayAsync().ConfigureAwait(true);
+        await EnsureUiThreadAsync().ConfigureAwait(false);
     }
 
     private async Task MoveTargetClipAsync(int direction)
@@ -1099,6 +1258,7 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
         var result = _session?.SetTarget(clip.Id) ?? EditResult.Unchanged(_clips, EditNotificationCode.NoTargetChanged);
         HandleEditResult(result, notify: true);
         if (clip.StartPts is { } start) await SeekAsync(start).ConfigureAwait(true);
+        await EnsureUiThreadAsync().ConfigureAwait(false);
     }
 
     private void BeginRenameTarget()
@@ -1149,6 +1309,8 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
     private void ApplyEdit(Func<IEditSession, EditResult> operation)
     {
         if (_session is null) return;
+        // 保存中・元動画削除後の編集は受け付けない（ui-spec §7・§8）。
+        if (!UiRules.IsEditingEnabled(_screen)) return;
         var result = operation(_session);
         HandleEditResult(result, notify: true);
     }
@@ -1217,6 +1379,7 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
         UpdateDerived();
     }
 
+    /// <summary>索引完成前に付けた印を、完成した索引の安全境界へ吸着させて初期クリップにする。</summary>
     private ClipSet RestoreClipsBeforeIndex()
     {
         if (_index is null || _pendingClips.Count == 0) return ClipSet.Empty;
@@ -1255,8 +1418,6 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
             var (startPts, endPts) = _pendingClips[i];
             var startSeconds = startPts is { } s ? _videoTimeBase.ToSeconds(s) : (double?)null;
             var endSeconds = endPts is { } e ? _videoTimeBase.ToSeconds(e) : (double?)null;
-            var rangeText = "境界を計算中";
-            var lengthText = "---";
             states.Add((new ClipCardState(
                 PendingId(i),
                 ordered.Count + i + 1,
@@ -1265,8 +1426,8 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
                 endPts,
                 startSeconds,
                 endSeconds,
-                rangeText,
-                lengthText,
+                "境界を計算中",
+                "---",
                 "---",
                 null,
                 startPts is not null && endPts is not null && endPts > startPts,
@@ -1296,12 +1457,19 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
         Clips.Clear();
         foreach (var item in desired) Clips.Add(item);
 
-        OnPropertiesChanged(nameof(HasClips), nameof(ClipCountText), nameof(TotalText), nameof(TargetText), nameof(ShowEmptyClipsHint), nameof(SaveButtonText));
+        OnPropertiesChanged(
+            nameof(HasClips),
+            nameof(ClipCountText),
+            nameof(TotalText),
+            nameof(TargetText),
+            nameof(ShowEmptyClipsHint),
+            nameof(SaveButtonText),
+            nameof(SessionStatusText));
     }
 
     private static Guid PendingId(int index)
     {
-        // 索引前の行に安定した Id を与える（負の連番を名前空間化）。
+        // 索引前の行に安定した Id を与える（先頭バイトで名前空間を分ける）。
         var bytes = new byte[16];
         bytes[0] = 0x50;
         bytes[1] = (byte)(index & 0xFF);
@@ -1320,5 +1488,1121 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
             : endSeconds is { } onlyEnd ? "未設定–" + UiText.ClockShort(onlyEnd)
             : "未設定";
 
+        var lengthText = clip.LengthSeconds is { } length ? UiText.Length(length) : "未完成";
+        var sizeText = "---";
+        if (clip.IsComplete && _estimate is not null)
+        {
+            var estimate = _estimate.Clips.FirstOrDefault(c => c.RangeId == clip.Id);
+            if (estimate is not null) sizeText = UiText.Bytes(estimate.EstimatedBytes);
+        }
+
+        var padding = clip.TotalPaddingSeconds is { } pad ? UiText.PaddingBadge(pad) : null;
+        var overlapping = _clips.Clips.Any(other => other.Id != clip.Id && clip.Overlaps(other));
+
+        var key = KeyOf(clip);
+        var saved = _savedClipKeys.Contains(key);
+        var changedAfterSave = _savedClipKeys.Count > 0 && !saved && clip.IsComplete;
+        var status = _clipStatus.TryGetValue(clip.Id, out var statusText) ? statusText : saved ? "保存済み" : "待機";
+
+        return new ClipCardState(
+            clip.Id,
+            ordinal,
+            clip.Name,
+            clip.StartPts,
+            clip.EndPts,
+            startSeconds,
+            endSeconds,
+            rangeText,
+            lengthText,
+            sizeText,
+            padding,
+            clip.IsComplete,
+            clip.Id == _clips.TargetClipId,
+            overlapping,
+            saved,
+            changedAfterSave,
+            status);
+    }
+
+    private static string KeyOf(CutRange clip) => clip.Id + ":" + clip.StartPts + ":" + clip.EndPts;
+
+    private string LabelFor(CutRange clip)
+    {
+        var ordinal = _clips.OrdinalOf(clip.Id);
+        var number = (ordinal > 0 ? ordinal : 1).ToString("00", System.Globalization.CultureInfo.InvariantCulture);
+        return string.IsNullOrWhiteSpace(clip.Name) ? "clip" + number : clip.Name!;
+    }
+
+    private string LabelForId(Guid? id)
+    {
+        if (id is not { } value) return "clip";
+        var clip = _clips.Find(value);
+        return clip is null ? "clip" : LabelFor(clip);
+    }
 
     // ---- 保存先・容量 ----
+
+    private async Task EnsureStorageAsync()
+    {
+        if (_sourcePath is null) return;
+        if (string.IsNullOrEmpty(_outputDirectory))
+        {
+            _outputDirectory = _services.Storage.GetDefaultOutputDirectory(_sourcePath);
+        }
+        await EstimateAsync().ConfigureAwait(true);
+        await EnsureUiThreadAsync().ConfigureAwait(false);
+        await RefreshStorageAsync().ConfigureAwait(true);
+        await EnsureUiThreadAsync().ConfigureAwait(false);
+    }
+
+    private async Task EstimateAsync()
+    {
+        if (_index is null)
+        {
+            _estimate = null;
+            OnPropertiesChanged(nameof(TotalText), nameof(EstimatedIncreaseText), nameof(SourceDeletionText));
+            return;
+        }
+        try
+        {
+            _estimate = CapacityEstimator.EstimateProject(_index, _clips.CompleteClips);
+        }
+        catch (Exception)
+        {
+            _estimate = null;
+        }
+        OnPropertiesChanged(
+            nameof(TotalText),
+            nameof(EstimatedIncreaseText),
+            nameof(SourceDeletionText),
+            nameof(ConfirmFreedText),
+            nameof(DeleteSourceButtonText));
+        // 一覧カードの容量表示は見積もりから作るため、見積もりが変わったら作り直す。
+        if (_clips.Clips.Count > 0) RebuildClips();
+        await RefreshStorageAsync().ConfigureAwait(true);
+        await EnsureUiThreadAsync().ConfigureAwait(false);
+        UpdateCommandStates();
+    }
+
+    private async Task RefreshStorageAsync()
+    {
+        if (string.IsNullOrEmpty(_outputDirectory)) return;
+        try
+        {
+            var required = _estimate?.RequiredFreeBytes ?? 0;
+            _storage = await _services.Storage.InspectAsync(_outputDirectory, required).ConfigureAwait(true);
+            await EnsureUiThreadAsync().ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            _storage = new StorageStatus(_outputDirectory, 0, _estimate?.RequiredFreeBytes ?? 0, false, ex.Message);
+        }
+        OnPropertiesChanged(
+            nameof(OutputDirectoryText),
+            nameof(FreeSpaceText),
+            nameof(EstimatedIncreaseText),
+            nameof(CanExport),
+            nameof(ExportDisabledReasonText),
+            nameof(ExportDisabledReasonVisible),
+            nameof(IsStorageProblem));
+        UpdateCommandStates();
+    }
+
+    // ---- 保存 ----
+
+    private async Task StartExportAsync()
+    {
+        if (_index is null || _session is null) return;
+        if (_screen == UiScreenState.Exporting) return;
+
+        if (!CanExport)
+        {
+            if (_screen is UiScreenState.Saved or UiScreenState.PartialSuccess)
+            {
+                _notification.SetResult("編集に戻ってから保存してください");
+            }
+            else
+            {
+                _notification.SetResult(ExportDisabledReasonText);
+            }
+            return;
+        }
+
+        var complete = _clips.CompleteClips;
+        if (complete.Count == 0)
+        {
+            _notification.SetResult("完成したクリップがありません");
+            return;
+        }
+
+        var names = BuildOutputNames(complete);
+        _currentPlan = FakeExportPlanFactory.Build(_index, _clips, _outputDirectory, names);
+        _exportResults.Clear();
+        _clipStatus.Clear();
+        OnPropertiesChanged(nameof(HasExportResults), nameof(ResultsSummaryText), nameof(HasFailedClips));
+
+        _exportCts?.Dispose();
+        _exportCts = new CancellationTokenSource();
+        _exportStartedAt = _time.GetUtcNow();
+        _exportStageText = "準備";
+        _exportClipProgressText = string.Empty;
+        ExportProgressValue = 0;
+        _exportElapsedText = "経過 0:00";
+        Screen = UiScreenState.Exporting;
+        RebuildClips();
+        UpdateDerived();
+
+        try
+        {
+            await _services.Storage.EnsureDirectoryAsync(_outputDirectory, _exportCts.Token).ConfigureAwait(true);
+            await EnsureUiThreadAsync().ConfigureAwait(false);
+            var progress = new UiProgress<ExportProgress>(_ui, OnExportProgress);
+            var run = await _services.Export.RunAsync(_currentPlan, progress, _exportCts.Token).ConfigureAwait(true);
+            await EnsureUiThreadAsync().ConfigureAwait(false);
+            await CompleteExportAsync(run).ConfigureAwait(true);
+            await EnsureUiThreadAsync().ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            await EnsureUiThreadAsync().ConfigureAwait(false);
+            _notification.SetResult("保存をキャンセルしました");
+            _exportRun = new ExportRunResult(_currentPlan.PlanId, Array.Empty<ExportClipResult>(), true, _time.GetUtcNow());
+            Screen = UiScreenState.PartialSuccess;
+        }
+        catch (Exception ex)
+        {
+            await EnsureUiThreadAsync().ConfigureAwait(false);
+            _notification.SetProblem("保存に失敗しました。元動画は保持しています", ex.Message);
+            _exportRun = new ExportRunResult(_currentPlan.PlanId, Array.Empty<ExportClipResult>(), false, _time.GetUtcNow());
+            Screen = UiScreenState.PartialSuccess;
+        }
+        finally
+        {
+            _exportCts?.Dispose();
+            _exportCts = null;
+            UpdateDerived();
+        }
+    }
+
+    private async Task CompleteExportAsync(ExportRunResult run)
+    {
+        _exportRun = run;
+        _exportStageText = run.AllSucceeded ? "完了" : run.Cancelled ? "キャンセル" : "完了（一部未完了）";
+        ExportProgressValue = 100;
+
+        foreach (var clip in run.Clips)
+        {
+            _clipStatus[clip.RangeId] = clip.Succeeded ? "保存済み" : clip.ErrorCode == "cancelled" ? "キャンセル" : "失敗";
+        }
+
+        foreach (var succeeded in run.Succeeded)
+        {
+            var cut = _clips.Find(succeeded.RangeId);
+            if (cut is not null) _savedClipKeys.Add(KeyOf(cut));
+        }
+
+        BuildExportResults(run, _currentPlan);
+        Screen = run.AllSucceeded ? UiScreenState.Saved : UiScreenState.PartialSuccess;
+        RebuildClips();
+
+        if (run.AllSucceeded)
+        {
+            _notification.SetResult("保存しました。元動画は保持しています。");
+            if (_currentPlan is not null) StartStrongVerification(_currentPlan, run);
+        }
+        else if (run.Cancelled)
+        {
+            _notification.SetResult("保存をキャンセルしました");
+        }
+        else
+        {
+            _notification.SetProblem("保存結果を確認できませんでした。元動画は保持しています");
+        }
+
+        await FlushSessionAsync().ConfigureAwait(true);
+        await EnsureUiThreadAsync().ConfigureAwait(false);
+        await RefreshStorageAsync().ConfigureAwait(true);
+        await EnsureUiThreadAsync().ConfigureAwait(false);
+        UpdateDerived();
+    }
+
+    private void OnExportProgress(ExportProgress progress)
+    {
+        _exportStageText = StageText(progress.Stage);
+        if (progress.Clip is { } clip)
+        {
+            _exportClipProgressText = clip.OutputFileName + "（" + clip.Ordinal + "/" + clip.Total + "）";
+            var fraction = clip.Fraction ?? 0;
+            ExportProgressValue = Math.Clamp(((clip.Ordinal - 1) + fraction) / Math.Max(clip.Total, 1) * 100, 0, 100);
+
+            if (_currentPlan is not null && clip.Ordinal - 1 < _currentPlan.Clips.Count)
+            {
+                var rangeId = _currentPlan.Clips[clip.Ordinal - 1].RangeId;
+                _clipStatus[rangeId] = clip.Stage switch
+                {
+                    ExportStage.Writing => "書き出し中",
+                    ExportStage.Verifying => "確認中",
+                    ExportStage.Committing => "確認中",
+                    ExportStage.Completed => "保存済み",
+                    ExportStage.Failed => "失敗",
+                    _ => "待機",
+                };
+                RebuildClips();
+            }
+        }
+        else if (!string.IsNullOrEmpty(progress.Message))
+        {
+            _exportStageText = progress.Message;
+        }
+
+        OnPropertiesChanged(nameof(ExportStageText), nameof(ExportClipProgressText), nameof(ExportProgressValue));
+    }
+
+    private void CancelExport()
+    {
+        if (_exportCts is { IsCancellationRequested: false } cts) cts.Cancel();
+    }
+
+    private async Task RetryFailedAsync()
+    {
+        if (_exportRun is null || _index is null) return;
+        var failed = _exportRun.Failed.Select(f => f.RangeId).ToHashSet();
+        if (failed.Count == 0) return;
+
+        var subset = new ClipSet(_clips.Clips.Where(c => failed.Contains(c.Id)).ToList(), _clips.TargetClipId, _clips.Revision);
+        var names = BuildOutputNames(subset.OrderedClips);
+        var plan = FakeExportPlanFactory.Build(_index, subset, _outputDirectory, names);
+        _currentPlan = plan;
+        _exportCts?.Dispose();
+        _exportCts = new CancellationTokenSource();
+        Screen = UiScreenState.Exporting;
+        UpdateDerived();
+
+        try
+        {
+            var progress = new UiProgress<ExportProgress>(_ui, OnExportProgress);
+            var run = await _services.Export.RunAsync(plan, progress, _exportCts.Token).ConfigureAwait(true);
+            await EnsureUiThreadAsync().ConfigureAwait(false);
+            await CompleteExportAsync(run).ConfigureAwait(true);
+            await EnsureUiThreadAsync().ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            await EnsureUiThreadAsync().ConfigureAwait(false);
+            _notification.SetResult("再試行をキャンセルしました");
+            Screen = UiScreenState.PartialSuccess;
+        }
+        finally
+        {
+            _exportCts?.Dispose();
+            _exportCts = null;
+            UpdateDerived();
+        }
+    }
+
+    private static string StageText(ExportStage stage) => stage switch
+    {
+        ExportStage.Preparing => "準備",
+        ExportStage.Writing => "書き出し",
+        ExportStage.Verifying => "データ確認",
+        ExportStage.Committing => "確定",
+        ExportStage.Completed => "完了",
+        ExportStage.Failed => "失敗",
+        ExportStage.Cancelled => "キャンセル",
+        _ => "準備",
+    };
+
+    /// <summary>
+    /// 保存名は Core の <see cref="ClipNaming"/> で決める（<c>元の名前_clip01.mp4</c>、名前付きは <c>元の名前_名前.mp4</c>）。
+    /// 既存名は上書きせず一意な連番を付ける（ui-spec §6）。
+    /// </summary>
+    private Dictionary<Guid, string> BuildOutputNames(IReadOnlyList<CutRange> clips)
+    {
+        var existing = new List<string>(ClipNaming.ReadExistingNames(_outputDirectory));
+        existing.AddRange(_existingOutputNames);
+
+        var map = new Dictionary<Guid, string>();
+        for (var i = 0; i < clips.Count; i++)
+        {
+            var clip = clips[i];
+            var ordinal = _clips.OrdinalOf(clip.Id);
+            if (ordinal <= 0) ordinal = i + 1;
+            var candidate = ClipNaming.BuildFileName(_sourceFileName, ordinal, clip.Name);
+            var unique = ClipNaming.MakeUnique(candidate, existing);
+            existing.Add(unique);
+            _existingOutputNames.Add(unique);
+            map[clip.Id] = unique;
+        }
+
+        return map;
+    }
+
+    private void BuildExportResults(ExportRunResult run, ExportPlan? plan)
+    {
+        _exportResults.Clear();
+        var planClips = plan?.Clips.ToDictionary(c => c.RangeId) ?? new Dictionary<Guid, ExportClip>();
+        foreach (var clip in run.Clips)
+        {
+            var cut = _clips.Find(clip.RangeId);
+            var lengthText = cut?.LengthSeconds is { } length ? UiText.Length(length) : "---";
+            var name = planClips.TryGetValue(clip.RangeId, out var planned) ? planned.OutputFileName : Path.GetFileName(clip.OutputPath);
+            var display = cut is null ? name : LabelFor(cut);
+            var status = clip.Succeeded ? "保存済み" : clip.ErrorCode == "cancelled" ? "キャンセル" : "失敗";
+            _exportResults.Add(new ExportResultItemViewModel(
+                new ExportResultState(
+                    clip.RangeId,
+                    display,
+                    name,
+                    clip.OutputPath,
+                    lengthText,
+                    clip.Succeeded ? UiText.Bytes(clip.Size) : "---",
+                    status,
+                    clip.Succeeded,
+                    clip.ErrorCode == "cancelled",
+                    clip.ErrorMessage),
+                this));
+        }
+        OnPropertiesChanged(nameof(HasExportResults), nameof(ResultsSummaryText), nameof(HasFailedClips), nameof(RetryFailedText));
+    }
+
+    private void BackToEditing()
+    {
+        if (_screen is UiScreenState.Saved or UiScreenState.PartialSuccess)
+        {
+            Screen = UiScreenState.Editing;
+            _notification.SetResult("編集に戻りました");
+        }
+    }
+
+    // ---- 強検証と元動画の削除 ----
+
+    private void StartStrongVerification(ExportPlan plan, ExportRunResult run)
+    {
+        _strongVerification = new StrongVerificationState(true, false, 0, "出力を最後まで復号しています");
+        OnPropertiesChanged(
+            nameof(DeleteSourceButtonText),
+            nameof(IsStrongVerificationVisible),
+            nameof(StrongVerificationMessage),
+            nameof(StrongVerificationPercent),
+            nameof(StrongVerificationText),
+            nameof(ConfirmProgressText));
+        // 検証中は再生を止める（ui-spec §7）。確認そのものは裏で続ける。
+        if (_isPlaying) _ = _services.Playback.PauseAsync();
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await _services.SourceDeletion.StartStrongVerificationAsync(run, plan).ConfigureAwait(false);
+            }
+            catch (Exception)
+            {
+                // 強検証の失敗は「削除不可」として扱う。状態は StateChanged で受け取る。
+            }
+        });
+    }
+
+    private void OnStrongVerificationChanged(object? sender, StrongVerificationState state) =>
+        _ui.Post(() =>
+        {
+            if (_disposed) return;
+            _strongVerification = state;
+            OnPropertiesChanged(
+                nameof(DeleteSourceButtonText),
+                nameof(CanRequestDelete),
+                nameof(IsStrongVerificationVisible),
+                nameof(StrongVerificationMessage),
+                nameof(StrongVerificationPercent),
+                nameof(StrongVerificationText),
+                nameof(ConfirmProgressText),
+                nameof(CanConfirmDelete),
+                nameof(IsConfirmProgressVisible));
+            UpdateCommandStates();
+        });
+
+    private void RequestDeleteSource()
+    {
+        if (!CanRequestDelete)
+        {
+            _notification.SetResult("削除前の確認が終わっていません");
+            return;
+        }
+        Screen = UiScreenState.ConfirmDelete;
+    }
+
+    private void CancelDeleteConfirm()
+    {
+        if (_screen == UiScreenState.ConfirmDelete) Screen = UiScreenState.Saved;
+    }
+
+    private async Task ConfirmDeleteAsync()
+    {
+        if (_currentPlan is null || _exportRun is null) return;
+        if (!CanConfirmDelete)
+        {
+            _notification.SetResult("確認が終わるまで削除できません");
+            return;
+        }
+
+        var receipts = BuildReceipts(_currentPlan, _exportRun);
+        try
+        {
+            var result = await _services.SourceRemoval
+                .RemoveSourceAsync(_currentPlan, _exportRun, receipts)
+                .ConfigureAwait(true);
+            await EnsureUiThreadAsync().ConfigureAwait(false);
+            if (result.Removed)
+            {
+                Screen = UiScreenState.SourceRemoved;
+                _notification.SetResult("元動画を削除しました（" + UiText.Bytes(result.FreedBytes) + " を解放）");
+                if (_sourcePath is not null)
+                {
+                    await _services.Session.ForgetAsync(_sourcePath).ConfigureAwait(true);
+                    await EnsureUiThreadAsync().ConfigureAwait(false);
+                }
+            }
+            else
+            {
+                _notification.SetProblem("元動画を削除できませんでした", result.ErrorMessage);
+            }
+        }
+        catch (Exception ex)
+        {
+            await EnsureUiThreadAsync().ConfigureAwait(false);
+            _notification.SetProblem("元動画を削除できませんでした", ex.Message);
+        }
+        UpdateDerived();
+    }
+
+    /// <summary>
+    /// 削除時の receipt。実装では保存トランザクションが出力した receipt を使う。
+    /// 画面の検証では保存結果から同じ内容の receipt を組み立てる。
+    /// </summary>
+    private IReadOnlyList<OutputReceipt> BuildReceipts(ExportPlan plan, ExportRunResult run)
+    {
+        var receipts = new List<OutputReceipt>();
+        var now = _time.GetUtcNow();
+        foreach (var clip in run.Succeeded)
+        {
+            receipts.Add(new OutputReceipt(
+                clip.RangeId,
+                clip.OutputPath,
+                "FAKEVOL",
+                "FAKEFILE",
+                new string('c', 64),
+                clip.Size,
+                plan.PlanId,
+                plan.EditRevision,
+                now,
+                VerificationLevel.Strong,
+                true,
+                plan.Source.Sha256));
+        }
+        return receipts;
+    }
+
+    // ---- 編集状態の自動保存（ui-spec §11） ----
+
+    private void ScheduleAutosave()
+    {
+        _autosaveTimer?.Change(TimeSpan.FromMilliseconds(500), Timeout.InfiniteTimeSpan);
+    }
+
+    /// <summary>
+    /// 自動保存。タイマーはスレッドプールで発火するので、状態の読み取りとビルドは UI スレッド上で行う
+    /// （呼び出し元が UI スレッドでなければ移送してから実行する）。
+    /// </summary>
+    private async Task SaveSessionDebouncedAsync()
+    {
+        if (_disposed) return;
+        if (!_ui.IsOnUiThread)
+        {
+            _ui.Post(() => _ = SaveSessionDebouncedAsync());
+            return;
+        }
+
+        var state = BuildSessionState();
+        if (state is null) return;
+        try
+        {
+            await _services.Session.SaveAsync(state).ConfigureAwait(false);
+        }
+        catch (Exception)
+        {
+            // 自動保存の失敗で操作を止めない。
+        }
+    }
+
+    private async Task FlushSessionAsync()
+    {
+        try
+        {
+            await PersistSessionAsync().ConfigureAwait(true);
+            await EnsureUiThreadAsync().ConfigureAwait(false);
+        }
+        catch (Exception)
+        {
+            // 切り替え時・終了時の保存失敗は致命ではない。
+        }
+    }
+
+    private async Task PersistSessionAsync()
+    {
+        if (_sourcePath is null || _index is null) return;
+        var state = BuildSessionState();
+        if (state is null) return;
+        await _services.Session.SaveAsync(state).ConfigureAwait(true);
+        await EnsureUiThreadAsync().ConfigureAwait(false);
+    }
+
+    private EditingSessionState? BuildSessionState()
+    {
+        if (_sourcePath is null || _index is null) return null;
+        var snapshots = _clips.Clips.Select(ClipRangeSnapshot.From).ToList();
+        var zoom = Timeline.Window.SpanSeconds > 0 && _durationSeconds > 0
+            ? _durationSeconds / Timeline.Window.SpanSeconds
+            : 1.0;
+        return new EditingSessionState(
+            _sourcePath,
+            _index.Source,
+            snapshots,
+            _clips.TargetClipId,
+            _playheadPts,
+            zoom,
+            _time.GetUtcNow());
+    }
+
+    private async Task RestoreSessionAsync()
+    {
+        if (_sourcePath is null || _session is null || _index is null) return;
+        try
+        {
+            var state = await _services.Session.TryLoadAsync(_sourcePath).ConfigureAwait(true);
+            await EnsureUiThreadAsync().ConfigureAwait(false);
+            if (state is null || !state.Source.SameContentAs(_index.Source)) return;
+            var ranges = state.Clips.Select(snapshot => snapshot.ToCutRange(_videoTimeBase)).ToList();
+            var restored = _session.Load(new ClipSet(ranges, state.TargetClipId, Math.Max(1, _clips.Revision)));
+            _clips = restored.State;
+            _playheadPts = state.PlayheadPts;
+            if (_durationSeconds > 0 && state.Zoom > 0)
+            {
+                var span = Math.Clamp(_durationSeconds / state.Zoom, TimelineMetrics.MinimumSpanSeconds, _durationSeconds);
+                Timeline.SetWindow(new TimelineWindow(0, span));
+            }
+            RebuildClips();
+            UpdateTimelineScrollProperties();
+            RaiseTimelineChanged();
+        }
+        catch (Exception)
+        {
+            // 復元できなくても編集は続けられる。
+        }
+    }
+
+    // ---- サムネイル・波形（低優先度。編集操作を待たせない） ----
+
+    private async Task LoadExtrasAsync(CancellationToken cancellationToken)
+    {
+        if (_sourcePath is null || _index is null) return;
+
+        try
+        {
+            var waveform = await _services.Waveform.GetAsync(_sourcePath, 1600, cancellationToken).ConfigureAwait(true);
+            await EnsureUiThreadAsync().ConfigureAwait(false);
+            Timeline.SetWaveform(waveform);
+            RaiseTimelineChanged();
+        }
+        catch (Exception)
+        {
+            // 波形が無くても編集できる。
+        }
+
+        try
+        {
+            await LoadClipThumbnailsAsync(cancellationToken).ConfigureAwait(true);
+            await EnsureUiThreadAsync().ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            // 読み込みの切り替えで中断する。
+        }
+        catch (Exception)
+        {
+            // サムネイルが無くても編集できる。
+        }
+    }
+
+    /// <summary>
+    /// 一覧カードの「最初に残るフレーム」「最後に残るフレーム」（ui-spec §4.4）。
+    /// 最後に残るフレームは終了境界の1フレーム手前を使う。
+    /// </summary>
+    private async Task LoadClipThumbnailsAsync(CancellationToken cancellationToken)
+    {
+        if (_sourcePath is null) return;
+        foreach (var item in Clips.ToList())
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var clip = _clips.Find(item.Id);
+            if (clip is not { IsComplete: true }) continue;
+
+            var startPts = clip.StartPts!.Value;
+            var endPts = Math.Max(startPts, clip.EndPts!.Value - _frameDuration);
+
+            var startThumb = await _services.Thumbnails
+                .GetAsync(new ThumbnailRequest(_sourcePath, startPts, _videoTimeBase, 96), cancellationToken)
+                .ConfigureAwait(true);
+            await EnsureUiThreadAsync().ConfigureAwait(false);
+            var endThumb = await _services.Thumbnails
+                .GetAsync(new ThumbnailRequest(_sourcePath, endPts, _videoTimeBase, 96), cancellationToken)
+                .ConfigureAwait(true);
+            await EnsureUiThreadAsync().ConfigureAwait(false);
+
+            if (!startThumb.IsEmpty) item.SetStartThumbnail(startThumb.BgraPixels, startThumb.Width, startThumb.Height);
+            if (!endThumb.IsEmpty) item.SetEndThumbnail(endThumb.BgraPixels, endThumb.Width, endThumb.Height);
+        }
+    }
+
+    private async Task LoadHoverThumbnailAsync(long boundaryPts)
+    {
+        if (_sourcePath is null) return;
+        if (_hoverThumbnails.TryGetValue(boundaryPts, out var cached))
+        {
+            ApplyHoverThumbnail(cached);
+            return;
+        }
+        try
+        {
+            var thumb = await _services.Thumbnails
+                .GetAsync(new ThumbnailRequest(_sourcePath, boundaryPts, _videoTimeBase, 128))
+                .ConfigureAwait(true);
+            await EnsureUiThreadAsync().ConfigureAwait(false);
+            if (thumb.IsEmpty) return;
+            var entry = (thumb.BgraPixels, thumb.Width, thumb.Height);
+            _hoverThumbnails[boundaryPts] = entry;
+            ApplyHoverThumbnail(entry);
+        }
+        catch (Exception)
+        {
+            // ホバーのサムネイルが無くても時刻は表示する。
+        }
+    }
+
+    private void ApplyHoverThumbnail((byte[] Bgra, int Width, int Height) entry)
+    {
+        _hoverThumbnail = entry.Bgra;
+        _hoverThumbnailWidth = entry.Width;
+        _hoverThumbnailHeight = entry.Height;
+        OnPropertiesChanged(nameof(HoverThumbnail), nameof(HoverThumbnailWidth), nameof(HoverThumbnailHeight));
+        HoverThumbnailChanged?.Invoke(this, EventArgs.Empty);
+    }
+
+    // ---- タイムラインの操作（View から呼ぶ。ui-spec §4.2・§5） ----
+
+    /// <summary>ポインター位置の時刻と直近の安全境界を吹き出しに出す。再生位置は動かさない。</summary>
+    public void UpdateHover(double xDip)
+    {
+        var hover = Timeline.DescribeHover(xDip, _timelineWidthDip, _clips, _clips.TargetClipId);
+        if (hover is null)
+        {
+            ClearHover();
+            return;
+        }
+
+        _hoverClockText = hover.ClockText;
+        _hoverBoundaryText = "境界 " + hover.NearestBoundaryText;
+        _hoverLeftDip = hover.X;
+        _hoverTopDip = 0;
+        _hoverColor = hover.ColorHex;
+        _hoverVisible = true;
+        OnPropertiesChanged(
+            nameof(HoverClockText),
+            nameof(HoverBoundaryText),
+            nameof(HoverLeftDip),
+            nameof(HoverTopDip),
+            nameof(HoverColor),
+            nameof(HoverVisible));
+        _ = LoadHoverThumbnailAsync(hover.NearestBoundaryPts);
+    }
+
+    public void ClearHover()
+    {
+        if (!_hoverVisible) return;
+        _hoverVisible = false;
+        OnPropertiesChanged(nameof(HoverVisible));
+    }
+
+    public void PanTimelineTo(double startSeconds)
+    {
+        Timeline.SetWindow(new TimelineWindow(startSeconds, Timeline.Window.SpanSeconds));
+        UpdateTimelineScrollProperties();
+        RaiseTimelineChanged();
+    }
+
+    public void ZoomTimeline(double anchorXDip, double factor)
+    {
+        Timeline.ZoomAt(anchorXDip, _timelineWidthDip, factor);
+        UpdateTimelineScrollProperties();
+        RaiseTimelineChanged();
+    }
+
+    public void ZoomTimelineToWhole()
+    {
+        Timeline.ShowWhole();
+        UpdateTimelineScrollProperties();
+        RaiseTimelineChanged();
+    }
+
+    /// <summary>スクラブ。確定前も同じ要求を出し、離したときに正確な位置を改めて適用する。</summary>
+    public async Task ScrubAsync(double seconds, bool committed)
+    {
+        var pts = _videoTimeBase.FromSeconds(Math.Clamp(seconds, 0, Math.Max(0, _durationSeconds)));
+        _playheadPts = Math.Clamp(pts, 0, Math.Max(0, _videoEndPts));
+        OnPropertiesChanged(nameof(PositionText), nameof(FrameText), nameof(PlayheadSeconds));
+        RaiseTimelineChanged();
+        try
+        {
+            await _services.Playback.SeekAsync(_playheadPts).ConfigureAwait(true);
+            await EnsureUiThreadAsync().ConfigureAwait(false);
+        }
+        catch (Exception)
+        {
+            return;
+        }
+        if (committed) await SeekAsync(_playheadPts).ConfigureAwait(true);
+        await EnsureUiThreadAsync().ConfigureAwait(false);
+    }
+
+    /// <summary>ハンドルのドラッグ確定（ui-spec §4.2）。離した時点で1回の編集として確定する。</summary>
+    public void CommitClipDrag(Guid clipId, bool isStart, double seconds)
+    {
+        if (_session is null) return;
+        var pts = _videoTimeBase.FromSeconds(Math.Clamp(seconds, 0, Math.Max(0, _durationSeconds)));
+        ApplyEdit(session => isStart ? session.SetStartPts(clipId, pts) : session.SetEndPts(clipId, pts));
+    }
+
+    /// <summary>空き部分のドラッグ確定。1回の編集として扱う（ui-spec §4.2）。</summary>
+    public void CreateClipFromDrag(double startSeconds, double endSeconds)
+    {
+        if (_session is null) return;
+        var start = _videoTimeBase.FromSeconds(Math.Clamp(startSeconds, 0, Math.Max(0, _durationSeconds)));
+        var end = _videoTimeBase.FromSeconds(Math.Clamp(endSeconds, 0, Math.Max(0, _durationSeconds)));
+        ApplyEdit(session => session.AddClip(start, end));
+    }
+
+    public void SelectClipById(Guid clipId)
+    {
+        if (_session is null) return;
+        HandleEditResult(_session.SetTarget(clipId), notify: true);
+    }
+
+    private void UpdateTimelineScrollProperties()
+    {
+        OnPropertiesChanged(
+            nameof(TimelineScrollMaximum),
+            nameof(TimelineScrollValue),
+            nameof(TimelineScrollViewport),
+            nameof(TimelineScrollEnabled),
+            nameof(TimelineZoomText));
+    }
+
+    // ---- 位置入力（時刻 / フレーム番号。ui-spec §5） ----
+
+    public void BeginPositionInput()
+    {
+        PositionInputText = PositionText;
+        IsPositionInputVisible = true;
+    }
+
+    public void CancelPositionInput()
+    {
+        IsPositionInputVisible = false;
+        PositionInputText = string.Empty;
+    }
+
+    public void CommitPositionInput()
+    {
+        var text = PositionInputText;
+        IsPositionInputVisible = false;
+        PositionInputText = string.Empty;
+
+        if (TryParsePosition(text, out var pts))
+        {
+            _ = SeekAsync(pts);
+        }
+        else
+        {
+            _notification.SetResult("時刻の形式を確認してください（例 0:12.345 / 12.345 / #2963）");
+        }
+    }
+
+    /// <summary>時刻（m:ss.mmm / 秒）またはフレーム番号（#2963）を tick へ変換する。</summary>
+    public bool TryParsePosition(string? text, out long pts)
+    {
+        pts = 0;
+        var value = (text ?? string.Empty).Trim();
+        if (value.Length == 0) return false;
+
+        if (value[0] == '#')
+        {
+            if (!long.TryParse(value.AsSpan(1), System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out var frame)) return false;
+            if (frame < 0) return false;
+            pts = VideoStartPts + (frame * _frameDuration);
+            return true;
+        }
+
+        var parts = value.Split(':');
+        double seconds;
+        if (parts.Length == 2)
+        {
+            if (!int.TryParse(parts[0], System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out var minutes)) return false;
+            if (!double.TryParse(parts[1], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var rest)) return false;
+            seconds = (minutes * 60.0) + rest;
+        }
+        else if (parts.Length == 1)
+        {
+            if (!double.TryParse(value, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out seconds)) return false;
+        }
+        else
+        {
+            return false;
+        }
+
+        if (seconds < 0 || double.IsNaN(seconds) || double.IsInfinity(seconds)) return false;
+        pts = _videoTimeBase.FromSeconds(seconds);
+        return true;
+    }
+
+    // ---- 状態の反映 ----
+
+    private void UpdateDerived()
+    {
+        OnPropertiesChanged(
+            nameof(SourceFileName),
+            nameof(SourceInfoText),
+            nameof(HasSource),
+            nameof(IsEmptyScreen),
+            nameof(IsLoadingScreen),
+            nameof(IsEditingScreen),
+            nameof(IsExportingScreen),
+            nameof(IsResultScreen),
+            nameof(IsConfirmDeleteScreen),
+            nameof(IsSourceRemovedScreen),
+            nameof(IsScreenBusy),
+            nameof(RecordingPositionText),
+            nameof(CanGoPreviousRecording),
+            nameof(CanGoNextRecording),
+            nameof(HasClips),
+            nameof(ClipCountText),
+            nameof(TotalText),
+            nameof(TargetText),
+            nameof(ShowEmptyClipsHint),
+            nameof(CanPlay),
+            nameof(IsPlaying),
+            nameof(PlayPauseGlyph),
+            nameof(PositionText),
+            nameof(FrameText),
+            nameof(PlayheadSeconds),
+            nameof(CanExport),
+            nameof(SaveButtonText),
+            nameof(ExportDisabledReasonText),
+            nameof(ExportDisabledReasonVisible),
+            nameof(OutputDirectoryText),
+            nameof(FreeSpaceText),
+            nameof(EstimatedIncreaseText),
+            nameof(SourceDeletionText),
+            nameof(IsStorageProblem),
+            nameof(ExportStageText),
+            nameof(ExportClipProgressText),
+            nameof(ExportProgressVisible),
+            nameof(ExportElapsedText),
+            nameof(HasExportResults),
+            nameof(ResultsSummaryText),
+            nameof(HasFailedClips),
+            nameof(RetryFailedText),
+            nameof(DeleteSourceButtonText),
+            nameof(CanRequestDelete),
+            nameof(IsStrongVerificationVisible),
+            nameof(StrongVerificationMessage),
+            nameof(StrongVerificationPercent),
+            nameof(StrongVerificationText),
+            nameof(ConfirmSourceName),
+            nameof(ConfirmFreedText),
+            nameof(ConfirmClipsText),
+            nameof(ConfirmProgressText),
+            nameof(CanConfirmDelete),
+            nameof(IsConfirmProgressVisible),
+            nameof(ConfirmDeleteButtonText),
+            nameof(ConfirmWarningText),
+            nameof(IsIndexing),
+            nameof(IndexProgress),
+            nameof(LoadingStageText),
+            nameof(SelectedSpeedIndex),
+            nameof(IsLoopEnabled),
+            nameof(IsLoopChecked),
+            nameof(IsPositionInputVisible),
+            nameof(SessionStatusText));
+        UpdateTimelineScrollProperties();
+        UpdateCommandStates();
+        RaiseTimelineChanged();
+    }
+
+    private void UpdateCommandStates()
+    {
+        (OpenCommand as RelayCommand)?.RaiseCanExecuteChanged();
+        (PreviousRecordingCommand as RelayCommand)?.RaiseCanExecuteChanged();
+        (NextRecordingCommand as RelayCommand)?.RaiseCanExecuteChanged();
+        (PlayPauseCommand as RelayCommand)?.RaiseCanExecuteChanged();
+        (ExportCommand as RelayCommand)?.RaiseCanExecuteChanged();
+        (CancelExportCommand as RelayCommand)?.RaiseCanExecuteChanged();
+        (RetryFailedCommand as RelayCommand)?.RaiseCanExecuteChanged();
+        (BackToEditingCommand as RelayCommand)?.RaiseCanExecuteChanged();
+        (NextRecordingFromResultCommand as RelayCommand)?.RaiseCanExecuteChanged();
+        (RequestDeleteCommand as RelayCommand)?.RaiseCanExecuteChanged();
+        (ConfirmDeleteCommand as RelayCommand)?.RaiseCanExecuteChanged();
+    }
+
+    /// <summary>通知帯の期限切れ処理と、保存中の経過時間の更新。タイマーからは必ず UI スレッド経由で呼ぶ。</summary>
+    private void TickNotification()
+    {
+        if (_disposed) return;
+        if (!_ui.IsOnUiThread)
+        {
+            _ui.Post(TickNotification);
+            return;
+        }
+
+        _notification.Tick(_time.GetUtcNow());
+
+        if (_screen == UiScreenState.Exporting)
+        {
+            var elapsed = _time.GetUtcNow() - _exportStartedAt;
+            var text = "経過 " + UiText.Clock(elapsed.TotalSeconds);
+            if (text != _exportElapsedText)
+            {
+                _exportElapsedText = text;
+                OnPropertyChanged(nameof(ExportElapsedText));
+            }
+        }
+    }
+
+    private void RaiseTimelineChanged() => TimelineChanged?.Invoke(this, EventArgs.Empty);
+
+    // ---- 一覧カードからの操作（IClipActions） ----
+
+    public void SelectClip(Guid id) => SelectClipById(id);
+
+    public void MoveStartBoundary(Guid id, int direction) => ApplyEdit(session => session.MoveStartBoundary(id, direction));
+
+    public void MoveEndBoundary(Guid id, int direction) => ApplyEdit(session => session.MoveEndBoundary(id, direction));
+
+    public void SeekToClipStart(Guid id)
+    {
+        var clip = _clips.Find(id);
+        if (clip?.StartPts is { } start) _ = SeekAsync(start);
+    }
+
+    public void SeekToClipEnd(Guid id)
+    {
+        var clip = _clips.Find(id);
+        if (clip?.EndPts is { } end) _ = SeekAsync(Math.Max(0, end - _frameDuration));
+    }
+
+    public void PlayClip(Guid id)
+    {
+        var clip = _clips.Find(id);
+        if (clip is not { IsComplete: true }) return;
+        if (_session is not null) HandleEditResult(_session.SetTarget(id), notify: false);
+        _ = PlayTargetClipAsync(loop: _loop);
+    }
+
+    public void BeginRename(Guid id)
+    {
+        var item = Clips.FirstOrDefault(c => c.Id == id);
+        if (item is null) return;
+        item.IsRenaming = true;
+        RenameRequested?.Invoke(this, id);
+    }
+
+    public void CommitRename(Guid id, string name) => ApplyEdit(session => session.Rename(id, name));
+
+    public void CancelRename(Guid id)
+    {
+        var item = Clips.FirstOrDefault(c => c.Id == id);
+        if (item is not null) item.IsRenaming = false;
+    }
+
+    public void DeleteClip(Guid id) => ApplyEdit(session => session.Remove(id));
+
+    // ---- 保存結果からの操作（IExportResultActions） ----
+
+    public void PlayOutput(Guid rangeId)
+    {
+        var result = _exportRun?.Clips.FirstOrDefault(c => c.RangeId == rangeId);
+        if (result is null || !result.Succeeded)
+        {
+            _notification.SetResult("このクリップの出力はありません");
+            return;
+        }
+
+        // 保存結果の確認は出力ファイルを開く（ui-spec §5）。
+        // 画面の検証では元動画の区間を再生して代用する（実装では出力パスを再生コントローラへ渡す）。
+        var clip = _clips.Find(rangeId);
+        if (clip is not { IsComplete: true }) return;
+        _boundaryCheckPhase = 0;
+        _ = SeekAsync(clip.StartPts!.Value);
+        _ = _services.Playback.PlayAsync();
+        _notification.SetResult("出力を確認します（実装では出力ファイルを開きます）");
+    }
+
+    public void ShowOutputInFolder(Guid rangeId)
+    {
+        var result = _exportRun?.Clips.FirstOrDefault(c => c.RangeId == rangeId);
+        if (result is null)
+        {
+            _notification.SetResult("出力先が分かりません");
+            return;
+        }
+        _notification.SetResult("フォルダーを開きます: " + (Path.GetDirectoryName(result.OutputPath) ?? result.OutputPath));
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+
+        _services.Playback.PositionChanged -= OnPlaybackPosition;
+        _services.Playback.StateChanged -= OnPlaybackStateChanged;
+        _services.SourceDeletion.StateChanged -= OnStrongVerificationChanged;
+
+        _notificationTimer?.Dispose();
+        _notificationTimer = null;
+        _autosaveTimer?.Dispose();
+        _autosaveTimer = null;
+
+        _indexCts?.Cancel();
+        _indexCts?.Dispose();
+        _indexCts = null;
+        _exportCts?.Cancel();
+        _exportCts?.Dispose();
+        _exportCts = null;
+    }
+
+    /// <summary>進捗を UI スレッドへ渡す IProgress。</summary>
+    private sealed class UiProgress<T> : IProgress<T>
+    {
+        private readonly IUiDispatcher _dispatcher;
+        private readonly Action<T> _handler;
+
+        public UiProgress(IUiDispatcher dispatcher, Action<T> handler)
+        {
+            _dispatcher = dispatcher;
+            _handler = handler;
+        }
+
+        public void Report(T value) => _dispatcher.Post(() => _handler(value));
+    }
+}
+
+
+
+

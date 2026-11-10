@@ -169,3 +169,12 @@ public interface IAppShellView : IPreviewInputTarget
     /// <summary>アプリ全体のキー入力を受け取る状態かどうか（OS ダイアログからの復帰時などに参照）。</summary>
     bool WantsKeyboardFocus { get; }
 }
+
+/// <summary>
+/// 再生側へ映像の time_base とフレーム間隔を渡す。索引ができた後に呼ぶ。
+/// mpv は秒でしか位置を返さないため、映像 PTS と画面表示を一致させるのに必要（technical-spec §2）。
+/// </summary>
+public interface IPlaybackTimeBaseConfigurator
+{
+    void Configure(TimeBase videoTimeBase, long frameDurationTicks = 0);
+}

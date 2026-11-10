@@ -1,4 +1,5 @@
 using ClipTrim.Core;
+using ClipTrim.Core.Capacity;
 using ClipTrim.Core.Editing;
 
 namespace ClipTrim.WinUI.Services;
@@ -43,7 +44,9 @@ public static class FakeExportPlanFactory
                     false));
             }
 
-            var sampleBytes = videoBytes + audioBytes;
+            var estimate = CapacityEstimator.EstimateClip(clip.Id, index.Video, start, end, index.AudioTracks);
+            var sampleBytes = estimate.SampleBytes;
+            _ = videoBytes + audioBytes;
             var fileName = fileNames.TryGetValue(clip.Id, out var name) ? name : "clip" + (i + 1).ToString("00", System.Globalization.CultureInfo.InvariantCulture) + ".mp4";
             exports.Add(new ExportClip(
                 clip.Id,
@@ -56,7 +59,7 @@ public static class FakeExportPlanFactory
                 new VideoSelection(index.Video.Descriptor.Index, Math.Max(0, videoStart), Math.Max(0, videoCount), start, end),
                 audioSelections,
                 sampleBytes,
-                UiCapacity.EstimateBytes(sampleBytes)));
+                estimate.EstimatedBytes));
         }
 
         return new ExportPlan(

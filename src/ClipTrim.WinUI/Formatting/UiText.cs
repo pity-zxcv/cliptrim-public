@@ -8,9 +8,10 @@ namespace ClipTrim.WinUI.Formatting;
 /// </summary>
 public static class UiText
 {
-    private const long Gib = 1024L * 1024 * 1024;
-    private const long Mib = 1024L * 1024;
-    private const long Kib = 1024L;
+    // design.md の実測表記（2,378,388,311 bytes = 約2.38 GB / 2.22 GiB）に合わせて 10^9 基準で表示する。
+    private const long Gb = 1000L * 1000 * 1000;
+    private const long Mb = 1000L * 1000;
+    private const long Kb = 1000L;
 
     /// <summary>m:ss.mmm。丸めた値を境界判定に使わないため、表示専用であることを明記する。</summary>
     public static string Clock(double seconds) => MediaMath.FormatClock(seconds);
@@ -32,13 +33,14 @@ public static class UiText
     /// <summary>0 始まりのフレーム番号（#2963）。</summary>
     public static string Frame(long zeroBasedFrame) => "#" + zeroBasedFrame.ToString(CultureInfo.InvariantCulture);
 
-    /// <summary>容量。Windows の表示に合わせて 1GB = 1024^3 とする。</summary>
+    /// <summary>容量。design.md の表記に合わせて 1GB = 10^9 bytes とする。</summary>
     public static string Bytes(long bytes)
     {
         var value = Math.Abs(bytes);
-        if (value >= Gib) return Format(value / (double)Gib) + "GB";
-        if (value >= Mib) return Format(value / (double)Mib) + "MB";
-        if (value >= Kib) return Format(value / (double)Kib) + "KB";
+        // design.md の例（0.61GB / 150MB）に合わせて、0.5GB 以上は GB 表示にする。
+        if (value >= Gb / 2) return Format(value / (double)Gb) + "GB";
+        if (value >= Mb) return Format(value / (double)Mb) + "MB";
+        if (value >= Kb) return Format(value / (double)Kb) + "KB";
         return bytes.ToString(CultureInfo.InvariantCulture) + "B";
     }
 

@@ -98,7 +98,9 @@ public sealed class FfmpegWaveformService : IWaveformService
         for (var i = 0; i < sampleCount; i++)
         {
             var sample = (short)(raw[i * 2] | (raw[(i * 2) + 1] << 8));
-            var magnitude = Math.Abs(sample) / 32768f;
+            // .NET 7 以降の Math.Abs(short) は short.MinValue(-32768) で OverflowException を投げるため、
+            // 先に int へ拡張してから絶対値を取る。
+            var magnitude = Math.Abs((int)sample) / 32768f;
             var bucket = (int)(i / samplesPerBucket);
             if (bucket >= bucketCount) bucket = bucketCount - 1;
             if (magnitude > peaks[bucket]) peaks[bucket] = magnitude;

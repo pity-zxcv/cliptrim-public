@@ -80,7 +80,7 @@ public sealed class RecordingFolderService : IRecordingFolderService
                     info.Name,
                     info.Length,
                     lastWrite,
-                    IsWriteInProgress(file, lastWrite, now)));
+                    IsWriteInProgress(file, lastWrite, now, _recentWriteWindow)));
             }
 
             items.Sort(static (left, right) =>
@@ -97,9 +97,9 @@ public sealed class RecordingFolderService : IRecordingFolderService
     /// 書き込み中かどうか。直近の更新、または他プロセスが書き込み権限を持つハンドルを開いている場合に真。
     /// 権限不足などで判定できない場合も「書き込み中」として安全側に倒す。
     /// </summary>
-    internal static bool IsWriteInProgress(string path, DateTimeOffset lastWriteTime, DateTimeOffset now)
+    internal static bool IsWriteInProgress(string path, DateTimeOffset lastWriteTime, DateTimeOffset now, TimeSpan recentWriteWindow)
     {
-        if (now - lastWriteTime < TimeSpan.FromSeconds(3)) return true;
+        if (now - lastWriteTime < recentWriteWindow) return true;
 
         try
         {

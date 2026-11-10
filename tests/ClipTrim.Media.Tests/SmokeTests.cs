@@ -7,6 +7,7 @@ using Xunit.Abstractions;
 namespace ClipTrim.Media.Tests;
 
 /// <summary>実素材での probe / index の実測。CLIPTRIM_MEDIA_TESTS=1 のときだけ実行する。</summary>
+[Collection(MediaIntegrationCollection.Name)]
 public sealed class SmokeTests
 {
     private readonly ITestOutputHelper _output;
@@ -97,5 +98,14 @@ public sealed class SmokeTests
         Assert.Equal(64, index.NominalFrameDuration);
         Assert.True(build.Eligibility.IsSupported, string.Join("; ", build.Eligibility.Blocking.Select(i => i.Code)));
         Assert.True(started.Elapsed.TotalSeconds < 5.0, $"索引に {started.Elapsed.TotalSeconds:0.00} 秒かかりました（目標 5 秒以内）");
+
+        // 同一内容と確認できた場合の再利用。2 回目は外部プロセスを起動せずに同じ索引を返す。
+        var reuseStopwatch = System.Diagnostics.Stopwatch.StartNew();
+        var reused = await indexer.BuildDetailedAsync(MediaTestEnvironment.SamplePath);
+        reuseStopwatch.Stop();
+        _output.WriteLine($"reuse_ms={reuseStopwatch.Elapsed.TotalMilliseconds:0.00} fromCache={reused.FromCache}");
+        Assert.True(reused.FromCache, "同じ内容の索引が再利用されていません。");
+        Assert.Same(build.Index, reused.Index);
+        Assert.True(reuseStopwatch.Elapsed < started.Elapsed, "再利用が初回より遅いのは異常です。");
     }
 }

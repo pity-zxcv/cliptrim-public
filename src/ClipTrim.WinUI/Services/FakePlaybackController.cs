@@ -8,10 +8,10 @@ namespace ClipTrim.WinUI.Services;
 /// mpv の JSON IPC を模した Fake 再生。実装が入るまで UI の再生・シーク・コマ送りを検証する。
 /// 位置通知は専用タイマーで行い、UI 側は IUiDispatcher 経由で受け取る。
 /// </summary>
-public sealed class FakePlaybackController : IPlaybackController
+public sealed class FakePlaybackController : IPlaybackController, IPlaybackTimeBaseConfigurator
 {
-    private const long FrameTicks = 64;
-    private static readonly TimeBase VideoTimeBase = FakeMediaProbe.SampleVideoTimeBase;
+    private TimeBase _videoTimeBase = FakeMediaProbe.SampleVideoTimeBase;
+    private long _frameTicks = 64;
 
     private readonly object _gate = new();
     private readonly Timer _timer;
@@ -34,7 +34,7 @@ public sealed class FakePlaybackController : IPlaybackController
         get { lock (_gate) return _state; }
     }
 
-    public long VideoEndPts { get; set; } = FakePacketIndexer.VideoFrameCount * FrameTicks;
+    public long VideoEndPts { get; set; } = FakePacketIndexer.VideoFrameCount * 64;
 
     public event EventHandler<PlaybackPosition>? PositionChanged;
 
@@ -55,6 +55,16 @@ public sealed class FakePlaybackController : IPlaybackController
     }
 
     public string? Path { get; private set; }
+
+    /// <summary>索引から渡される映像の time_base とフレーム間隔（IPlaybackTimeBaseConfigurator）。</summary>
+    public void Configure(TimeBase videoTimeBase, long frameDurationTicks = 0)
+    {
+        lock (_gate)
+        {
+            _videoTimeBase = videoTimeBase;
+            if (frameDurationTicks > 0) _frameTicks = frameDurationTicks;
+        }
+    }
 
     public Task PlayAsync(CancellationToken cancellationToken = default)
     {
@@ -97,7 +107,7 @@ public sealed class FakePlaybackController : IPlaybackController
     {
         lock (_gate)
         {
-            _pts = Math.Clamp(_pts + (frames * FrameTicks), 0, VideoEndPts);
+            _pts = Math.Clamp(_pts + (frames * _frameTicks), 0, VideoEndPts);
             _lastTickUtc = DateTime.UtcNow;
             _state = PlaybackState.Paused;
         }
@@ -118,7 +128,7 @@ public sealed class FakePlaybackController : IPlaybackController
         {
             _loop = enabled;
             _loopInPts = Math.Max(0, inPts);
-            _loopOutPts = Math.Max(_loopInPts + FrameTicks, outPtsExclusive);
+            _loopOutPts = Math.Max(_loopInPts + _frameTicks, outPtsExclusive);
         }
         return Task.CompletedTask;
     }
@@ -152,7 +162,7 @@ public sealed class FakePlaybackController : IPlaybackController
             var now = DateTime.UtcNow;
             var elapsed = (now - _lastTickUtc).TotalSeconds;
             _lastTickUtc = now;
-            var ticks = elapsed * _speed * VideoTimeBase.Denominator / VideoTimeBase.Numerator;
+            var ticks = elapsed * _speed * _videoTimeBase.Denominator / _videoTimeBase.Numerator;
             if (ticks <= 0) return;
             _pts += (long)ticks;
 
@@ -189,7 +199,7 @@ public sealed class FakePlaybackController : IPlaybackController
             pts = _pts;
             state = _state;
         }
-        PositionChanged?.Invoke(this, new PlaybackPosition(pts, VideoTimeBase, VideoTimeBase.ToSeconds(pts), state == PlaybackState.Playing));
+        PositionChanged?.Invoke(this, new PlaybackPosition(pts, _videoTimeBase, _videoTimeBase.ToSeconds(pts), state == PlaybackState.Playing));
         if (_pendingState) RaiseState();
     }
 }

@@ -23,7 +23,7 @@ internal sealed record MpvEvent(string Name, string? PropertyName, long? Observe
 /// </summary>
 internal sealed class MpvIpcClient : IAsyncDisposable
 {
-    private const string PipePathPrefix = @"\.pipe";
+    private const string PipePathPrefix = @"\\.\pipe\";
 
     private readonly NamedPipeClientStream _pipe;
     private readonly StreamReader _reader;
@@ -321,7 +321,8 @@ internal sealed class MpvIpcClient : IAsyncDisposable
                         writer.WriteStringValue(text);
                         break;
                     case bool flag:
-                        writer.WriteBooleanValue(flag);
+                        // mpv のフラグ型は JSON の真偽値ではなく "yes"/"no" を期待する（実測）。
+                        writer.WriteStringValue(flag ? "yes" : "no");
                         break;
                     case int integer:
                         writer.WriteNumberValue(integer);

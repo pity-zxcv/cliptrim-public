@@ -1,7 +1,9 @@
 using ClipTrim.Core;
 using ClipTrim.Core.Abstractions;
+using ClipTrim.Core.Editing;
 using ClipTrim.Core.Planning;
 using ClipTrim.WinUI.Editing;
+using ClipTrim.WinUI.Hosting;
 
 namespace ClipTrim.WinUI.Services;
 
@@ -26,11 +28,11 @@ public sealed record UiServices(
     TimeProvider Time)
 {
     /// <summary>
-    /// 範囲編集セッションの生成方法。既定は UI 側の UiEditSession。
-    /// Core の ClipListEditor が使える場合は <see cref="CoreEditSession"/> に差し替える。
+    /// 範囲編集セッションの生成方法。既定は Core の ClipListEditor への委譲（<see cref="CoreEditSession"/>）。
+    /// 単体試験で別実装へ差し替えられるようにしている。
     /// </summary>
     public Func<PacketIndex, CutPlanner, ClipSet?, IEditSession> EditSessionFactory { get; init; } =
-        static (index, planner, initial) => new UiEditSession(index, planner, initial);
+        static (index, planner, initial) => new CoreEditSession(index, planner, initial);
 
     public IEditSession CreateEditSession(PacketIndex index, CutPlanner planner, ClipSet? initial) =>
         EditSessionFactory(index, planner, initial);

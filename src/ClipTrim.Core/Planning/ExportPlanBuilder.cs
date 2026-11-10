@@ -11,10 +11,30 @@ namespace ClipTrim.Core.Planning;
 public sealed record ExportPlanOptions
 {
     /// <summary>
-    /// 音声の復号準備用に直前1パケットを物理保存するか（technical-spec §7-2「可能なら保持する」）。既定は true。
-    /// false にすると <c>PrimingOrdinal = -1</c> となり、CLI の単一入力 stream copy と同じ列になる。
+    /// 音声の復号準備用に直前1パケットを物理保存するか（technical-spec §7-2「可能なら保持する」）。
+    /// 既定は <c>false</c>。現行の保存経路は FFmpeg CLI の単一入力 stream copy で、入力の seek が
+    /// 映像キーフレーム索引で解決されるため、映像区間より前の AAC access unit だけを余分に取り出せない
+    /// （実測: 音声を 9.344 秒へ seek しても 8.3333 秒から読まれ、ordinal 391〜438 の余分な48パケットが入る）。
+    /// つまり CLI 経路では priming を物理保存できない。
     /// </summary>
-    public bool IncludeAudioPriming { get; init; } = true;
+    /// <remarks>
+    /// <para>
+    /// <c>false</c>（既定）のとき <see cref="AudioTrackSelection.PrimingOrdinal"/> は -1 になり、期待する
+    /// 物理音声列は <c>FirstOrdinal .. FirstOrdinal + Count - 1</c> だけになる。この場合
+    /// <see cref="ExportClip.SampleBytes"/> と <see cref="ExportClip.EstimatedBytes"/> に priming 分は加算しない。
+    /// </para>
+    /// <para>
+    /// 物理的に含めないとは、音声を切らないという意味ではない。先頭 access unit の提示開始は共通原点より
+    /// 手前（本素材の10.20〜20.10秒なら 464 サンプル = 9.666ms）になるため、その分を MP4 の編集情報
+    /// （elst の media_time）で先頭サンプルとして非提示にする。先行 access unit を復号準備用に物理保存する
+    /// 代わりに、この非提示区間で立ち上がりを確保する扱いであり、どちらの経路でも元のパケットは改変しない。
+    /// </para>
+    /// <para>
+    /// 独立 remux worker を採用して priming を物理保存できるようになった時点で <c>true</c> を渡す
+    /// （その場合の期待物理列は priming + 区間）。
+    /// </para>
+    /// </remarks>
+    public bool IncludeAudioPriming { get; init; }
 
     public static ExportPlanOptions Default { get; } = new();
 }
@@ -37,21 +57,25 @@ public sealed record ExportPlanOptions
 /// <c>PrimingOrdinal (&gt;= 0 のとき) + [FirstOrdinal .. FirstOrdinal + Count - 1]</c>。
 /// </description></item>
 /// <item><description>
-/// <see cref="AudioTrackSelection.PrimingIsPresented"/> は常に false。priming は物理保存するが、
+/// <see cref="AudioTrackSelection.PrimingIsPresented"/> は常に false。priming を物理保存する場合
+/// （<see cref="ExportPlanOptions.IncludeAudioPriming"/> = true を明示した場合のみ）は、
 /// MP4 の編集情報（media_time）で提示から除外し、復号器の立ち上がりだけに使う（technical-spec §7-3）。
+/// 既定は false（<see cref="ExportPlanOptions.IncludeAudioPriming"/> の注記を参照）。
 /// </description></item>
 /// <item><description>
 /// 提示時刻の原点は全トラック共通で映像の <see cref="ExportClip.VideoInPts"/>。音声の提示PTSは
 /// <c>出力PTS = 元PTS - Rescale(VideoInPts, 映像time_base, 音声time_base)</c> で、
-/// 本素材の10.20〜20.10秒では 450000（音声tick）になる。priming と重なり先頭は負時刻となり、
-/// 編集情報で提示範囲から除かれる。
+/// 本素材の10.20〜20.10秒では 450000（音声tick）になる。区間の先頭に重なる access unit の開始は
+/// 共通原点より手前の負時刻（本素材では -464 サンプル）になり、その分を MP4 の編集情報で提示範囲から除く。
+/// priming を物理保存する場合は、さらにその1パケット分だけ手前まで物理的に含める。
 /// </description></item>
 /// <item><description>
 /// 保存名は <see cref="ClipNaming"/> で一意化する。番号は一覧の並び順（<see cref="ClipSet.OrdinalOf"/>）で、
 /// 未完成クリップも番号を消費する（画面の行番号と保存名の番号を一致させる）。
 /// </description></item>
 /// <item><description>
-/// <see cref="ExportClip.SampleBytes"/> は物理保存する映像・音声パケットの payload 合計（priming を含む）。
+/// <see cref="ExportClip.SampleBytes"/> は物理保存する映像・音声パケットの payload 合計
+/// （priming を物理保存する指定のときだけ priming 1パケット分を含む）。
 /// <see cref="ExportClip.EstimatedBytes"/> は <see cref="CapacityEstimator.EstimateBytes"/> の
 /// sample bytes + max(2%, 4 MiB)（technical-spec §8.3）。
 /// </description></item>

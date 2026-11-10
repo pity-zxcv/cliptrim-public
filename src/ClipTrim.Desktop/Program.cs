@@ -14,22 +14,38 @@ internal static class Program
         try
         {
             // Island ホストの前提: UI スレッドに DispatcherQueue と XAML 環境を作る（technical-spec §2）。
+            ChildProcessJob.Install();
             var controller = DispatcherQueueController.CreateOnCurrentThread();
+
+            // WinUI の非同期継続を UI スレッドへ戻す（Island ホストでは既定で設定されない）。
+            var dispatcherQueue = DispatcherQueue.GetForCurrentThread();
+            SynchronizationContext.SetSynchronizationContext(new DispatcherQueueSynchronizationContext(dispatcherQueue));
             Log.Write("dispatcher ok");
 
+            AppDomain.CurrentDomain.UnhandledException += (_, e) =>
+                Log.WriteException("AppDomain unhandled", e.ExceptionObject as Exception ?? new Exception("unknown"));
+            TaskScheduler.UnobservedTaskException += (_, e) =>
+            {
+                Log.WriteException("unobserved task", e.Exception);
+                e.SetObserved();
+            };
+
             var xamlApp = new XamlHostApp();
+            xamlApp.UnhandledException += (_, e) =>
+            {
+                // 画面側の例外でプロセスを落とさず、原因をログに残す（編集状態を失わない）。
+                Log.WriteException("xaml unhandled", e.Exception);
+                e.Handled = true;
+            };
             Log.Write("xaml app ok");
 
-            var winUiAssemblyPath = Path.Combine(AppContext.BaseDirectory, "ClipTrim.WinUI.dll");
-            if (File.Exists(winUiAssemblyPath))
-            {
-                var provider = XamlMetadataProviderLocator.TryCreateFor(winUiAssemblyPath);
-                Log.Write("winui provider: " + (provider is null ? "none" : provider.GetType().FullName));
-                if (provider is not null)
-                {
-                    xamlApp.AddProvider(provider);
-                }
-            }
+            // WinUI クラスライブラリの XAML 型を解決するためのメタデータプロバイダ（technical-spec §2）。
+            xamlApp.AddProvider(new ClipTrim.WinUI.ClipTrim_WinUI_XamlTypeInfo.XamlMetaDataProvider());
+            Log.Write("winui metadata provider registered");
+
+            var selfTestPath = GetArgument(args, "--selftest");
+            var openPath = GetArgument(args, "--open");
+            var autoTest = args.Any(a => string.Equals(a, "--autotest", StringComparison.OrdinalIgnoreCase));
 
             var appHost = new AppHost();
             var window = new MainWindow();
@@ -41,6 +57,68 @@ internal static class Program
             window.Show();
             NativeMethods.UpdateWindow(window.Handle);
             Log.Write("window shown");
+
+            if (!string.IsNullOrWhiteSpace(openPath))
+            {
+                dispatcherQueue.TryEnqueue(async () =>
+                {
+                    try
+                    {
+                        await appHost.OpenAsync(openPath!);
+                    }
+                    catch (Exception ex)
+                    {
+                        Log.WriteException("open failed", ex);
+                    }
+                });
+            }
+
+            if (autoTest && appHost.View is not null && !string.IsNullOrWhiteSpace(openPath))
+            {
+                dispatcherQueue.TryEnqueue(async () =>
+                {
+                    var code = 0;
+                    try
+                    {
+                        var view = appHost.View!;
+                        code = await Diagnostics.AutomationDriver.RunAsync(
+                            view.ViewModel,
+                            message => Log.Write("[auto] " + message),
+                            CancellationToken.None);
+                    }
+                    catch (Exception ex)
+                    {
+                        Log.WriteException("autotest failed", ex);
+                        code = 1;
+                    }
+                    finally
+                    {
+                        Log.Write("[auto] exit=" + code);
+                        NativeMethods.PostQuitMessage(0);
+                    }
+                });
+            }
+            else if (selfTestPath is not null)
+            {
+                var exitCode = 0;
+                dispatcherQueue.TryEnqueue(async () =>
+                {
+                    try
+                    {
+                        var writer = TextWriter.Synchronized(Console.Out);
+                        exitCode = await Diagnostics.SelfTest.RunAsync(selfTestPath, window.VideoHostHandle, writer, CancellationToken.None);
+                    }
+                    catch (Exception ex)
+                    {
+                        Log.WriteException("selftest failed", ex);
+                        exitCode = 1;
+                    }
+                    finally
+                    {
+                        NativeMethods.PostQuitMessage(0);
+                    }
+                });
+            }
 
             RunMessageLoop();
             Log.Write("message loop end");
@@ -77,5 +155,24 @@ internal static class Program
             NativeMethods.TranslateMessage(ref msg);
             NativeMethods.DispatchMessage(ref msg);
         }
+    }
+
+    private static string? GetArgument(string[] args, string name)
+    {
+        for (var i = 0; i < args.Length; i++)
+        {
+            if (string.Equals(args[i], name, StringComparison.OrdinalIgnoreCase))
+            {
+                return i + 1 < args.Length ? args[i + 1] : string.Empty;
+            }
+
+            var prefix = name + "=";
+            if (args[i].StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+            {
+                return args[i][prefix.Length..];
+            }
+        }
+
+        return null;
     }
 }

@@ -7,4 +7,8 @@
   <ItemGroup>
     <ProjectReference Include="..\ClipTrim.Core\ClipTrim.Core.csproj" />
   </ItemGroup>
+  <ItemGroup>
+    <!-- ffmpeg の stderr 解析のように、公開 API を広げずに検証したい内部処理だけを試験から参照する。 -->
+    <InternalsVisibleTo Include="ClipTrim.Media.Tests" />
+  </ItemGroup>
 </Project>

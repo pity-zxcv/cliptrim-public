@@ -30,7 +30,7 @@ public sealed class ExportPlanBuilderTests
     }
 
     [Fact]
-    public void 実素材の音声は重なり538パケットと直前priming1つを保持する()
+    public void 実素材の音声は重なり538パケットを保持しprimingは既定で含めない()
     {
         var plan = Build(TestMedia.Real, SingleClip(144000, 320000));
 
@@ -38,32 +38,37 @@ public sealed class ExportPlanBuilderTests
         Assert.Equal(1, audio.StreamIndex);
         Assert.Equal(439, audio.FirstOrdinal);
         Assert.Equal(538, audio.Count);
-        Assert.Equal(438, audio.PrimingOrdinal);
-        Assert.Equal(448512, audio.PrimingPts);
         Assert.Equal(449536, audio.FirstPts);
         Assert.Equal(1000448, audio.LastEndPts);
+        // 物理保存する列は FirstOrdinal..+Count-1 だけ。先頭464サンプルは編集情報で非提示にする。
+        Assert.Equal(-1, audio.PrimingOrdinal);
+        Assert.Equal(0, audio.PrimingPts);
         Assert.False(audio.PrimingIsPresented);
     }
 
     [Fact]
-    public void primingを含めない指定では直前パケットを物理保存しない()
+    public void primingを明示した場合だけ直前accessunitを物理保存する()
     {
         var plan = Build(
             TestMedia.Real,
             SingleClip(144000, 320000),
-            options: new ExportPlanOptions { IncludeAudioPriming = false });
+            options: new ExportPlanOptions { IncludeAudioPriming = true });
 
         var audio = Assert.Single(plan.Clips[0].Audio);
-        Assert.Equal(-1, audio.PrimingOrdinal);
-        Assert.Equal(0, audio.PrimingPts);
+        Assert.Equal(439, audio.FirstOrdinal);
         Assert.Equal(538, audio.Count);
+        Assert.Equal(438, audio.PrimingOrdinal);
+        Assert.Equal(448512, audio.PrimingPts);
         Assert.False(audio.PrimingIsPresented);
     }
 
     [Fact]
     public void 先頭から始まるクリップにはprimingが無い()
     {
-        var plan = Build(TestMedia.Real, SingleClip(0, 16000));
+        var plan = Build(
+            TestMedia.Real,
+            SingleClip(0, 16000),
+            options: new ExportPlanOptions { IncludeAudioPriming = true });
 
         var audio = Assert.Single(plan.Clips[0].Audio);
         Assert.Equal(0, audio.FirstOrdinal);
@@ -77,11 +82,23 @@ public sealed class ExportPlanBuilderTests
         var plan = Build(TestMedia.Real, SingleClip(144000, 320000));
 
         var clip = Assert.Single(plan.Clips);
-        var expectedSample = (2750L * 55_000) + ((538L + 1) * 420);
+        var expectedSample = (2750L * 55_000) + (538L * 420);   // priming は含めない
         Assert.Equal(expectedSample, clip.SampleBytes);
         Assert.Equal(expectedSample + (4L * 1024 * 1024), clip.EstimatedBytes);
         Assert.Equal(expectedSample, plan.TotalSampleBytes);
         Assert.Equal(clip.EstimatedBytes, plan.TotalEstimatedBytes);
+    }
+
+    [Fact]
+    public void primingを物理保存する場合だけ見積もりに加算する()
+    {
+        var plan = Build(
+            TestMedia.Real,
+            SingleClip(144000, 320000),
+            options: new ExportPlanOptions { IncludeAudioPriming = true });
+
+        var expectedSample = (2750L * 55_000) + ((538L + 1) * 420);
+        Assert.Equal(expectedSample, plan.Clips[0].SampleBytes);
     }
 
     [Fact]
@@ -208,7 +225,7 @@ public sealed class ExportPlanBuilderTests
         Assert.Equal(2, audio.Count);
         Assert.Equal(new[] { 1, 2 }, audio.Select(a => a.StreamIndex).ToArray());
         Assert.Equal(48, audio[0].FirstOrdinal);
-        Assert.Equal(47, audio[0].PrimingOrdinal);
+        Assert.Equal(-1, audio[0].PrimingOrdinal);
         Assert.Equal(audio[0].FirstOrdinal, audio[1].FirstOrdinal);
     }
 
@@ -228,8 +245,7 @@ public sealed class ExportPlanBuilderTests
         Assert.Equal(50, audio.Count);
         Assert.Equal(49152, audio.FirstPts);
         Assert.Equal(100352, audio.LastEndPts);
-        Assert.Equal(47, audio.PrimingOrdinal);
-        Assert.Equal(48128, audio.PrimingPts);
+        Assert.Equal(-1, audio.PrimingOrdinal);
     }
 
     private static ExportPlan Build(

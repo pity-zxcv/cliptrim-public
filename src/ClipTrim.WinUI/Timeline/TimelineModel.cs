@@ -1,4 +1,5 @@
 using ClipTrim.Core;
+using ClipTrim.Core.Abstractions;
 using ClipTrim.Core.Editing;
 using ClipTrim.Core.Time;
 using ClipTrim.WinUI.Formatting;

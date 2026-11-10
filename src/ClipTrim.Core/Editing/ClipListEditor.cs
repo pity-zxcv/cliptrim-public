@@ -238,6 +238,16 @@ public sealed class ClipListEditor
             end,
             target.VideoTimeBase);
 
+        // 分割した後半が既存クリップと完全に一致するなら分割しない（ui-spec §4.5）。
+        if (IsDuplicateOfAnother(secondHalf, secondHalf.Id))
+        {
+            return EditResult.Unchanged(
+                State,
+                EditNotificationCode.RangeFullyDuplicate,
+                target.Id,
+                "分割すると既存のクリップと完全に重複します");
+        }
+
         var clips = new List<CutRange>(State.Clips.Count + 1);
         foreach (var clip in State.Clips)
         {
@@ -470,6 +480,24 @@ public sealed class ClipListEditor
         return Record(State with { Clips = clips }, code, updated.Id);
     }
 
+    /// <summary>完成した範囲のうち、完全に重複している組の後ろ側の ID。無ければ null。</summary>
+    private static Guid? FindFirstDuplicate(IReadOnlyList<CutRange> clips)
+    {
+        var complete = new List<CutRange>(clips.Count);
+        foreach (var clip in clips)
+        {
+            if (!clip.IsComplete) continue;
+            foreach (var other in complete)
+            {
+                if (other.IsExactDuplicateOf(clip)) return clip.Id;
+            }
+
+            complete.Add(clip);
+        }
+
+        return null;
+    }
+
     private bool IsDuplicateOfAnother(CutRange clip, Guid excludeId)
     {
         foreach (var other in State.Clips)
@@ -481,9 +509,23 @@ public sealed class ClipListEditor
         return false;
     }
 
-    /// <summary>編集を1操作として履歴へ積む。上限を超えた古い履歴は捨てる。</summary>
+    /// <summary>
+    /// 編集を1操作として履歴へ積む。上限を超えた古い履歴は捨てる。
+    /// 不変条件として、完成した範囲が完全に重複する状態は作らない（ui-spec §4.5）。
+    /// 個別の経路（I/O・ドラッグ・分割）で検出し損ねても、ここで編集自体を拒否する。
+    /// </summary>
     private EditResult Record(ClipSet next, EditNotificationCode code, Guid? clipId = null, string? detail = null)
     {
+        // 既に重複を含む状態（Load で復元した場合）は、新しい重複を増やさない限り通す。
+        if (FindFirstDuplicate(next.Clips) is { } duplicateId && FindFirstDuplicate(State.Clips) != duplicateId)
+        {
+            return EditResult.Unchanged(
+                State,
+                EditNotificationCode.RangeFullyDuplicate,
+                duplicateId,
+                detail ?? "完全に重複しています");
+        }
+
         next = next with { Revision = checked(State.Revision + 1) };
         if (_cursor < _history.Count - 1)
         {

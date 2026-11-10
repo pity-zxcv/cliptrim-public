@@ -140,8 +140,30 @@ internal sealed class MainWindow : NativeWindow, IPreviewSurfaceHost
                 LayoutClientArea();
                 return IntPtr.Zero;
             case NativeMethods.WM_DPICHANGED:
+            {
+                // 推奨矩形（物理ピクセル）へ合わせてから、レイアウトと映像 HWND を更新する。
+                var suggested = System.Runtime.InteropServices.Marshal.PtrToStructure<NativeMethods.RECT>(lParam);
+                NativeMethods.SetWindowPos(
+                    hWnd,
+                    IntPtr.Zero,
+                    suggested.Left,
+                    suggested.Top,
+                    suggested.Width,
+                    suggested.Height,
+                    NativeMethods.SWP_NOZORDER | NativeMethods.SWP_NOACTIVATE);
                 LayoutClientArea();
                 return IntPtr.Zero;
+            }
+            case 0x0024: // WM_GETMINMAXINFO
+            {
+                var info = System.Runtime.InteropServices.Marshal.PtrToStructure<NativeMethods.MINMAXINFO>(lParam);
+                var dpi = (int)NativeMethods.GetDpiForWindow(hWnd);
+                if (dpi <= 0) dpi = 96;
+                info.ptMinTrackSize.X = MinWidthDip * dpi / 96;
+                info.ptMinTrackSize.Y = MinHeightDip * dpi / 96;
+                System.Runtime.InteropServices.Marshal.StructureToPtr(info, lParam, false);
+                return IntPtr.Zero;
+            }
             case NativeMethods.WM_SETFOCUS:
                 _island?.FocusContent();
                 return IntPtr.Zero;

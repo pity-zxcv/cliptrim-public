@@ -21,7 +21,7 @@ namespace ClipTrim.Media.Playback;
 /// 発火する。UI の購読側は必ずディスパッチャーへ切り替えること。
 /// </para>
 /// </summary>
-public sealed class MpvPlaybackController : IPlaybackController, IVideoHostAttacher
+public sealed class MpvPlaybackController : IPlaybackController, IVideoHostAttacher, IPlaybackTimeBaseConfigurator
 {
     private const int ObserveTimePosition = 1;
     private const int ObservePause = 2;
@@ -31,6 +31,16 @@ public sealed class MpvPlaybackController : IPlaybackController, IVideoHostAttac
     private const double SeekPositionToleranceSeconds = 0.1;
 
     private const int ToolOutputTailCharacters = 8000;
+
+    /// <summary>コマ送りの反映を待つ上限。</summary>
+    private static readonly TimeSpan StepFrameTimeout = TimeSpan.FromMilliseconds(700);
+
+    private static readonly TimeSpan StepFramePollInterval = TimeSpan.FromMilliseconds(10);
+
+    /// <summary>シークが目標位置へ反映されるのを待つ上限。</summary>
+    private static readonly TimeSpan SeekVerifyTimeout = TimeSpan.FromMilliseconds(1000);
+
+    private static readonly TimeSpan SeekVerifyPollInterval = TimeSpan.FromMilliseconds(5);
 
     private readonly MpvLaunchOptions _options;
     private readonly MediaToolLocator _locator;
@@ -105,7 +115,10 @@ public sealed class MpvPlaybackController : IPlaybackController, IVideoHostAttac
 
     public event EventHandler<PlaybackState>? StateChanged;
 
-    /// <summary>probe の結果から PTS の time_base とフレーム間隔を設定する。</summary>
+    /// <summary>
+    /// probe と索引の結果から、PTS の time_base とフレーム間隔を設定する
+    /// （<see cref="IPlaybackTimeBaseConfigurator"/>）。索引完成後に Desktop が呼ぶ。
+    /// </summary>
     public void Configure(TimeBase videoTimeBase, long frameDurationTicks = 0)
     {
         _videoTimeBase = videoTimeBase;
@@ -227,8 +240,9 @@ public sealed class MpvPlaybackController : IPlaybackController, IVideoHostAttac
             throw;
         }
 
-        // 最後の要求を正確に適用する: シーク完了後の実位置を問い合わせ、古い世代なら結果を捨てる。
-        var actual = await TryGetDoubleAsync("time-pos", cancellationToken).ConfigureAwait(false);
+        // 最後の要求を正確に適用する: mpv の seek は要求を積むだけで、反映は再生ループ側で進む。
+        // time-pos が目標へ届くまで待ち、届いた位置だけを通知する（古い位置で表示を巻き戻さない）。
+        var actual = await WaitForSeekPositionAsync(seconds, cancellationToken).ConfigureAwait(false);
         var isLatest = false;
         lock (_sync)
         {
@@ -248,7 +262,18 @@ public sealed class MpvPlaybackController : IPlaybackController, IVideoHostAttac
 
     /// <summary>
     /// フレーム単位のコマ送り。正で前進、負で後退。先に一時停止する。
-    /// シーク直後でも使える（mpv の frame-step / frame-back-step は待機状態と一時停止状態の両方で有効）。
+    /// <para>
+    /// 1 フレームのときは mpv の frame-step / frame-back-step を使い、time-pos が期待どおり動いたかを
+    /// 必ず確認する。実測では <c>--vo=null</c> のヘッドレス構成で frame-back-step が成功応答を返しながら
+    /// 位置を動かさなかった（前進は動く）。この場合は等価な「1 フレーム前への絶対シーク」へ切り替える。
+    /// 2 フレーム以上は、そのほうが速く正確なので最初から絶対シークで移動する。
+    /// </para>
+    /// <para>
+    /// 移動先は「現在のフレーム PTS + frames × フレーム間隔」をフレーム格子へ丸めた値。索引の
+    /// <see cref="PacketIndex.NominalFrameDuration"/> と同じ格子なので、表示 PTS が索引のパケットと一致する。
+    /// フレーム間隔が一定でない素材は <see cref="ClipTrim.Media.Probe.EligibilityValidator.ValidateIndex"/> が
+    /// Blocking にするため、ここでは一定である前提を使う。
+    /// </para>
     /// </summary>
     public async Task StepFramesAsync(int frames, CancellationToken cancellationToken = default)
     {
@@ -258,17 +283,66 @@ public sealed class MpvPlaybackController : IPlaybackController, IVideoHostAttac
         await SetPauseAsync(true, cancellationToken).ConfigureAwait(false);
         SetState(PlaybackState.Paused);
 
-        var command = frames > 0 ? "frame-step" : "frame-back-step";
-        var count = frames == int.MinValue ? int.MaxValue : Math.Abs(frames);
-        for (var i = 0; i < count; i++)
+        var frameSeconds = await TryGetFrameDurationSecondsAsync(cancellationToken).ConfigureAwait(false);
+        if (frames is 1 or -1 && frameSeconds is > 0)
         {
+            var before = await TryGetDoubleAsync("time-pos", cancellationToken).ConfigureAwait(false);
+            var command = frames > 0 ? "frame-step" : "frame-back-step";
             await _client!.SendCommandAsync(new object?[] { command }, cancellationToken).ConfigureAwait(false);
+
+            var after = await WaitForTimePositionChangeAsync(before, cancellationToken).ConfigureAwait(false);
+            var expectedShift = frameSeconds.Value * frames;
+            if (before is not null && after is not null
+                && Math.Abs(after.Value - before.Value - expectedShift) <= frameSeconds.Value * 0.5)
+            {
+                EmitPosition(after.Value, false);
+                return;
+            }
         }
 
-        if (await TryGetDoubleAsync("time-pos", cancellationToken).ConfigureAwait(false) is { } position)
+        await StepByExactSeekAsync(frames, frameSeconds, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>1 フレームの秒数。FrameDurationTicks が未設定なら mpv の container-fps から求める。</summary>
+    private async Task<double?> TryGetFrameDurationSecondsAsync(CancellationToken cancellationToken)
+    {
+        if (FrameDurationTicks > 0)
         {
-            EmitPosition(position, false);
+            var ticksPerSecond = (double)_videoTimeBase.Denominator / _videoTimeBase.Numerator;
+            return FrameDurationTicks / ticksPerSecond;
         }
+
+        var fps = await TryGetDoubleAsync("container-fps", cancellationToken).ConfigureAwait(false)
+            ?? await TryGetDoubleAsync("estimated-vf-fps", cancellationToken).ConfigureAwait(false);
+        return fps is > 0 ? 1.0 / fps.Value : null;
+    }
+
+    private async Task<double?> WaitForTimePositionChangeAsync(double? before, CancellationToken cancellationToken)
+    {
+        var deadline = DateTime.UtcNow + StepFrameTimeout;
+        while (true)
+        {
+            var current = await TryGetDoubleAsync("time-pos", cancellationToken).ConfigureAwait(false);
+            if (current is not null && (before is null || Math.Abs(current.Value - before.Value) > 1e-6)) return current;
+            if (DateTime.UtcNow >= deadline) return current;
+            await Task.Delay(StepFramePollInterval, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    private async Task StepByExactSeekAsync(int frames, double? frameSeconds, CancellationToken cancellationToken)
+    {
+        var frameDuration = frameSeconds ?? (FrameDurationTicks > 0 ? 0 : 1.0 / 60.0);
+        var frameTicks = FrameDurationTicks > 0
+            ? FrameDurationTicks
+            : Math.Max(1, _videoTimeBase.FromSeconds(frameDuration));
+
+        var currentSeconds = await TryGetDoubleAsync("time-pos", cancellationToken).ConfigureAwait(false) ?? _lastMediaSeconds;
+        var currentPts = _videoTimeBase.FromSeconds(currentSeconds);
+        var alignedPts = (long)Math.Round((double)currentPts / frameTicks, MidpointRounding.AwayFromZero) * frameTicks;
+        var targetPts = alignedPts + (frames * frameTicks);
+        if (targetPts < 0) targetPts = 0;
+
+        await SeekAsync(targetPts, cancellationToken).ConfigureAwait(false);
     }
 
     public async Task SetSpeedAsync(double speed, CancellationToken cancellationToken = default)
@@ -279,7 +353,7 @@ public sealed class MpvPlaybackController : IPlaybackController, IVideoHostAttac
             throw new ArgumentOutOfRangeException(nameof(speed), speed, "再生速度は正の有限値で指定してください");
         }
 
-        await _client!.SendCommandAsync(new object?[] { "set", "speed", speed }, cancellationToken).ConfigureAwait(false);
+        await SetPropertyAsync("speed", speed.ToString("0.########", CultureInfo.InvariantCulture), cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -291,8 +365,8 @@ public sealed class MpvPlaybackController : IPlaybackController, IVideoHostAttac
         EnsureReady();
         if (!enabled)
         {
-            await _client!.SendCommandAsync(new object?[] { "set", "ab-loop-a", "no" }, cancellationToken).ConfigureAwait(false);
-            await _client.SendCommandAsync(new object?[] { "set", "ab-loop-b", "no" }, cancellationToken).ConfigureAwait(false);
+            await SetPropertyAsync("ab-loop-a", "no", cancellationToken).ConfigureAwait(false);
+            await SetPropertyAsync("ab-loop-b", "no", cancellationToken).ConfigureAwait(false);
             return;
         }
 
@@ -303,8 +377,8 @@ public sealed class MpvPlaybackController : IPlaybackController, IVideoHostAttac
 
         var startSeconds = _videoTimeBase.ToSeconds(inPts);
         var endSeconds = _videoTimeBase.ToSeconds(outPtsExclusive);
-        await _client!.SendCommandAsync(new object?[] { "set", "ab-loop-a", startSeconds }, cancellationToken).ConfigureAwait(false);
-        await _client.SendCommandAsync(new object?[] { "set", "ab-loop-b", endSeconds }, cancellationToken).ConfigureAwait(false);
+        await SetPropertyAsync("ab-loop-a", FormatSeconds(startSeconds), cancellationToken).ConfigureAwait(false);
+        await SetPropertyAsync("ab-loop-b", FormatSeconds(endSeconds), cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -316,7 +390,7 @@ public sealed class MpvPlaybackController : IPlaybackController, IVideoHostAttac
         EnsureReady();
         if (audioStreamIndex is null)
         {
-            await _client!.SendCommandAsync(new object?[] { "set", "aid", "auto" }, cancellationToken).ConfigureAwait(false);
+            await SetPropertyAsync("aid", "auto", cancellationToken).ConfigureAwait(false);
             return;
         }
 
@@ -330,12 +404,12 @@ public sealed class MpvPlaybackController : IPlaybackController, IVideoHostAttac
                 if (!track.TryGetProperty("ff-index", out var ffIndexElement)) continue;
                 if (!ffIndexElement.TryGetInt32(out var ffIndex) || ffIndex != audioStreamIndex.Value) continue;
                 if (!track.TryGetProperty("id", out var idElement) || !idElement.TryGetInt32(out var trackId)) continue;
-                await _client!.SendCommandAsync(new object?[] { "set", "aid", trackId }, cancellationToken).ConfigureAwait(false);
+                await SetPropertyAsync("aid", trackId.ToString(CultureInfo.InvariantCulture), cancellationToken).ConfigureAwait(false);
                 return;
             }
         }
 
-        await _client!.SendCommandAsync(new object?[] { "set", "aid", "no" }, cancellationToken).ConfigureAwait(false);
+        await SetPropertyAsync("aid", "no", cancellationToken).ConfigureAwait(false);
     }
 
     public async Task<int> GetVideoWidthAsync(CancellationToken cancellationToken = default)
@@ -360,6 +434,83 @@ public sealed class MpvPlaybackController : IPlaybackController, IVideoHostAttac
         var audioDevice = await TryGetStringAsync("audio-device", cancellationToken).ConfigureAwait(false);
         var version = await TryGetStringAsync("mpv-version", cancellationToken).ConfigureAwait(false);
         return new PlaybackDiagnostics(hwdec, gpuContext, videoOutput, audioDevice, version);
+    }
+
+    /// <summary>現在の再生位置（秒）。シーク直後の実位置確認や表示に使う。</summary>
+    public async Task<double?> GetTimePositionSecondsAsync(CancellationToken cancellationToken = default)
+    {
+        EnsureReady();
+        return await TryGetDoubleAsync("time-pos", cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>現在の再生速度。</summary>
+    public async Task<double?> GetSpeedAsync(CancellationToken cancellationToken = default)
+    {
+        EnsureReady();
+        return await TryGetDoubleAsync("speed", cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>一時停止中かどうか。</summary>
+    public async Task<bool?> GetPausedAsync(CancellationToken cancellationToken = default)
+    {
+        EnsureReady();
+        var value = await TryGetPropertyAsync("pause", cancellationToken).ConfigureAwait(false);
+        return value is { ValueKind: JsonValueKind.True } ? true
+            : value is { ValueKind: JsonValueKind.False } ? false
+            : null;
+    }
+
+    /// <summary>
+    /// 現在の音声トラック指定（aid）。"no" または mpv の track id の文字列で返る。
+    /// <para>
+    /// 音声トラックが無効（aid=no）のとき、mpv は get_property aid に "property unavailable" を返す。
+    /// これは aid が no であることと同義なので "no" に読み替える。
+    /// </para>
+    /// </summary>
+    public async Task<string?> GetAidAsync(CancellationToken cancellationToken = default)
+    {
+        EnsureReady();
+
+        // aid は「トラック指定」であり型が一定しない（"no" / "auto" / track id / null）。
+        // get_property_string で文字列へ正規化して受け取る。
+        try
+        {
+            var text = await _client!.SendCommandAsync(new object?[] { "get_property_string", "aid" }, cancellationToken).ConfigureAwait(false);
+            if (text is { ValueKind: JsonValueKind.String }) return text.Value.GetString();
+            if (text is { ValueKind: JsonValueKind.Number }) return text.Value.GetRawText();
+            return "no";
+        }
+        catch (MpvCommandException ex) when (ex.Error.Contains("unavailable", StringComparison.OrdinalIgnoreCase))
+        {
+            // 音声トラックが無効なときは property unavailable が返る。aid=no と同義。
+            return "no";
+        }
+    }
+
+    /// <summary>A-B ループの A / B 地点（秒）。未設定なら null。</summary>
+    public async Task<(double? Start, double? End)> GetLoopPointsAsync(CancellationToken cancellationToken = default)
+    {
+        EnsureReady();
+        var start = await TryGetDoubleAsync("ab-loop-a", cancellationToken).ConfigureAwait(false);
+        var end = await TryGetDoubleAsync("ab-loop-b", cancellationToken).ConfigureAwait(false);
+        return (start, end);
+    }
+
+    /// <summary>
+    /// mpv の track-list をそのまま返す。音声トラックの対応付け（ff-index と mpv の track id）を
+    /// 確認するための診断用。
+    /// </summary>
+    public async Task<JsonElement?> GetTrackListAsync(CancellationToken cancellationToken = default)
+    {
+        EnsureReady();
+        return await TryGetPropertyAsync("track-list", cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>生の IPC コマンドを送る（診断・検証用）。正式な操作は各メソッドを使うこと。</summary>
+    public async Task RawCommandAsync(IReadOnlyList<object?> arguments, CancellationToken cancellationToken = default)
+    {
+        EnsureReady();
+        await _client!.SendCommandAsync(arguments, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>IPC が応答するか。hang の検出に使う。</summary>
@@ -433,7 +584,7 @@ public sealed class MpvPlaybackController : IPlaybackController, IVideoHostAttac
 
         var executablePath = await ResolveExecutableAsync(cancellationToken).ConfigureAwait(false);
         var pipeName = string.Create(CultureInfo.InvariantCulture, $"cliptrim-{Environment.ProcessId}-{Guid.NewGuid():N}");
-        var pipePath = @"\.pipe" + pipeName;
+        var pipePath = @"\\.\pipe\" + pipeName;
         var arguments = MpvLaunchOptions.BuildArguments(_options, pipePath, _videoHostHandle);
 
         lock (_sync)
@@ -580,6 +731,19 @@ public sealed class MpvPlaybackController : IPlaybackController, IVideoHostAttac
         }
     }
 
+    private async Task<double?> WaitForSeekPositionAsync(double targetSeconds, CancellationToken cancellationToken)
+    {
+        var deadline = DateTime.UtcNow + SeekVerifyTimeout;
+        double? last = null;
+        while (true)
+        {
+            last = await TryGetDoubleAsync("time-pos", cancellationToken).ConfigureAwait(false);
+            if (last is not null && Math.Abs(last.Value - targetSeconds) <= SeekPositionToleranceSeconds) return last;
+            if (DateTime.UtcNow >= deadline) return last;
+            await Task.Delay(SeekVerifyPollInterval, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
     private void HandleObservedTimePosition(double seconds)
     {
         double? pending;
@@ -658,8 +822,23 @@ public sealed class MpvPlaybackController : IPlaybackController, IVideoHostAttac
     private async Task SetPauseAsync(bool paused, CancellationToken cancellationToken)
     {
         _paused = paused;
-        await _client!.SendCommandAsync(new object?[] { "set", "pause", paused }, cancellationToken).ConfigureAwait(false);
+        await SetPropertyAsync("pause", paused ? "yes" : "no", cancellationToken).ConfigureAwait(false);
     }
+
+    /// <summary>
+    /// プロパティを文字列で設定する。
+    /// <para>
+    /// mpv 0.42.0 の IPC は <c>set &lt;name&gt; &lt;value&gt;</c> の value を文字列として解釈する。
+    /// JSON の数値（speed 2 など）や真偽値（pause true）を渡すと "invalid parameter" を返すことを実測で確認したため、
+    /// 値は必ず不変カルチャーの文字列にして渡す。シークの位置引数のように mpv が数値を受ける API はそのまま数値で渡している。
+    /// </para>
+    /// </summary>
+    private async Task SetPropertyAsync(string name, string value, CancellationToken cancellationToken)
+    {
+        await _client!.SendCommandAsync(new object?[] { "set", name, value }, cancellationToken).ConfigureAwait(false);
+    }
+
+    private static string FormatSeconds(double seconds) => seconds.ToString("0.######", CultureInfo.InvariantCulture);
 
     private async Task<JsonElement?> TryGetPropertyAsync(string name, CancellationToken cancellationToken)
     {
