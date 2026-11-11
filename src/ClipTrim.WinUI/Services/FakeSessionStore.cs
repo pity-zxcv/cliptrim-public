@@ -18,6 +18,13 @@ public sealed class FakeSessionStore : ISessionStore
         return Task.CompletedTask;
     }
 
+    public void SaveNow(EditingSessionState state)
+    {
+        ArgumentNullException.ThrowIfNull(state);
+        _states[state.SourcePath] = state;
+        SaveCount++;
+    }
+
     public Task<EditingSessionState?> TryLoadAsync(string sourcePath, CancellationToken cancellationToken = default) =>
         Task.FromResult(_states.TryGetValue(sourcePath, out var state) ? state : null);
 

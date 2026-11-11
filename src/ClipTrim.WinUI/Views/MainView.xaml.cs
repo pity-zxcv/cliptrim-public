@@ -57,6 +57,7 @@ public sealed partial class MainView : UserControl, IAppShellView, IExternalNoti
         Scrub,
         MoveStart,
         MoveEnd,
+        MoveClip,
         CreateClip,
         ResizeTimeline,
     }
@@ -66,6 +67,8 @@ public sealed partial class MainView : UserControl, IAppShellView, IExternalNoti
     private double _dragStartDip;
     private double _dragStartSeconds;
     private double _dragCurrentSeconds;
+    private double _dragBarX;
+    private double _dragBarWidth;
     private double _resizeStartHeight;
     private double _resizeStartY;
     private FrameworkElement? _dragGuide;
@@ -870,7 +873,7 @@ public sealed partial class MainView : UserControl, IAppShellView, IExternalNoti
             _dragGuide = null;
         }
 
-        if (_dragMode is not (DragMode.MoveStart or DragMode.MoveEnd or DragMode.CreateClip))
+        if (_dragMode is not (DragMode.MoveStart or DragMode.MoveEnd or DragMode.MoveClip or DragMode.CreateClip))
         {
             return;
         }
@@ -878,10 +881,14 @@ public sealed partial class MainView : UserControl, IAppShellView, IExternalNoti
         var startXPixels = ViewModel.SecondsToTimelineX(_dragStartSeconds);
         var currentXPixels = ViewModel.SecondsToTimelineX(_dragCurrentSeconds);
 
-        if (_dragMode == DragMode.CreateClip)
+        if (_dragMode is DragMode.CreateClip or DragMode.MoveClip)
         {
-            var left = Math.Min(startXPixels, currentXPixels);
-            var width = Math.Abs(currentXPixels - startXPixels);
+            var left = _dragMode == DragMode.MoveClip
+                ? _dragBarX + (currentXPixels - startXPixels)
+                : Math.Min(startXPixels, currentXPixels);
+            var width = _dragMode == DragMode.MoveClip
+                ? _dragBarWidth
+                : Math.Abs(currentXPixels - startXPixels);
             var rect = new Rectangle
             {
                 Width = Math.Max(1, width),
@@ -952,6 +959,7 @@ public sealed partial class MainView : UserControl, IAppShellView, IExternalNoti
 
             case DragMode.MoveStart:
             case DragMode.MoveEnd:
+            case DragMode.MoveClip:
             case DragMode.CreateClip:
                 _dragCurrentSeconds = ViewModel.TimelineXToSeconds(point.X);
                 _dragGuide = null;
@@ -988,6 +996,16 @@ public sealed partial class MainView : UserControl, IAppShellView, IExternalNoti
 
                 // 本体のクリックは対象にするだけ（再生位置は動かさない）。
                 ViewModel.SelectClipById(bar.ClipId);
+                if (bar.IsComplete)
+                {
+                    _dragMode = DragMode.MoveClip;
+                    _dragClipId = bar.ClipId;
+                    _dragStartDip = point.X;
+                    _dragStartSeconds = ViewModel.TimelineXToSeconds(point.X);
+                    _dragCurrentSeconds = _dragStartSeconds;
+                    _dragBarX = bar.X;
+                    _dragBarWidth = Math.Max(2, bar.Width);
+                }
                 return;
             }
 
@@ -1037,6 +1055,14 @@ public sealed partial class MainView : UserControl, IAppShellView, IExternalNoti
 
             case DragMode.MoveEnd:
                 ViewModel.CommitClipDrag(_dragClipId, isStart: false, ViewModel.TimelineXToSeconds(point.X));
+                break;
+
+            case DragMode.MoveClip:
+                if (Math.Abs(point.X - _dragStartDip) >= 3)
+                {
+                    var releaseSeconds = ViewModel.TimelineXToSeconds(point.X);
+                    ViewModel.MoveClipBySeconds(_dragClipId, releaseSeconds - _dragStartSeconds);
+                }
                 break;
 
             case DragMode.CreateClip:

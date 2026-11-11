@@ -15,6 +15,8 @@ public readonly record struct PhysicalRect(int X, int Y, int Width, int Height)
 /// </summary>
 public sealed class PreviewRectTracker
 {
+    private bool _visibilityNotified;
+
     public PhysicalRect? Current { get; private set; }
 
     public bool Visible { get; private set; }
@@ -40,16 +42,16 @@ public sealed class PreviewRectTracker
     public bool TryUpdate(PhysicalRect rect)
     {
         if (rect.IsEmpty) return false;
-        if (Current == rect && Visible) return false;
+        if (Current == rect) return false;
         Current = rect;
-        Visible = true;
         return true;
     }
 
     /// <summary>表示可否が変わったときだけ true を返す。矩形は保持する。</summary>
     public bool TrySetVisible(bool visible)
     {
-        if (Visible == visible) return false;
+        if (_visibilityNotified && Visible == visible) return false;
+        _visibilityNotified = true;
         Visible = visible;
         return true;
     }
@@ -58,5 +60,6 @@ public sealed class PreviewRectTracker
     {
         Current = null;
         Visible = false;
+        _visibilityNotified = false;
     }
 }

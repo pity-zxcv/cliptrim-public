@@ -31,9 +31,17 @@ try {
     $dotnet = Join-Path $env:DOTNET_ROOT 'dotnet.exe'
     $outDir = Join-Path $root 'out\measure'
     New-Item -ItemType Directory -Force -Path $outDir | Out-Null
-    $dataDir = Join-Path $env:LOCALAPPDATA 'ClipTrim'
+    # 実利用の状態と保存先を汚さないよう、計測専用のデータ領域を使う。
+    $dataDir = Join-Path $outDir 'appdata'
+    $appExportDir = Join-Path $outDir 'app-export'
+    New-Item -ItemType Directory -Force -Path $dataDir, $appExportDir | Out-Null
+    @{ SchemaVersion = 1; LastOutputDirectory = $appExportDir } |
+        ConvertTo-Json | Set-Content -LiteralPath (Join-Path $dataDir 'settings.json') -Encoding utf8
+    $previousDataDir = $env:CLIPTRIM_DATA_DIR
+    $env:CLIPTRIM_DATA_DIR = $dataDir
     $indexCache = Join-Path $dataDir 'cache\index'
     $appLog = Join-Path $dataDir 'logs\desktop.log'
+    $trackedApps = [Collections.Generic.List[Diagnostics.Process]]::new()
     $appExe = Join-Path $root 'src\ClipTrim.Desktop\bin\Debug\net10.0-windows10.0.19041.0\win-x64\ClipTrim.Desktop.exe'
     $cliExe = Join-Path $root 'src\ClipTrim.Cli\bin\Debug\net10.0\cliptrim.exe'
     $results = [ordered]@{}
@@ -88,13 +96,12 @@ try {
     $results['cli.export.priming'] = $json.clips[0].audioPrimingMode
 
     function Measure-AppOpen([bool]$clearCache) {
-        Get-Process ClipTrim.Desktop, mpv -ErrorAction SilentlyContinue | Stop-Process -Force
-        Start-Sleep -Milliseconds 400
         if ($clearCache) { Remove-Item $indexCache -Recurse -Force -ErrorAction SilentlyContinue }
         if (Test-Path $appLog) { Remove-Item $appLog -Force }
-        Start-Process -FilePath $appExe -ArgumentList @('--open', ('"' + $Source + '"')) | Out-Null
+        $app = Start-Process -FilePath $appExe -ArgumentList @('--open', ('"' + $Source + '"')) -PassThru
+        $trackedApps.Add($app)
         Start-Sleep -Seconds 10
-        Get-Process ClipTrim.Desktop, mpv -ErrorAction SilentlyContinue | Stop-Process -Force
+        if (-not $app.HasExited) { Stop-Process -Id $app.Id -Force }
         $lines = Get-Content $appLog -ErrorAction SilentlyContinue
         $first = $lines | Select-String -Pattern 'first frame (\d+) ms' | Select-Object -Last 1
         $index = $lines | Select-String -Pattern 'index ready (\d+) ms' | Select-Object -Last 1
@@ -112,10 +119,12 @@ try {
     $results['app.indexReady.warm.ms'] = $warm.IndexReadyMs
 
     if (Test-Path $appLog) { Remove-Item $appLog -Force }
-    Get-ChildItem 'D:\obs\Clips' -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
-    Start-Process -FilePath $appExe -ArgumentList @('--open', ('"' + $Source + '"'), '--autotest') | Out-Null
+    Remove-Item $appExportDir -Recurse -Force -ErrorAction SilentlyContinue
+    New-Item -ItemType Directory -Force -Path $appExportDir | Out-Null
+    $autotestApp = Start-Process -FilePath $appExe -ArgumentList @('--open', ('"' + $Source + '"'), '--autotest') -PassThru
+    $trackedApps.Add($autotestApp)
     Start-Sleep -Seconds 150
-    Get-Process ClipTrim.Desktop, mpv -ErrorAction SilentlyContinue | Stop-Process -Force
+    if (-not $autotestApp.HasExited) { Stop-Process -Id $autotestApp.Id -Force }
     $exportMs = -1
     $strongMs = -1
     $strongReady = 'unknown'
@@ -136,6 +145,9 @@ try {
     $results.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" } | Set-Content -Encoding utf8 (Join-Path $outDir 'results.txt')
 }
 finally {
-    Get-Process ClipTrim.Desktop, mpv -ErrorAction SilentlyContinue | Stop-Process -Force
+    foreach ($tracked in $trackedApps) {
+        if (-not $tracked.HasExited) { Stop-Process -Id $tracked.Id -Force }
+    }
+    $env:CLIPTRIM_DATA_DIR = $previousDataDir
     Pop-Location
 }

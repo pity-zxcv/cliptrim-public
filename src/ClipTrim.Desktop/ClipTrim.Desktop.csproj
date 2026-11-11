@@ -26,4 +26,17 @@
     <ProjectReference Include="..\ClipTrim.Storage\ClipTrim.Storage.csproj" />
     <ProjectReference Include="..\ClipTrim.WinUI\ClipTrim.WinUI.csproj" />
   </ItemGroup>
+  <!-- unpackaged publishではSDKがアプリ自身のPRIを出力へ含めないため明示する。
+       この統合済みリソースが無いとApplicationの生成時点で起動に失敗する。 -->
+  <Target Name="IncludeUnpackagedResourceIndex" AfterTargets="ComputeFilesToPublish"
+          Condition="'$(WindowsPackageType)' == 'None'">
+    <Error Condition="!Exists('$(TargetDir)$(AssemblyName).pri')"
+           Text="起動に必要なアプリのリソースインデックスがありません: $(TargetDir)$(AssemblyName).pri" />
+    <ItemGroup>
+      <ResolvedFileToPublish Include="$(TargetDir)$(AssemblyName).pri" Exclude="@(ResolvedFileToPublish)">
+        <RelativePath>$(AssemblyName).pri</RelativePath>
+        <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+      </ResolvedFileToPublish>
+    </ItemGroup>
+  </Target>
 </Project>

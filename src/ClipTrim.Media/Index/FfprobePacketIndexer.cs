@@ -68,7 +68,7 @@ public sealed record PacketIndexBuildResult(
 /// 0 を境界として捏造しない。捏造すると独立復号できない位置から保存を始めてしまう。
 /// </para>
 /// </summary>
-public sealed class FfprobePacketIndexer : IPacketIndexer
+public sealed class FfprobePacketIndexer : IPacketIndexer, IValidatedPacketIndexer
 {
     /// <summary>パケット取得の読み取り単位。標準出力の受信バッファはこの大きさで回す。</summary>
     private const int ReadChunkSize = 256 * 1024;
@@ -167,6 +167,15 @@ public sealed class FfprobePacketIndexer : IPacketIndexer
     {
         var result = await BuildDetailedAsync(path, progress, cancellationToken).ConfigureAwait(false);
         return result.Index;
+    }
+
+    public async Task<PacketIndexBuildOutcome> BuildValidatedAsync(
+        string path,
+        IProgress<IndexProgress>? progress = null,
+        CancellationToken cancellationToken = default)
+    {
+        var result = await BuildDetailedAsync(path, progress, cancellationToken).ConfigureAwait(false);
+        return new PacketIndexBuildOutcome(result.Index, result.Eligibility);
     }
 
     /// <summary>索引と、判定に使った事実（先頭フレームの K フラグ、DTS 逆行数など）を返す。</summary>

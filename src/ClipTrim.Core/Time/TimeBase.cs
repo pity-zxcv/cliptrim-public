@@ -30,7 +30,7 @@ public readonly struct TimeBase : IEquatable<TimeBase>, IComparable<TimeBase>
     public long FromSeconds(double seconds) => (long)Math.Round(seconds * Denominator / Numerator, MidpointRounding.AwayFromZero);
 
     public bool Equals(TimeBase other) =>
-        (long)Numerator * other.Denominator == (long)other.Numerator * Denominator;
+        (Int128)Numerator * other.Denominator == (Int128)other.Numerator * Denominator;
 
     public override bool Equals(object? obj) => obj is TimeBase other && Equals(other);
 
@@ -72,13 +72,26 @@ public readonly struct MediaTime : IEquatable<MediaTime>, IComparable<MediaTime>
     /// <summary>共通基準へ移す。映像・音声を別々に0へ詰めない（technical-spec §6）。</summary>
     public MediaTime ShiftBy(long deltaTicks) => new(checked(Ticks + deltaTicks), TimeBase);
 
-    public int CompareTo(MediaTime other) => ConvertTo(other.TimeBase).CompareTo(other.Ticks);
+    public int CompareTo(MediaTime other) => CompareRational(other);
 
-    public bool Equals(MediaTime other) => ConvertTo(other.TimeBase) == other.Ticks;
+    public bool Equals(MediaTime other) => CompareRational(other) == 0;
 
     public override bool Equals(object? obj) => obj is MediaTime other && Equals(other);
 
-    public override int GetHashCode() => ConvertTo(TimeBase.Seconds).GetHashCode();
+    public override int GetHashCode()
+    {
+        // 秒へ丸めず、有理数として約分した値でハッシュする（等価判定と一致させる）。
+        var numerator = (BigInteger)Ticks * TimeBase.Numerator;
+        var denominator = (BigInteger)TimeBase.Denominator;
+        var gcd = (BigInteger)BigInteger.GreatestCommonDivisor(numerator < 0 ? -numerator : numerator, denominator);
+        if (gcd > 0)
+        {
+            numerator /= gcd;
+            denominator /= gcd;
+        }
+
+        return HashCode.Combine(numerator, denominator);
+    }
 
     public static bool operator ==(MediaTime left, MediaTime right) => left.Equals(right);
 
@@ -100,7 +113,19 @@ public readonly struct MediaTime : IEquatable<MediaTime>, IComparable<MediaTime>
 
     public override string ToString() => $"{Ticks} ({TimeBase})";
 
-    private long ConvertTo(TimeBase target) => MediaMath.Rescale(Ticks, TimeBase, target);
+    /// <summary>
+    /// 2つの時刻を有理数として比べる。丸めず、非対称でも推移律も崩れない。
+    /// </summary>
+    /// <remarks>
+    /// 自分側の time_base へ丸めてから比べる実装は、方向によって結果が変わる
+    /// （1.5 秒と 1.0 秒が等しいと判定される）。時刻の対応付けは厳密に比較する。
+    /// </remarks>
+    private int CompareRational(MediaTime other)
+    {
+        var left = (BigInteger)Ticks * TimeBase.Numerator * other.TimeBase.Denominator;
+        var right = (BigInteger)other.Ticks * other.TimeBase.Numerator * TimeBase.Denominator;
+        return left.CompareTo(right);
+    }
 }
 
 public static class MediaMath
@@ -136,6 +161,9 @@ public static class MediaMath
     public static long Lcm(long a, long b)
     {
         if (a == 0 || b == 0) return 0;
+        if (a < 0 || b < 0) throw new ArgumentOutOfRangeException(
+            nameof(a),
+            $"lcm は正の値だけを受け付ける: {a}, {b}");
         var g = Gcd(a, b);
         var result = (BigInteger)a / g * b;
         if (result > long.MaxValue) throw new OverflowException("lcm overflow");
@@ -143,16 +171,34 @@ public static class MediaMath
     }
 
     /// <summary>画面表示用 m:ss.mmm。丸めたミリ秒を境界判定に使わないこと。</summary>
+    /// <remarks>
+    /// 先にミリ秒へ丸めてから分・秒へ分解する。先に秒で分解すると、
+    /// 59.9996 秒が「0:60.000」のように繰り上がらず表示される。
+    /// </remarks>
     public static string FormatClock(double seconds)
     {
         if (double.IsNaN(seconds) || double.IsInfinity(seconds)) return "--:--.---";
         var negative = seconds < 0;
         var total = Math.Abs(seconds);
-        var minutes = (int)(total / 60);
-        var rest = total - minutes * 60;
-        var text = string.Format(CultureInfo.InvariantCulture, "{0}:{1:00.000}", minutes, rest);
+        // ミリ秒で丸める。秒の位で丸めると 59.9996 が 60.000 になり繰り上がらない。
+        var totalMilliseconds = total >= MaximumClockSeconds
+            ? MaximumClockMilliseconds
+            : (long)Math.Round(total * 1000.0, MidpointRounding.AwayFromZero);
+        var minutes = totalMilliseconds / 60_000;
+        var restMilliseconds = totalMilliseconds % 60_000;
+        var text = string.Format(
+            CultureInfo.InvariantCulture,
+            "{0}:{1:00}.{2:000}",
+            minutes,
+            restMilliseconds / 1000,
+            restMilliseconds % 1000);
         return negative ? "-" + text : text;
     }
+
+    /// <summary>表示する時刻の上限（分単位でも破綻しない範囲）。</summary>
+    private const double MaximumClockSeconds = 359_999_999.0;
+
+    private const long MaximumClockMilliseconds = 359_999_999_000L;
 
     public static string FormatClock(MediaTime time) => FormatClock(time.Seconds);
 }

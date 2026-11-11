@@ -139,8 +139,8 @@
                     <StackPanel Orientation="Horizontal" Spacing="8">
                         <Button Style="{StaticResource CT.ButtonSmall}" Content="再生"
                                 Command="{Binding PlayCommand}" ToolTipService.ToolTip="このクリップを再生" />
-                        <Button Style="{StaticResource CT.ButtonSmall}" Content="削除"
-                                Command="{Binding DeleteCommand}" ToolTipService.ToolTip="一覧から削除" />
+                        <Button Style="{StaticResource CT.ButtonSmall}" Content="このクリップを削除"
+                                Command="{Binding DeleteCommand}" ToolTipService.ToolTip="この場面を保存対象から外す" />
                     </StackPanel>
                 </StackPanel>
 

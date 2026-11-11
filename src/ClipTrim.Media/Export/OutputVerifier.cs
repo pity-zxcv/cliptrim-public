@@ -28,8 +28,16 @@ public sealed class OutputVerifier
 
     private readonly MediaToolLocator _locator;
     private readonly ExportFfprobe _ffprobe;
-    private readonly Dictionary<string, Task<FfprobeDocument>> _sourceProbeCache = new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<string, Task<SourcePacketTable>> _sourcePacketCache = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// 元動画のパケット表の控え。パスだけで鍵にすると、同じパスに別録画が上書きされたときに
+    /// 古い表を照合してしまうので、ファイル実体（volume serial / file id / サイズ / 更新時刻）も鍵にする。
+    /// </summary>
+    private readonly Dictionary<string, (Win32FileIdentity Identity, Task<FfprobeDocument> Task)> _sourceProbeCache = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <inheritdoc cref="_sourceProbeCache"/>
+    private readonly Dictionary<string, (Win32FileIdentity Identity, Task<SourcePacketTable> Task)> _sourcePacketCache = new(StringComparer.OrdinalIgnoreCase);
+
     private readonly object _cacheLock = new();
     private readonly object _toolLock = new();
     private MediaTool? _ffmpegTool;
@@ -375,13 +383,21 @@ public sealed class OutputVerifier
 
     private async Task<FfprobeDocument> GetSourceProbeAsync(string sourcePath, CancellationToken cancellationToken)
     {
+        var identity = Win32FileIdentityReader.TryRead(sourcePath);
         Task<FfprobeDocument> task;
         lock (_cacheLock)
         {
-            if (!_sourceProbeCache.TryGetValue(sourcePath, out task!))
+            if (_sourceProbeCache.TryGetValue(sourcePath, out var entry)
+                && identity is not null
+                && SameEntity(entry.Identity, identity))
+            {
+                task = entry.Task;
+            }
+            else
             {
                 task = _ffprobe.GetDocumentAsync(sourcePath, cancellationToken);
-                _sourceProbeCache[sourcePath] = task;
+                if (identity is not null) _sourceProbeCache[sourcePath] = (identity, task);
+                else _sourceProbeCache.Remove(sourcePath);
             }
         }
 
@@ -398,13 +414,21 @@ public sealed class OutputVerifier
 
     private async Task<SourcePacketTable> GetSourcePacketsAsync(string sourcePath, FfprobeDocument probe, CancellationToken cancellationToken)
     {
+        var identity = Win32FileIdentityReader.TryRead(sourcePath);
         Task<SourcePacketTable> task;
         lock (_cacheLock)
         {
-            if (!_sourcePacketCache.TryGetValue(sourcePath, out task!))
+            if (_sourcePacketCache.TryGetValue(sourcePath, out var entry)
+                && identity is not null
+                && SameEntity(entry.Identity, identity))
+            {
+                task = entry.Task;
+            }
+            else
             {
                 task = ReadSourcePacketsAsync(sourcePath, probe, cancellationToken);
-                _sourcePacketCache[sourcePath] = task;
+                if (identity is not null) _sourcePacketCache[sourcePath] = (identity, task);
+                else _sourcePacketCache.Remove(sourcePath);
             }
         }
 
@@ -418,6 +442,16 @@ public sealed class OutputVerifier
             throw;
         }
     }
+
+    /// <summary>
+    /// 同じファイル実体か（ボリューム通し番号・ファイル ID・サイズ・更新時刻）。
+    /// パスが同じでも中身が別物なら、控えを使ってはいけない。
+    /// </summary>
+    private static bool SameEntity(Win32FileIdentity left, Win32FileIdentity right) =>
+        string.Equals(left.VolumeSerial, right.VolumeSerial, StringComparison.OrdinalIgnoreCase)
+        && string.Equals(left.FileId, right.FileId, StringComparison.OrdinalIgnoreCase)
+        && left.Size == right.Size
+        && left.LastWriteTimeUtc == right.LastWriteTimeUtc;
 
     /// <summary>
     /// 元動画のパケット列。MP4 は moov のサンプル表から直接読む（ffprobe -show_packets は
@@ -453,17 +487,18 @@ public sealed class OutputVerifier
         var audioStreams = probe.AudioStreams;
         if (table.VideoTracks.Count != videoStreams.Count || table.AudioTracks.Count != audioStreams.Count) return null;
 
-        var packets = new List<ExportPacket>();
-        if (!AppendTrackPackets(table, packets, videoStreams, table.VideoTracks)) return null;
-        if (!AppendTrackPackets(table, packets, audioStreams, table.AudioTracks)) return null;
-        return new SourcePacketTable(packets);
+        // パケット列を実体化せず、サンプル表を直接参照する（メモリを二重に使わない）。
+        var mapping = new Dictionary<int, Mp4SampleTrack>();
+        if (!MapTracks(videoStreams, table.VideoTracks, table, mapping)) return null;
+        if (!MapTracks(audioStreams, table.AudioTracks, table, mapping)) return null;
+        return new SourcePacketTable(mapping);
     }
 
-    private static bool AppendTrackPackets(
-        Mp4SampleTable table,
-        List<ExportPacket> packets,
+    private static bool MapTracks(
         IReadOnlyList<FfprobeStreamInfo> streams,
-        IReadOnlyList<Mp4SampleTrack> tracks)
+        IReadOnlyList<Mp4SampleTrack> tracks,
+        Mp4SampleTable table,
+        Dictionary<int, Mp4SampleTrack> mapping)
     {
         for (var index = 0; index < streams.Count; index++)
         {
@@ -471,26 +506,14 @@ public sealed class OutputVerifier
             var track = tracks[index];
             // 編集情報が提示範囲を変える場合は ffprobe のパケット列と一致しないので高速経路を使わない
             if (!table.HasNoOpEditList(track)) return false;
-            if (track.Samples.Count == 0) return false;
+            if (track.SampleCount == 0) return false;
             if (stream.TimeBase.Numerator != 1 || stream.TimeBase.Denominator != track.TimeScale) return false;
-            if (stream.FrameCount is { } frameCount && frameCount != track.Samples.Count) return false;
+            if (stream.FrameCount is { } frameCount && frameCount != track.SampleCount) return false;
             if (stream.StartPts is { } startPts && startPts != 0) return false;
-            if (track.Samples.Count == 0) return false;
-            var last = track.Samples[^1];
+            var last = track.LastSample;
             if (stream.DurationTicks is { } durationTicks && durationTicks != last.Dts + last.Duration) return false;
 
-            foreach (var sample in track.Samples)
-            {
-                packets.Add(new ExportPacket(
-                    stream.Index,
-                    sample.Pts,
-                    sample.Dts,
-                    sample.Duration,
-                    sample.Position,
-                    sample.Size,
-                    sample.IsKey ? "K__" : "___",
-                    null));
-            }
+            mapping[stream.Index] = track;
         }
 
         return true;
@@ -548,12 +571,8 @@ public sealed class OutputVerifier
         if (clip.VideoOutPtsExclusive <= clip.VideoInPts) problems.Add("plan の映像区間が空です");
         if (!string.IsNullOrEmpty(plan.PlanId) && !Guid.TryParse(plan.PlanId, out _)) problems.Add("PlanId が Guid ではありません");
 
-        var fileName = Path.GetFileName(outputPath);
-        var isPartial = fileName.Contains(".cliptrim-partial", StringComparison.OrdinalIgnoreCase);
-        if (!isPartial && !string.Equals(fileName, clip.OutputFileName, StringComparison.OrdinalIgnoreCase))
-        {
-            problems.Add($"保存名が plan と一致しません plan={clip.OutputFileName} actual={fileName}");
-        }
+        // commit 時の名前衝突で一意な別名へ変わることがある。実際の出力パスは receipt が固定し、
+        // ここでは内容・時刻・plan の区間と照合する。表示名との不一致だけを失敗にしない。
 
         foreach (var audio in clip.Audio)
         {
@@ -969,7 +988,7 @@ public sealed class OutputVerifier
         CompareCodecConfigBoxes(sourcePath, outputPath);
 
         return mismatches == 0
-            ? new VerificationCheck(VerificationCheckCode.CodecConfig, true, "codec・codec_tag・profile・extradata、および hvcC / esds の実バイト列を維持")
+            ? new VerificationCheck(VerificationCheckCode.CodecConfig, true, "codec・codec_tag・profile・extradata、および hvcC / AAC AudioSpecificConfig の実バイト列を維持")
             : new VerificationCheck(VerificationCheckCode.CodecConfig, false, Truncate(string.Join(" / ", details)), mismatches);
 
         void CompareText(string name, string expected, string actual)
@@ -996,9 +1015,13 @@ public sealed class OutputVerifier
             CompareConfig("video", sourceConfig.Videos.FirstOrDefault(), outputConfig.Videos.FirstOrDefault());
             for (var index = 0; index < clip.Audio.Count; index++)
             {
+                // 元動画の音声は「stream index から逆算した音声トラック番号」で突き合わせる。
+                // 選択順の添字で照合すると、選択されなかった音声トラックがある場合に
+                // 別トラックの config と比べて不合格になる。
+                var sourceOrdinal = AudioOrdinalOf(sourceProbe, clip.Audio[index].StreamIndex);
                 CompareConfig(
                     $"audio{clip.Audio[index].StreamIndex}",
-                    index < sourceConfig.Audios.Count ? sourceConfig.Audios[index] : null,
+                    sourceOrdinal >= 0 && sourceOrdinal < sourceConfig.Audios.Count ? sourceConfig.Audios[sourceOrdinal] : null,
                     index < outputConfig.Audios.Count ? outputConfig.Audios[index] : null);
             }
 
@@ -1006,8 +1029,23 @@ public sealed class OutputVerifier
             {
                 var videoBytes = sourceConfig.Videos.FirstOrDefault()?.ConfigSize ?? 0;
                 var audioBytes = sourceConfig.Audios.FirstOrDefault()?.ConfigSize ?? 0;
-                details.Add($"codec config ボックス一致（video {videoBytes} bytes / audio {audioBytes} bytes）");
+                details.Add($"codec config ボックス一致（hvcC {videoBytes} bytes / AudioSpecificConfig {audioBytes} bytes）");
             }
+        }
+
+        /// <summary>
+        /// 元動画の音声トラック番号（0 始まり）。stream index から逆算する。
+        /// </summary>
+        static int AudioOrdinalOf(FfprobeDocument probe, int streamIndex)
+        {
+            var ordinal = 0;
+            foreach (var stream in probe.AudioStreams)
+            {
+                if (stream.Index == streamIndex) return ordinal;
+                ordinal++;
+            }
+
+            return -1;
         }
 
         void CompareConfig(string name, Mp4CodecConfig? expected, Mp4CodecConfig? actual)
@@ -1016,6 +1054,14 @@ public sealed class OutputVerifier
             {
                 mismatches++;
                 details.Add($"{name} codec config がありません（元={(expected is null ? "なし" : expected.Format)} 出力={(actual is null ? "なし" : actual.Format)}）");
+                return;
+            }
+
+            // 実バイトを取り出せなかった場合は「一致」とは扱わない（空 vs 空で通 Pampaтобыしない）。
+            if (!expected.Parsed || !actual.Parsed)
+            {
+                mismatches++;
+                details.Add($"{name} codec config を読み取れません（元={DescribeConfig(expected)} 出力={DescribeConfig(actual)}）");
                 return;
             }
 
@@ -1031,6 +1077,11 @@ public sealed class OutputVerifier
                 details.Add($"{name} config バイト不一致 元={expected.ConfigSize} bytes 出力={actual.ConfigSize} bytes");
             }
         }
+
+        /// <summary>比較対象の実バイトの説明（hvcC / AudioSpecificConfig）。</summary>
+        static string DescribeConfig(Mp4CodecConfig config) =>
+            config.Format + "/" + (config.Format == "mp4a" ? "AudioSpecificConfig" : "hvcC")
+            + "/" + config.ConfigSize.ToString(CultureInfo.InvariantCulture) + "bytes";
     }
 
     private static VerificationCheck BuildGeometryAndColorCheck(FfprobeDocument sourceProbe, FfprobeDocument outputProbe)
@@ -1283,8 +1334,19 @@ public sealed class OutputVerifier
         arguments.AddRange(tailArguments);
         try
         {
-            var result = await ExportProcess.RunAsync(ffmpeg.ExecutablePath, arguments, cancellationToken: cancellationToken).ConfigureAwait(false);
+            var result = await ExportProcess.RunAsync(
+                ffmpeg.ExecutablePath,
+                arguments,
+                timeout: ExportProcess.DefaultVerifyTimeout,
+                cancellationToken: cancellationToken).ConfigureAwait(false);
             if (result.Canceled) throw new OperationCanceledException(cancellationToken);
+            if (result.TimedOut)
+            {
+                throw new VerificationToolException(
+                    $"ffmpeg が {ExportProcess.DefaultVerifyTimeout.TotalMinutes:0} 分以内に終了しませんでした（検証対象が壊れている可能性があります）",
+                    result.StandardError);
+            }
+
             return result;
         }
         catch (MediaToolException exception)

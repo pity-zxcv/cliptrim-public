@@ -208,7 +208,7 @@
                         </Grid.RowDefinitions>
 
                         <StackPanel Grid.Row="0" Spacing="4" Margin="0,0,0,12">
-                            <TextBlock Text="クリップ" Style="{StaticResource CT.SectionTitle}" />
+                            <TextBlock Text="残す場面（クリップ）" Style="{StaticResource CT.SectionTitle}" />
                             <StackPanel Orientation="Horizontal" Spacing="8">
                                 <TextBlock Text="{Binding ClipCountText}" Style="{StaticResource CT.Body}" />
                                 <TextBlock Text="{Binding TotalText}" Style="{StaticResource CT.NumericMeta}"
@@ -239,6 +239,9 @@
                                     </Border>
                                     <TextBlock Text="終了" Style="{StaticResource CT.Meta}" VerticalAlignment="Center" />
                                 </StackPanel>
+                                <TextBlock Text="マウスでは、タイムラインの空き部分をドラッグして範囲を作ります。上部の「開始をここに」「終了をここに」でも指定できます。"
+                                           Style="{StaticResource CT.Muted}" TextWrapping="Wrap"
+                                           Visibility="{Binding ShowEmptyClipsHint, Converter={StaticResource BoolToVisible}}" />
 
                                 <Border Style="{StaticResource CT.InnerPanel}"
                                         Visibility="{Binding ExportProgressVisible, Converter={StaticResource BoolToVisible}}">
@@ -476,16 +479,53 @@
                         <RowDefinition Height="Auto" />
                         <RowDefinition Height="Auto" />
                         <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
                     </Grid.RowDefinitions>
 
-                    <Grid Grid.Row="0" Height="8" Background="Transparent" ManipulationMode="TranslateY"
+                    <Grid Grid.Row="0" ColumnSpacing="8" Margin="0,0,0,6">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+                        <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6">
+                            <TextBlock Text="マウス編集" Style="{StaticResource CT.SectionTitle}" VerticalAlignment="Center" />
+                            <Button Content="開始をここに" Style="{StaticResource CT.ButtonSmall}"
+                                    Command="{Binding MarkInCommand}"
+                                    ToolTipService.ToolTip="再生位置をクリップの開始にする" />
+                            <Button Content="終了をここに" Style="{StaticResource CT.ButtonSmall}"
+                                    Command="{Binding MarkOutCommand}"
+                                    ToolTipService.ToolTip="再生位置をクリップの終了にする" />
+                            <Button Content="分割" Style="{StaticResource CT.ButtonSmall}"
+                                    Command="{Binding SplitCommand}"
+                                    ToolTipService.ToolTip="選択中のクリップを再生位置で分割する" />
+                            <Button Content="選択を再生" Style="{StaticResource CT.ButtonSmall}"
+                                    Command="{Binding PlayTargetClipCommand}"
+                                    ToolTipService.ToolTip="選択中のクリップを再生する" />
+                            <Button Content="選択を削除" Style="{StaticResource CT.ButtonSmall}"
+                                    Command="{Binding DeleteTargetClipCommand}"
+                                    ToolTipService.ToolTip="選択中のクリップを一覧から削除する" />
+                            <Button Style="{StaticResource CT.ButtonIcon}" Command="{Binding UndoCommand}"
+                                    ToolTipService.ToolTip="元に戻す (Ctrl+Z)">
+                                <FontIcon Glyph="&#xE7A7;" FontSize="15" />
+                            </Button>
+                            <Button Style="{StaticResource CT.ButtonIcon}" Command="{Binding RedoCommand}"
+                                    ToolTipService.ToolTip="やり直す (Ctrl+Y)">
+                                <FontIcon Glyph="&#xE7A6;" FontSize="15" />
+                            </Button>
+                        </StackPanel>
+                        <TextBlock Grid.Column="1" Text="空き部分をドラッグして作成・端をドラッグして調整・中央をドラッグして移動"
+                                   Style="{StaticResource CT.Muted}" VerticalAlignment="Center"
+                                   TextTrimming="CharacterEllipsis" TextAlignment="Right" />
+                    </Grid>
+
+                    <Grid Grid.Row="1" Height="8" Background="Transparent" ManipulationMode="TranslateY"
                           PointerPressed="OnTimelineResizePressed" PointerMoved="OnTimelineResizeMoved"
                           PointerReleased="OnTimelineResizeReleased" PointerEntered="OnTimelineResizeEntered">
                         <Border Height="2" Width="48" CornerRadius="2" VerticalAlignment="Center"
                                 Background="{ThemeResource CT.HairlineBrush}" />
                     </Grid>
 
-                    <Grid Grid.Row="1" x:Name="TimelineClipHost" Height="144">
+                    <Grid Grid.Row="2" x:Name="TimelineClipHost" Height="144">
                         <Canvas x:Name="TimelineCanvas" Background="Transparent" SizeChanged="OnTimelineSizeChanged"
                                 PointerMoved="OnTimelinePointerMoved"
                                 PointerPressed="OnTimelinePointerPressed"
@@ -496,7 +536,7 @@
                                 RightTapped="OnTimelineRightTapped" />
                     </Grid>
 
-                    <Grid Grid.Row="2" Padding="0,4,0,0">
+                    <Grid Grid.Row="3" Padding="0,4,0,0">
                         <ScrollBar x:Name="TimelineScrollBar" Orientation="Horizontal" Height="12"
                                    IndicatorMode="MouseIndicator" ValueChanged="OnTimelineScrollChanged" />
                     </Grid>
@@ -647,9 +687,14 @@
                         </StackPanel>
                     </StackPanel>
 
-                    <Button Grid.Column="1" Content="{Binding SaveButtonText}" Command="{Binding ExportCommand}"
-                            Style="{StaticResource CT.ButtonPrimary}" IsEnabled="{Binding CanExport}"
-                            VerticalAlignment="Center" ToolTipService.ToolTip="保存 (Ctrl+Enter)" />
+                    <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                        <Button Content="元動画を削除" Command="{Binding RequestDeleteCommand}"
+                                Style="{StaticResource CT.ButtonSmall}" IsEnabled="{Binding CanRequestDelete}"
+                                ToolTipService.ToolTip="{Binding DeleteSourceButtonText}" />
+                        <Button Content="{Binding SaveButtonText}" Command="{Binding ExportCommand}"
+                                Style="{StaticResource CT.ButtonPrimary}" IsEnabled="{Binding CanExport}"
+                                ToolTipService.ToolTip="保存 (Ctrl+Enter)" />
+                    </StackPanel>
                 </Grid>
             </views:CardSurface>
         </Grid>

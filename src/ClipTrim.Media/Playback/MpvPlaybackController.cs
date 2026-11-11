@@ -29,8 +29,8 @@ public sealed class MpvPlaybackController : IPlaybackController, IVideoHostAttac
     private const int ObservePause = 2;
     private const int ObserveEofReached = 3;
 
-    /// <summary>seek 後に観測した位置がこの範囲内なら「目標に到達した」とみなす。</summary>
-    private const double SeekPositionToleranceSeconds = 0.1;
+    /// <summary>フレーム間隔が分からないときの seek 許容差。</summary>
+    private const double DefaultSeekToleranceSeconds = 0.02;
 
     private const int ToolOutputTailCharacters = 8000;
 
@@ -212,7 +212,7 @@ public sealed class MpvPlaybackController : IPlaybackController, IVideoHostAttac
     {
         EnsureReady();
         var current = await TryGetPropertyAsync("pause", cancellationToken).ConfigureAwait(false);
-        var isPaused = current is { ValueKind: JsonValueKind.True } || current is null;
+        var isPaused = ReadBoolean(current) ?? current is null;
         await SetPauseAsync(!isPaused, cancellationToken).ConfigureAwait(false);
         SetState(isPaused ? PlaybackState.Playing : PlaybackState.Paused);
     }
@@ -291,9 +291,10 @@ public sealed class MpvPlaybackController : IPlaybackController, IVideoHostAttac
         SetState(PlaybackState.Paused);
 
         var frameSeconds = await TryGetFrameDurationSecondsAsync(cancellationToken).ConfigureAwait(false);
+        double? before = null;
         if (frames is 1 or -1 && frameSeconds is > 0)
         {
-            var before = await TryGetDoubleAsync("time-pos", cancellationToken).ConfigureAwait(false);
+            before = await TryGetDoubleAsync("time-pos", cancellationToken).ConfigureAwait(false);
             var command = frames > 0 ? "frame-step" : "frame-back-step";
             await _client!.SendCommandAsync(new object?[] { command }, cancellationToken).ConfigureAwait(false);
 
@@ -307,7 +308,7 @@ public sealed class MpvPlaybackController : IPlaybackController, IVideoHostAttac
             }
         }
 
-        await StepByExactSeekAsync(frames, frameSeconds, cancellationToken).ConfigureAwait(false);
+        await StepByExactSeekAsync(frames, frameSeconds, before, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>1 フレームの秒数。FrameDurationTicks が未設定なら mpv の container-fps から求める。</summary>
@@ -336,14 +337,16 @@ public sealed class MpvPlaybackController : IPlaybackController, IVideoHostAttac
         }
     }
 
-    private async Task StepByExactSeekAsync(int frames, double? frameSeconds, CancellationToken cancellationToken)
+    private async Task StepByExactSeekAsync(int frames, double? frameSeconds, double? operationStartSeconds, CancellationToken cancellationToken)
     {
         var frameDuration = frameSeconds ?? (FrameDurationTicks > 0 ? 0 : 1.0 / 60.0);
         var frameTicks = FrameDurationTicks > 0
             ? FrameDurationTicks
             : Math.Max(1, _videoTimeBase.FromSeconds(frameDuration));
 
-        var currentSeconds = await TryGetDoubleAsync("time-pos", cancellationToken).ConfigureAwait(false) ?? _lastMediaSeconds;
+        var currentSeconds = operationStartSeconds
+            ?? await TryGetDoubleAsync("time-pos", cancellationToken).ConfigureAwait(false)
+            ?? _lastMediaSeconds;
         var currentPts = _videoTimeBase.FromSeconds(currentSeconds);
         var alignedPts = (long)Math.Round((double)currentPts / frameTicks, MidpointRounding.AwayFromZero) * frameTicks;
         var targetPts = alignedPts + (frames * frameTicks);
@@ -402,21 +405,34 @@ public sealed class MpvPlaybackController : IPlaybackController, IVideoHostAttac
         }
 
         var trackList = await TryGetPropertyAsync("track-list", cancellationToken).ConfigureAwait(false);
-        if (trackList is { ValueKind: JsonValueKind.Array })
+        foreach (var track in EnumerateArrayElements(trackList))
         {
-            foreach (var track in trackList.Value.EnumerateArray())
-            {
-                if (!track.TryGetProperty("type", out var typeElement) || typeElement.ValueKind != JsonValueKind.String) continue;
-                if (!string.Equals(typeElement.GetString(), "audio", StringComparison.OrdinalIgnoreCase)) continue;
-                if (!track.TryGetProperty("ff-index", out var ffIndexElement)) continue;
-                if (!ffIndexElement.TryGetInt32(out var ffIndex) || ffIndex != audioStreamIndex.Value) continue;
-                if (!track.TryGetProperty("id", out var idElement) || !idElement.TryGetInt32(out var trackId)) continue;
-                await SetPropertyAsync("aid", trackId.ToString(CultureInfo.InvariantCulture), cancellationToken).ConfigureAwait(false);
-                return;
-            }
+            if (!track.TryGetProperty("type", out var typeElement) || typeElement.ValueKind != JsonValueKind.String) continue;
+            if (!string.Equals(typeElement.GetString(), "audio", StringComparison.OrdinalIgnoreCase)) continue;
+            if (!track.TryGetProperty("ff-index", out var ffIndexElement)) continue;
+            if (!ffIndexElement.TryGetInt32(out var ffIndex) || ffIndex != audioStreamIndex.Value) continue;
+            if (!track.TryGetProperty("id", out var idElement) || !idElement.TryGetInt32(out var trackId)) continue;
+            await SetPropertyAsync("aid", trackId.ToString(CultureInfo.InvariantCulture), cancellationToken).ConfigureAwait(false);
+            return;
         }
 
         await SetPropertyAsync("aid", "no", cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>JSON の生テキスト（配列）から要素を取り出す。文档は呼び出し側で破棄する。</summary>
+    private static IEnumerable<JsonElement> EnumerateArrayElements(string? rawJson)
+    {
+        if (string.IsNullOrWhiteSpace(rawJson)) return Array.Empty<JsonElement>();
+        try
+        {
+            using var document = JsonDocument.Parse(rawJson);
+            if (document.RootElement.ValueKind != JsonValueKind.Array) return Array.Empty<JsonElement>();
+            return document.RootElement.EnumerateArray().Select(element => element.Clone()).ToList();
+        }
+        catch (JsonException)
+        {
+            return Array.Empty<JsonElement>();
+        }
     }
 
     public async Task<int> GetVideoWidthAsync(CancellationToken cancellationToken = default)
@@ -462,9 +478,7 @@ public sealed class MpvPlaybackController : IPlaybackController, IVideoHostAttac
     {
         EnsureReady();
         var value = await TryGetPropertyAsync("pause", cancellationToken).ConfigureAwait(false);
-        return value is { ValueKind: JsonValueKind.True } ? true
-            : value is { ValueKind: JsonValueKind.False } ? false
-            : null;
+        return ReadBoolean(value);
     }
 
     /// <summary>
@@ -483,9 +497,7 @@ public sealed class MpvPlaybackController : IPlaybackController, IVideoHostAttac
         try
         {
             var text = await _client!.SendCommandAsync(new object?[] { "get_property_string", "aid" }, cancellationToken).ConfigureAwait(false);
-            if (text is { ValueKind: JsonValueKind.String }) return text.Value.GetString();
-            if (text is { ValueKind: JsonValueKind.Number }) return text.Value.GetRawText();
-            return "no";
+            return ReadString(text) ?? "no";
         }
         catch (MpvCommandException ex) when (ex.Error.Contains("unavailable", StringComparison.OrdinalIgnoreCase))
         {
@@ -504,10 +516,10 @@ public sealed class MpvPlaybackController : IPlaybackController, IVideoHostAttac
     }
 
     /// <summary>
-    /// mpv の track-list をそのまま返す。音声トラックの対応付け（ff-index と mpv の track id）を
+    /// mpv の track-list をそのまま返す（JSON の生テキスト）。音声トラックの対応付け（ff-index と mpv の track id）を
     /// 確認するための診断用。
     /// </summary>
-    public async Task<JsonElement?> GetTrackListAsync(CancellationToken cancellationToken = default)
+    public async Task<string?> GetTrackListAsync(CancellationToken cancellationToken = default)
     {
         EnsureReady();
         return await TryGetPropertyAsync("track-list", cancellationToken).ConfigureAwait(false);
@@ -783,7 +795,7 @@ public sealed class MpvPlaybackController : IPlaybackController, IVideoHostAttac
         while (true)
         {
             last = await TryGetDoubleAsync("time-pos", cancellationToken).ConfigureAwait(false);
-            if (last is not null && Math.Abs(last.Value - targetSeconds) <= SeekPositionToleranceSeconds) return last;
+            if (last is not null && Math.Abs(last.Value - targetSeconds) <= GetSeekToleranceSeconds()) return last;
             if (DateTime.UtcNow >= deadline) return last;
             await Task.Delay(SeekVerifyPollInterval, cancellationToken).ConfigureAwait(false);
         }
@@ -796,7 +808,7 @@ public sealed class MpvPlaybackController : IPlaybackController, IVideoHostAttac
         if (pending is not null)
         {
             // シーク中に届いた、シーク前の位置を表す値は捨てる（古い応答で表示を巻き戻さない）。
-            if (Math.Abs(seconds - pending.Value) > SeekPositionToleranceSeconds) return;
+            if (Math.Abs(seconds - pending.Value) > GetSeekToleranceSeconds()) return;
             lock (_sync)
             {
                 if (_pendingSeekTarget == pending) _pendingSeekTarget = null;
@@ -804,6 +816,13 @@ public sealed class MpvPlaybackController : IPlaybackController, IVideoHostAttac
         }
 
         EmitPosition(seconds, !_paused);
+    }
+
+    private double GetSeekToleranceSeconds()
+    {
+        if (FrameDurationTicks <= 0) return DefaultSeekToleranceSeconds;
+        var frameSeconds = _videoTimeBase.ToSeconds(FrameDurationTicks);
+        return frameSeconds > 0 ? Math.Min(DefaultSeekToleranceSeconds, frameSeconds * 0.5) : DefaultSeekToleranceSeconds;
     }
 
     private void OnMpvClosed(Exception? failure)
@@ -885,7 +904,7 @@ public sealed class MpvPlaybackController : IPlaybackController, IVideoHostAttac
 
     private static string FormatSeconds(double seconds) => seconds.ToString("0.######", CultureInfo.InvariantCulture);
 
-    private async Task<JsonElement?> TryGetPropertyAsync(string name, CancellationToken cancellationToken)
+    private async Task<string?> TryGetPropertyAsync(string name, CancellationToken cancellationToken)
     {
         if (_client is null) return null;
         var data = await _client.TrySendCommandAsync(new object?[] { "get_property", name }, cancellationToken).ConfigureAwait(false);
@@ -895,19 +914,55 @@ public sealed class MpvPlaybackController : IPlaybackController, IVideoHostAttac
     private async Task<double?> TryGetDoubleAsync(string name, CancellationToken cancellationToken)
     {
         var value = await TryGetPropertyAsync(name, cancellationToken).ConfigureAwait(false);
-        return value is { ValueKind: JsonValueKind.Number } number && number.TryGetDouble(out var seconds) ? seconds : null;
+        return ReadDouble(value);
     }
 
     private async Task<int?> TryGetIntAsync(string name, CancellationToken cancellationToken)
     {
         var value = await TryGetPropertyAsync(name, cancellationToken).ConfigureAwait(false);
-        return value is { ValueKind: JsonValueKind.Number } number && number.TryGetInt32(out var result) ? result : null;
+        return ReadInt(value);
     }
 
     private async Task<string?> TryGetStringAsync(string name, CancellationToken cancellationToken)
     {
         var value = await TryGetPropertyAsync(name, cancellationToken).ConfigureAwait(false);
-        return value is { ValueKind: JsonValueKind.String } text ? text.GetString() : null;
+        return ReadString(value);
+    }
+
+    /// <summary>JSON の生テキストから真偽を読む。</summary>
+    private static bool? ReadBoolean(string? rawJson)
+    {
+        if (string.IsNullOrWhiteSpace(rawJson)) return null;
+        return bool.TryParse(rawJson, out var value) ? value : null;
+    }
+
+    /// <summary>JSON の生テキストから数値を読む。</summary>
+    private static double? ReadDouble(string? rawJson)
+    {
+        if (string.IsNullOrWhiteSpace(rawJson)) return null;
+        return double.TryParse(rawJson, NumberStyles.Float, CultureInfo.InvariantCulture, out var value) ? value : null;
+    }
+
+    /// <summary>JSON の生テキストから整数を読む。</summary>
+    private static int? ReadInt(string? rawJson)
+    {
+        if (string.IsNullOrWhiteSpace(rawJson)) return null;
+        return int.TryParse(rawJson, NumberStyles.Integer, CultureInfo.InvariantCulture, out var value) ? value : null;
+    }
+
+    /// <summary>JSON の生テキストから文字列を読む（文字列なら内容、数字ならその文字）。</summary>
+    private static string? ReadString(string? rawJson)
+    {
+        if (string.IsNullOrWhiteSpace(rawJson)) return null;
+        try
+        {
+            return JsonSerializer.Deserialize<string>(rawJson);
+        }
+        catch (JsonException)
+        {
+            // 数値ならそのままの文字を返す（track id など）。
+            return rawJson.StartsWith('"') ? null : rawJson;
+        }
     }
 
     private async Task ShutdownProcessAsync(CancellationToken cancellationToken)

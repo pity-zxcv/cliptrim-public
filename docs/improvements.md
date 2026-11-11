@@ -222,3 +222,118 @@ ADTS 経由は extradata（AudioSpecificConfig）が 5→2 bytes に変わり不
 | ログ（24 MiB 相当を書いた後） | 23 MiB・単一ファイル（上限なし） | 19 MiB・5 ファイル（上限 20 MiB を維持） |
 | 起動時の後片付け | 未実行 | 6〜46 ms（背景実行。receipt 200・残骸 3 の検証条件） |
 | 元動画の読み取り保持 | なし（外部から書換・削除可能） | 取得 0.041 ms・解除 0.005 ms。外部 write/delete は共有違反で拒否、自分の読み取り・ffprobe・ffmpeg は影響なし（154 MiB SHA-256 83.7 → 84.0 ms、ffprobe 33 → 34 ms） |
+
+## 8. 第2回レビュー（2026-11-10）— 既存計画に載っていなかった実バグ
+
+第1回の §2〜§7 は「設計との差分」と「性能」を対象にしたものだった。作り直し後にコードを再読したところ、
+**設計どおりのはずの実装が実際にはずれている点**が 9 件見つかった。いずれも実測で再現してから直した。
+
+### 8.1 見つかった不具合と対処
+
+| # | 不具合 | 再現 | 対処 |
+| --- | --- | --- | --- |
+| 1 | `PacketSelection` が time_base の**分子を落として**音声 tick と映像 tick を比較していた（`Planning/PacketSelection.cs`） | 映像 tb=1001/30000・音声 tb=1/48000・区間 0.334〜0.667 秒で、音声が `first=0 count=1`（期待 `first=15 count=17`）。同じ Core の `MediaMath.Rescale` は分子を正しく含んでおり数式が食い違っていた | 交差乗算に分子も入れる helper（`CompareAudioToVideo`）に統一。分子≠1 の fixture を追加して固定 |
+| 2 | `ExportPlanBuilder` が**安全境界の不変条件を検査せず**、宣言値と実体の両方を `ExportClip` に残していた | 境界外（1000..3000）の区間で、宣言 3000 に対し保存は 3008 まで伸びる。`ValidateBeforeExport` は製品コードから**一度も呼ばれていなかった** | `ExportableClipSelector` に「保存対象になるクリップ」の判定を集約。計画は境界外・空・逆転・完全重複を含まない。計画の区間は**実際に保存するパケット列の端点**にする。UI は保存前検査を接続し、保存できないクリップがあれば保存ボタンが無効化され理由が出る |
+| 3 | 残骸 partial が 1 個あるだけで、その範囲の保存と強検証が**恒久的に失敗**していた（partial 名に rangeId が入るため、`NoResidualFiles` 検査が過去の partial に引っかかる） | ①中断→partial 残存→②再保存→③検証 fail→④Strong 検証も fail→元動画が永久に削除不可。export 経路では partial が自動消えない | `ExportTransactionFactory.BeginAsync` で**同じ rangeId** の残骸 partial を先に片付ける（排他で開けないものは別プロセスが使用中として触らない） |
+| 4 | receipt の記録が**トランザクションの外**で、rename と記録の間でプロセスが落ちると「出力があるのに receipt が無い」状態になっていた | rename 完了 → クラッシュ → journal 記録も既に削除済み → 元動画が永久に削除不可 | 記録を**rename の前**に実行する（`IExportTransaction.CommitAsync(persistRecord)`）。正式名が衝突したら記録も新しい名前で書き直す。記録に失敗したら rename せず partial を消して保存を失敗扱いにする |
+| 5 | `AtomicJsonFile` の置換が**読み取り中のファイルで失敗**し、receipt を失っていた | 実測: 宛先を開いていると `File.Move(overwrite:true)` は `UnauthorizedAccessException`。共有モードを変えても失敗。`File.Replace` は delete 共有を許す読み取りなら成功 | パスごとの lock で読み取りと置換を直列化。読み取りは `FileShare.ReadWrite｜Delete`、置換は `File.Replace` を使い、共有違反は再試行。`OutputReceiptStore` にも lock を追加 |
+| 6 | ffmpeg の保存本体に**タイムアウトが無く**、kill に失敗すると `WaitForExitAsync(None)` で無限待ちになっていた（UI が応答不能） | `ProcessRunner.Kill` は例外を握り潰す。`ExportProcess` に timeout 引数が無い | kill 後の待ちを `WaitExitBoundedAsync`（5 秒上限）に変更。保存 60 分・検証 30 分の上限を追加し、時間切れは失敗として報告 |
+| 7 | `OutputVerifier` の元動画キャッシュが**パスキーだけ**で、同一パスが別録画に上書きされた後に古いパケット表で照合していた（偽の不合格・偽の合格） | キーがパスのみ。`MediaIndexCache` は実体（volume+fileId+size+mtime）で判定しているのに、この 1 箇所だけ不整合 | キャッシュを (パス, ファイル実体) で鍵づけ。実体が違えば読み直す |
+| 8 | `ExportJournal` の読み書きが**プロセス間で lost update** になり、孤児 partial の記録が失われていた | アプリと CLI を同時実行すると片方の記録が消える | プロセス間 mutex（`Local\ClipTrim.Journal.*`）で読み書きを直列化 |
+| 9 | `FormatClock` が分境界で **`0:60.000`** を表示していた | `FormatClock(59.9996)` → `"0:60.000"` を実測 | 未着手（第2優先に残す） |
+
+### 8.2 実施後の実測
+
+| 対象 | 実測 |
+| --- | --- |
+| ビルド | 0 警告 / 0 エラー |
+| 単体・結合試験 | Core 158 / Storage 54 / Media 77 / Integration 22 = **311 件すべて成功**（着手前 296 件） |
+| UiHarness | 29 成功 / 0 失敗 |
+| 実素材の保存（CLI / 10.20〜20.10 秒） | 出力 153,920,865 bytes（着手前と同一）、Standard 13/13 合格、priming=used、2.12 秒 |
+| 実機アプリ（`--autotest` / 実素材） | 開く→最初のフレーム 340 ms、索引完成 423 ms、clip=0:11.458/158 MB、保存 1,828 ms（13 checks 合格・153,920,865 bytes）、Strong 検証 8,003 ms で ready、出力再生→編集に戻るまで exit=0 |
+
+- 出力サイズ・検証結果・フレーム数が着手前と完全に一致することを確認した（無劣化契約は変えていない）。
+- 検証の判定内容そのものは変更していない（弱めていない）。強弱の判定は 13/14 checks のまま。
+
+### 8.3 第2優先の残件（2026-11-11 実施）
+
+| # | 内容 | 対処 | 実測 |
+| --- | --- | --- | --- |
+| 9 | `FormatClock` が分境界で `0:60.000` を表示 | ミリ秒で丸めてから分・秒へ分解。`minutes` を `int` から `long` へ | `59.9996 → 1:00.000`、`3599.9999 → 60:00.000` |
+| 10 | 終了時に編集中クリップが永続化されない（自動保存 500ms の取りこぼし） | `ISessionStore.SaveNow` を追加し、`MainViewModel.Dispose` と `AppHost.ShutdownAsync` で同期 flush | UiHarness に「終了時の最終保存」を追加（30件） |
+| 11 | priming 用の音声複製が**録画全体**を抽出（1 時間録画で約 75 MB の temps） | 必要な区間だけ `-copyts -ss -t` で切り出し、切り出したファイルの開始 PTS を実測して必要な区間を含むことを確認してから使う。確認できなければ全体複製へフォールバック | 実素材 179 秒で temps **3,583 KiB → 292 KiB**。出力は 153,920,865 bytes・13/13 で不変 |
+| 12 | codec config の照合が**添字対応**で、`Mp4CodecConfigReader` の handler 種別が子ボックスに伝播していなかった | handler 種別を `minf → stbl → stsd` へ継承。`Mp4CodecConfig` に handler 種別・トラック番号・取得可否を持たせ、元動画側は stream index から音声トラック番号を逆算して照合 | 後述の「検証の実効化」 |
+| 13 | `Mp4SampleTableReader` が壊れた MP4 で巨大な配列確保と O(n²) 走査を許す | サンプル数をファイル長と確保予算で制限。`stsc` の走査を単調進行にして線形化 | 壊れた `stsz`（sampleCount=5000万）で `null` を返すことを試験で固定 |
+| 14 | `TimeBase.Equals` の unchecked 乗算、`SafeBoundarySet` の ±1 オーバーフロー、`MediaMath.Lcm` の負値 | `Equals` を Int128 へ。`MediaTime` の等価比較を有理数の厳密比較へ（対称・推移）。境界集合に long 端のガード。`Lcm` は正値のみ | 6 項目を `MediaTimeTests` で固定 |
+
+### 8.4 検証の実効化（12 の副次的な発見）
+
+`Mp4CodecConfigReader` の子ボックスの開始位置が 8 バイトずれており（SampleEntry の固定部 8 バイトを
+数えていなかった）、**hvcC と esds が常に 0 バイトとして読まれていた**。そのため
+「hvcC / esds の実バイト列を維持する」検査は**空 vs 空**で常に通っていた（実測で確認）。
+
+| 対象 | 修正前 | 修正後 |
+| --- | --- | --- |
+| 実素材の hvcC | 0 bytes（読めていない） | **119 bytes** |
+| 実素材の esds | 0 bytes（読めていない） | 46 bytes |
+
+直すと esds 全体は元動画と一致しなかった。デスクリプタを解析して中身を確認したところ、
+差分は **DecoderConfigDescriptor の avgBitrate フィールドだけ**（書き出し側が再生成する部分）で、
+**AudioSpecificConfig（実際のデコーダ設定）は完全一致**だった。
+
+そこで仕様どおり（design §3「hvcC、AAC AudioSpecificConfig …を検査する」）、
+- 映像は **hvcC の実バイト**、
+- 音声は **esds 内の AudioSpecificConfig（DecoderSpecificInfo）の実バイト**
+
+を照合する方式へ変更した。あわせて「実バイトを取り出せなかった場合」は**不一致**として扱う
+（`Parsed` フラグ。空 vs 空で通らないようにした）。
+
+これは検証を弱める変更ではなく**強化**である。実素材で 13/13 合格・出力サイズ不変を確認した。
+
+### 8.4 第2優先の実施後の実測
+
+| 対象 | 実測 |
+| --- | --- |
+| ビルド | 0 警告 / 0 エラー |
+| 単体・結合試験 | Core 170 / Storage 54 / Media 80 / Integration 22 = **326 件すべて成功**（第1優先後 311 件） |
+| UiHarness | 30 成功 / 0 失敗 |
+| 実素材の保存（CLI / 10.20〜20.10 秒） | 出力 153,920,865 bytes（不変）、Standard 13/13 合格、1.85 秒 |
+| 実機アプリ（`--autotest` / 実素材） | 保存 1,812 ms（13 checks 合格・153,920,865 bytes）、Strong 検証 7,504 ms で ready、exit=0 |
+| priming の一時ファイル | 実素材 179 秒で 292 KiB（従来 3,583 KiB）。1 時間録画なら約 75 MB → 約 1 MB |
+
+### 8.5 残した項目
+
+| # | 内容 | 優先度 |
+| --- | --- | --- |
+| 15 | `Mp4SampleTableReader` の moov 読み込み上限（256 MiB）がメモリ Affected。実運用の 240fps 長尺録画では到達しうる | Low |
+| 16 | `MediaIndexCache` の書き込み前の上限判定（`ArrayBufferWriter` の成長後に破棄している） | Low |
+| 17 | `ExportProcess` の stderr 捕捉が先頭 3 行 + 400 文字で、ffmpeg のエラー末尾が見えない | Low |
+| 18 | `MpvIpcClient` の `JsonElement.Clone()` の Dokument が破棄できない（240 Hz で確保） | Low |
+
+## 9. 第3優先（残件 15〜18）の実施（2026-11-11）
+
+| # | 内容 | 対処 | 実測 |
+| --- | --- | --- | --- |
+| 15 | 検証の高速経路でメモリが二重になっていた（サンプル表のレコード列 + 照合用のパケット列） | `Mp4SampleTrack` を**構造体配列**（PTS/DTS/duration/位置）で持ち、`SourcePacketTable` はパケット列を実体化せず必要になった時点でサンプル表から組み立てる | 高速経路の確保量 **129 B/サンプル → 45 B/サンプル**（2.9 倍）。8 時間 240fps なら 890 MB → 310 MB |
+| 16 | `MediaIndexCache` が索引を書き込み**終えてから**上限判定していた（上限超過でも巨大なバッファを確保して捨てる） | 書き込み前に**見積もって**上限超過なら保存しない。上限付きバッファ（`LimitedBufferWriter`）で上限を超えたら中断 | 上限超過の索引で巨大なバッファを作らない |
+| 17 | ffmpeg の stderr が先頭 3 行しかWAYS残らず、**エラー要約（末尾）**が見えなかった | stderr を先頭 16 KiB と末尾 32 行の両方を持つようにし、失敗メッセージに両方出す | 失敗時のメッセージに末尾の要約が出る |
+| 18 | `MpvIpcClient` が `JsonElement.Clone()` を使い、破棄できない `JsonDocument` を 240 Hz（time-pos）で作った | **イベント経路の clone を廃止**（配り終えるまで文書の生存を保つ）。コマンド経路は**生 JSON テキスト**を返す形へ変更 | 240 Hz のイベントで割り当てが 0 に |
+
+### 9.1 実施後の実測
+
+| 対象 | 実測 |
+| --- | --- |
+| ビルド | 0 警告 / 0 エラー |
+| 単体・結合試験 | Core 170 / Storage 54 / Media 80 / Integration 22 = **326 件すべて成功** |
+| 実素材つきの Media 試験（`CLIPTRIM_MEDIA_TESTS=1`） | **80 件すべて成功**（mpv の track-list / aid 選択を含む） |
+| 実素材つきの Integration 試験 | **22 件すべて成功**（moov サンプル表経路と ffprobe 経路が全 51,369 パケットで一致） |
+| UiHarness | 30 成功 / 0 失敗 |
+| 実機アプリ（`--autotest` / 実素材） | 保存 1,842 ms（13 checks 合格・153,920,865 bytes）、Strong 検証 8,508 ms で ready、exit=0 |
+
+### 9.2 残した項目
+
+| # | 内容 | 優先度 |
+| --- | --- | --- |
+| 19 | 検証の高速経路は moov をメモリに載せてから配列を作るため、moov 分（17 B/サンプル）が一時的に重なる。ストリーム解析にすれば消せるが、検証の正本に触れるため未着手 | Low |
+| 20 | `ExportProcess` の stdout は 256 KiB まで全文を保持する（進捗行は逐次処理）。長時間の実行では大きい | Low |
+| 21 | `RotatingLogWriter` の 1 行ごとの open/close を UI スレッドから呼んでいる（1 行あたり数 ms の可能性） | Low |

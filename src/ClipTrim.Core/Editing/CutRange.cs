@@ -107,6 +107,7 @@ public enum EditNotificationCode
     NoTargetChanged,
     KeyRepeatSuppressed,
     BoundaryMoved,
+    ClipMoved,
     NoBoundaryInDirection,
     UndoApplied,
     RedoApplied,

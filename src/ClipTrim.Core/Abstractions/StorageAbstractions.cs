@@ -33,6 +33,12 @@ public sealed record ExportClipResult(
     /// 保存経路の選択は検証で裏付けられるが、記録として残す（technical-spec §7-2）。
     /// </summary>
     public string? AudioPrimingMode { get; init; }
+
+    /// <summary>
+    /// 実際に保存・標準検証したクリップ定義。音声primingのフォールバック時だけ元計画と異なる。
+    /// 強検証はこの定義を使う。
+    /// </summary>
+    public ExportClip? EffectiveClip { get; init; }
 }
 
 public sealed record ExportRunResult(
@@ -79,6 +85,11 @@ public interface ISessionStore
 {
     Task SaveAsync(EditingSessionState state, CancellationToken cancellationToken = default);
 
+    /// <summary>
+    /// 同期保存。終了時の最終 flush 用（自動保存のデバウンスが終わる前に状態を確実に残す）。
+    /// </summary>
+    void SaveNow(EditingSessionState state);
+
     Task<EditingSessionState?> TryLoadAsync(string sourcePath, CancellationToken cancellationToken = default);
 
     Task<IReadOnlyList<EditingSessionState>> LoadRecentAsync(int max, CancellationToken cancellationToken = default);
@@ -99,15 +110,25 @@ public sealed record EditingSessionState(
 /// <summary>保存成功後の強検証と、元動画の削除可否の管理（technical-spec §9、ui-spec §7）。</summary>
 public interface ISourceDeletionService
 {
-    /// <summary>保存済み出力に対する強検証を低優先度で開始する。</summary>
-    Task<StrongVerificationState> StartStrongVerificationAsync(ExportRunResult result, ExportPlan plan, CancellationToken cancellationToken = default);
+    /// <summary>
+    /// 保存済み出力に対する強検証を低優先度で開始する。
+    /// 通知には保存計画IDと検証実行IDを付ける。実行IDを省略した場合は新規発行する。
+    /// </summary>
+    Task<StrongVerificationState> StartStrongVerificationAsync(ExportRunResult result, ExportPlan plan, CancellationToken cancellationToken = default, Guid? verificationRunId = null);
 
     StrongVerificationState CurrentState { get; }
 
     event EventHandler<StrongVerificationState>? StateChanged;
 }
 
-public sealed record StrongVerificationState(bool Running, bool Ready, double? Fraction, string? Message, IReadOnlyList<ExportClipResult>? VerifiedClips = null);
+public sealed record StrongVerificationState(bool Running, bool Ready, double? Fraction, string? Message, IReadOnlyList<ExportClipResult>? VerifiedClips = null)
+{
+    /// <summary>この通知を生成した保存計画。別の計画の結果には適用しない。</summary>
+    public string? PlanId { get; init; }
+
+    /// <summary>同じ計画の再実行も区別する強検証の実行ID。</summary>
+    public Guid VerificationRunId { get; init; }
+}
 
 /// <summary>最後の確認操作のあとで、対象と出力の同一性を再確認してから元動画を削除する。</summary>
 public interface ISourceRemovalService

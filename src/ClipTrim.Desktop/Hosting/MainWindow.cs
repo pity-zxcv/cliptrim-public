@@ -88,6 +88,7 @@ internal sealed class MainWindow : NativeWindow, IPreviewSurfaceHost, IWindowChr
         _overlay.Create(Handle, 0, 0, 16, 16);
         _overlay.PointerPressed = OnPreviewPointerPressed;
         _overlay.PointerWheel = OnPreviewPointerWheel;
+        ApplyPreviewZOrder();
 
         Interop.Log.Write($"hwnd main=0x{Handle.ToInt64():X} island=0x{_island.Handle.ToInt64():X} video=0x{_videoHost.Handle.ToInt64():X} overlay=0x{_overlay.Handle.ToInt64():X} dpi={(int)NativeMethods.GetDpiForWindow(Handle)}");
     }
@@ -129,6 +130,20 @@ internal sealed class MainWindow : NativeWindow, IPreviewSurfaceHost, IWindowChr
         _videoVisible = visible;
         _videoHost?.SetVisible(visible);
         _overlay?.SetVisible(visible);
+    }
+
+    /// <summary>
+    /// Win32 の子ウィンドウは新規作成時に背面へ置かれる。XAML、映像、透明入力層の重なりを
+    /// 明示し、映像が XAML の不透明背景に隠れないようにする。
+    /// </summary>
+    private void ApplyPreviewZOrder()
+    {
+        if (_island is null || _videoHost is null || _overlay is null) return;
+        var flags = NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE;
+        NativeMethods.SetWindowPos(_videoHost.Handle, NativeMethods.HWND_TOP, 0, 0, 0, 0, flags);
+        NativeMethods.SetWindowPos(_overlay.Handle, NativeMethods.HWND_TOP, 0, 0, 0, 0, flags);
+        NativeMethods.SetWindowPos(_island.Handle, NativeMethods.HWND_BOTTOM, 0, 0, 0, 0, flags);
+        Interop.Log.Write("preview z-order: island < video < overlay");
     }
 
     /// <summary>ウィンドウタイトルを更新する（ファイル名を出して、どの録画を編集中か分かるようにする）。</summary>

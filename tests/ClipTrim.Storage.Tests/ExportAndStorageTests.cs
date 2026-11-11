@@ -63,8 +63,109 @@ public sealed class ExportTransactionTests : IDisposable
     }
 
     [Fact]
-    public async Task Commit_WhenDesiredNameExists_DoesNotOverwrite()
+    public async Task Begin_RemovesStalePartialOfTheSameRange()
     {
+        // 前回の保存が中断して残った partial があると、出力検証の「残骸 partial なし」検査が
+        // 毎回失敗し、この範囲の保存と強検証が恒久的に通らなくなる。
+        var outputDirectory = Path.Combine(_root, "out");
+        Directory.CreateDirectory(outputDirectory);
+        var factory = new ExportTransactionFactory(_journal);
+        var rangeId = Guid.NewGuid();
+
+        var stalePath = Path.Combine(outputDirectory,
+            ".clip01." + rangeId.ToString("N") + "." + Guid.NewGuid().ToString("N") + ".cliptrim-partial.mp4");
+        await File.WriteAllBytesAsync(stalePath, new byte[] { 9, 9, 9 });
+        // プロセス中断で lease が消え、partial だけが残った状態を再現する。
+
+        Assert.True(File.Exists(stalePath));
+
+        await using var transaction = await factory.BeginAsync(outputDirectory, "plan-1", rangeId, "clip01.mp4");
+
+        Assert.False(File.Exists(stalePath));
+        Assert.True(File.Exists(transaction.PartialPath));
+        // journal にも残った partial の記録が残らない。
+        Assert.Single(_journal.Load());
+    }
+
+    [Fact]
+    public async Task Begin_DoesNotRemovePartialOfLiveTransaction()
+    {
+        var outputDirectory = Path.Combine(_root, "out-live");
+        var factory = new ExportTransactionFactory(_journal);
+        var rangeId = Guid.NewGuid();
+
+        await using var first = await factory.BeginAsync(outputDirectory, "plan-1", rangeId, "first.mp4");
+        await File.WriteAllBytesAsync(first.PartialPath, new byte[] { 1, 2, 3 });
+
+        await using var second = await factory.BeginAsync(outputDirectory, "plan-1", rangeId, "second.mp4");
+
+        Assert.True(File.Exists(first.PartialPath), "実行中の partial を別の開始処理が削除してはいけません");
+        Assert.True(File.Exists(second.PartialPath));
+    }
+
+    [Fact]
+    public async Task Begin_KeepsPartialOfAnotherRange()    {
+        var outputDirectory = Path.Combine(_root, "out");
+        Directory.CreateDirectory(outputDirectory);
+        var factory = new ExportTransactionFactory(_journal);
+
+        string otherPath;
+        var other = await factory.BeginAsync(outputDirectory, "plan-1", Guid.NewGuid(), "other.mp4");
+        otherPath = other.PartialPath;
+        await File.WriteAllBytesAsync(otherPath, new byte[] { 7 });
+        // ここでは DisposeAsync しない（残骸として残す）。
+
+        await using var transaction = await factory.BeginAsync(outputDirectory, "plan-1", Guid.NewGuid(), "clip01.mp4");
+
+        Assert.True(File.Exists(otherPath));
+        Assert.True(File.Exists(transaction.PartialPath));
+    }
+
+    [Fact]
+    public async Task Commit_PersistsRecordBeforeRenaming()
+    {
+        // rename と記録の間でプロセスが落ちても「出力があるのに記録が無い」状態にならないよう、
+        // 記録は rename より前に残す。
+        var outputDirectory = Path.Combine(_root, "out");
+        var factory = new ExportTransactionFactory(_journal);
+        var rangeId = Guid.NewGuid();
+
+        await using var transaction = await factory.BeginAsync(outputDirectory, "plan-1", rangeId, "clip01.mp4");
+        await File.WriteAllBytesAsync(transaction.PartialPath, new byte[] { 1, 2, 3 });
+
+        string? recordedPath = null;
+        var partialStillThere = false;
+        var committed = await transaction.CommitAsync((output, _) =>
+        {
+            recordedPath = output.Path;
+            partialStillThere = File.Exists(transaction.PartialPath);
+            return Task.CompletedTask;
+        });
+
+        Assert.Equal(committed.Path, recordedPath);
+        Assert.True(partialStillThere);
+        Assert.True(File.Exists(committed.Path));
+        Assert.False(File.Exists(transaction.PartialPath));
+    }
+
+    [Fact]
+    public async Task Commit_RemainsSuccessfulWhenJournalCleanupCannotWrite()
+    {
+        var outputDirectory = Path.Combine(_root, "out-journal-lock");
+        var factory = new ExportTransactionFactory(_journal);
+        await using var transaction = await factory.BeginAsync(outputDirectory, "plan-1", Guid.NewGuid(), "clip.mp4");
+        await File.WriteAllBytesAsync(transaction.PartialPath, new byte[] { 1, 2, 3 });
+
+        using var journalReader = new FileStream(
+            _paths.JournalFilePath, FileMode.Open, FileAccess.Read, FileShare.Read);
+        var committed = await transaction.CommitAsync();
+
+        Assert.True(File.Exists(committed.Path));
+        Assert.False(File.Exists(transaction.PartialPath));
+    }
+
+    [Fact]
+    public async Task Commit_WhenDesiredNameExists_DoesNotOverwrite()    {
         var outputDirectory = Path.Combine(_root, "out");
         Directory.CreateDirectory(outputDirectory);
         var existingPath = Path.Combine(outputDirectory, "clip01.mp4");
@@ -95,6 +196,25 @@ public sealed class ExportTransactionTests : IDisposable
 
         Assert.False(File.Exists(partial));
         Assert.Empty(_journal.Load());
+    }
+
+    [Fact]
+    public async Task Abort_WhenJournalIsLocked_StillReleasesActiveLease()
+    {
+        var outputDirectory = Path.Combine(_root, "out");
+        var transaction = await new ExportTransactionFactory(_journal)
+            .BeginAsync(outputDirectory, "plan-1", Guid.NewGuid(), "clip01.mp4");
+        try
+        {
+            using var journalLock = new FileStream(_journal.JournalPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+            await Assert.ThrowsAnyAsync<IOException>(() => transaction.AbortAsync());
+            Assert.False(File.Exists(transaction.PartialPath));
+            Assert.Empty(Directory.GetFiles(outputDirectory, ".cliptrim-active-*.lock"));
+        }
+        finally
+        {
+            await transaction.DisposeAsync();
+        }
     }
 
     [Fact]
@@ -229,6 +349,26 @@ public sealed class SessionStoreTests : IDisposable
         var recent = await _store.LoadRecentAsync(10);
         Assert.Equal(2, recent.Count);
         Assert.Equal(second, recent[0].SourcePath);
+    }
+
+    [Theory]
+    [InlineData("{")]
+    [InlineData("{}")]
+    [InlineData("{\"SchemaVersion\":1,\"Source\":null,\"Clips\":[]}")]
+    [InlineData("{\"SchemaVersion\":1,\"Source\":{\"CanonicalPath\":\"source.mp4\"},\"Clips\":null}")]
+    [InlineData("{\"SchemaVersion\":1,\"Source\":{\"CanonicalPath\":\"source.mp4\"},\"Clips\":[null]}")]
+    public async Task Load_CorruptSessionDoesNotHideHealthyHistory(string json)
+    {
+        var brokenSource = Path.Combine(_root, "broken.mp4");
+        await _store.SaveAsync(CreateState(brokenSource, 1, DateTimeOffset.Now));
+        var brokenFile = Assert.Single(Directory.GetFiles(_paths.SessionsDirectory, "*.json"));
+        await File.WriteAllTextAsync(brokenFile, json);
+        var healthySource = Path.Combine(_root, "healthy.mp4");
+        await _store.SaveAsync(CreateState(healthySource, 2, DateTimeOffset.Now));
+
+        Assert.Equal(healthySource, Assert.Single(await _store.LoadRecentAsync(10)).SourcePath);
+        Assert.Null(await _store.TryLoadAsync(brokenSource));
+        Assert.Equal(json, await File.ReadAllTextAsync(brokenFile));
     }
 
     [Fact]

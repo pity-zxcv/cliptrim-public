@@ -14,4 +14,9 @@
     <ProjectReference Include="..\..\src\ClipTrim.Media\ClipTrim.Media.csproj" />
     <ProjectReference Include="..\..\src\ClipTrim.Storage\ClipTrim.Storage.csproj" />
   </ItemGroup>
+  <!-- WinUIを起動せず、実際のDesktopサービスと永続化の結合を試験する。 -->
+  <ItemGroup>
+    <Compile Include="..\..\src\ClipTrim.Desktop\Services\ReceiptVerificationService.cs" Link="DesktopServices\ReceiptVerificationService.cs" />
+    <Compile Include="..\..\src\ClipTrim.Desktop\Interop\Log.cs" Link="DesktopServices\Log.cs" />
+  </ItemGroup>
 </Project>

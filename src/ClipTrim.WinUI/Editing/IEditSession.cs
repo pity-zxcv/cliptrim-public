@@ -43,6 +43,9 @@ public interface IEditSession
     /// <summary>ハンドルのドラッグ: 終了境界を指定位置へ吸着させて設定する。</summary>
     EditResult SetEndPts(Guid clipId, long requestedPts);
 
+    /// <summary>クリップ中央のドラッグ: 長さを保ったまま開始位置を移動する。</summary>
+    EditResult SetClipPosition(Guid clipId, long requestedStartPts);
+
     /// <summary>空き部分のドラッグ: 両端を安全境界へ吸着させて新しいクリップを作る。</summary>
     EditResult AddClip(long requestedStartPts, long requestedEndPts);
 
@@ -53,4 +56,10 @@ public interface IEditSession
     EditResult Load(ClipSet state);
 
     IReadOnlyList<EditNotification> ValidateBeforeExport();
+
+    /// <summary>保存対象になるクリップ（安全境界の外・完全重複は含まない）。</summary>
+    IReadOnlyList<CutRange> ExportableClips();
+
+    /// <summary>保存を妨げるクリップの指摘（安全境界の外・完全重複）。</summary>
+    IReadOnlyList<EditNotification> BlockingExportIssues();
 }

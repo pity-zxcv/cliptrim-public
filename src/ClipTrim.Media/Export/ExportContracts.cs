@@ -36,6 +36,19 @@ public interface IExportTransaction : IAsyncDisposable
     /// <summary>FlushFileBuffers の後に、上書きしない rename で正式名へ変更する。</summary>
     Task<CommittedOutput> CommitAsync(CancellationToken cancellationToken = default);
 
+    /// <summary>
+    /// 正式名への rename の<em>前</em>に記録（receipt）を残してから rename する。
+    /// rename と記録の間でプロセスが落ちても「出力があるのに記録が無い」状態にならない
+    /// （technical-spec §8.6）。
+    /// </summary>
+    /// <param name="persistRecord">
+    /// 正式名とファイル実体を受け取って記録を残す処理。null なら記録しない。
+    /// 正式名が衝突して変わるたびに呼び直される。
+    /// </param>
+    Task<CommittedOutput> CommitAsync(
+        Func<CommittedOutput, CancellationToken, Task>? persistRecord,
+        CancellationToken cancellationToken = default);
+
     /// <summary>未完成の partial を削除する。既に commit 済みなら何もしない。</summary>
     Task AbortAsync(CancellationToken cancellationToken = default);
 }

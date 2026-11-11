@@ -37,6 +37,8 @@ public sealed class SafeBoundarySet
     /// <summary>pts より厳密に小さい最大の境界。</summary>
     public long? PreviousStrict(long pts)
     {
+        // pts - 1 で long.MinValue を越えないようにする（CutPlanner と同じ契約）。
+        if (pts == long.MinValue) return null;
         var idx = LastIndexAtOrBefore(pts - 1);
         return idx >= 0 ? _boundaries[idx] : null;
     }
@@ -44,6 +46,7 @@ public sealed class SafeBoundarySet
     /// <summary>pts より厳密に大きい最小の境界。</summary>
     public long? NextStrict(long pts)
     {
+        if (pts == long.MaxValue) return null;
         var idx = FirstIndexAtOrAfter(pts + 1);
         return idx < _boundaries.Length ? _boundaries[idx] : null;
     }

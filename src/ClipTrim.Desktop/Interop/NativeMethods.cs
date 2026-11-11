@@ -5,6 +5,10 @@ namespace ClipTrim.Desktop.Interop;
 /// <summary>Win32 ホストに必要な最小限の相互運用宣言（technical-spec §2）。</summary>
 internal static class NativeMethods
 {
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool IsWindowVisible(IntPtr hWnd);
+
     public const int WS_OVERLAPPEDWINDOW = 0x00CF0000;
     public const int WS_CHILD = 0x40000000;
     public const int WS_VISIBLE = 0x10000000;
@@ -164,6 +168,15 @@ internal static class NativeMethods
     public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int x, int y, int cx, int cy, uint uFlags);
 
     [DllImport("user32.dll")]
+    public static extern IntPtr GetTopWindow(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    public static extern IntPtr GetWindow(IntPtr hWnd, uint command);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    public static extern int GetClassName(IntPtr hWnd, System.Text.StringBuilder className, int maxCount);
+
+    [DllImport("user32.dll")]
     public static extern IntPtr SetFocus(IntPtr hWnd);
 
     [DllImport("user32.dll")]
@@ -194,7 +207,9 @@ internal static class NativeMethods
     public const uint SWP_SHOWWINDOW = 0x0040;
     public const uint SWP_NOMOVE = 0x0002;
     public const uint SWP_NOSIZE = 0x0001;
+    public const uint GW_HWNDNEXT = 2;
     public static readonly IntPtr HWND_TOP = IntPtr.Zero;
+    public static readonly IntPtr HWND_BOTTOM = new(1);
 
     [DllImport("Microsoft.UI.Windowing.Core.dll")]
     public static extern bool ContentPreTranslateMessage(ref MSG message);

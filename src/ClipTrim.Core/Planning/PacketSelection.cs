@@ -71,7 +71,7 @@ internal static class PacketSelection
         while (lo < hi)
         {
             var mid = lo + ((hi - lo) / 2);
-            if (packets[mid].Pts * (Int128)videoTimeBase.Denominator < startPts * (Int128)audioTimeBase.Denominator) lo = mid + 1;
+            if (CompareAudioToVideo(packets[mid].Pts, startPts, audioTimeBase, videoTimeBase) < 0) lo = mid + 1;
             else hi = mid;
         }
         return lo;
@@ -79,9 +79,27 @@ internal static class PacketSelection
 
     /// <summary>unit の終端が映像時刻 startPts より後か（= 映像区間の開始に重なるか）。</summary>
     private static bool EndsAfter(PacketEntry packet, long startPts, TimeBase audioTimeBase, TimeBase videoTimeBase) =>
-        (packet.Pts + (Int128)packet.Duration) * videoTimeBase.Denominator > (Int128)startPts * audioTimeBase.Denominator;
+        CompareAudioToVideo((Int128)packet.Pts + packet.Duration, startPts, audioTimeBase, videoTimeBase) > 0;
 
     /// <summary>unit の開始が映像時刻 endPtsExclusive より前か。</summary>
     private static bool StartsBefore(long audioPts, long endPtsExclusive, TimeBase audioTimeBase, TimeBase videoTimeBase) =>
-        audioPts * (Int128)videoTimeBase.Denominator < (Int128)endPtsExclusive * audioTimeBase.Denominator;
+        CompareAudioToVideo(audioPts, endPtsExclusive, audioTimeBase, videoTimeBase) < 0;
+
+    /// <summary>
+    /// 音声 tick と映像 tick を時刻として比べる。分子も交差乗算に含める
+    /// （<c>1001/30000</c> のように分子が 1 でない time_base で結果が別物になるため）。
+    /// </summary>
+    /// <remarks>
+    /// 音声の秒 = <c>audioPts × audioTB.Numerator ÷ audioTB.Denominator</c>、
+    /// 映像の秒 = <c>videoPts × videoTB.Numerator ÷ videoTB.Denominator</c> なので、
+    /// 音声 &lt; 映像 ⟺
+    /// <c>audioPts × audioTB.Numerator × videoTB.Denominator &lt; videoPts × videoTB.Numerator × audioTB.Denominator</c>。
+    /// Int128 の中間積で桁あふれさせない。
+    /// </remarks>
+    private static int CompareAudioToVideo(Int128 audioPts, long videoPts, TimeBase audioTimeBase, TimeBase videoTimeBase)
+    {
+        var left = audioPts * audioTimeBase.Numerator * videoTimeBase.Denominator;
+        var right = (Int128)videoPts * videoTimeBase.Numerator * audioTimeBase.Denominator;
+        return left.CompareTo(right);
+    }
 }

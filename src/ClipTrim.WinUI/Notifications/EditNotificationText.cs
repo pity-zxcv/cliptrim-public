@@ -27,6 +27,7 @@ public static class EditNotificationText
             EditNotificationCode.NoTargetChanged => "I/Oの対象は変わっていません",
             EditNotificationCode.KeyRepeatSuppressed => null,
             EditNotificationCode.BoundaryMoved => "境界を1つ動かしました",
+            EditNotificationCode.ClipMoved => target + " を移動しました",
             EditNotificationCode.NoBoundaryInDirection => detail ?? "これ以上、安全境界がありません",
             EditNotificationCode.UndoApplied => "元に戻しました",
             EditNotificationCode.RedoApplied => "やり直しました",

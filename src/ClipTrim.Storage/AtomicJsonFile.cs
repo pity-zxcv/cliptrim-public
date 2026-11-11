@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Text;
 using System.Text.Json;
 
@@ -7,6 +8,17 @@ namespace ClipTrim.Storage;
 /// JSON の一時ファイル→flush→置換による更新（technical-spec §10）。
 /// 置換は既定で上書きし、64bit 整数は呼び出し側の DTO で文字列として保存する。
 /// </summary>
+/// <remarks>
+/// <para>
+/// 置換（rename）は「宛先を開いているハンドルが 1 つでもある」と失敗する
+/// （Windows の rename は宛先の削除権限を要するため）。そのため同じパスに対する
+/// 読み取りと書き込みはプロセス内で直列化し、別プロセスと競合した場合は少し待って retry する。
+/// </para>
+/// <para>
+/// 読み取りと書き込みの直列化しないと、receipt を読みながら裏で更新した直後に
+/// 置換が失敗し、記録（receipt）が失われる。記録を失うと元動画の削除ができなくなる。
+/// </para>
+/// </remarks>
 internal static class AtomicJsonFile
 {
     private static readonly JsonSerializerOptions Options = new()
@@ -15,13 +27,33 @@ internal static class AtomicJsonFile
         DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull,
     };
 
+    /// <summary>パスごとのロック。読み取りと置換を直列化する。</summary>
+    private static readonly ConcurrentDictionary<string, object> Gates = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>置換の retry 回数と待ち時間（合計 100 ミリ秒程度）。</summary>
+    private const int MoveRetryAttempts = 5;
+
     public static T? Read<T>(string path)
         where T : class
     {
         if (!File.Exists(path)) return null;
-        var text = File.ReadAllText(path, Encoding.UTF8);
-        if (string.IsNullOrWhiteSpace(text)) return null;
-        return JsonSerializer.Deserialize<T>(text, Options);
+        lock (GateFor(path))
+        {
+            if (!File.Exists(path)) return null;
+            // delete 共有を許す。置換（rename）は宛先を開いていると失敗するため、
+            // 読み取りが置換を妨げない共有モードで開く。
+            using var stream = new FileStream(
+                path,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete,
+                bufferSize: 4096,
+                FileOptions.SequentialScan);
+            using var reader = new StreamReader(stream, Encoding.UTF8);
+            var text = reader.ReadToEnd();
+            if (string.IsNullOrWhiteSpace(text)) return null;
+            return JsonSerializer.Deserialize<T>(text, Options);
+        }
     }
 
     public static void Write<T>(string path, T value)
@@ -40,7 +72,10 @@ internal static class AtomicJsonFile
                 stream.Flush(flushToDisk: true);
             }
 
-            File.Move(tempPath, path, overwrite: true);
+            lock (GateFor(path))
+            {
+                MoveWithRetry(tempPath, path);
+            }
         }
         finally
         {
@@ -59,4 +94,37 @@ internal static class AtomicJsonFile
     }
 
     public static string Serialize<T>(T value) => JsonSerializer.Serialize(value, Options);
+
+    private static object GateFor(string path) => Gates.GetOrAdd(path, static _ => new object());
+
+    /// <summary>
+    /// 置換する。既に宛先がある場合は <see cref="File.Replace"/> を使う。
+    /// <c>File.Move(overwrite: true)</c> と違って、delete 共有を許す読み取りに邪魔されない。
+    /// </summary>
+    private static void MoveWithRetry(string source, string destination)
+    {
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                if (File.Exists(destination))
+                {
+                    // 原子置換。メタデータの差異で失敗しないよう無視する。
+                    File.Replace(source, destination, null, ignoreMetadataErrors: true);
+                }
+                else
+                {
+                    File.Move(source, destination);
+                }
+
+                return;
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException && attempt < MoveRetryAttempts)
+            {
+                // 別プロセス（または AV）が宛先を開いている。共有違反は一時的なことがあるので
+                // 少し待って試す。取れなければ呼び出し側へエラーを返す（握り潰さない）。
+                Thread.Sleep(10 * attempt);
+            }
+        }
+    }
 }

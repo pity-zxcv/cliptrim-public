@@ -49,6 +49,21 @@ public sealed class CutPlanner
     public long VideoStartPts => _index.Video.IsEmpty ? 0 : _index.Video.StartPts;
 
     /// <summary>
+    /// 開始境界として保存できる位置か（安全境界上か映像先頭か）。
+    /// 保存計画はこの条件を満たす範囲だけを含める（fail-closed）。
+    /// </summary>
+    public bool IsStartBoundary(long pts) => pts == VideoStartPts || _boundaries.Contains(pts);
+
+    /// <summary>
+    /// 終了境界として保存できる位置か（安全境界上か映像終端か）。
+    /// </summary>
+    public bool IsEndBoundary(long pts) => pts == VideoEndPts || _boundaries.Contains(pts);
+
+    /// <summary>範囲の開始・終了がどちらも保存可能な境界上か。</summary>
+    public bool IsOnSafeBoundary(long startPts, long endPtsExclusive) =>
+        IsStartBoundary(startPts) && IsEndBoundary(endPtsExclusive);
+
+    /// <summary>
     /// I の吸着: 表示中フレームの PTS 以下で最も近い安全境界（Sin）。
     /// 境界が無ければ動画先頭。表示位置ちょうどが境界ならその境界を返す。
     /// </summary>

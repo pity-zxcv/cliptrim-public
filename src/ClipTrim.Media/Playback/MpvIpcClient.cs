@@ -6,10 +6,17 @@ using System.Text.Json;
 
 namespace ClipTrim.Media.Playback;
 
-/// <summary>mpv のコマンド応答。</summary>
-internal sealed record MpvCommandResult(string Error, JsonElement? Data);
+/// <summary>mpv のコマンド応答。応答値は JSON の生テキストで持つ（ドキュメントを outlive させない）。</summary>
+internal sealed record MpvCommandResult(string Error, string? Data);
 
-/// <summary>mpv から届いたイベント。</summary>
+/// <summary>
+/// mpv から届いたイベント。
+/// </summary>
+/// <remarks>
+/// <see cref="Data"/> はイベントの処理中だけ有効（イベントを配り終えたら文档は破棄される）。
+/// クローンを作らないので、240 Hz で届く time-pos でも割り当てが起きない。
+/// 処理中に値が必要な場合はイベント処理の中で読むこと。
+/// </remarks>
 internal sealed record MpvEvent(string Name, string? PropertyName, long? ObserveId, JsonElement? Data);
 
 /// <summary>
@@ -87,7 +94,7 @@ internal sealed class MpvIpcClient : IAsyncDisposable
     }
 
     /// <summary>コマンドを送り、応答の data を返す。</summary>
-    public async Task<JsonElement?> SendCommandAsync(IReadOnlyList<object?> arguments, CancellationToken cancellationToken)
+    public async Task<string?> SendCommandAsync(IReadOnlyList<object?> arguments, CancellationToken cancellationToken)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
@@ -136,7 +143,7 @@ internal sealed class MpvIpcClient : IAsyncDisposable
     }
 
     /// <summary>失敗してよいコマンド（存在しないプロパティの取得など）。</summary>
-    public async Task<JsonElement?> TrySendCommandAsync(IReadOnlyList<object?> arguments, CancellationToken cancellationToken)
+    public async Task<string?> TrySendCommandAsync(IReadOnlyList<object?> arguments, CancellationToken cancellationToken)
     {
         try
         {
@@ -264,7 +271,11 @@ internal sealed class MpvIpcClient : IAsyncDisposable
                 var error = root.TryGetProperty("error", out var errorElement) && errorElement.ValueKind == JsonValueKind.String
                     ? errorElement.GetString() ?? "success"
                     : "success";
-                var data = root.TryGetProperty("data", out var dataElement) ? dataElement.Clone() : (JsonElement?)null;
+                // 応答値は生テキストで返す。JsonElement を持ち出すとドキュメントが outlive して
+                // 破棄漏れになる（コマンドは低頻度だが、破棄できないまま残る）。
+                var data = root.TryGetProperty("data", out var dataElement) && dataElement.ValueKind != JsonValueKind.Null
+                    ? dataElement.GetRawText()
+                    : null;
                 if (_pending.TryRemove(requestId, out var completion))
                 {
                     completion.TrySetResult(new MpvCommandResult(error, data));
@@ -281,7 +292,12 @@ internal sealed class MpvIpcClient : IAsyncDisposable
             long? observeId = root.TryGetProperty("id", out var idElement) && idElement.ValueKind == JsonValueKind.Number && idElement.TryGetInt64(out var parsedId)
                 ? parsedId
                 : null;
-            var eventData = root.TryGetProperty("data", out var payload) ? payload.Clone() : (JsonElement?)null;
+
+            // end-file の reason / file_error はイベント直下にある。データ列を要求するイベントだけ
+            // data を使い、end-file は文書全体を同期コールバックの間だけ渡す。
+            var eventData = string.Equals(eventName, "end-file", StringComparison.Ordinal)
+                ? root
+                : root.TryGetProperty("data", out var payload) ? payload : (JsonElement?)null;
 
             try
             {

@@ -8,4 +8,7 @@
     <ProjectReference Include="..\ClipTrim.Core\ClipTrim.Core.csproj" />
     <ProjectReference Include="..\ClipTrim.Media\ClipTrim.Media.csproj" />
   </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="ClipTrim.Storage.Tests" />
+  </ItemGroup>
 </Project>

@@ -31,6 +31,7 @@ internal static class Program
         Console.WriteLine(new string('-', 70));
 
         await Run("PreviewRectTracker: DIP→物理ピクセルと重複通知の抑制", TestPreviewRect);
+        await Run("プレビュー: 空画面の後に動画を開くと映像ホストを再表示する", TestPreviewVisibility);
         await Run("ShortcutTable: ui-spec §10 の全キーと入力欄・部品の優先規則", TestShortcuts);
         await Run("UiText: m:ss.mmm / #frame / 容量表記", TestText);
         await Run("TimelineMetrics: 目盛り・拡大・追従", TestTimelineMetrics);
@@ -38,10 +39,15 @@ internal static class Program
         await Run("UiRules: 索引前・完成0件・未完成除外の保存ボタン", TestRules);
         await Run("MainViewModel: 読み込み順序と索引完成", TestLoad);
         await Run("MainViewModel: I/O で 9.375–20.833333秒に吸着", TestInOutSnap);
+        await Run("MainViewModel: マウス用ボタンで開始・終了・移動・削除", TestMouseEditingCommands);
         await Run("MainViewModel: §4.1 の対象規則（開始変更・開始前の終了拒否・前進で新規）", TestInOutRules);
         await Run("MainViewModel: 索引完成前に付けた印が完成時に吸着する", TestPendingMarks);
         await Run("MainViewModel: 500ms デバウンス自動保存", TestAutosave);
+        await Run("MainViewModel: 終了時の最終保存（デバウンス取りこぼしの防止）", TestSessionFlushOnClose);
         await Run("MainViewModel: 保存 → 強検証 → 削除確認 → 削除", TestExportAndDelete);
+        await Run("MainViewModel: 部分保存を再試行した後は元動画の削除を許可しない", TestRetryBlocksSourceDeletion);
+        await Run("MainViewModel: 保存中は別の動画を開かない", TestOpenBlockedDuringExport);
+        await Run("MainViewModel: 再保存後の古い強検証通知を破棄する", TestStaleStrongVerification);
         await Run("MainViewModel: 時刻・フレーム番号の入力", TestPositionInput);
         await Run("MainViewModel: Undo / Redo と S 分割", TestUndoAndSplit);
         await Run("MainViewModel: 保存結果の「再生」は出力ファイルを開き、終了で元動画へ戻る", TestOutputPlayback);
@@ -121,11 +127,40 @@ internal static class Program
         var tracker = new PreviewRectTracker();
         Check(tracker.TryUpdate(rect), "初回は通知");
         Check(!tracker.TryUpdate(rect), "同じ矩形は通知しない");
+        Check(tracker.TrySetVisible(true), "矩形更新と表示要求は独立して通知する");
         Check(tracker.TrySetVisible(false), "表示→非表示は通知");
         Check(!tracker.TrySetVisible(false), "同じ表示状態は通知しない");
 
         Check(!PreviewRectTracker.TryCompute(0, 0, 0, 10, 1.0, out _), "幅0は無効");
         Check(!PreviewRectTracker.TryCompute(0, 0, 10, 10, 0, out _), "拡大率0は無効");
+        return Task.CompletedTask;
+    }
+
+    private static Task TestPreviewVisibility()
+    {
+        var tracker = new PreviewRectTracker();
+        var rect = new PhysicalRect(24, 110, 440, 248);
+        var hostVisible = true;
+        var rectNotifications = 0;
+        void Layout(bool hasSource, PhysicalRect bounds)
+        {
+            // MainView.UpdatePreviewSurface と同じ順序でホストへ通知する。
+            if (tracker.TryUpdate(bounds)) rectNotifications++;
+            if (tracker.TrySetVisible(hasSource)) hostVisible = hasSource;
+        }
+
+        Layout(false, rect);
+        Check(!hostVisible, "空画面では映像を隠す");
+        for (var i = 0; i < 10; i++) Layout(false, rect);
+        Layout(true, rect);
+        Check(hostVisible, "同じサイズでもファイルを開くと映像を表示する");
+        CheckEqual(rectNotifications, 1, "空画面の再レイアウトで矩形を再通知しない");
+        Layout(false, rect);
+        Layout(true, rect with { Width = 640, Height = 360 });
+        Check(hostVisible, "サイズ変更と読み込みが同時でも映像を表示する");
+        tracker.Reset();
+        Layout(false, rect);
+        Check(!hostVisible, "ホストを再接続したときも最初の非表示を通知する");
         return Task.CompletedTask;
     }
 
@@ -282,8 +317,15 @@ internal static class Program
         Check(UiRules.CanExport(UiScreenState.Editing, true, 2, true), "条件が揃えば保存可");
         CheckEqual(UiRules.ExportButtonText(3, 0), "3件を保存", "通常の保存ボタン");
         CheckEqual(UiRules.ExportButtonText(2, 1), "2件を保存（未完成1件を除く）", "未完成を明示");
+        Check(!UiRules.CanExport(UiScreenState.Editing, true, 2, true, blockedClipCount: 1), "保存不可のクリップがあれば保存不可");
+        CheckEqual(
+            UiRules.ExportDisabledReason(UiScreenState.Editing, true, 2, true, null, "保存できないクリップがあります"),
+            "保存できないクリップがあります",
+            "保存不可の理由を出せる");
+        CheckEqual(UiRules.ExportButtonText(2, 1, 1), "2件を保存（未完成1件・保存不可1件を除く）", "未完成と保存不可を明示");
         Check(!UiRules.CanDeleteSource(UiScreenState.Saved, false, true), "強検証前は削除不可");
         Check(UiRules.CanDeleteSource(UiScreenState.Saved, true, true), "検証後に削除可");
+        Check(UiRules.CanDeleteSource(UiScreenState.Editing, true, true), "保存内容が未変更なら編集画面でも削除可");
         Check(!UiRules.CanSwitchRecording(UiScreenState.Exporting), "保存中は録画切替不可");
         return Task.CompletedTask;
     }
@@ -411,6 +453,34 @@ internal static class Program
 
     // ---------------- 10. 索引前の印 ----------------
 
+    private static async Task TestMouseEditingCommands()
+    {
+        var (services, _, _) = CreateServices();
+        using var vm = new MainViewModel(services);
+        await vm.OpenAsync(FakeMediaProbe.SamplePath);
+
+        await vm.ScrubAsync(5.0, committed: true);
+        Check(vm.MarkInCommand.CanExecute(null), "開始ボタンが使える");
+        vm.MarkInCommand.Execute(null);
+        await WaitUntil(() => vm.ClipsState.Target is not null, TimeSpan.FromSeconds(2), "開始ボタンで対象を作る");
+
+        await vm.ScrubAsync(10.0, committed: true);
+        vm.MarkOutCommand.Execute(null);
+        await WaitUntil(() => vm.ClipsState.Target is { IsComplete: true }, TimeSpan.FromSeconds(2), "終了ボタンで完成する");
+        var clip = vm.ClipsState.Target!;
+        var beforeStart = clip.StartPts!.Value;
+        var beforeDuration = clip.EndPts!.Value - beforeStart;
+
+        vm.MoveClipBySeconds(clip.Id, 5.0);
+        clip = vm.ClipsState.Target!;
+        Check(clip.StartPts > beforeStart, "中央ドラッグ相当の移動で開始が進む");
+        CheckEqual(clip.EndPts!.Value - clip.StartPts!.Value, beforeDuration, "長さを保つ");
+
+        Check(vm.DeleteTargetClipCommand.CanExecute(null), "選択クリップの削除ボタンが使える");
+        vm.DeleteTargetClipCommand.Execute(null);
+        await WaitUntil(() => vm.ClipsState.Target is null && vm.ClipsState.Clips.Count == 0, TimeSpan.FromSeconds(2), "選択クリップを削除する");
+    }
+
     private static async Task TestPendingMarks()
     {
         var (services, _, _) = CreateServices(indexDelayMs: 500);
@@ -460,6 +530,31 @@ internal static class Program
         Console.WriteLine($"      実測: デバウンス前 {beforeDebounce} 回 → 後 {session.SaveCount} 回");
     }
 
+    // ---------------- 11b. 終了時の最終保存 ----------------
+
+    private static async Task TestSessionFlushOnClose()
+    {
+        // 自動保存は 500ms のデバウンスなので、印を付けてすぐ閉じると最後の編集が失われる。
+        // 終了時は同期で残す（ui-spec §11）。
+        var (services, session, _) = CreateServices();
+        var vm = new MainViewModel(services);
+        await vm.OpenAsync(FakeMediaProbe.SamplePath);
+
+        await vm.ScrubAsync(5.0, committed: true);
+        await vm.ExecuteCommandAsync(UiCommand.SetIn);
+        await vm.ScrubAsync(8.0, committed: true);
+        await vm.ExecuteCommandAsync(UiCommand.SetOut);
+
+        // 自動保存が動かないうちに終了する。
+        var before = session.SaveCount;
+        vm.Dispose();
+
+        Check(session.SaveCount > before, $"終了時に同期で保存される（{before} 回 → {session.SaveCount} 回）");
+        var state = await session.TryLoadAsync(FakeMediaProbe.SamplePath);
+        Check(state is not null, "終了時の保存でセッションが残る");
+        CheckEqual(state!.Clips.Count, 1, "終了直前で作ったクリップが残る");
+    }
+
     // ---------------- 12. 保存・検証・削除 ----------------
 
     private static async Task TestExportAndDelete()
@@ -496,6 +591,10 @@ internal static class Program
         await WaitUntil(() => vm.CanRequestDelete, TimeSpan.FromSeconds(10), "強検証が終わる");
         Check(vm.DeleteSourceButtonText.Contains("元動画を削除"), "削除ボタンの文言: " + vm.DeleteSourceButtonText);
 
+        vm.BackToEditingCommand.Execute(null);
+        await WaitUntil(() => vm.Screen == UiScreenState.Editing, TimeSpan.FromSeconds(2), "編集画面へ戻る");
+        Check(vm.CanRequestDelete, "保存内容が未変更なら編集画面の元動画削除ボタンも使える");
+
         await vm.ExecuteCommandAsync(UiCommand.None);
         ((System.Windows.Input.ICommand)vm.RequestDeleteCommand).Execute(null);
         await WaitUntil(() => vm.Screen == UiScreenState.ConfirmDelete, TimeSpan.FromSeconds(3), "削除確認へ");
@@ -505,6 +604,156 @@ internal static class Program
         ((System.Windows.Input.ICommand)vm.ConfirmDeleteCommand).Execute(null);
         await WaitUntil(() => vm.Screen == UiScreenState.SourceRemoved, TimeSpan.FromSeconds(5), "削除が終わる");
         Console.WriteLine($"      実測: 段階 {string.Join(" → ", stages)} / 結果 {vm.ResultsSummaryText}");
+    }
+
+    private static async Task TestStaleStrongVerification()
+    {
+        var (defaults, _, _) = CreateServices();
+        var verification = new ControlledStrongVerification();
+        using var vm = new MainViewModel(defaults with { SourceDeletion = verification });
+        await vm.OpenAsync(FakeMediaProbe.SamplePath);
+        await vm.ScrubAsync(10.20, committed: true);
+        await vm.ExecuteCommandAsync(UiCommand.SetIn);
+        await vm.ScrubAsync(20.10, committed: true);
+        await vm.ExecuteCommandAsync(UiCommand.SetOut);
+        await vm.ExecuteCommandAsync(UiCommand.Export);
+        await WaitUntil(() => verification.Requests.Count == 1, TimeSpan.FromSeconds(5), "最初の強検証を開始");
+        var first = verification.Requests[0];
+
+        vm.BackToEditingCommand.Execute(null);
+        await vm.ExecuteCommandAsync(UiCommand.Export);
+        await WaitUntil(() => verification.Requests.Count == 2, TimeSpan.FromSeconds(5), "再保存の強検証を開始");
+        var second = verification.Requests[1];
+        Check(first.RunId != second.RunId, "再保存では検証実行IDを更新する");
+        verification.Complete(first);
+        Check(!vm.CanRequestDelete, "前回の完了通知で削除を有効にしない");
+        verification.Complete(second with { RunId = Guid.NewGuid() });
+        Check(!vm.CanRequestDelete, "同じ計画でも異なる実行の通知は採用しない");
+        verification.Complete(second);
+        Check(vm.CanRequestDelete, "現在の計画・実行が完了した場合だけ削除可能");
+
+        await vm.OpenAsync(FakeMediaProbe.SamplePath);
+        verification.Complete(second);
+        Check(!vm.CanRequestDelete, "再読込後に前の完了通知を適用しない");
+        Console.WriteLine("      同じ範囲を再保存 → 旧実行/異なる実行を破棄 → 現在の実行だけ削除可能");
+    }
+
+    private static async Task TestRetryBlocksSourceDeletion()
+    {
+        var (defaults, _, _) = CreateServices();
+        using var vm = new MainViewModel(defaults with { Export = new FailFirstClipOnceExport() });
+        await vm.OpenAsync(FakeMediaProbe.SamplePath);
+
+        await vm.ScrubAsync(5.0, committed: true);
+        await vm.ExecuteCommandAsync(UiCommand.SetIn);
+        await vm.ScrubAsync(10.0, committed: true);
+        await vm.ExecuteCommandAsync(UiCommand.SetOut);
+        await vm.ExecuteCommandAsync(UiCommand.ClearTarget);
+        await vm.ScrubAsync(15.0, committed: true);
+        await vm.ExecuteCommandAsync(UiCommand.SetIn);
+        await vm.ScrubAsync(20.0, committed: true);
+        await vm.ExecuteCommandAsync(UiCommand.SetOut);
+
+        await vm.ExecuteCommandAsync(UiCommand.Export);
+        CheckEqual(vm.Screen, UiScreenState.PartialSuccess, "1件だけ失敗する");
+        ((System.Windows.Input.ICommand)vm.RetryFailedCommand).Execute(null);
+        await WaitUntil(() => vm.Screen == UiScreenState.Saved, TimeSpan.FromSeconds(5), "失敗分の再試行が終わる");
+        await Task.Delay(400);
+
+        Check(!vm.CanRequestDelete, "前回成功分を検証していない再試行後に削除を許可しない");
+        Check(vm.DeleteSourceButtonText.Contains("無効"), "削除できない理由を示す: " + vm.DeleteSourceButtonText);
+    }
+
+    private sealed class FailFirstClipOnceExport : IExportService
+    {
+        private bool _failed;
+
+        public Task<ExportRunResult> RunAsync(ExportPlan plan, IProgress<ExportProgress>? progress = null, CancellationToken cancellationToken = default)
+        {
+            var results = plan.Clips.ToList().Select((clip, index) =>
+            {
+                var fail = !_failed && index == 0;
+                return new ExportClipResult(
+                    clip.RangeId,
+                    Path.Combine(plan.OutputDirectory, clip.OutputFileName),
+                    !fail,
+                    fail ? 0 : clip.EstimatedBytes,
+                    null,
+                    fail ? "failed" : null,
+                    fail ? "テスト用の失敗" : null);
+            }).ToList();
+            _failed = true;
+            return Task.FromResult(new ExportRunResult(plan.PlanId, results, false, DateTimeOffset.UtcNow));
+        }
+    }
+
+    private static async Task TestOpenBlockedDuringExport()
+    {
+        var (defaults, _, _) = CreateServices();
+        var blocking = new BlockingExport();
+        using var vm = new MainViewModel(defaults with { Export = blocking });
+        await vm.OpenAsync(FakeMediaProbe.SamplePath);
+        await vm.ScrubAsync(5.0, committed: true);
+        await vm.ExecuteCommandAsync(UiCommand.SetIn);
+        await vm.ScrubAsync(10.0, committed: true);
+        await vm.ExecuteCommandAsync(UiCommand.SetOut);
+
+        var exportTask = vm.ExecuteCommandAsync(UiCommand.Export);
+        await WaitUntil(() => vm.IsExportingScreen, TimeSpan.FromSeconds(2), "保存中になる");
+        Check(!vm.CanOpenVideo, "保存中は開く操作を無効にする");
+        await vm.OpenAsync(@"C:\audit-fake\other.mp4");
+        CheckEqual(vm.SourcePath, FakeMediaProbe.SamplePath, "保存中に表示対象を切り替えない");
+        Check(vm.NotificationText.Contains("保存が終わって"), "保存中であることを案内する: " + vm.NotificationText);
+
+        blocking.Release();
+        await exportTask.WaitAsync(TimeSpan.FromSeconds(5));
+        CheckEqual(vm.Screen, UiScreenState.Saved, "保存完了後に状態を更新する");
+    }
+
+    private sealed class BlockingExport : IExportService
+    {
+        private readonly TaskCompletionSource<bool> _release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public void Release() => _release.TrySetResult(true);
+
+        public async Task<ExportRunResult> RunAsync(ExportPlan plan, IProgress<ExportProgress>? progress = null, CancellationToken cancellationToken = default)
+        {
+            await _release.Task.WaitAsync(cancellationToken);
+            var results = plan.Clips.Select(clip => new ExportClipResult(
+                clip.RangeId,
+                Path.Combine(plan.OutputDirectory, clip.OutputFileName),
+                true,
+                clip.EstimatedBytes,
+                null,
+                null,
+                null)).ToList();
+            return new ExportRunResult(plan.PlanId, results, false, DateTimeOffset.UtcNow);
+        }
+    }
+
+    private sealed record VerificationRequest(ExportRunResult Result, ExportPlan Plan, Guid RunId);
+
+    private sealed class ControlledStrongVerification : ISourceDeletionService
+    {
+        public List<VerificationRequest> Requests { get; } = new();
+        public StrongVerificationState CurrentState { get; private set; } = new(false, false, null, null);
+        public event EventHandler<StrongVerificationState>? StateChanged;
+        public Task<StrongVerificationState> StartStrongVerificationAsync(ExportRunResult result, ExportPlan plan,
+            CancellationToken cancellationToken = default, Guid? verificationRunId = null)
+        {
+            var request = new VerificationRequest(result, plan, verificationRunId ?? Guid.NewGuid());
+            Requests.Add(request);
+            CurrentState = new StrongVerificationState(true, false, 0, "controlled verification")
+                { PlanId = plan.PlanId, VerificationRunId = request.RunId };
+            StateChanged?.Invoke(this, CurrentState);
+            return Task.FromResult(CurrentState);
+        }
+        public void Complete(VerificationRequest request)
+        {
+            CurrentState = new StrongVerificationState(false, true, 1, "controlled completion", request.Result.Clips)
+                { PlanId = request.Plan.PlanId, VerificationRunId = request.RunId };
+            StateChanged?.Invoke(this, CurrentState);
+        }
     }
 
     // ---------------- 13. 位置入力 ----------------
@@ -597,6 +846,21 @@ internal static class Program
         {
             if (!dispatcher.IsOnUiThread) offending.Add("Clips.CollectionChanged");
         };
+        vm.RecentVideos.CollectionChanged += (_, _) =>
+        {
+            if (!dispatcher.IsOnUiThread) offending.Add("RecentVideos.CollectionChanged");
+        };
+        vm.Timeline.Changed += (_, _) =>
+        {
+            if (!dispatcher.IsOnUiThread) offending.Add("Timeline.Changed");
+        };
+        foreach (var command in new[] { vm.OpenCommand, vm.PlayPauseCommand, vm.ExportCommand, vm.RetryFailedCommand })
+        {
+            command.CanExecuteChanged += (_, _) =>
+            {
+                if (!dispatcher.IsOnUiThread) offending.Add("CanExecuteChanged");
+            };
+        }
 
         var done = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         dispatcher.Post(async () =>

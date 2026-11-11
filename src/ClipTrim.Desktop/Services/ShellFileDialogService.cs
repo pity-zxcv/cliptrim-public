@@ -12,17 +12,20 @@ internal sealed class ShellFileDialogService : IFileDialogService
 {
     private readonly Func<IntPtr> _ownerWindow;
     private readonly Action<bool> _setVideoVisible;
+    private readonly Func<bool> _shouldShowVideoAfterDialog;
     private readonly Func<Task<bool>> _pauseForDialog;
     private readonly Func<bool, Task> _resumeAfterDialog;
 
     public ShellFileDialogService(
         Func<IntPtr> ownerWindow,
         Action<bool> setVideoVisible,
+        Func<bool> shouldShowVideoAfterDialog,
         Func<Task<bool>> pauseForDialog,
         Func<bool, Task> resumeAfterDialog)
     {
         _ownerWindow = ownerWindow;
         _setVideoVisible = setVideoVisible;
+        _shouldShowVideoAfterDialog = shouldShowVideoAfterDialog;
         _pauseForDialog = pauseForDialog;
         _resumeAfterDialog = resumeAfterDialog;
     }
@@ -62,7 +65,7 @@ internal sealed class ShellFileDialogService : IFileDialogService
         }
         finally
         {
-            _setVideoVisible(true);
+            _setVideoVisible(_shouldShowVideoAfterDialog());
             await _resumeAfterDialog(wasPlaying).ConfigureAwait(true);
         }
     }

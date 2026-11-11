@@ -5,19 +5,16 @@ using ClipTrim.Storage;
 namespace ClipTrim.Desktop.Services;
 
 /// <summary>
-/// 保存成功後の強検証を実行し、完了したら receipt を「強検証済み」に書き換える。
-/// <para>
-/// 保存時の receipt は Standard 検証で作られる。元動画の削除は Strong 検証済みの receipt を要求するため
-/// （technical-spec §9）、検証が通った時点で receipt を更新しておく。検証を省略した削除経路は作らない。
-/// </para>
+/// 実行元の保存計画と強検証IDを照合し、receiptの永続化が終わってから削除可能と通知する。
 /// </summary>
 internal sealed class ReceiptVerificationService : ISourceDeletionService
 {
     private readonly ISourceDeletionService _inner;
     private readonly OutputReceiptStore _receipts;
-    private readonly object _lock = new();
-    private ExportPlan? _plan;
-    private ExportRunResult? _result;
+    private readonly SemaphoreSlim _transitionGate = new(1, 1);
+    private readonly object _stateLock = new();
+    private VerificationContext? _context;
+    private StrongVerificationState _state = new(false, false, null, null);
 
     public ReceiptVerificationService(ISourceDeletionService inner, OutputReceiptStore receipts)
     {
@@ -26,78 +23,132 @@ internal sealed class ReceiptVerificationService : ISourceDeletionService
         _inner.StateChanged += OnInnerStateChanged;
     }
 
-    public StrongVerificationState CurrentState => _inner.CurrentState;
+    public StrongVerificationState CurrentState
+    {
+        get { lock (_stateLock) return _state; }
+    }
 
     public event EventHandler<StrongVerificationState>? StateChanged;
 
-    public Task<StrongVerificationState> StartStrongVerificationAsync(
+    public async Task<StrongVerificationState> StartStrongVerificationAsync(
         ExportRunResult result,
         ExportPlan plan,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        Guid? verificationRunId = null)
     {
-        lock (_lock)
-        {
-            _plan = plan;
-            _result = result;
-        }
+        ArgumentNullException.ThrowIfNull(result);
+        ArgumentNullException.ThrowIfNull(plan);
+        if (!string.Equals(result.PlanId, plan.PlanId, StringComparison.Ordinal))
+            throw new ArgumentException("保存結果と保存計画が一致しません。", nameof(result));
 
-        return _inner.StartStrongVerificationAsync(result, plan, cancellationToken);
+        var context = new VerificationContext(plan, result, verificationRunId ?? Guid.NewGuid());
+        Task<StrongVerificationState> started;
+        // 新しい実行の開始とreceipt更新を直列化する。古い実行が同じ記録を後から更新しない。
+        await _transitionGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            lock (_stateLock) _context = context;
+            Publish(context, new StrongVerificationState(true, false, 0, "強検証を開始しました"));
+            // 開始の順序も固定する。遅れて起動した旧実行が新実行を中止しないようにする。
+            started = _inner.StartStrongVerificationAsync(result, plan, cancellationToken, context.RunId);
+        }
+        catch
+        {
+            Publish(context, new StrongVerificationState(false, false, null, "強検証を開始できませんでした"));
+            throw;
+        }
+        finally { _transitionGate.Release(); }
+
+        try
+        {
+            await started.ConfigureAwait(false);
+        }
+        catch
+        {
+            Publish(context, new StrongVerificationState(false, false, null, "強検証を開始できませんでした"));
+            throw;
+        }
+        return CurrentState;
     }
 
-    private void OnInnerStateChanged(object? sender, StrongVerificationState state)
+    private void OnInnerStateChanged(object? sender, StrongVerificationState state) =>
+        _ = HandleStateAsync(state);
+
+    private async Task HandleStateAsync(StrongVerificationState state)
     {
-        StateChanged?.Invoke(this, state);
-        if (!state.Ready) return;
-
-        ExportPlan? plan;
-        ExportRunResult? result;
-        lock (_lock)
+        await _transitionGate.WaitAsync().ConfigureAwait(false);
+        VerificationContext? context = null;
+        try
         {
-            plan = _plan;
-            result = _result;
+            lock (_stateLock) context = _context;
+            if (context is null || state.VerificationRunId != context.RunId
+                || !string.Equals(state.PlanId, context.Plan.PlanId, StringComparison.Ordinal)) return;
+
+            if (!state.Ready)
+            {
+                Publish(context, state);
+                return;
+            }
+
+            Publish(context, state with { Running = true, Ready = false, Message = "検証結果を記録しています" });
+            await PersistStrongReceiptsAsync(context, state).ConfigureAwait(false);
+            // Readyは全記録の書き込み成功後だけ公開する。失敗時に削除ボタンを有効にしない。
+            Publish(context, state);
         }
-
-        if (plan is null || result is null) return;
-        _ = Task.Run(async () =>
+        catch (Exception ex)
         {
-            try
-            {
-                await PersistStrongReceiptsAsync(plan, result, state).ConfigureAwait(false);
-            }
-            catch (Exception ex)
-            {
-                Interop.Log.WriteException("receipt upgrade failed", ex);
-            }
-        });
+            if (context is not null)
+                Publish(context, new StrongVerificationState(false, false, null, "検証結果を記録できませんでした"));
+            Interop.Log.WriteException("receipt upgrade failed", ex);
+        }
+        finally { _transitionGate.Release(); }
     }
 
-    private async Task PersistStrongReceiptsAsync(ExportPlan plan, ExportRunResult result, StrongVerificationState state)
+    private async Task PersistStrongReceiptsAsync(VerificationContext context, StrongVerificationState state)
     {
-        var verifiedIds = new HashSet<Guid>();
-        if (state.VerifiedClips is { } verified)
-        {
-            foreach (var clip in verified.Where(c => c.Succeeded && c.Verification is { Passed: true }))
-            {
-                verifiedIds.Add(clip.RangeId);
-            }
-        }
+        var plan = context.Plan;
+        var verified = state.VerifiedClips ?? Array.Empty<ExportClipResult>();
+        if (!context.Result.AllSucceeded || plan.Clips.Count == 0 || verified.Count != plan.Clips.Count
+            || verified.Select(c => c.RangeId).Distinct().Count() != verified.Count)
+            throw new InvalidOperationException("全クリップの強検証結果が揃っていません。");
 
+        var verifiedById = verified.ToDictionary(c => c.RangeId);
+        var exportedById = context.Result.Clips.ToDictionary(c => c.RangeId);
         foreach (var clip in plan.Clips)
         {
-            if (!verifiedIds.Contains(clip.RangeId)) continue;
-            var receipt = await _receipts.TryLoadAsync(plan.PlanId, clip.RangeId).ConfigureAwait(false);
-            if (receipt is null)
-            {
-                Interop.Log.Write($"receipt upgrade: receipt がありません {plan.PlanId}/{clip.RangeId}");
-                continue;
-            }
+            if (!verifiedById.TryGetValue(clip.RangeId, out var checkedClip)
+                || !exportedById.TryGetValue(clip.RangeId, out var exported)
+                || !checkedClip.Succeeded
+                || checkedClip.Verification is not { Passed: true, Level: VerificationLevel.Strong }
+                || !SamePath(checkedClip.OutputPath, exported.OutputPath))
+                throw new InvalidOperationException("保存結果と強検証の対象が一致しません。");
 
-            if (receipt.VerifiedLevel == VerificationLevel.Strong && receipt.Verified) continue;
-            // 元動画のパスも記録しておく。起動時の receipt 整理で「元動画も出力も無い」ことを確認するため。
+            var receipt = await _receipts.TryLoadAsync(plan.PlanId, clip.RangeId).ConfigureAwait(false);
+            if (receipt is null || receipt.EditRevision != plan.EditRevision
+                || receipt.Size != checkedClip.Size || !SamePath(receipt.OutputPath, checkedClip.OutputPath)
+                || (plan.Source.HasContentFingerprint
+                    && !string.Equals(receipt.SourceSha256, plan.Source.Sha256, StringComparison.OrdinalIgnoreCase)))
+                throw new InvalidOperationException("保存記録と強検証の対象が一致しません。");
+
             await _receipts.SaveWithSourceAsync(
                 receipt with { VerifiedLevel = VerificationLevel.Strong, Verified = true },
                 plan.Source.CanonicalPath).ConfigureAwait(false);
-            Interop.Log.Write($"receipt upgraded to Strong: {clip.OutputFileName}");
         }
     }
+
+    private void Publish(VerificationContext context, StrongVerificationState state)
+    {
+        state = state with { PlanId = context.Plan.PlanId, VerificationRunId = context.RunId };
+        lock (_stateLock)
+        {
+            if (!ReferenceEquals(_context, context)) return;
+            _state = state;
+        }
+        StateChanged?.Invoke(this, state);
+    }
+
+    private static bool SamePath(string a, string b) =>
+        string.Equals(Path.GetFullPath(a), Path.GetFullPath(b), StringComparison.OrdinalIgnoreCase);
+
+    private sealed record VerificationContext(ExportPlan Plan, ExportRunResult Result, Guid RunId);
 }

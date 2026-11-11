@@ -216,6 +216,106 @@ public sealed class ExportPlanBuilderTests
     }
 
     [Fact]
+    public void 安全境界の外にあるクリップは計画に含めない()
+    {
+        var timeBase = TestMedia.VideoTimeBase;
+        // Small の境界は 0,16000,32000,48000,64000,80000。
+        var offBoundary = new CutRange(Guid.NewGuid(), null, null, null, 1000, 17000, timeBase);
+        var onBoundary = new CutRange(Guid.NewGuid(), null, null, null, 16000, 32000, timeBase);
+        var clips = new ClipSet(new[] { offBoundary, onBoundary }, null, 2);
+
+        var plan = Build(TestMedia.Small(), clips);
+
+        var clip = Assert.Single(plan.Clips);
+        Assert.Equal(onBoundary.Id, clip.RangeId);
+    }
+
+    [Fact]
+    public void 終了が映像終端のクリップは計画に含める()
+    {
+        var index = TestMedia.Small();
+        var timeBase = index.Video.TimeBase;
+        // 映像終端（83200）は境界集合に無いが終端として保存できる。
+        var clip = new CutRange(Guid.NewGuid(), null, null, null, 80000, 83200, timeBase);
+        var clips = new ClipSet(new[] { clip }, null, 1);
+
+        var plan = Build(index, clips);
+
+        Assert.Single(plan.Clips);
+    }
+
+    [Fact]
+    public void 計画の区間は実際に保存するパケット列の端点になる()
+    {
+        var index = TestMedia.Small();
+        var timeBase = index.Video.TimeBase;
+        var clip = new CutRange(Guid.NewGuid(), null, null, null, 16000, 32000, timeBase);
+        var clips = new ClipSet(new[] { clip }, null, 1);
+
+        var plan = Build(index, clips);
+
+        var planned = Assert.Single(plan.Clips);
+        // 宣言した境界と、保存する連続パケット列の端点は一致する（表示範囲＝保存範囲）。
+        Assert.Equal(planned.Video.FirstPts, planned.VideoInPts);
+        Assert.Equal(planned.Video.LastEndPts, planned.VideoOutPtsExclusive);
+        Assert.Equal(16000, planned.VideoInPts);
+        Assert.Equal(32000, planned.VideoOutPtsExclusive);
+    }
+
+    [Fact]
+    public void 完全に重複したクリップは計画に含めない()
+    {
+        var timeBase = TestMedia.VideoTimeBase;
+        var first = new CutRange(Guid.NewGuid(), null, null, null, 16000, 32000, timeBase);
+        var duplicate = new CutRange(Guid.NewGuid(), null, null, null, 16000, 32000, timeBase);
+        var clips = new ClipSet(new[] { first, duplicate }, null, 2);
+
+        var plan = Build(TestMedia.Small(), clips);
+
+        var planned = Assert.Single(plan.Clips);
+        Assert.Equal(first.Id, planned.RangeId);
+    }
+
+    [Fact]
+    public void 保存対象になるクリップだけを列挙する()
+    {
+        var index = TestMedia.Small();
+        var planner = new CutPlanner(index);
+        var timeBase = index.Video.TimeBase;
+        var good = new CutRange(Guid.NewGuid(), null, null, null, 16000, 32000, timeBase);
+        var offBoundary = new CutRange(Guid.NewGuid(), null, null, null, 1000, 32000, timeBase);
+        var incomplete = new CutRange(Guid.NewGuid(), null, null, null, 32000, null, timeBase);
+        var empty = new CutRange(Guid.NewGuid(), null, null, null, 48000, 48000, timeBase);
+        var duplicate = new CutRange(Guid.NewGuid(), null, null, null, 16000, 32000, timeBase);
+        var clips = new ClipSet(new[] { good, offBoundary, incomplete, empty, duplicate }, null, 5);
+
+        var exportable = ExportableClipSelector.Select(planner, clips);
+
+        Assert.Equal(good.Id, Assert.Single(exportable).Id);
+    }
+
+    [Fact]
+    public void 保存を妨げるクリップを指摘する()
+    {
+        var index = TestMedia.Small();
+        var planner = new CutPlanner(index);
+        var timeBase = index.Video.TimeBase;
+        var good = new CutRange(Guid.NewGuid(), null, null, null, 16000, 32000, timeBase);
+        var offBoundary = new CutRange(Guid.NewGuid(), null, null, null, 1000, 32000, timeBase);
+        var incomplete = new CutRange(Guid.NewGuid(), null, null, null, 32000, null, timeBase);
+        var duplicate = new CutRange(Guid.NewGuid(), null, null, null, 16000, 32000, timeBase);
+        var clips = new ClipSet(new[] { good, offBoundary, incomplete, duplicate }, null, 4);
+
+        var issues = ExportableClipSelector.BlockingIssues(planner, clips);
+
+        Assert.Equal(2, issues.Count);
+        Assert.Contains(issues, issue => issue.Code == EditNotificationCode.RangeOffBoundary && issue.ClipId == offBoundary.Id);
+        Assert.Contains(issues, issue => issue.Code == EditNotificationCode.RangeFullyDuplicate && issue.ClipId == duplicate.Id);
+        // 未完成は「除外してよい」ので保存を妨げない。
+        Assert.DoesNotContain(issues, issue => issue.ClipId == incomplete.Id);
+    }
+
+    [Fact]
     public void 複数の音声トラックをすべて保持する()
     {
         var index = TestMedia.Small(audioTrackCount: 2);
@@ -251,6 +351,59 @@ public sealed class ExportPlanBuilderTests
         Assert.Equal(100352, audio.LastEndPts);
         Assert.Equal(47, audio.PrimingOrdinal);
         Assert.Equal(48128, audio.PrimingPts);
+    }
+
+    [Fact]
+    public void 分子が1でないtime_baseでも音声区間を正しく選ぶ()
+    {
+        // 映像 1001/30000（分子!=1）・音声 1/48000。交差乗算で分子を落とすと音声が壊れる。
+        var videoTimeBase = new ClipTrim.Core.Time.TimeBase(1001, 30000);
+        var audioTimeBase = new ClipTrim.Core.Time.TimeBase(1, 48000);
+        var index = TestMedia.WithTimeBases(videoTimeBase, audioTimeBase);
+        var clip = new CutRange(Guid.NewGuid(), null, null, null, 30, 60, videoTimeBase);
+
+        var plan = Build(index, new ClipSet(new[] { clip }, null, 1));
+
+        // 期待値は秒で独立に計算する（映像 30..60 tick = 1.001..2.002 秒）。
+        var startSeconds = 30.0 * 1001.0 / 30000.0;
+        var endSeconds = 60.0 * 1001.0 / 30000.0;
+        var audioTrack = index.AudioTracks[0];
+        var expectedFirst = -1;
+        var expectedLast = -1;
+        for (var i = 0; i < audioTrack.Packets.Count; i++)
+        {
+            var packet = audioTrack.Packets[i];
+            var seconds = packet.Pts / 48000.0;
+            var end = (packet.Pts + packet.Duration) / 48000.0;
+            if (expectedFirst < 0 && end > startSeconds) expectedFirst = i;
+            if (seconds < endSeconds) expectedLast = i;
+        }
+
+        Assert.True(expectedFirst >= 0 && expectedLast >= expectedFirst);
+        var audio = Assert.Single(plan.Clips[0].Audio);
+        Assert.Equal(expectedFirst, audio.FirstOrdinal);
+        Assert.Equal(expectedLast - expectedFirst + 1, audio.Count);
+        Assert.Equal(expectedFirst - 1, audio.PrimingOrdinal);
+
+        // 固定値でも締める（交差乗算の分子を落とすと first=0 / count=1 になる）。
+        Assert.Equal(46, audio.FirstOrdinal);
+        Assert.Equal(48, audio.Count);
+    }
+
+    [Fact]
+    public void 分子が1でないtime_baseでも映像の選択は変わらない()
+    {
+        var videoTimeBase = new ClipTrim.Core.Time.TimeBase(1001, 30000);
+        var index = TestMedia.WithTimeBases(videoTimeBase, new ClipTrim.Core.Time.TimeBase(1, 48000));
+        var clip = new CutRange(Guid.NewGuid(), null, null, null, 30, 60, videoTimeBase);
+
+        var plan = Build(index, new ClipSet(new[] { clip }, null, 1));
+
+        var selection = plan.Clips[0].Video;
+        Assert.Equal(30, selection.FirstOrdinal);
+        Assert.Equal(30, selection.Count);
+        Assert.Equal(30, selection.FirstPts);
+        Assert.Equal(60, selection.LastEndPts);
     }
 
     private static ExportPlan Build(

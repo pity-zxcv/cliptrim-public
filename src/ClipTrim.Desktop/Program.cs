@@ -44,6 +44,8 @@ internal static class Program
             Log.Write("winui metadata provider registered");
 
             var selfTestPath = GetArgument(args, "--selftest");
+            var previewTestPath = GetArgument(args, "--preview-test");
+            var diagnosticExitCode = 0;
             var folderTest = args.Any(a => string.Equals(a, "--pick-folder-test", StringComparison.OrdinalIgnoreCase));
             var openPath = GetArgument(args, "--open");
             var autoTest = args.Any(a => string.Equals(a, "--autotest", StringComparison.OrdinalIgnoreCase));
@@ -58,6 +60,26 @@ internal static class Program
             window.Show();
             NativeMethods.UpdateWindow(window.Handle);
             Log.Write("window shown");
+
+            if (previewTestPath is not null)
+            {
+                dispatcherQueue.TryEnqueue(async () =>
+                {
+                    try
+                    {
+                        await Diagnostics.PreviewTest.RunAsync(appHost, window, previewTestPath);
+                    }
+                    catch (Exception ex)
+                    {
+                        Log.WriteException("[preview-test] FAIL", ex);
+                        diagnosticExitCode = 1;
+                    }
+                    finally
+                    {
+                        window.Close();
+                    }
+                });
+            }
 
             if (folderTest)
             {
@@ -158,7 +180,7 @@ internal static class Program
             window.Dispose();
             controller.ShutdownQueue();
             Log.Write("shutdown ok");
-            return 0;
+            return diagnosticExitCode;
         }
         catch (Exception ex)
         {

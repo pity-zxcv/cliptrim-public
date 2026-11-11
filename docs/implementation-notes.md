@@ -1,10 +1,110 @@
 # 実装記録 — ClipTrim（無劣化クリップ編集）
 
-最終更新: 2026-11-10 / 対象: このリポジトリの実装。設計は [design.md](design.md)・[technical-spec.md](technical-spec.md)・[ui-spec.md](ui-spec.md) を正本とする。
+最終更新: 2026-11-11 / 対象: このリポジトリの実装。設計は [design.md](design.md)・[technical-spec.md](technical-spec.md)・[ui-spec.md](ui-spec.md) を正本とする。
 設計との差分・最適化の判断は [improvements.md](improvements.md) にまとめてある。
 
 この文書は「何を実装し、何を実測で確認し、何が未達か」を設計文書から分離して記録する。
 数値はすべて実測値で、推測にはその旨を書く。
+
+## 0. 2026-11-10 第2回レビューの実施（第1優先 7 項目）
+
+既存の実装記録に残っていた不具合を直し、実素材で通し直した。詳細は [improvements.md](improvements.md) §8。
+
+| 項目 | 変更 |
+| --- | --- |
+| 音声選択の交差乗算 | `PacketSelection` が time_base の分子を落としていたのを修正（分子≠1 の time_base で音声区間が崩れていた） |
+| 保存対象クリップの判定 | `ExportableClipSelector` を新設。安全境界の外・完全重複は保存計画に入らない。計画の区間は実際に保存するパケット列の端点 |
+| 保存前検査の接続 | `ValidateBeforeExport` / `BlockingExportIssues` を UI の保存前に接続。保存できないクリップがあれば保存ボタンが無効化され理由が出る |
+| 残骸 partial | 同じ rangeId の残骸 partial を保存開始時に片付ける（検証が恒久的に失敗するのを防ぐ） |
+| receipt の順序 | 記録を rename の**前**に実行（rename と記録の間で落ちても「出力あり・receipt なし」にならない） |
+| JSON の置換 | `AtomicJsonFile` をパスごとに直列化し、`File.Replace` を使う。読み取りは delete 共有を許す |
+| ffmpeg の timeout | 保存 60 分・検証 30 分の上限を追加。kill 後の待ちを 5 秒で打ち切る（無限待ちは解消） |
+| 検証のキャッシュ | `OutputVerifier` の元動画キャッシュを (パス, ファイル実体) で鍵づけ |
+| journal | プロセス間 mutex で読み書きを直列化 |
+
+実測（着手後）: ビルド 0 警告/0 エラー、試験 311 件すべて成功、UiHarness 29 成功。
+実素材の保存は出力 153,920,865 bytes・Standard 13/13・priming=used で**着手前と同一**、実機アプリも exit=0。
+
+## 0b. 第2優先（残件 9〜14）の実施（2026-11-11）
+
+| 項目 | 変更 |
+| --- | --- |
+| 時刻表示 | `FormatClock` をミリ秒で丸めてから分解（`0:60.000` を解消）。`MediaTime` の等価比較を有理数の厳密比較へ（対称・推移律を満たす）。`TimeBase.Equals` を Int128 へ。`SafeBoundarySet` に long 端のガード、`Lcm` は正値のみ |
+| 終了時の保存 | `ISessionStore.SaveNow` を追加。`MainViewModel.Dispose` と `AppHost.ShutdownAsync` で同期 flush（自動保存 500ms の取りこぼし防止） |
+| priming の窓化 | 必要な区間だけ `-copyts -ss -t` で切り出し、開始 PTS を実測して区間の包含を確認してから使う（確認できなければ全体複製へフォールバック）。temps は実素材 179 秒で 3,583 KiB → **292 KiB** |
+| codec config | handler 種別を子ボックスへ継承。照合を「元動画の音声トラック番号」対応へ。**子ボックスの開始位置が 8 バイトずれていたのを修正**（hvcC/esds が常に 0 バイトとして読まれていた） |
+| 検証の実効化 | 映像は hvcC の実バイト、音声は esds 内の **AudioSpecificConfig** の実バイトを照合。読み出せなかった場合は不一致扱い（空 vs 空で通らない） |
+| 壊れた MP4 | `Mp4SampleTableReader` のサンプル数をファイル長・確保予算で制限。`stsc` 走査を線形化 |
+
+実測: ビルド 0 警告/0 エラー、試験 **326 件**すべて成功、UiHarness 30 成功。
+実素材の保存は出力 153,920,865 bytes・13/13・1.85 秒（不変）、実機アプリ exit=0。
+
+## 0c. 第3優先（残件 15〜18）の実施（2026-11-11）
+
+| 項目 | 変更 |
+| --- | --- |
+| 検証のメモリ | `Mp4SampleTrack` を構造体配列で持ち、`SourcePacketTable` はパケット列を実体化しない。高速経路の確保量 129 B/サンプル → **45 B/サンプル** |
+| 索引キャッシュ | 書き込み前にサイズを見積もり、上限超過なら保存しない。上限付きバッファで巨大な確保を避ける |
+| ffmpeg のエラー | stderr の先頭と**末尾**（要約）の両方を保持し、失敗メッセージに出す |
+| mpv の IPC | イベント経路の `JsonElement.Clone()` を廃止（240 Hz で割り当て 0）。コマンド経路は生 JSON テキストを返す形へ |
+
+実測: ビルド 0 警告/0 エラー、試験 326 件すべて成功、**実素材つきの Media 試験 80 件・Integration 22 件も成功**、
+UiHarness 30 成功、実機アプリ exit=0。
+
+## 0d. レビュー指摘2件の修正（2026-11-11）
+
+- 元動画の削除ハンドルに`GENERIC_READ | DELETE`を要求し、同じハンドルでSHA-256の再確認と削除を行えるようにした。削除の結合試験も完全な元動画指紋を設定した条件へ変更した。
+- 強検証の通知に`PlanId`と`VerificationRunId`を追加。実際の検証、receipt更新、UIの各層で実行を識別し、同じ範囲・同じ保存計画を再実行した場合も古い完了を新しい出力へ流用しない。
+- 再実行時は前の復号を中止し、検証処理を直列化する。強検証開始の順序も維持する。
+- receiptの全件書き込み成功後にだけ`Ready`を通知する。記録の不足・対象不一致・書き込み失敗は削除不可とする。
+- 通常のDesktop経路では保存側で元動画指紋を補完するため、UI計画の指紋が未計算でも保存済みreceiptの指紋を維持して検証を完了できる。
+
+確認結果: ソリューションのビルドは警告0・エラー0。`CLIPTRIM_MEDIA_TESTS=1`で **336件成功**（Core 170 / Media 80 / Storage 54 / Integration 32）、UiHarnessは **31件成功**。
+
+追加の回帰試験は、古い計画/同じ計画の旧実行、異なる計画ID、receipt書き込み失敗、対象不一致、指紋付き削除、元動画の内容変更、UIの再保存・再読込を扱う。削除試験の対象は専用の合成素材のコピーだけであり、実録画を削除していない。
+
+## 0e. ダブルクリック起動版（2026-11-11）
+
+- `tools/publish-app.ps1`でRelease / win-x64 / self-contained版を作成し、`%LOCALAPPDATA%\Programs\ClipTrim`へ配置する。
+- .NET・Windows App SDK・FFmpeg・ffprobe・mpvを同梱する。通常の起動はデスクトップ/スタートメニューの`ClipTrim.lnk`から行い、SDKやビルド操作は不要。
+- 本体は`ClipTrim.Desktop.exe`。EXE単独ではなく、リソース・DLL・toolsを含むフォルダー単位で扱う。
+- unpackaged publishでアプリ自身の`ClipTrim.Desktop.pri`が欠落し、起動時に`0xc000027b`で終了することを実確認した。`IncludeUnpackagedResourceIndex`ターゲットでPRIをpublishへ明示追加し、公開スクリプトでも存在を確認する。
+- 修正後の公開EXEを、PATHからSDK/既存メディアツールを外し、DOTNET_ROOTとCLIPTRIM_TOOLS_DIRを解除した状態で起動した。実録画の最初のフレーム、索引完成、読み込み完了、同梱mpvの起動、正常終了（exit=0）を確認した。実録画への書き込み・削除は行っていない。
+- この確認は本PC上の公開版の起動試験。別PCのクリーン環境での検証や、単一EXE形式の配布を実施済みとは扱わない。
+
+関連するSDK側の報告: [unpackaged publishのPRI欠落](https://github.com/microsoft/WindowsAppSDK/issues/6720)。本アプリでは実際の欠落と修正後の起動の両方を確認した。
+
+## 0f. 上部ヘッダのドラッグ移動（2026-11-11）
+
+- `AppHost.CreateView`で`MainView.AttachWindowChrome(window)`の呼び出しが抜けていたため、ヘッダからのドラッグ・最小化・最大化・閉じるが実際のウィンドウへ届いていなかった。画面の生成時に操作先を接続するよう修正した。
+- ソリューションのビルドは警告0・エラー0。UiHarness 31件成功（キャプションのドラッグ・ボタン操作を含む）。実マウスの自動操作はComputer Useの接続エラーにより未実施。
+- 起動中の旧版を終了せずに公開できるよう、公開スクリプトは使用中のEXEを検出した場合`versions`配下に新しい版を配置し、デスクトップ/スタートメニューのショートカットを更新する。開いている旧版は終了し、ショートカットから開き直すと新しい版になる。
+
+## 0g. 空画面から開いた動画のプレビュー（2026-11-11）
+
+- `PreviewRectTracker.TryUpdate`が矩形の更新と同時に`Visible=true`へ変えていた。その直後の`TrySetVisible(true)`が重複と判定され、非表示だった動画HWNDへの再表示通知が抜ける。矩形と表示状態を独立させ、初回の非表示もホストへ必ず通知するよう修正した。
+- 修正前の回帰試験で失敗を確認し、修正後はUiHarness **32件成功**。空画面の反復レイアウト→同じ矩形で読み込み、リサイズと読み込みの同時発生、ホスト再接続を検証する。
+- 公開EXEの`--preview-test <動画パス>`は空画面のレイアウトを待ってから動画を開き、動画HWNDの実際の可視性・矩形、GPU出力、D3D11VA、再生位置の前進を検査し、終了コードと`[preview-test]`ログを残す。実録画`2026-11-04 17-54-47.mp4`で成功（441×248、D3D11VA / gpu、PTS 0→18368、終了0）。SDK・既存ツールのPATHと環境変数を外し、同梱ツールで検証した。
+- EXEとデスクトップ/スタートメニューのショートカットを更新した。Computer Useは接続エラーのため画面の目視確認は未実施。上記の可視性検査は、画面上のピクセルや重なりの検証とは区別する。
+
+## 0h. プレビュー表示と保存安全性の監査修正（2026-11-11）
+
+- WinUIの子HWNDの既定Z順により`XamlHost`が動画HWNDの手前に残っていた。`XamlHost < VideoHost < PreviewOverlay`を明示し、`--preview-test`で実行時の順序も検査するようにした。実録画を10秒へ移動して画面キャプチャし、映像が実際に表示されることを確認した。
+- `EnsureUiThreadAsync`を、awaitの継続自体をUIへ配送するカスタムawaitableへ変更した。`CanExecuteChanged`、`Clips`、`RecentVideos`、`Timeline.Changed`もUIスレッドで発火することを回帰試験に追加した。
+- 動画読み込みを直列化し、保存中は別動画を開けないようにした。部分保存の再試行後は、以前成功した出力も含む一括検証がないため、そのセッションの元動画削除を無効にした。
+- 元動画削除は、全出力を読み取り共有で保持したままハッシュ・receipt照合・元動画削除まで行う。ハッシュ後の出力差し替えを防ぐ。元動画もハッシュ中は書き込みを共有しない。
+- 保存トランザクションには実行中を表す別名の排他leaseを追加し、同じ範囲の同時開始が実行中partialを削除しないようにした。正式名へのrename後のjournal整理失敗は保存失敗にしない。
+- 索引のBlocking判定をUI経路でも使用し、mpvの`end-file`詳細を保持するようにした。GPU名の固定、ホバー画像の動画間キャッシュ、セッション位置復元、クリップ末尾での停止、コマ送りフォールバック、240fpsシーク許容差も修正した。
+- `tools/measure.ps1`は実利用の`D:\obs\Clips`や他のClipTrim/mpvプロセスへ触らないよう、計測専用データ領域・保存先と、自分が起動したアプリPIDだけを使う形に変更した。
+- Releaseビルドは警告0・エラー0。Core 172件、Storage 56件、Media 80件、Integration 33件、UiHarness 35件がすべて成功した。公開EXEの`--preview-test`も終了0で、D3D11VA / gpu、再生位置の前進、`overlay > video > xaml`のZ順を確認した。
+
+## 0i. マウス編集と削除導線（2026-11-11）
+
+- タイムライン上部に「開始をここに」「終了をここに」「分割」「選択を再生」「選択を削除」とUndo / Redoを追加した。空き部分のドラッグで新規作成、クリップ両端のドラッグで開始・終了調整、クリップ中央のドラッグで長さを保った移動ができる。
+- クリップ移動はCoreの`ClipListEditor.SetClipPosition`へ追加し、安全境界への吸着、映像終端の制限、長さ維持、履歴への記録を行う。
+- 一覧カードの「このクリップを削除」を明確化し、空一覧にはマウスの使い方を表示した。
+- 保存バーへ「元動画を削除」を常設した。保存・強検証後、保存後に編集範囲が変わっていなければ、編集画面からも確認画面へ進める。
+- UiHarnessは**35件成功**。Coreのマウス移動試験を含め、開始・終了・移動・選択削除ボタンの経路をヘッドレスで確認した。
 
 ## 1. 実装した構成
 
@@ -94,7 +194,7 @@ MP4 の seek は映像キーフレーム索引で解決されるため、元動�
 | 映像 | 2750 パケット（元 ordinal 2250..4999）size/SHA-256 全一致・PTS = 元 − 144000・不一致 0 |
 | 音声 | 物理 539 パケット（ordinal 438..976）。提示は先行分を除く。size/SHA-256 全一致 |
 | AAC | 先頭 PTS=−1488 / skip_samples=1488（priming 1024 + 先行 464）。提示原点 0、末尾追加 448 tick |
-| 設定 | hev1/mp4a、2560x1440 yuv420p bt709 tv sar=1:1、48kHz/2ch、hvcC・esds 実バイト一致 |
+| 設定 | hev1/mp4a、2560x1440 yuv420p bt709 tv sar=1:1、48kHz/2ch、**hvcC 実バイト一致（119 bytes）・AAC AudioSpecificConfig 実バイト一致（5 bytes）** |
 | 境界 | 先頭キーフレーム・先頭単独復号 0 エラー・終端 176000 tick（Sout を含まない） |
 | 検証 | Standard 13/13・Strong 14/14（全復号 0 エラー・2750 フレーム） |
 | 所要 | 保存 + Standard 1.9 秒（priming 経路の増分は実測 +約 130 ms） |
@@ -123,22 +223,29 @@ priming を物理保持しない経路（出力 153,920,473 bytes・物理 538 �
 
 | プロジェクト | 件数 | 実行方法 |
 | --- | --- | --- |
-| `ClipTrim.Core.Tests` | 150 | `dotnet test` |
-| `ClipTrim.Media.Tests` | 77 | `dotnet test`（実素材は `CLIPTRIM_MEDIA_TESTS=1`） |
-| `ClipTrim.Storage.Tests` | 47 | `dotnet test` |
-| `ClipTrim.IntegrationTests` | 22 | `CLIPTRIM_MEDIA_TESTS=1 dotnet test` |
-| `ClipTrim.WinUI.UiHarness` | 29 | `dotnet run --project src/ClipTrim.WinUI/UiHarness` |
+| `ClipTrim.Core.Tests` | 170 | `dotnet test` |
+| `ClipTrim.Media.Tests` | 80 | `dotnet test`（実素材は `CLIPTRIM_MEDIA_TESTS=1`） |
+| `ClipTrim.Storage.Tests` | 54 | `dotnet test` |
+| `ClipTrim.IntegrationTests` | 32 | `CLIPTRIM_MEDIA_TESTS=1 dotnet test` |
+| `ClipTrim.WinUI.UiHarness` | 31 | `dotnet run --project src/ClipTrim.WinUI/UiHarness` |
 
 - Core は実素材の数値（time_base 1/15360、1 フレーム 64 tick、境界間隔 16000 tick、
   希望 10.20–20.10 秒 → 144000–320000 tick / 2750 フレーム / 音声 439..976 + priming 438）を合成索引で固定。
+  加えて time_base の分子が 1 でない場合（1001/30000）の音声選択と、
+  保存対象クリップの判定（安全境界の外・完全重複・未完成）を固定。
 - Media は JSON / CSV 単一 / CSV 4 分割並行の索引が全パケットで一致すること、ディスクキャッシュの往復・破損、
   サムネイル一括（172 枚 ≤6 秒・実 PTS 一致）、波形の旧実装一致、IPlaybackRecovery を固定。
 - Export は moov サンプル表経路と ffprobe 経路の一致、改変検出（4 点を 32KB 反転）、
   priming の有無の両経路、元動画削除の通しと負のケース（Standard のみ・出力改変・出力削除・ハードリンク）を固定。
+- Storage は receipt の一時ファイル→flush→置換、残骸 partial の掃除、JSON の置換と読み取りの直列化、
+  記録が rename より前に残ること（`CommitAsync(persistRecord)`）を固定。
 
 ## 7. 確定した内部契約
 
 1. 境界: `Sin = max{k in K | k <= Rin}`、`Sout = min{k in K ∪ {videoEOF} | k >= Rout}`。映像は `Sin <= PTS < Sout`。
+   比較は交差乗算で**分子も含める**（`audioPts × audioTB.Num × videoTB.Den` ⟷ `videoPts × videoTB.Num × audioTB.Den`）。
+   保存計画は安全境界の外・完全重複を含まない（`ExportableClipSelector`）。計画の区間は実際に保存する
+   パケット列の端点（`VideoSelection.FirstPts` / `LastEndPts`）で、宣言値と一致する。
 2. 出力時刻: 全トラック共通で `元の PTS - Sin`。トラックごとに 0 へ詰めない。
 3. 出力 timescale: 映像と音声の time_base の LCM（本素材 1/384000）。
 4. 音声: 区間と重なる完全な access unit に加え、直前 access unit を物理保持する（`ExportPlanOptions.IncludeAudioPriming`
@@ -146,12 +253,17 @@ priming を物理保持しない経路（出力 153,920,473 bytes・物理 538 �
    どちらの経路も計画と出力が食い違えば検証で不合格になる。
 5. 元ファイル指紋: `SourceIdentity.Sha256` は開いた直後は空。`SameContentAs` は両方計算済みのときだけ true。
    保存前に確定する（Desktop は開いた直後に低優先度で先読みし、サイズ・更新時刻の不変を確認して使う）。
-6. 保存: 一意な `.cliptrim-partial.mp4` へ直書き → Standard 検証 → `FlushFileBuffers` → 上書きなし rename → receipt。
+6. 保存: 一意な `.cliptrim-partial.mp4` へ直書き → Standard 検証 → `FlushFileBuffers` → **receipt を記録** →
+   上書きなし rename。記録が rename より先なので、途中でプロセスが落ちても「出力あり・receipt なし」にならない。
+   同じ rangeId の残骸 partial は保存開始時に片付ける（検証が恒久的に失敗するのを防ぐ）。
 7. 元動画の削除: Strong 検証済みの receipt がある場合だけ可能。UI が組み立てた receipt は使わず、
    保存領域の receipt を読み直してから削除する。編集中は元動画を `FileAccess.Read` + `FileShare.Read` で保持し、
    他プロセスからの書き換え・削除を防ぐ（削除の直前に解放する）。
 8. 索引: 内容が同一（volume + fileId + size + mtime + ツール同一性）と確認できた場合だけディスクキャッシュを使う。
    取得は CSV の 4 分割並行を既定とし、併合の検査が 1 つでも崩れたら単一パスへ戻す。
+9. 検証の高速経路（moov サンプル表）: サンプル表は構造体配列で持ち、パケット列は実体化しない
+   （45 B/サンプル。8 時間 240fps でも 310 MB 程度）。壊れた表で巨大な配列を作らないよう
+   サンプル数をファイル長と確保予算で制限する。
 
 ## 8. 見た目（UI デザイン）
 
@@ -211,12 +323,15 @@ WinUI の標準テーマ（ThemeResource）を正本に、余白の多いカー�
 
 ## 10. 既知の制約・未達
 
-1. priming 経路は音声のみの MP4 を一時作成する（録画長に比例。実測: 179 秒で 3.7 MB / 抽出 182 ms）。
-   1 時間の録画では約 75 MB。成功・失敗・キャンセルで必ず削除し、1 日より古い残骸は次回保存前に片づけるが、
-   極端に長い録画では区間周辺だけを抽出する方式に変える余地がある。
+1. priming 経路は音声のみの MP4 を一時作成する。**必要な区間だけを `-copyts -ss -t` で切り出す**ようにした
+   （実測: 179 秒の録画で temps 3,583 KiB → **292 KiB**。1 時間録画なら約 75 MB → 約 1 MB）。
+   切り出したファイルの開始 PTS を実測して必要な区間を含むことを確認してから使い、確認できなければ
+   従来どおり全体の複製へ戻る（保存は失敗させない）。成功・失敗・キャンセルで必ず削除し、
+   1 日より古い残骸は次回保存前に片づける。
 2. 切れ目の聴感確認（AAC の立ち上がり）は未実施。実機再生での確認項目として残している。
 3. `CodecConfigHash` は ffprobe から hvcC/esds の実バイトが取れないため代用値（codec_tag + profile +
-   level + extradata_size）。実際の extradata バイトは出力検証側で MP4 から読んで比較している。
+   level + extradata_size）。実際の extradata バイトは出力検証側で MP4 から読んで比較している
+   （映像=hvcC、音声=esds 内の AudioSpecificConfig）。
 4. 検証の高速経路（moov サンプル表）は「編集情報が no-op の MP4」だけに使う。疑わしい場合は ffprobe 経路へ戻す
    （fail-closed）。一般の ffmpeg 生成 MP4 は遅い経路になる。
 5. サムネイル帯は安全境界ごとの色分け表示で、実画像を帯に敷く表示は未実装（一覧カードとホバーは実画像）。

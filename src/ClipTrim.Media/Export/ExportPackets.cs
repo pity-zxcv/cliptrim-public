@@ -172,10 +172,18 @@ internal sealed record ExportPacket(
     }
 }
 
-/// <summary>元動画のパケット列（stream 毎）。ordinal は ffprobe の読み出し順。</summary>
+/// <summary>
+/// 元動画のパケット列（stream 毎）。ordinal は ffprobe の読み出し順。
+/// </summary>
+/// <remarks>
+/// moov のサンプル表から読む場合は、パケット列を実体化せず必要になった時点で
+/// サンプル表から組み立てる。実体化すると、長尺録画で「サンプル表」と
+/// 「パケット列」が同時にメモリ乗って二重になるため。
+/// </remarks>
 internal sealed class SourcePacketTable
 {
-    private readonly Dictionary<int, IReadOnlyList<ExportPacket>> _tracks;
+    private readonly Dictionary<int, IReadOnlyList<ExportPacket>>? _tracks;
+    private readonly Dictionary<int, Mp4SampleTrack>? _sampleTracks;
 
     public SourcePacketTable(IEnumerable<ExportPacket> packets)
     {
@@ -194,14 +202,31 @@ internal sealed class SourcePacketTable
         _tracks = grouped.ToDictionary(pair => pair.Key, pair => (IReadOnlyList<ExportPacket>)pair.Value);
     }
 
-    public IReadOnlyList<ExportPacket> Track(int streamIndex) =>
-        _tracks.TryGetValue(streamIndex, out var track) ? track : Array.Empty<ExportPacket>();
-
-    public int Count(int streamIndex) => Track(streamIndex).Count;
+    /// <summary>moov のサンプル表を直接引く（パケット列を作らない）。</summary>
+    public SourcePacketTable(IReadOnlyDictionary<int, Mp4SampleTrack> sampleTracks)
+    {
+        _sampleTracks = new Dictionary<int, Mp4SampleTrack>(sampleTracks);
+    }
 
     public ExportPacket? TryGet(int streamIndex, int ordinal)
     {
-        var track = Track(streamIndex);
-        return ordinal >= 0 && ordinal < track.Count ? track[ordinal] : null;
+        if (_sampleTracks is not null)
+        {
+            if (!_sampleTracks.TryGetValue(streamIndex, out var track)) return null;
+            if (ordinal < 0 || ordinal >= track.SampleCount) return null;
+            var sample = track.SampleAt(ordinal);
+            return new ExportPacket(
+                streamIndex,
+                sample.Pts,
+                sample.Dts,
+                sample.Duration,
+                sample.Position,
+                sample.Size,
+                sample.IsKey ? "K__" : "___",
+                null);
+        }
+
+        if (_tracks is null || !_tracks.TryGetValue(streamIndex, out var list)) return null;
+        return ordinal >= 0 && ordinal < list.Count ? list[ordinal] : null;
     }
 }

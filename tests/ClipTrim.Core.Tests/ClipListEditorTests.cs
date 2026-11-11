@@ -143,6 +143,37 @@ public sealed class ClipListEditorTests
     // ---- 吸着の境界条件 ----
 
     [Fact]
+    public void クリップ中央のドラッグは長さを保って開始位置を動かす()
+    {
+        var editor = EditorWithCompleteClip(33000, 63000);
+        var id = editor.State.Clips[0].Id;
+
+        var result = editor.SetClipPosition(id, 49000);
+
+        Assert.True(result.Changed);
+        Assert.Equal(EditNotificationCode.ClipMoved, result.Notification.Code);
+        var clip = editor.State.Find(id)!;
+        Assert.Equal(48000, clip.StartPts);
+        Assert.Equal(80000, clip.EndPts);
+        Assert.Equal(32000, clip.EndPts - clip.StartPts);
+    }
+
+    [Fact]
+    public void クリップ移動は映像終端を越えない()
+    {
+        var editor = EditorWithCompleteClip(33000, 63000);
+        var id = editor.State.Clips[0].Id;
+
+        var result = editor.SetClipPosition(id, long.MaxValue);
+
+        Assert.True(result.Changed);
+        var clip = editor.State.Find(id)!;
+        Assert.True(clip.StartPts >= 0);
+        Assert.True(clip.EndPts <= editor.Planner.VideoEndPts);
+        Assert.Equal(32000, clip.EndPts - clip.StartPts);
+    }
+
+    [Fact]
     public void ちょうど安全境界の位置でIを押すとその境界のままになる()
     {
         var editor = CreateEditor();

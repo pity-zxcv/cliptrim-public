@@ -184,6 +184,37 @@ public sealed class ClipListEditor
         return CommitClip(updated, EditNotificationCode.EndChanged);
     }
 
+    /// <summary>クリップ中央のドラッグ: 長さを保ったまま開始位置を安全境界へ吸着させる。</summary>
+    public EditResult SetClipPosition(Guid clipId, long requestedStartPts)
+    {
+        var clip = State.Find(clipId);
+        if (clip is not { StartPts: { } start, EndPts: { } end })
+        {
+            return EditResult.Unchanged(State, EditNotificationCode.RangeIncomplete, clipId);
+        }
+
+        var duration = end - start;
+        var latestStart = Math.Max(Planner.VideoStartPts, Planner.VideoEndPts - duration);
+        var requested = Math.Clamp(requestedStartPts, Planner.VideoStartPts, latestStart);
+        var newStart = Planner.SnapStartPts(requested);
+        if (newStart > latestStart) newStart = Planner.SnapStartPts(latestStart);
+        if (newStart < Planner.VideoStartPts) newStart = Planner.VideoStartPts;
+        var newEnd = checked(newStart + duration);
+        if (newEnd > Planner.VideoEndPts || !Planner.IsOnSafeBoundary(newStart, newEnd))
+        {
+            return EditResult.Unchanged(State, EditNotificationCode.RangeOffBoundary, clipId);
+        }
+
+        var updated = clip with
+        {
+            StartPts = newStart,
+            EndPts = newEnd,
+            RequestedInPts = requested,
+            RequestedOutPts = checked(requested + duration),
+        };
+        return CommitClip(updated, EditNotificationCode.ClipMoved);
+    }
+
     /// <summary>
     /// クリップレーンの空き部分のドラッグ: 両端を吸着させた新しいクリップを作り、対象にする（ui-spec §4.2）。
     /// 開始 &gt;= 終了は拒否し、完成範囲が既存クリップと完全に重複する場合も拒否する（§4.5）。
@@ -407,7 +438,7 @@ public sealed class ClipListEditor
                 continue;
             }
 
-            if (!IsStartBoundary(start) || !IsEndBoundary(end))
+            if (!Planner.IsStartBoundary(start) || !Planner.IsEndBoundary(end))
             {
                 issues.Add(new EditNotification(EditNotificationCode.RangeOffBoundary, clip.Id, "安全境界の上にありません"));
                 continue;
@@ -428,6 +459,18 @@ public sealed class ClipListEditor
 
         return issues;
     }
+
+    /// <summary>
+    /// 保存対象になるクリップの一覧。安全境界の外・空・逆転・完全重複は含まない。
+    /// 容量見積もりと保存計画が同じ対象を使うためのもの。
+    /// </summary>
+    public IReadOnlyList<CutRange> ExportableClips() => ExportableClipSelector.Select(Planner, State);
+
+    /// <summary>
+    /// 保存を妨げるクリップの指摘（安全境界の外・完全重複）。未完成は含めない（除外してよいので）。
+    /// 保存ボタンを無効にする理由に使う（ui-spec §4.5・§6）。
+    /// </summary>
+    public IReadOnlyList<EditNotification> BlockingExportIssues() => ExportableClipSelector.BlockingIssues(Planner, State);
 
     /// <summary>確定済み編集の履歴上限（ui-spec §4.5: 100 操作）。</summary>
     public const int UndoLimit = 100;
@@ -555,17 +598,5 @@ public sealed class ClipListEditor
 
         State = snapshot with { TargetClipId = targetClipId };
         return new EditResult(State, new EditNotification(code), true);
-    }
-
-    private bool IsStartBoundary(long pts)
-    {
-        if (Planner.Boundaries.Contains(pts)) return true;
-        return pts == Planner.VideoStartPts;
-    }
-
-    private bool IsEndBoundary(long pts)
-    {
-        if (pts == Planner.VideoEndPts) return true;
-        return Planner.Boundaries.Contains(pts);
     }
 }

@@ -90,6 +90,7 @@ internal sealed class AppHost
         _fileDialogs = new ShellFileDialogService(
             () => window.Handle,
             visible => window.SetPreviewVisible(visible),
+            () => _view?.ViewModel.HasSource == true,
             PauseForDialogAsync,
             ResumeAfterDialogAsync);
 
@@ -116,6 +117,8 @@ internal sealed class AppHost
 
         _view = new MainView(Services);
         _view.AttachPreviewSurface(window);
+        _view.AttachWindowChrome(window);
+        Log.Write("window chrome: attached to MainWindow (drag/minimize/maximize/close)");
 
         // 初回表示と索引完成の実測（technical-spec §11 の性能目標を確認するため）。
         playback.StateChanged += (_, state) =>
@@ -278,6 +281,8 @@ internal sealed class AppHost
 
     public async Task ShutdownAsync()
     {
+        // 終了時の最終保存。自動保存のデバウンスで取りこぼした編集を残す（ui-spec §11）。
+        _view?.ViewModel.FlushSessionNow();
         _sourceLease.Release();
         if (_playback is not null)
         {

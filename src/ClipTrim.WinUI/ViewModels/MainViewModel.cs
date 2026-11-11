@@ -111,6 +111,8 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
     private double _indexProgress;
     private string _loadingStageText = string.Empty;
     private CancellationTokenSource? _indexCts;
+    private readonly SemaphoreSlim _openGate = new(1, 1);
+    private bool _isOpening;
 
     // 索引完成前の印（斜線付きの「境界を計算中」）
     private readonly List<(long? StartPts, long? EndPts)> _pendingClips = new();
@@ -124,6 +126,7 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
     private bool _isPositionInputVisible;
     private string _positionInputText = string.Empty;
     private int _boundaryCheckPhase;
+    private long? _playingClipEndPts;
 
     // 録画一覧
     private IReadOnlyList<RecordingListItem> _recordings = Array.Empty<RecordingListItem>();
@@ -146,8 +149,14 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
     private readonly HashSet<string> _savedClipKeys = new(StringComparer.Ordinal);
     private readonly HashSet<string> _existingOutputNames = new(StringComparer.OrdinalIgnoreCase);
 
+    // 保存対象の判定（安全境界の外・完全重複のクリップを保存対象から外す）
+    private IReadOnlyList<CutRange> _exportableClips = Array.Empty<CutRange>();
+    private IReadOnlyList<EditNotification> _blockingExportIssues = Array.Empty<EditNotification>();
+
     // 強検証・削除
     private StrongVerificationState? _strongVerification;
+    private Guid _strongVerificationRunId;
+    private bool _sourceDeletionBlocked;
 
     // 汎用
     private bool _helpVisible;
@@ -182,10 +191,13 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
             nameof(NotificationHasDetail),
             nameof(NotificationIsProblem));
 
-        OpenCommand = new RelayCommand(() => _ = OpenFromPickerAsync());
+        OpenCommand = new RelayCommand(() => _ = OpenFromPickerAsync(), () => CanOpenVideo);
         PreviousRecordingCommand = new RelayCommand(() => _ = SwitchRecordingAsync(-1), () => CanGoPreviousRecording);
         NextRecordingCommand = new RelayCommand(() => _ = SwitchRecordingAsync(1), () => CanGoNextRecording);
         PlayPauseCommand = new RelayCommand(() => _ = ExecuteCommandAsync(UiCommand.TogglePlay), () => CanPlay);
+        MarkInCommand = new RelayCommand(() => _ = ExecuteCommandAsync(UiCommand.SetIn), () => CanEditRangeByMouse);
+        MarkOutCommand = new RelayCommand(() => _ = ExecuteCommandAsync(UiCommand.SetOut), () => CanEditRangeByMouse);
+        DeleteTargetClipCommand = new RelayCommand(() => _ = ExecuteCommandAsync(UiCommand.DeleteClip), () => CanDeleteTargetClip);
         ToggleLoopCommand = new RelayCommand(ToggleLoop);
         ToggleHelpCommand = new RelayCommand(() => IsHelpVisible = !IsHelpVisible);
         CloseHelpCommand = new RelayCommand(() => IsHelpVisible = false);
@@ -228,13 +240,7 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
     /// await の継続を必ず UI スレッドで続ける。呼び出し元の SynchronizationContext に依存しない
     /// （無いスレッドから戻ると XAML のバインディングを別スレッドから叩いて落ちる）。
     /// </summary>
-    private Task EnsureUiThreadAsync()
-    {
-        if (_ui.IsOnUiThread) return Task.CompletedTask;
-        var completion = new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously);
-        _ui.Post(() => completion.TrySetResult(null));
-        return completion.Task;
-    }
+    private UiThreadAwaitable EnsureUiThreadAsync() => new(_ui);
 
     /// <summary>タイムラインの描画データが変わった。View はここで子要素を作り直す。</summary>
     public event EventHandler? TimelineChanged;
@@ -362,6 +368,12 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
 
     public bool CanPlay => _canPlay && _screen is UiScreenState.Editing or UiScreenState.Loading or UiScreenState.Exporting;
 
+    public bool CanEditRangeByMouse => HasSource && _screen is UiScreenState.Editing or UiScreenState.Loading;
+
+    public bool CanDeleteTargetClip => CanEditRangeByMouse && _clips.Target is not null;
+
+    public bool CanOpenVideo => !_isOpening && _screen != UiScreenState.Exporting;
+
     public bool IsPlaying => _isPlaying;
 
     public string PlayPauseGlyph => _isPlaying ? "\uE769" : "\uE768";
@@ -428,16 +440,45 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
     }
 
     public string SaveButtonText => UiRules.ExportButtonText(
-        _clips.CompleteClips.Count,
-        _clips.IncompleteClips.Count);
+        _exportableClips.Count,
+        _clips.IncompleteClips.Count,
+        _blockingExportIssues.Count);
 
-    public bool CanExport => UiRules.CanExport(_screen, _index is not null, _clips.CompleteClips.Count, StorageUsable);
+    public bool CanExport => UiRules.CanExport(
+        _screen,
+        _index is not null,
+        _exportableClips.Count,
+        StorageUsable,
+        _blockingExportIssues.Count);
 
     public string ExportDisabledReasonText => _screen is UiScreenState.Saved or UiScreenState.PartialSuccess
         ? "保存が終わっています（編集に戻ると再度保存できます）"
-        : UiRules.ExportDisabledReason(_screen, _index is not null, _clips.CompleteClips.Count, StorageUsable, _storage?.Problem) ?? string.Empty;
+        : UiRules.ExportDisabledReason(
+            _screen,
+            _index is not null,
+            _exportableClips.Count,
+            StorageUsable,
+            _storage?.Problem,
+            ExportBlockedReasonText) ?? string.Empty;
 
     public bool ExportDisabledReasonVisible => !string.IsNullOrEmpty(ExportDisabledReasonText);
+
+    /// <summary>
+    /// 保存できないクリップの理由（保存バーの無効理由に出る）。
+    /// 安全境界の外・完全重複のクリップがあるときは保存しない（ui-spec §4.5・§6）。
+    /// </summary>
+    public string ExportBlockedReasonText
+    {
+        get
+        {
+            if (_blockingExportIssues.Count == 0) return string.Empty;
+            var first = _blockingExportIssues[0];
+            var reason = EditNotificationText.For(first.Code, LabelForId(first.ClipId)) ?? "理由が不明です";
+            return _blockingExportIssues.Count == 1
+                ? "保存できないクリップがあります: " + reason
+                : "保存できないクリップが" + _blockingExportIssues.Count + "件あります: " + reason;
+        }
+    }
 
     public bool IsStorageProblem => _storage is { Problem: not null };
 
@@ -482,17 +523,21 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
     {
         get
         {
+            if (_sourceDeletionBlocked) return "再試行したため元動画削除は無効です";
             if (_strongVerification is { Ready: true }) return "元動画を削除して容量を確保（" + FreedByDeletingText + "）";
             if (_strongVerification is { Running: true, Fraction: { } fraction }) return "確認中 " + UiText.Percent(fraction);
             return "元動画を削除して容量を確保（確認待ち）";
         }
     }
 
-    public bool CanRequestDelete => UiRules.CanDeleteSource(
+    public bool CanRequestDelete => !_sourceDeletionBlocked && UiRules.CanDeleteSource(
         _screen,
         _strongVerification?.Ready == true,
-        _exportRun?.AllSucceeded == true,
+        _exportRun?.AllSucceeded == true && AllCompleteClipsAreSaved,
         _outputCheckFailed);
+
+    private bool AllCompleteClipsAreSaved =>
+        _clips.CompleteClips.Count > 0 && _clips.CompleteClips.All(clip => _savedClipKeys.Contains(KeyOf(clip)));
 
     public bool IsStrongVerificationVisible => _screen is UiScreenState.Saved or UiScreenState.PartialSuccess or UiScreenState.ConfirmDelete;
 
@@ -594,7 +639,8 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
         "Ctrl+Enter: 保存",
         "? / F1: この一覧",
         string.Empty,
-        "タイムライン: 空き部分をドラッグで作成、両端のハンドルで境界変更、Ctrl+ホイールで拡大",
+        "マウス: 空き部分をドラッグで作成、両端で開始/終了を調整、中央をドラッグで移動",
+        "タイムライン: 右クリックで再生・分割・名前変更・削除、Ctrl+ホイールで拡大",
     });
 
     public double TimelineWidthDip
@@ -663,6 +709,12 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
     public ICommand NextRecordingCommand { get; }
 
     public ICommand PlayPauseCommand { get; }
+
+    public ICommand MarkInCommand { get; }
+
+    public ICommand MarkOutCommand { get; }
+
+    public ICommand DeleteTargetClipCommand { get; }
 
     public ICommand ToggleLoopCommand { get; }
 
@@ -876,7 +928,36 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
     public async Task OpenAsync(string path, CancellationToken cancellationToken = default)
     {
         if (string.IsNullOrWhiteSpace(path)) return;
+        if (_screen == UiScreenState.Exporting)
+        {
+            _notification.SetResult("保存が終わってから別の動画を開いてください");
+            return;
+        }
 
+        await _openGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        await EnsureUiThreadAsync().ConfigureAwait(false);
+        _isOpening = true;
+        UpdateCommandStates();
+        try
+        {
+            if (_screen == UiScreenState.Exporting)
+            {
+                _notification.SetResult("保存が終わってから別の動画を開いてください");
+                return;
+            }
+            await OpenCoreAsync(path, cancellationToken).ConfigureAwait(false);
+            await EnsureUiThreadAsync().ConfigureAwait(false);
+        }
+        finally
+        {
+            _isOpening = false;
+            _openGate.Release();
+            UpdateCommandStates();
+        }
+    }
+
+    private async Task OpenCoreAsync(string path, CancellationToken cancellationToken)
+    {
         // 段階ごとの所要を残す（どこで待たされるかを切り分ける。ui-spec §3）。
         var openWatch = Stopwatch.StartNew();
         var probeDoneMs = 0.0;
@@ -893,6 +974,9 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
         _playbackFailureDetail = string.Empty;
         _thumbnailPrefetchCts?.Cancel();
         _hoverGeneration++;
+        _hoverThumbnails.Clear();
+        _hoverThumbnailOrder.Clear();
+        _hoverThumbnail = null;
         _pendingClips.Clear();
         _indexCts?.Cancel();
         _indexCts?.Dispose();
@@ -907,8 +991,10 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
         _exportRun = null;
         _currentPlan = null;
         _strongVerification = null;
+        _strongVerificationRunId = Guid.Empty;
         _clipStatus.Clear();
         _savedClipKeys.Clear();
+        _sourceDeletionBlocked = false;
         _exportResults.Clear();
         Timeline.Clear();
         Clips.Clear();
@@ -1036,7 +1122,28 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
 
         try
         {
-            var index = await _services.Indexer.BuildAsync(_sourcePath, progress, _indexCts.Token).ConfigureAwait(true);
+            PacketIndex index;
+            if (_services.Indexer is IValidatedPacketIndexer validated)
+            {
+                var outcome = await validated.BuildValidatedAsync(_sourcePath, progress, _indexCts.Token).ConfigureAwait(true);
+                if (!outcome.Eligibility.IsSupported)
+                {
+                    await EnsureUiThreadAsync().ConfigureAwait(false);
+                    _isIndexing = false;
+                    _loadingStageText = string.Empty;
+                    _screen = UiScreenState.Editing;
+                    _notification.SetProblem(
+                        "この動画は安全に無劣化保存できません",
+                        string.Join(Environment.NewLine, outcome.Eligibility.Blocking.Select(issue => issue.Message)));
+                    OnPropertiesChanged(nameof(IsIndexing), nameof(LoadingStageText), nameof(CanExport), nameof(ExportDisabledReasonText));
+                    return;
+                }
+                index = outcome.Index;
+            }
+            else
+            {
+                index = await _services.Indexer.BuildAsync(_sourcePath, progress, _indexCts.Token).ConfigureAwait(true);
+            }
             await EnsureUiThreadAsync().ConfigureAwait(false);
             _index = index;
             _planner = new CutPlanner(index);
@@ -1315,6 +1422,11 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
     {
         if (_disposed) return;
         _playheadPts = Math.Clamp(position.VideoPts, 0, Math.Max(_videoEndPts, 0));
+        if (_playingClipEndPts is { } clipEnd && position.IsPlaying && _playheadPts >= clipEnd)
+        {
+            _playingClipEndPts = null;
+            _ = _services.Playback.PauseAsync();
+        }
         OnPropertiesChanged(nameof(PositionText), nameof(FrameText), nameof(PlayheadSeconds));
         if (position.IsPlaying != _isPlaying)
         {
@@ -1449,6 +1561,7 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
 
     private async Task SeekAsync(long pts)
     {
+        _playingClipEndPts = null;
         var clamped = Math.Clamp(pts, 0, Math.Max(0, _videoEndPts - _frameDuration));
         _playheadPts = clamped;
         OnPropertiesChanged(nameof(PositionText), nameof(FrameText), nameof(PlayheadSeconds));
@@ -1678,6 +1791,7 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
         await EnsureUiThreadAsync().ConfigureAwait(false);
         await ApplyLoopAsync().ConfigureAwait(true);
         await EnsureUiThreadAsync().ConfigureAwait(false);
+        _playingClipEndPts = loop ? null : target.EndPts;
         await _services.Playback.PlayAsync().ConfigureAwait(true);
         await EnsureUiThreadAsync().ConfigureAwait(false);
     }
@@ -1854,9 +1968,36 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
         return new ClipSet(clips, target, 1);
     }
 
+    /// <summary>
+    /// 保存対象になるクリップと、保存を妨げるクリップの指摘を取り直す。
+    /// 容量見積もり・保存ボタン・保存可否が同じ対象を見るようにするため、ここで一度だけ計算する。
+    /// </summary>
+    private void RefreshExportableClips()
+    {
+        if (_session is null || _index is null)
+        {
+            _exportableClips = Array.Empty<CutRange>();
+            _blockingExportIssues = Array.Empty<EditNotification>();
+            return;
+        }
+
+        try
+        {
+            _exportableClips = _session.ExportableClips();
+            _blockingExportIssues = _session.BlockingExportIssues();
+        }
+        catch (Exception)
+        {
+            // 判定できなくても編集は続けられる。保存は Core 側の計画でも除外される。
+            _exportableClips = Array.Empty<CutRange>();
+            _blockingExportIssues = Array.Empty<EditNotification>();
+        }
+    }
+
     /// <summary>一覧を再構築する。既存の行は作り直さず、値だけを更新して選択とフォーカスを保つ。</summary>
     private void RebuildClips()
     {
+        RefreshExportableClips();
         var states = new List<(ClipCardState State, bool Pending)>();
         var ordered = _clips.OrderedClips;
         for (var i = 0; i < ordered.Count; i++)
@@ -2043,7 +2184,9 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
         }
         try
         {
-            _estimate = CapacityEstimator.EstimateProject(_index, _clips.CompleteClips);
+            // 保存対象になるクリップだけで見積もる（保存しないクリップを数えない）。
+            RefreshExportableClips();
+            _estimate = CapacityEstimator.EstimateProject(_index, _exportableClips);
         }
         catch (Exception)
         {
@@ -2113,7 +2256,25 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
             return;
         }
 
+        // 保存できないクリップがあれば保存しない（画面に見えるクリップが保存されないまま
+        // 「保存成功」になり、後から元動画を削除すると場面を失うため）。
+        RefreshExportableClips();
+        if (_blockingExportIssues.Count > 0)
+        {
+            _notification.SetProblem(ExportBlockedReasonText, "該当のクリップを一覧から削除するか、境界を安全境界へ戻してください。");
+            return;
+        }
+
+        if (_exportableClips.Count == 0)
+        {
+            _notification.SetResult("保存できるクリップがありません");
+            return;
+        }
+
         // 保存計画は Core の ExportPlanBuilder で作る（UI 側の簡易計画は使わない）。
+        _sourceDeletionBlocked = false;
+        _strongVerificationRunId = Guid.Empty;
+        _strongVerification = null;
         _currentPlan = ExportPlanBuilder.Build(_index, _clips, _sourceFileName, _outputDirectory, ReadExistingOutputNames());
         _exportResults.Clear();
         _clipStatus.Clear();
@@ -2264,6 +2425,11 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
 
         var subset = new ClipSet(_clips.Clips.Where(c => failed.Contains(c.Id)).ToList(), _clips.TargetClipId, _clips.Revision);
         var plan = ExportPlanBuilder.Build(_index, subset, _sourceFileName, _outputDirectory, ReadExistingOutputNames());
+        // 再試行は失敗分だけの計画になる。以前成功した出力も含む一括強検証をまだ持たないため、
+        // このセッションでは元動画の削除を許可しない（安全側に倒す）。
+        _sourceDeletionBlocked = true;
+        _strongVerificationRunId = Guid.Empty;
+        _strongVerification = null;
         _currentPlan = plan;
         _exportCts?.Dispose();
         _exportCts = new CancellationTokenSource();
@@ -2277,6 +2443,10 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
             await EnsureUiThreadAsync().ConfigureAwait(false);
             await CompleteExportAsync(run).ConfigureAwait(true);
             await EnsureUiThreadAsync().ConfigureAwait(false);
+            if (run.AllSucceeded)
+            {
+                _notification.SetResult("再試行分を保存しました。元動画の削除は無効です");
+            }
         }
         catch (OperationCanceledException)
         {
@@ -2372,7 +2542,10 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
 
     private void StartStrongVerification(ExportPlan plan, ExportRunResult run)
     {
-        _strongVerification = new StrongVerificationState(true, false, 0, "出力を最後まで復号しています");
+        var runId = Guid.NewGuid();
+        _strongVerificationRunId = runId;
+        _strongVerification = new StrongVerificationState(true, false, 0, "出力を最後まで復号しています")
+            { PlanId = plan.PlanId, VerificationRunId = runId };
         OnPropertiesChanged(
             nameof(DeleteSourceButtonText),
             nameof(IsStrongVerificationVisible),
@@ -2383,23 +2556,29 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
         // 検証中は再生を止める（ui-spec §7）。確認そのものは裏で続ける。
         if (_isPlaying) _ = _services.Playback.PauseAsync();
 
-        _ = Task.Run(async () =>
+        // 開始はUIからの順序を維持する。重い検証自体はサービスが裏で実行する。
+        _ = BeginVerificationAsync();
+        async Task BeginVerificationAsync()
         {
             try
             {
-                await _services.SourceDeletion.StartStrongVerificationAsync(run, plan).ConfigureAwait(false);
+                await _services.SourceDeletion.StartStrongVerificationAsync(run, plan, verificationRunId: runId).ConfigureAwait(false);
             }
             catch (Exception)
             {
-                // 強検証の失敗は「削除不可」として扱う。状態は StateChanged で受け取る。
+                OnStrongVerificationChanged(this,
+                    new StrongVerificationState(false, false, null, "強検証を開始できませんでした")
+                        { PlanId = plan.PlanId, VerificationRunId = runId });
             }
-        });
+        }
     }
 
     private void OnStrongVerificationChanged(object? sender, StrongVerificationState state) =>
         _ui.Post(() =>
         {
-            if (_disposed) return;
+            if (_disposed || _strongVerificationRunId == Guid.Empty
+                || state.VerificationRunId != _strongVerificationRunId
+                || !string.Equals(state.PlanId, _currentPlan?.PlanId, StringComparison.Ordinal)) return;
             _strongVerification = state;
             OnPropertiesChanged(
                 nameof(DeleteSourceButtonText),
@@ -2540,6 +2719,25 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
         }
     }
 
+    /// <summary>
+    /// 終了時の最終保存（同期）。自動保存は 500ms のデバウンスなので、
+    /// 終了直前の編集がデバウンス待ちの間に失われる。終了時は同期で残す（ui-spec §11）。
+    /// </summary>
+    public void FlushSessionNow()
+    {
+        try
+        {
+            if (_sourcePath is null || _index is null) return;
+            var state = BuildSessionState();
+            if (state is null) return;
+            _services.Session.SaveNow(state);
+        }
+        catch (Exception)
+        {
+            // 終了時の保存失敗は致命ではない（編集状態は失われるが操作は止めない）。
+        }
+    }
+
     private async Task PersistSessionAsync()
     {
         if (_sourcePath is null || _index is null) return;
@@ -2578,6 +2776,8 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
             var restored = _session.Load(new ClipSet(ranges, state.TargetClipId, Math.Max(1, _clips.Revision)));
             _clips = restored.State;
             _playheadPts = state.PlayheadPts;
+            await _services.Playback.SeekAsync(_playheadPts).ConfigureAwait(false);
+            await EnsureUiThreadAsync().ConfigureAwait(false);
             if (_durationSeconds > 0 && state.Zoom > 0)
             {
                 var span = Math.Clamp(_durationSeconds / state.Zoom, TimelineMetrics.MinimumSpanSeconds, _durationSeconds);
@@ -2891,6 +3091,16 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
         ApplyEdit(session => isStart ? session.SetStartPts(clipId, pts) : session.SetEndPts(clipId, pts));
     }
 
+    /// <summary>クリップ中央のドラッグ。長さを保ったまま開始位置を移動する。</summary>
+    public void MoveClipBySeconds(Guid clipId, double secondsDelta)
+    {
+        if (_session is null || _screen is not (UiScreenState.Editing or UiScreenState.Loading)) return;
+        if (_clips.Find(clipId)?.StartPts is not { } start) return;
+        var deltaPts = _videoTimeBase.FromSeconds(secondsDelta);
+        var requested = start + deltaPts;
+        ApplyEdit(session => session.SetClipPosition(clipId, requested));
+    }
+
     /// <summary>空き部分のドラッグ確定。1回の編集として扱う（ui-spec §4.2）。</summary>
     public void CreateClipFromDrag(double startSeconds, double endSeconds)
     {
@@ -3017,6 +3227,7 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
             nameof(SaveButtonText),
             nameof(ExportDisabledReasonText),
             nameof(ExportDisabledReasonVisible),
+            nameof(ExportBlockedReasonText),
             nameof(OutputDirectoryText),
             nameof(FreeSpaceText),
             nameof(EstimatedIncreaseText),
@@ -3075,6 +3286,9 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
         (PreviousRecordingCommand as RelayCommand)?.RaiseCanExecuteChanged();
         (NextRecordingCommand as RelayCommand)?.RaiseCanExecuteChanged();
         (PlayPauseCommand as RelayCommand)?.RaiseCanExecuteChanged();
+        (MarkInCommand as RelayCommand)?.RaiseCanExecuteChanged();
+        (MarkOutCommand as RelayCommand)?.RaiseCanExecuteChanged();
+        (DeleteTargetClipCommand as RelayCommand)?.RaiseCanExecuteChanged();
         (ExportCommand as RelayCommand)?.RaiseCanExecuteChanged();
         (CancelExportCommand as RelayCommand)?.RaiseCanExecuteChanged();
         (RetryFailedCommand as RelayCommand)?.RaiseCanExecuteChanged();
@@ -3321,6 +3535,9 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
         _services.Playback.PositionChanged -= OnPlaybackPosition;
         _services.Playback.StateChanged -= OnPlaybackStateChanged;
         _services.SourceDeletion.StateChanged -= OnStrongVerificationChanged;
+
+        // 終了時の最終保存。自動保存のデバウンスが終わる前に状態を確実に残す（ui-spec §11）。
+        FlushSessionNow();
 
         _notificationTimer?.Dispose();
         _notificationTimer = null;

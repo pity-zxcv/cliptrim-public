@@ -152,8 +152,9 @@ public sealed class MpvPlaybackControllerTests
 
         var trackList = await controller.GetTrackListAsync();
         Assert.NotNull(trackList);
-        Assert.Equal(JsonValueKind.Array, trackList!.Value.ValueKind);
-        foreach (var track in trackList.Value.EnumerateArray())
+        using var trackListDocument = JsonDocument.Parse(trackList!);
+        Assert.Equal(JsonValueKind.Array, trackListDocument.RootElement.ValueKind);
+        foreach (var track in trackListDocument.RootElement.EnumerateArray())
         {
             _output.WriteLine("track: " + track.GetRawText());
         }

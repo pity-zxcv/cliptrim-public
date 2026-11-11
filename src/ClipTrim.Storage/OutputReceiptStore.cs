@@ -20,6 +20,12 @@ public sealed class OutputReceiptStore : IOutputReceiptSink
 
     private readonly ClipTrimPaths _paths;
 
+    /// <summary>
+    /// 記録の読み書きを直列化する。receipt は「読んで（source path を引き継ぎ）→ 書く」の
+    /// 手順なので、途中で別の読み書きが挟まると source path が失われる。
+    /// </summary>
+    private readonly object _gate = new();
+
     public OutputReceiptStore(ClipTrimPaths? paths = null)
     {
         _paths = paths ?? ClipTrimPaths.Default;
@@ -41,8 +47,11 @@ public sealed class OutputReceiptStore : IOutputReceiptSink
     public Task<OutputReceipt?> TryLoadAsync(string planId, Guid rangeId, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        var record = AtomicJsonFile.Read<OutputReceiptFile>(GetPath(planId, rangeId));
-        return Task.FromResult(record is null ? null : ToReceipt(record));
+        lock (_gate)
+        {
+            var record = AtomicJsonFile.Read<OutputReceiptFile>(GetPath(planId, rangeId));
+            return Task.FromResult(record is null ? null : ToReceipt(record));
+        }
     }
 
     /// <summary>記録に残した元動画のパスを返す（記録が無い・旧形式のときは null）。</summary>
@@ -50,8 +59,11 @@ public sealed class OutputReceiptStore : IOutputReceiptSink
     {
         try
         {
-            var record = AtomicJsonFile.Read<OutputReceiptFile>(GetPath(planId, rangeId));
-            return string.IsNullOrWhiteSpace(record?.SourcePath) ? null : record!.SourcePath;
+            lock (_gate)
+            {
+                var record = AtomicJsonFile.Read<OutputReceiptFile>(GetPath(planId, rangeId));
+                return string.IsNullOrWhiteSpace(record?.SourcePath) ? null : record!.SourcePath;
+            }
         }
         catch (Exception exception) when (exception is IOException or System.Text.Json.JsonException)
         {
@@ -61,23 +73,26 @@ public sealed class OutputReceiptStore : IOutputReceiptSink
 
     public Task<IReadOnlyList<OutputReceipt>> LoadAllAsync(CancellationToken cancellationToken = default)
     {
-        var receipts = new List<OutputReceipt>();
-        if (!Directory.Exists(_paths.ReceiptsDirectory)) return Task.FromResult<IReadOnlyList<OutputReceipt>>(receipts);
-        foreach (var path in Directory.EnumerateFiles(_paths.ReceiptsDirectory, "*.json"))
+        lock (_gate)
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            try
+            var receipts = new List<OutputReceipt>();
+            if (!Directory.Exists(_paths.ReceiptsDirectory)) return Task.FromResult<IReadOnlyList<OutputReceipt>>(receipts);
+            foreach (var path in Directory.EnumerateFiles(_paths.ReceiptsDirectory, "*.json"))
             {
-                var record = AtomicJsonFile.Read<OutputReceiptFile>(path);
-                if (record is not null) receipts.Add(ToReceipt(record));
+                cancellationToken.ThrowIfCancellationRequested();
+                try
+                {
+                    var record = AtomicJsonFile.Read<OutputReceiptFile>(path);
+                    if (record is not null) receipts.Add(ToReceipt(record));
+                }
+                catch (Exception exception) when (exception is IOException or System.Text.Json.JsonException)
+                {
+                    // 読めない記録は無視する（保存の成功判定には使わない）。
+                }
             }
-            catch (Exception exception) when (exception is IOException or System.Text.Json.JsonException)
-            {
-                // 読めない記録は無視する（保存の成功判定には使わない）。
-            }
-        }
 
-        return Task.FromResult<IReadOnlyList<OutputReceipt>>(receipts);
+            return Task.FromResult<IReadOnlyList<OutputReceipt>>(receipts);
+        }
     }
 
     /// <summary>
@@ -102,6 +117,14 @@ public sealed class OutputReceiptStore : IOutputReceiptSink
     /// 壊れた JSON・必須項目が読めない記録は消さない。削除に失敗した記録も残す（次回に回す）。
     /// </summary>
     public Task<ReceiptCleanupReport> CleanupWithReportAsync(DateTimeOffset olderThan, CancellationToken cancellationToken = default)
+    {
+        lock (_gate)
+        {
+            return CleanupCoreAsync(olderThan, cancellationToken);
+        }
+    }
+
+    private Task<ReceiptCleanupReport> CleanupCoreAsync(DateTimeOffset olderThan, CancellationToken cancellationToken)
     {
         var removedPaths = new List<string>();
         var scanned = 0;
@@ -188,9 +211,13 @@ public sealed class OutputReceiptStore : IOutputReceiptSink
     {
         ArgumentNullException.ThrowIfNull(receipt);
         cancellationToken.ThrowIfCancellationRequested();
-        var path = GetPath(receipt.PlanId, receipt.RangeId);
-        var resolvedSource = string.IsNullOrWhiteSpace(sourcePath) ? ReadExistingSourcePath(path) : Path.GetFullPath(sourcePath);
-        AtomicJsonFile.Write(path, ToFile(receipt, resolvedSource));
+        lock (_gate)
+        {
+            var path = GetPath(receipt.PlanId, receipt.RangeId);
+            var resolvedSource = string.IsNullOrWhiteSpace(sourcePath) ? ReadExistingSourcePath(path) : Path.GetFullPath(sourcePath);
+            AtomicJsonFile.Write(path, ToFile(receipt, resolvedSource));
+        }
+
         return Task.CompletedTask;
     }
 

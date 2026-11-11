@@ -34,6 +34,18 @@ public interface IPacketIndexer
     Task<PacketIndex> BuildAsync(string path, IProgress<IndexProgress>? progress = null, CancellationToken cancellationToken = default);
 }
 
+/// <summary>索引そのものと、索引から判明した保存可否。</summary>
+public sealed record PacketIndexBuildOutcome(PacketIndex Index, EligibilityResult Eligibility);
+
+/// <summary>索引側のBlocking判定まで返せる索引器。UIは保存可否をこの結果で決める。</summary>
+public interface IValidatedPacketIndexer
+{
+    Task<PacketIndexBuildOutcome> BuildValidatedAsync(
+        string path,
+        IProgress<IndexProgress>? progress = null,
+        CancellationToken cancellationToken = default);
+}
+
 public enum PlaybackState
 {
     Idle,

@@ -21,6 +21,13 @@ public sealed record AudioTrackSelection(
     bool PrimingIsPresented);
 
 /// <summary>1クリップ分の保存計画。連続 ordinal 区間で表現するため、全パケットを列挙しなくても照合できる。</summary>
+/// <param name="VideoInPts">
+/// 実際に保存する映像の先頭 PTS（映像 time_base）。出力の提示時刻の原点になる。
+/// <see cref="Video"/> の選択結果そのものなので、宣言値と実体が食い違わない。
+/// </param>
+/// <param name="VideoOutPtsExclusive">
+/// 実際に保存する映像の終端 PTS（排他）。<c>VideoInPts</c> との差が保存される長さになる。
+/// </param>
 public sealed record ExportClip(
     Guid RangeId,
     string OutputFileName,

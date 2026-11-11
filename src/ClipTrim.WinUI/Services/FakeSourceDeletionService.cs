@@ -20,7 +20,7 @@ public sealed class FakeSourceDeletionService : ISourceDeletionService, IDisposa
 
     public event EventHandler<StrongVerificationState>? StateChanged;
 
-    public async Task<StrongVerificationState> StartStrongVerificationAsync(ExportRunResult result, ExportPlan plan, CancellationToken cancellationToken = default)
+    public async Task<StrongVerificationState> StartStrongVerificationAsync(ExportRunResult result, ExportPlan plan, CancellationToken cancellationToken = default, Guid? verificationRunId = null)
     {
         ArgumentNullException.ThrowIfNull(result);
         ArgumentNullException.ThrowIfNull(plan);
@@ -34,26 +34,36 @@ public sealed class FakeSourceDeletionService : ISourceDeletionService, IDisposa
             cts = _cts;
         }
 
-        SetState(new StrongVerificationState(true, false, 0, "出力を最後まで復号しています"));
+        var token = cts.Token;
+        var runId = verificationRunId ?? Guid.NewGuid();
+        void Publish(StrongVerificationState state)
+        {
+            lock (_gate)
+            {
+                if (!ReferenceEquals(_cts, cts)) return;
+                SetState(state with { PlanId = plan.PlanId, VerificationRunId = runId });
+            }
+        }
+        Publish(new StrongVerificationState(true, false, 0, "出力を最後まで復号しています"));
 
         const int steps = 20;
         try
         {
             for (var i = 1; i <= steps; i++)
             {
-                await Task.Delay(TimeSpan.FromMilliseconds(Math.Max(1, Duration.TotalMilliseconds / steps)), cts.Token).ConfigureAwait(false);
+                await Task.Delay(TimeSpan.FromMilliseconds(Math.Max(1, Duration.TotalMilliseconds / steps)), token).ConfigureAwait(false);
                 var fraction = (double)i / steps;
                 var message = fraction < 0.6 ? "出力を最後まで復号しています"
                     : fraction < 0.9 ? "圧縮パケットを再照合しています"
                     : "削除条件を確認しています";
-                SetState(new StrongVerificationState(true, false, fraction, message));
+                Publish(new StrongVerificationState(true, false, fraction, message));
             }
-            SetState(new StrongVerificationState(false, true, 1, "準備完了", result.Clips));
+            Publish(new StrongVerificationState(false, true, 1, "準備完了", result.Clips));
             return _state;
         }
         catch (OperationCanceledException)
         {
-            SetState(new StrongVerificationState(false, false, null, "確認を中止しました"));
+            Publish(new StrongVerificationState(false, false, null, "確認を中止しました"));
             return _state;
         }
     }

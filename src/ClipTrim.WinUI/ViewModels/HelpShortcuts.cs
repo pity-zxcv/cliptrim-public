@@ -37,5 +37,8 @@ public static class HelpShortcutTable
         new HelpShortcut("Ctrl+PageUp Down", "前 / 次の録画", Widest),
         new HelpShortcut("Ctrl+Enter", "保存", Wide),
         new HelpShortcut("? F1", "この一覧", Narrow),
+        new HelpShortcut("マウス", "タイムラインの空き部分をドラッグして作成", Widest),
+        new HelpShortcut("マウス", "クリップ両端をドラッグして開始・終了を調整", Widest),
+        new HelpShortcut("マウス", "クリップ中央をドラッグして移動 / 右クリックでメニュー", Widest),
     };
 }

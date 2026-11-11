@@ -367,6 +367,12 @@ public sealed class FfmpegExportService : IExportService
     /// <summary>
     /// 音声のみの MP4 を作る（codec config を保つため raw/ADTS にしない）。
     /// 置き場所はキャッシュ配下の一時領域で、名前は一意にする（同時実行や残骸と衝突させない）。
+    /// <para>
+    /// 必要な区間だけ切り出せれば、録画全体で複製らない（1 時間録画で約 75 MB → 約 1 MB）。
+    /// 切り出しは <c>-copyts</c> で行い、切り出したファイルの開始 PTS を実測して
+    /// 必要な区間を含んでいることを確認する。確認できなければ全体の複製へ戻る
+    /// （保存は失敗させない）。
+    /// </para>
     /// </summary>
     private async Task<PrimingAudioSource> ExtractPrimingAudioAsync(
         ExportPlan plan,
@@ -379,10 +385,103 @@ public sealed class FfmpegExportService : IExportService
         var stream = sourceProbe.Streams.FirstOrDefault(candidate => candidate.Index == streamIndex)
                      ?? throw new SourceChangedException($"保存計画の音声ストリーム {streamIndex} が元動画にありません。");
         Directory.CreateDirectory(_primingTempDirectory);
-        var path = Path.Combine(
-            _primingTempDirectory,
-            "priming." + plan.PlanId + "." + Guid.NewGuid().ToString("N")[..8]
-            + ".cliptrim-audio" + streamIndex.ToString(CultureInfo.InvariantCulture) + ".m4a");
+
+        var range = PrimingAudioWindow.Collect(plan, streamIndex);
+        if (!range.IsEmpty)
+        {
+            var windowed = await TryExtractWindowAsync(plan, stream, streamIndex, ffmpeg, range, progress, cancellationToken)
+                .ConfigureAwait(false);
+            if (windowed is not null) return windowed;
+        }
+
+        return await ExtractWholeAudioAsync(plan, stream, streamIndex, ffmpeg, progress, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// 必要な区間だけを切り出して音声のみの MP4 を作る。
+    /// 検証を通らなかったときは null（呼び出し側が全体複製へ戻る）。
+    /// </summary>
+    private async Task<PrimingAudioSource?> TryExtractWindowAsync(
+        ExportPlan plan,
+        FfprobeStreamInfo stream,
+        int streamIndex,
+        MediaTool ffmpeg,
+        PrimingAudioWindow.Range range,
+        IProgress<ExportProgress>? progress,
+        CancellationToken cancellationToken)
+    {
+        var path = BuildPrimingAudioPath(plan, streamIndex);
+        var arguments = new List<string>
+        {
+            "-hide_banner",
+            "-nostdin",
+            "-v", "error",
+            "-y",
+            // 元の時刻を保ったまま切り出す（切り出したファイルの開始 PTS を実測するため）。
+            "-copyts",
+            "-ss", PrimingAudioWindow.StartSeconds(range, stream.TimeBase),
+            "-t", PrimingAudioWindow.LengthSeconds(range, stream.TimeBase),
+            "-i", plan.Source.CanonicalPath,
+            "-map", "0:" + streamIndex.ToString(CultureInfo.InvariantCulture),
+            "-c", "copy",
+            path,
+        };
+
+        var run = await ExportProcess
+            .RunAsync(ffmpeg.ExecutablePath, arguments, timeout: ExportProcess.DefaultSaveTimeout, cancellationToken: cancellationToken)
+            .ConfigureAwait(false);
+        if (run.Canceled) throw new OperationCanceledException(cancellationToken);
+        if (!run.Succeeded || run.TimedOut)
+        {
+            TryDelete(path, progress);
+            return null;
+        }
+
+        if (!File.Exists(path) || new FileInfo(path).Length == 0)
+        {
+            TryDelete(path, progress);
+            return null;
+        }
+
+        // 切り出したファイルの実際の開始 PTS を読み、 필요한区間を含んでいるか確認する。
+        FfprobeDocument extracted;
+        try
+        {
+            extracted = await _ffprobe.GetDocumentAsync(path, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            TryDelete(path, progress);
+            return null;
+        }
+
+        var extractedStream = extracted.AudioStreams.FirstOrDefault();
+        if (extractedStream?.StartPts is not { } startPts || extractedStream.TimeBase != stream.TimeBase)
+        {
+            TryDelete(path, progress);
+            return null;
+        }
+
+        if (!PrimingAudioWindow.Covers(range, startPts, extractedStream.DurationTicks ?? 0))
+        {
+            // 必要な区間がそろっていない（境界の当たり方でごくまれに起きる）。全体複製へ戻る。
+            TryDelete(path, progress);
+            return null;
+        }
+
+        return new PrimingAudioSource(path, startPts, stream.TimeBase);
+    }
+
+    /// <summary>録画の音声トラック全体を複製する（従来の経路・フォールバック）。</summary>
+    private async Task<PrimingAudioSource> ExtractWholeAudioAsync(
+        ExportPlan plan,
+        FfprobeStreamInfo stream,
+        int streamIndex,
+        MediaTool ffmpeg,
+        IProgress<ExportProgress>? progress,
+        CancellationToken cancellationToken)
+    {
+        var path = BuildPrimingAudioPath(plan, streamIndex);
         var arguments = new List<string>
         {
             "-hide_banner",
@@ -395,9 +494,17 @@ public sealed class FfmpegExportService : IExportService
             path,
         };
         var run = await ExportProcess
-            .RunAsync(ffmpeg.ExecutablePath, arguments, cancellationToken: cancellationToken)
+            .RunAsync(ffmpeg.ExecutablePath, arguments, timeout: ExportProcess.DefaultSaveTimeout, cancellationToken: cancellationToken)
             .ConfigureAwait(false);
         if (run.Canceled) throw new OperationCanceledException(cancellationToken);
+        if (run.TimedOut)
+        {
+            TryDelete(path, progress);
+            throw new VerificationToolException(
+                $"音声のみの複製が {ExportProcess.DefaultSaveTimeout.TotalMinutes:0} 分以内に終わりませんでした",
+                run.StandardError);
+        }
+
         if (!run.Succeeded)
         {
             TryDelete(path, progress);
@@ -415,6 +522,13 @@ public sealed class FfmpegExportService : IExportService
         var startPts = stream.StartPts ?? 0;
         return new PrimingAudioSource(path, startPts, stream.TimeBase);
     }
+
+    /// <summary>音声のみの複製の一時ファイル名（一意にする）。</summary>
+    private string BuildPrimingAudioPath(ExportPlan plan, int streamIndex) =>
+        Path.Combine(
+            _primingTempDirectory,
+            "priming." + plan.PlanId + "." + Guid.NewGuid().ToString("N")[..8]
+            + ".cliptrim-audio" + streamIndex.ToString(CultureInfo.InvariantCulture) + ".m4a");
 
     private static void DeletePrimingAudio(
         IReadOnlyDictionary<int, PrimingAudioSource> primingAudio,
@@ -443,6 +557,36 @@ public sealed class FfmpegExportService : IExportService
 
     /// <summary>事前に複製した音声のみの入力（元動画の音声タイムラインを持つ）。</summary>
     public sealed record PrimingAudioSource(string Path, long StartPts, TimeBase TimeBase);
+
+    /// <summary>
+    /// ffmpeg の失敗理由を組み立てる。stderr の先頭（先頭数行）と末尾（要約）を両方出す。
+    /// ffmpeg のエラー要約は末尾に出るため、先頭だけだと原因が分からない。
+    /// </summary>
+    private static string DescribeFailure(ExportProcessResult run, StringBuilder stderr)
+    {
+        var parts = new List<string>();
+        var head = run.StandardErrorLines;
+        if (head.Count > 0)
+        {
+            parts.Add(string.Join(" / ", head.Take(3)));
+        }
+        else if (stderr.Length > 0)
+        {
+            parts.Add(stderr.ToString().Trim());
+        }
+
+        var tail = run.StandardErrorTailLines;
+        if (tail.Count > 0)
+        {
+            var tailText = string.Join(" / ", tail);
+            if (!parts.Any(part => part.Contains(tailText, StringComparison.Ordinal)))
+            {
+                parts.Add(tailText);
+            }
+        }
+
+        return parts.Count == 0 ? "理由不明" : string.Join(" / ", parts);
+    }
 
     /// <summary>秒の文字列。10進10桁で丸め、開始は切り上げ・時間は切り下げる（境界の取り違えを防ぐ）。</summary>
     public static string FormatSeconds(long ticks, TimeBase timeBase, bool roundUp)
@@ -550,10 +694,10 @@ public sealed class FfmpegExportService : IExportService
                         {
                             if (stderr.Length < 16 * 1024) stderr.Append(line).Append('\n');
                         },
+                        timeout: ExportProcess.DefaultSaveTimeout,
                         cancellationToken: cancellationToken)
                     .ConfigureAwait(false);
-            }
-            catch (Exception exception) when (exception is not OperationCanceledException)
+            }            catch (Exception exception) when (exception is not OperationCanceledException)
             {
                 await SafeAbortAsync(transaction).ConfigureAwait(false);
                 return Failed(clip, ExportErrorCodes.FfmpegFailed, Truncate($"ffmpeg を起動できません: {exception.Message}"));
@@ -565,13 +709,19 @@ public sealed class FfmpegExportService : IExportService
                 return Failed(clip, ExportErrorCodes.Cancelled, "キャンセルされました");
             }
 
+            if (run.TimedOut)
+            {
+                await SafeAbortAsync(transaction).ConfigureAwait(false);
+                return Failed(
+                    clip,
+                    ExportErrorCodes.FfmpegFailed,
+                    Truncate($"ffmpeg が {ExportProcess.DefaultSaveTimeout.TotalMinutes:0} 分以内に終了しませんでした（保存先の I/O が停止している可能性があります）"));
+            }
+
             if (!run.Succeeded)
             {
                 await SafeAbortAsync(transaction).ConfigureAwait(false);
-                var message = run.StandardErrorLines.Count > 0
-                    ? string.Join(" / ", run.StandardErrorLines.Take(3))
-                    : stderr.ToString().Trim();
-                return Failed(clip, ExportErrorCodes.FfmpegFailed, Truncate($"ffmpeg が終了コード {run.ExitCode} で失敗しました: {message}"));
+                return Failed(clip, ExportErrorCodes.FfmpegFailed, Truncate($"ffmpeg が終了コード {run.ExitCode} で失敗しました: {DescribeFailure(run, stderr)}"));
             }
 
             progress?.Report(ClipProgress(ExportStage.Verifying, clip, index, total));
@@ -594,35 +744,30 @@ public sealed class FfmpegExportService : IExportService
             progress?.Report(ClipProgress(ExportStage.Committing, clip, index, total));
             var partialIdentity = Win32FileIdentityReader.Read(transaction.PartialPath);
             var sha256 = await FileFingerprint.ComputeSha256Async(transaction.PartialPath, cancellationToken: cancellationToken).ConfigureAwait(false);
-            var committed = await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
 
-            if (_receipts is not null)
-            {
-                var receipt = new OutputReceipt(
-                    clip.RangeId,
-                    committed.Path,
-                    committed.Identity.VolumeSerial,
-                    committed.Identity.FileId,
-                    sha256,
-                    committed.Identity.Size,
-                    plan.PlanId,
-                    plan.EditRevision,
-                    DateTimeOffset.Now,
-                    VerificationLevel.Standard,
-                    true,
-                    plan.Source.Sha256);
-                try
+            // receipt は rename の前に残す（トランザクション側で行う）。
+            // rename と receipt の間でプロセスが落ちても「出力があるのに receipt が無い」状態にならない。
+            Func<CommittedOutput, CancellationToken, Task>? persistRecord = _receipts is null
+                ? null
+                : async (committed, ct) =>
                 {
-                    await _receipts.SaveAsync(receipt, cancellationToken).ConfigureAwait(false);
-                }
-                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
-                {
-                    progress?.Report(new ExportProgress(
-                        ExportStage.Committing,
-                        new ExportClipProgress(index + 1, total, ExportStage.Committing, clip.OutputFileName),
-                        Truncate($"receipt を記録できませんでした（出力は保存済み）: {exception.Message}")));
-                }
-            }
+                    var receipt = new OutputReceipt(
+                        clip.RangeId,
+                        committed.Path,
+                        committed.Identity.VolumeSerial,
+                        committed.Identity.FileId,
+                        sha256,
+                        committed.Identity.Size,
+                        plan.PlanId,
+                        plan.EditRevision,
+                        DateTimeOffset.Now,
+                        VerificationLevel.Standard,
+                        true,
+                        plan.Source.Sha256);
+                    await _receipts.SaveAsync(receipt, ct).ConfigureAwait(false);
+                };
+
+            var committed = await transaction.CommitAsync(persistRecord, cancellationToken).ConfigureAwait(false);
 
             if (partialIdentity.Size != committed.Identity.Size)
             {
@@ -690,6 +835,7 @@ public sealed class FfmpegExportService : IExportService
             if (fallback is { Succeeded: true })
             {
                 _audioPrimingRoutes[clip.RangeId] = AudioPrimingRoute.FallbackSingleInput;
+                fallback = fallback with { EffectiveClip = singleInputClip };
             }
 
             return fallback;
@@ -716,6 +862,7 @@ public sealed class FfmpegExportService : IExportService
         if (retried is { Succeeded: true })
         {
             _audioPrimingRoutes[clip.RangeId] = AudioPrimingRoute.FallbackSingleInput;
+            retried = retried with { EffectiveClip = singleInputClip };
         }
 
         return retried;

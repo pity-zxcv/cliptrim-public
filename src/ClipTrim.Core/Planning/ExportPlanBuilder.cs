@@ -87,8 +87,15 @@ public sealed record ExportPlanOptions
 /// sample bytes + max(2%, 4 MiB)（technical-spec §8.3）。
 /// </description></item>
 /// <item><description>
-/// 開始・終了が未設定、空・逆転、映像フレーム0件のクリップは計画に含めない。除外理由は
-/// <see cref="ClipListEditor.ValidateBeforeExport"/> が返す。呼び出し側は必ず両方を使う。
+/// 開始・終了が未設定、空・逆転、映像フレーム0件のクリップは計画に含めない。
+/// 安全境界（映像の独立復号開始点）の上にない範囲と、完全に重複した範囲も計画に含めない（fail-closed）。
+/// 除外の判定は <see cref="ExportableClipSelector"/> に集約し、保存前検査
+/// （<see cref="ClipListEditor.ValidateBeforeExport"/>）と同じ規則を使う。
+/// </description></item>
+/// <item><description>
+/// <see cref="ExportClip.VideoInPts"/> と <see cref="ExportClip.VideoOutPtsExclusive"/> は
+/// 宣言された希望範囲ではなく、<b>実際に保存するパケット列の端点</b>（<see cref="VideoSelection.FirstPts"/> /
+/// <see cref="VideoSelection.LastEndPts"/>）になる。画面に表示した範囲＝保存される範囲を計画の段階で保証する。
 /// </description></item>
 /// </list>
 /// </remarks>
@@ -162,8 +169,14 @@ public sealed class ExportPlanBuilder
         var usedNames = new List<string>(existingFileNames);
         var planned = new List<ExportClip>();
 
+        // 保存できるクリップだけを対象にする（安全境界の外・空・逆転・完全重複は除外）。
+        // 判定は UI の保存前検査と同じ規則を使う（ExportableClipSelector）。
+        var exportable = ExportableClipSelector.Select(_planner, clips);
+        var exportableIds = exportable.Select(clip => clip.Id).ToHashSet();
+
         foreach (var clip in clips.OrderedClips)
         {
+            if (!exportableIds.Contains(clip.Id)) continue;
             if (clip.StartPts is not { } start || clip.EndPts is not { } end) continue;
             if (end <= start) continue;
 
@@ -214,8 +227,9 @@ public sealed class ExportPlanBuilder
                 outputFileName,
                 DisplayNameOf(clip, ordinal),
                 ordinal,
-                start,
-                end,
+                // 宣言値ではなく実際に保存するパケット列の端点を使う（表示範囲＝保存範囲）。
+                selection.FirstPts,
+                selection.LastEndPts,
                 videoCount,
                 selection,
                 audioSelections,

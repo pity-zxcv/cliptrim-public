@@ -28,9 +28,22 @@ public sealed class SessionStore : ISessionStore
 
     public Task SaveAsync(EditingSessionState state, CancellationToken cancellationToken = default)
     {
-        ArgumentNullException.ThrowIfNull(state);
         cancellationToken.ThrowIfCancellationRequested();
-        var record = new SessionFile(
+        SaveNow(state);
+        return Task.CompletedTask;
+    }
+
+    /// <summary>
+    /// 同期保存。終了時の最終 flush 用。自動保存のデバウンスで取りこぼした最後の編集を残す（ui-spec §11）。
+    /// </summary>
+    public void SaveNow(EditingSessionState state)
+    {
+        ArgumentNullException.ThrowIfNull(state);
+        AtomicJsonFile.Write(GetPath(state.Source.CanonicalPath), ToRecord(state));
+    }
+
+    private static SessionFile ToRecord(EditingSessionState state) =>
+        new(
             CurrentSchemaVersion,
             new SessionSourceFile(
                 state.Source.CanonicalPath,
@@ -45,17 +58,12 @@ public sealed class SessionStore : ISessionStore
             state.PlayheadPts.ToString(CultureInfo.InvariantCulture),
             state.Zoom,
             state.SavedAt.ToString("O", CultureInfo.InvariantCulture));
-        AtomicJsonFile.Write(GetPath(state.Source.CanonicalPath), record);
-        return Task.CompletedTask;
-    }
 
     public Task<EditingSessionState?> TryLoadAsync(string sourcePath, CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(sourcePath);
         cancellationToken.ThrowIfCancellationRequested();
-        var record = AtomicJsonFile.Read<SessionFile>(GetPath(sourcePath));
-        if (record is null || record.SchemaVersion > CurrentSchemaVersion) return Task.FromResult<EditingSessionState?>(null);
-        return Task.FromResult<EditingSessionState?>(ToState(record));
+        return Task.FromResult(TryReadState(GetPath(sourcePath)));
     }
 
     public Task<IReadOnlyList<EditingSessionState>> LoadRecentAsync(int max, CancellationToken cancellationToken = default)
@@ -66,16 +74,7 @@ public sealed class SessionStore : ISessionStore
         foreach (var path in Directory.EnumerateFiles(_paths.SessionsDirectory, "*.json"))
         {
             cancellationToken.ThrowIfCancellationRequested();
-            try
-            {
-                var record = AtomicJsonFile.Read<SessionFile>(path);
-                if (record is null || record.SchemaVersion > CurrentSchemaVersion) continue;
-                states.Add(ToState(record));
-            }
-            catch (Exception exception) when (exception is IOException or System.Text.Json.JsonException)
-            {
-                // 壊れたセッションは捨てる。編集状態の破棄は自動保存の失敗としてUIが扱う。
-            }
+            if (TryReadState(path) is { } state) states.Add(state);
         }
 
         return Task.FromResult<IReadOnlyList<EditingSessionState>>(states.OrderByDescending(state => state.SavedAt).Take(max).ToList());
@@ -118,6 +117,29 @@ public sealed class SessionStore : ISessionStore
             record.Zoom,
             ParseTimestamp(record.SavedAt) ?? DateTimeOffset.MinValue,
             record.SchemaVersion);
+    }
+
+    private static EditingSessionState? TryReadState(string path)
+    {
+        try
+        {
+            var record = AtomicJsonFile.Read<SessionFile>(path);
+            // JSON の参照型は、非 nullable の DTO でも欠落・null になりうる。
+            // 読めない1件のために正常な履歴まで失わないよう、変換前に確認する。
+            if (record is null || record.SchemaVersion != CurrentSchemaVersion
+                || record.Source is null || string.IsNullOrWhiteSpace(record.Source.CanonicalPath)
+                || record.Clips is null || record.Clips.Any(clip => clip is null))
+            {
+                return null;
+            }
+
+            return ToState(record);
+        }
+        catch (Exception exception) when (exception is IOException or System.Text.Json.JsonException or UnauthorizedAccessException)
+        {
+            // ファイルは残し、復元・一覧への採用だけを見送る。
+            return null;
+        }
     }
 
     private static long ParseLong(string? text) =>

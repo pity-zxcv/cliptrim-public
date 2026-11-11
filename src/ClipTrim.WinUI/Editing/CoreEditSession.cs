@@ -50,6 +50,8 @@ public sealed class CoreEditSession : IEditSession
 
     public EditResult SetEndPts(Guid clipId, long requestedPts) => _editor.SetEndPts(clipId, requestedPts);
 
+    public EditResult SetClipPosition(Guid clipId, long requestedStartPts) => _editor.SetClipPosition(clipId, requestedStartPts);
+
     public EditResult AddClip(long requestedStartPts, long requestedEndPts) => _editor.AddClip(requestedStartPts, requestedEndPts);
 
     public EditResult Undo() => _editor.Undo();
@@ -59,4 +61,8 @@ public sealed class CoreEditSession : IEditSession
     public EditResult Load(ClipSet state) => _editor.Load(state);
 
     public IReadOnlyList<EditNotification> ValidateBeforeExport() => _editor.ValidateBeforeExport();
+
+    public IReadOnlyList<CutRange> ExportableClips() => _editor.ExportableClips();
+
+    public IReadOnlyList<EditNotification> BlockingExportIssues() => _editor.BlockingExportIssues();
 }

@@ -29,6 +29,21 @@ tests/
   ClipTrim.IntegrationTests/ 実素材/合成素材による保存契約の試験
 ```
 
+## 普段の起動
+
+普段使う場合は、デスクトップまたはスタートメニューの **ClipTrim** をダブルクリックして起動する。
+起動用EXEは `%LOCALAPPDATA%\Programs\ClipTrim\ClipTrim.Desktop.exe`。
+.NET・Windows App SDK・再生/保存ツールを同梱しているため、起動時のビルドやSDK導入は不要。
+起動中に更新した場合は新しい版を`versions`配下へ配置し、ショートカットを更新する。開いている旧版を終了し、デスクトップのClipTrimを開き直すと反映される。
+
+開発中のコードを起動用アプリへ反映する場合:
+
+```powershell
+.\tools\publish-app.ps1
+```
+
+通常はEXEと依存ファイルをまとめたフォルダー形式で保存する。移動する場合はフォルダー全体を移動する。
+
 ## ビルド
 
 このリポジトリは .NET 10 SDK を `.dotnet/` にローカル導入して動かす（システムには入れない）。

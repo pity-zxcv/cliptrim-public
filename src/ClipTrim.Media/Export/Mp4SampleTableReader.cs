@@ -9,14 +9,77 @@ public sealed record Mp4SampleEntry(long Pts, long Dts, int Duration, long Posit
 /// <summary>MP4 の編集情報（edts/elst）1件。提示範囲を決める。</summary>
 public sealed record Mp4EditListEntry(long SegmentDuration, long MediaTime, int MediaRate);
 
-/// <summary>MP4 のトラック1本分のサンプル表。</summary>
-public sealed record Mp4SampleTrack(
-    string HandlerType,
-    long TimeScale,
-    IReadOnlyList<Mp4SampleEntry> Samples,
-    IReadOnlyList<Mp4EditListEntry> EditList)
+/// <summary>
+/// MP4 のトラック1本分のサンプル表。
+/// </summary>
+/// <remarks>
+/// サンプルは構造体配列で持つ。レコードのリストにすると、長尺録画で
+/// 「サンプル表」と「照合用のパケット列」が同時に実体化されメモリが二重になる。
+/// 1サンプルあたり 28 バイト（PTS 8 + DTS 8 + duration 4 + 位置 8）で保持する。
+/// </remarks>
+public sealed class Mp4SampleTrack
 {
+    private readonly long[] _pts;
+    private readonly long[] _dts;
+    private readonly int[] _durations;
+    private readonly long[] _positions;
+    private readonly int[]? _sizes;
+    private readonly int _uniformSize;
+    private readonly bool[]? _sync;
+
+    public Mp4SampleTrack(
+        string handlerType,
+        long timeScale,
+        long[] pts,
+        long[] dts,
+        int[] durations,
+        long[] positions,
+        int[]? sizes,
+        int uniformSize,
+        bool[]? sync,
+        IReadOnlyList<Mp4EditListEntry> editList)
+    {
+        HandlerType = handlerType;
+        TimeScale = timeScale;
+        _pts = pts;
+        _dts = dts;
+        _durations = durations;
+        _positions = positions;
+        _sizes = sizes;
+        _uniformSize = uniformSize;
+        _sync = sync;
+        EditList = editList;
+    }
+
+    public string HandlerType { get; }
+
+    public long TimeScale { get; }
+
+    public IReadOnlyList<Mp4EditListEntry> EditList { get; }
+
     public bool HasEditList => EditList.Count > 0;
+
+    /// <summary>サンプルの数。</summary>
+    public int SampleCount => _pts.Length;
+
+    /// <summary>指定した番目（0 始まり）のサンプル。</summary>
+    public Mp4SampleEntry SampleAt(int ordinal) =>
+        new(
+            _pts[ordinal],
+            _dts[ordinal],
+            _durations[ordinal],
+            _positions[ordinal],
+            SizeAt(ordinal),
+            IsKeyAt(ordinal));
+
+    /// <summary>最後のサンプル。</summary>
+    public Mp4SampleEntry LastSample => SampleAt(SampleCount - 1);
+
+    /// <summary>payload の大きさ。固定サイズのときは配列を持たない。</summary>
+    public int SizeAt(int ordinal) => _sizes is null ? _uniformSize : _sizes[ordinal];
+
+    /// <summary>キーフレームか。stss が無いときは全部キーフレーム。</summary>
+    public bool IsKeyAt(int ordinal) => _sync is null || _sync[ordinal];
 }
 
 /// <summary>MP4 のサンプル表（moov から読んだもの）。</summary>
@@ -48,8 +111,8 @@ public sealed class Mp4SampleTable
         var entry = track.EditList[0];
         if (entry.MediaTime != 0 || entry.MediaRate != 65_536) return false;
         if (entry.SegmentDuration == 0) return true;
-        if (MovieTimeScale <= 0 || track.TimeScale <= 0 || track.Samples.Count == 0) return false;
-        var last = track.Samples[^1];
+        if (MovieTimeScale <= 0 || track.TimeScale <= 0 || track.SampleCount == 0) return false;
+        var last = track.LastSample;
         var trackTicks = last.Dts + last.Duration;
         var inMovieScale = (trackTicks * MovieTimeScale + track.TimeScale - 1) / track.TimeScale;
         return entry.SegmentDuration >= inMovieScale;
@@ -77,6 +140,15 @@ public static class Mp4SampleTableReader
 
     /// <summary>サンプル数の上限（壊れた表で巨大な配列を作らないため）。</summary>
     private const int MaxSamplesPerTrack = 50_000_000;
+
+    /// <summary>
+    /// サンプル表の展開に割り当てる上限。これを超える表は ffprobe 経路へ回す
+    /// （壊れた stsz が大きなサンプル数を主張しても、巨大な配列を作らないようにする）。
+    /// </summary>
+    private const long MaxTableAllocationBytes = 768L * 1024 * 1024;
+
+    /// <summary>サンプル1件あたりの展開サイズ（配列4本とエントリ列の概算）。</summary>
+    private const long EstimatedBytesPerSample = 80;
 
     /// <summary>MP4 のサンプル表を読む。読めない場合は null。</summary>
     public static Mp4SampleTable? TryRead(string path)
@@ -179,7 +251,7 @@ public static class Mp4SampleTableReader
         long timescale = 0;
         var handler = string.Empty;
         var editList = new List<Mp4EditListEntry>();
-        List<Mp4SampleEntry>? samples = null;
+        SampleData? samples = null;
 
         foreach (var child in EnumerateBoxes(data, trak.Start, trak.End))
         {
@@ -214,11 +286,21 @@ public static class Mp4SampleTableReader
         }
 
         if (samples is null || timescale <= 0 || handler.Length != 4) return false;
-        track = new Mp4SampleTrack(handler, timescale, samples, editList);
+        track = new Mp4SampleTrack(
+            handler,
+            timescale,
+            samples.Pts,
+            samples.Dts,
+            samples.Durations,
+            samples.Positions,
+            samples.Sizes,
+            samples.UniformSize,
+            samples.Sync,
+            editList);
         return true;
     }
 
-    private static List<Mp4SampleEntry>? FindSampleTable(byte[] data, Box minf, long fileLength)
+    private static SampleData? FindSampleTable(byte[] data, Box minf, long fileLength)
     {
         foreach (var child in EnumerateBoxes(data, minf.Start, minf.End))
         {
@@ -229,7 +311,7 @@ public static class Mp4SampleTableReader
         return null;
     }
 
-    private static List<Mp4SampleEntry>? BuildSamples(byte[] data, Box stbl, long fileLength)
+    private static SampleData? BuildSamples(byte[] data, Box stbl, long fileLength)
     {
         var timeToSample = new List<(uint Count, uint Delta)>();
         var compositionOffsets = new List<(uint Count, int Offset)>();
@@ -240,7 +322,6 @@ public static class Mp4SampleTableReader
         long uniformSize = -1;
         uint sampleCount = 0;
         uint stsdEntries = 0;
-        var hasCttsVersion1 = false;
 
         foreach (var box in EnumerateBoxes(data, stbl.Start, stbl.End))
         {
@@ -275,8 +356,7 @@ public static class Mp4SampleTableReader
 
                 case "ctts":
                 {
-                    if (!TryReadFullBox(data, ref position, box.End, out var version, out _)) return null;
-                    hasCttsVersion1 = version == 1;
+                    if (!TryReadFullBox(data, ref position, box.End, out _, out _)) return null;
                     if (position + 4 > box.End) return null;
                     var entries = BinaryPrimitives.ReadUInt32BigEndian(data.AsSpan(position, 4));
                     position += 4;
@@ -300,6 +380,10 @@ public static class Mp4SampleTableReader
                     sampleCount = BinaryPrimitives.ReadUInt32BigEndian(data.AsSpan(position + 4, 4));
                     position += 8;
                     if (sampleCount > MaxSamplesPerTrack) return null;
+                    // 壊れた表が巨大なサンプル数を主張しても、巨大な配列を作らないようにする。
+                    // サンプル1件はファイル中に最低1バイト必要なので、ファイル長で上限を掛ける。
+                    if (sampleCount > fileLength) return null;
+                    if ((long)sampleCount * EstimatedBytesPerSample > MaxTableAllocationBytes) return null;
                     if (uniformSize == 0)
                     {
                         if (position + (long)sampleCount * 4 > box.End) return null;
@@ -396,28 +480,47 @@ public static class Mp4SampleTableReader
 
         if (sampleIndex != sampleCount) return null;
 
-        var composition = new long[sampleCount];
-        sampleIndex = 0;
-        foreach (var (count, offset) in compositionOffsets)
+        // 提示PTS は DTS + composition offset。composition が無いときは DTS そのもの。
+        long[] ptsValues;
+        if (compositionOffsets.Count == 0)
         {
-            for (var index = 0; index < count; index++)
+            ptsValues = dtsValues;
+        }
+        else
+        {
+            var composition = new long[sampleCount];
+            sampleIndex = 0;
+            foreach (var (count, offset) in compositionOffsets)
             {
-                if (sampleIndex >= sampleCount) return null;
-                composition[sampleIndex] = offset;
-                sampleIndex++;
+                for (var index = 0; index < count; index++)
+                {
+                    if (sampleIndex >= sampleCount) return null;
+                    composition[sampleIndex] = offset;
+                    sampleIndex++;
+                }
+            }
+
+            if (sampleIndex != 0 && sampleIndex != sampleCount) return null;
+            ptsValues = new long[sampleCount];
+            for (var index = 0; index < sampleCount; index++)
+            {
+                ptsValues[index] = checked(dtsValues[index] + composition[index]);
             }
         }
 
-        if (sampleIndex != 0 && sampleIndex != sampleCount) return null;
-        if (compositionOffsets.Count > 0 && !hasCttsVersion1 && composition.Length == 0) return null;
-        if (compositionOffsets.Count == 0) composition = Array.Empty<long>();
-
         var positions = new long[sampleCount];
         sampleIndex = 0;
+        // stsc の走査は単調に進める（chunk ごとに先頭から探すと O(chunk 数 × stsc エントリ数) になる）。
+        var stscIndex = 0;
+        if (sampleToChunk.Count == 0 || sampleToChunk[0].FirstChunk != 1) return null;
         for (var chunkIndex = 0; chunkIndex < chunkOffsets.Count && sampleIndex < sampleCount; chunkIndex++)
         {
             var chunkNumber = chunkIndex + 1;
-            var perChunk = SamplesPerChunk(sampleToChunk, chunkNumber);
+            while (stscIndex + 1 < sampleToChunk.Count && sampleToChunk[stscIndex + 1].FirstChunk <= chunkNumber) stscIndex++;
+            var entry = sampleToChunk[stscIndex];
+            var perChunk = entry.SamplesPerChunk;
+            // sample description は 1 種類だけを前提にする（複数あるファイルは高速経路を使わない）
+            if (entry.DescriptionIndex != 1) return null;
             if (perChunk <= 0) return null;
             var offset = chunkOffsets[chunkIndex];
             for (var index = 0; index < perChunk && sampleIndex < sampleCount; index++)
@@ -432,34 +535,35 @@ public static class Mp4SampleTableReader
 
         if (sampleIndex != sampleCount) return null;
 
-        var samples = new List<Mp4SampleEntry>((int)Math.Min(sampleCount, (uint)MaxSamplesPerTrack));
+        // stss が無いときは全部キーフレーム。配列を持たない。
+        bool[]? sync = null;
+        if (syncSamples is not null)
+        {
+            sync = new bool[sampleCount];
+            foreach (var ordinal in syncSamples)
+            {
+                if (ordinal >= 1 && ordinal <= sampleCount) sync[ordinal - 1] = true;
+            }
+        }
+
         for (var index = 0; index < sampleCount; index++)
         {
             var size = sizes is null ? checked((int)uniformSize) : sizes[index];
             if (positions[index] < 0 || positions[index] + size > fileLength) return null;
-            var pts = composition.Length == 0 ? dtsValues[index] : checked(dtsValues[index] + composition[index]);
-            var isKey = syncSamples is null || syncSamples.Contains(index + 1);
-            samples.Add(new Mp4SampleEntry(pts, dtsValues[index], durations[index], positions[index], size, isKey));
         }
 
-        return samples;
+        return new SampleData(ptsValues, dtsValues, durations, positions, sizes, checked((int)uniformSize), sync);
     }
 
-    private static uint SamplesPerChunk(List<(uint FirstChunk, uint SamplesPerChunk, uint DescriptionIndex)> entries, long chunkNumber)
-    {
-        var result = 0u;
-        var descriptionIndex = 0u;
-        foreach (var entry in entries)
-        {
-            if (entry.FirstChunk > chunkNumber) break;
-            result = entry.SamplesPerChunk;
-            descriptionIndex = entry.DescriptionIndex;
-        }
-
-        // sample description は 1 種類だけを前提にする（複数あるファイルは高速経路を使わない）
-        if (descriptionIndex != 1) return 0;
-        return result;
-    }
+    /// <summary>サンプル表の展開結果（構造体配列で保持する）。</summary>
+    private sealed record SampleData(
+        long[] Pts,
+        long[] Dts,
+        int[] Durations,
+        long[] Positions,
+        int[]? Sizes,
+        int UniformSize,
+        bool[]? Sync);
 
     private static bool TryReadFullBox(byte[] data, ref int position, int end, out byte version, out uint flags)
     {

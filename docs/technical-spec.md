@@ -141,6 +141,10 @@ Sout = min { k in K or videoEOF | k >= Rout }
 
 安全境界と一致した希望位置は、その境界を維持する。各トラックの先頭パケットを独立に0へ移さない。パケットdurationとcomposition offsetを維持する。必要な音声先行パケットの負時刻は、MP4の編集情報で提示範囲から除外する。
 
+**保存計画は安全境界の外を含まない。** 開始・終了が安全境界（または映像先頭・映像終端）の上にない範囲は、保存計画に入れない（fail-closed）。したがって、画面に表示した範囲＝保存される範囲が計画の段階で保証される。保存計画の区間（`VideoInPts` / `VideoOutPtsExclusive`）は宣言値ではなく、**実際に保存する連続パケット列の端点**にする。完全に重複した範囲も保存計画に入れない（`ExportableClipSelector` が判定を一か所に集約し、容量見積もりと保存前検査と同じ規則を使う）。
+
+time_baseの分子が1でない場合（例 `1001/30000`）もある。映像tickと音声tickの比較は交差乗算に**分子も含める**（`audioPts × audioTB.Numerator × videoTB.Denominator` ⟷ `videoPts × videoTB.Numerator × audioTB.Denominator`）。分子を落とすと音声の選択区間が別物になる。
+
 今回の実録画は映像time_base=1/15360、1フレーム64 tick、安全境界間隔16000 tick。希望10.20〜20.10秒のfixtureは:
 
 ```text
@@ -181,7 +185,11 @@ CLIの`-use_editlist 1`だけで契約を満たしたと判断しない。`-copy
 3. 同一ボリュームの出力を合算し、必要容量を検査する。見積もりはsample bytes＋max(2%, 4 MiB/clip)の管理情報余裕、さらにmax(256 MiB, 合計の5%)の作業余裕を初期値とする。絶対保証ではないため書き込み中も失敗を処理する。
 4. 宛先に排他的に作った一意な一時ファイルへ直書きする。中間のフル動画や結合用コピーを作らない。
 5. 正常終了だけで成功にせず、全パケット照合・時刻・設定・境界復号を検証する。
-6. 出力をFlushFileBuffersし、上書きしないrenameで正式名へ変更する。完了receiptをflushして記録する。
+6. 出力をFlushFileBuffersし、**完了receiptを先に記録してから**、上書きしないrenameで正式名へ変更する。
+   renameとreceiptの記録の間でプロセスが落ちても「出力があるのにreceiptが無い」状態にならないようにする
+   （receiptが無いと出力の検証証拠が失われ、元動画を削除できなくなる）。
+   正式名が衝突して変わる場合は、receiptも同じ名前で記録し直す。
+   記録に失敗した場合はrenameせず、partialを消して保存を失敗扱いにする（fail-closed）。
 7. 次のクリップを処理する。元動画は全処理中保持する。
 
 outputの全ファイルSHA-256は改変検出に使い、sourceとの同一性には使わない。source/outputの同一性はトラック別の`(sample ordinal, size, SHA-256)`列と時刻を照合する。トラック間のinterleave順序は変わってよい。
@@ -191,6 +199,8 @@ MP4 demux時のedit list適用によって先行sampleが隠れる場合があ�
 不明なbitstream filter、fps指定、拡大縮小、音声再圧縮、`-shortest`を保存経路へ入れない。ffprobeのread_intervalsも正確な区間選択ではないため、読んだ結果をsample identityで絞る。
 
 一時ファイル名とreceiptを先に記録し、プロセス異常後はアプリ自身の作成物と特定できるものだけ整理する。クラッシュ直後のrename/receipt不一致は再検証して扱い、成功と推測しない。flushは実施するが、外付け機器や電源断に対する絶対的な永続性までは保証しない。
+
+JSONの記録（セッション・receipt・journal）は、同じパスに対する読み取りと置換を直列化して行う。置換（rename）は宛先を開いているハンドルがあると失敗するため、読み取りは delete 共有を許す共有モードで行い、他プロセスと衝突した場合は共有違反を再試行する。journalの読み書きはプロセス間mutexでも直列化し、別プロセスとの競合で記録を失わないようにする。
 
 ## 9. 元動画の削除
 

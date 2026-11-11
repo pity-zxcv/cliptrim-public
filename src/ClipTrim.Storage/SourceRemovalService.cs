@@ -20,10 +20,9 @@ namespace ClipTrim.Storage;
 /// </summary>
 public sealed class SourceRemovalService : ISourceRemovalService
 {
+    private const uint GenericRead = 0x80000000;
     private const uint DeleteAccess = 0x00010000;
     private const uint FileShareRead = 0x00000001;
-    private const uint FileShareWrite = 0x00000002;
-    private const uint FileShareDelete = 0x00000004;
     private const uint OpenExisting = 3;
     private const int FileDispositionInfoClass = 4;
 
@@ -58,6 +57,8 @@ public sealed class SourceRemovalService : ISourceRemovalService
 
         var receiptsByRange = receipts.ToDictionary(receipt => receipt.RangeId);
         var outputs = new List<string>();
+        // ハッシュ後から削除確定まで出力を開いたままにし、別プロセスによる書き換え・削除を防ぐ。
+        using var outputGuards = new OutputGuardSet();
         foreach (var clip in plan.Clips)
         {
             if (!receiptsByRange.TryGetValue(clip.RangeId, out var receipt))
@@ -81,6 +82,23 @@ public sealed class SourceRemovalService : ISourceRemovalService
                 return new SourceRemovalResult(false, 0, "output-missing", $"出力が見つかりません: {outputPath}");
             }
 
+            FileStream guard;
+            try
+            {
+                guard = new FileStream(outputPath, new FileStreamOptions
+                {
+                    Mode = FileMode.Open,
+                    Access = FileAccess.Read,
+                    Share = FileShare.Read,
+                    Options = FileOptions.Asynchronous | FileOptions.SequentialScan,
+                });
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                return new SourceRemovalResult(false, 0, "output-in-use", $"出力を検証用に排他で開けません: {outputPath}（{exception.Message}）");
+            }
+
+            outputGuards.Add(guard);
             var identity = Win32FileIdentityReader.Read(outputPath);
             if (!string.Equals(identity.VolumeSerial, receipt.VolumeSerial, StringComparison.OrdinalIgnoreCase)
                 || !string.Equals(identity.FileId, receipt.FileId, StringComparison.OrdinalIgnoreCase)
@@ -89,7 +107,7 @@ public sealed class SourceRemovalService : ISourceRemovalService
                 return new SourceRemovalResult(false, 0, "output-changed", $"出力の実体が receipt と一致しません: {outputPath}");
             }
 
-            var sha256 = await FileFingerprint.ComputeSha256Async(outputPath, cancellationToken: cancellationToken).ConfigureAwait(false);
+            var sha256 = await ComputeHandleSha256Async(guard.SafeFileHandle, cancellationToken).ConfigureAwait(false);
             if (!string.Equals(sha256, receipt.Sha256, StringComparison.OrdinalIgnoreCase))
             {
                 return new SourceRemovalResult(false, 0, "output-changed", $"出力の内容指紋が receipt と一致しません: {outputPath}");
@@ -114,10 +132,11 @@ public sealed class SourceRemovalService : ISourceRemovalService
             }
         }
 
+        // 同じハンドルで内容指紋を読み取ってから削除するため、両方の権限が必要。
         using var handle = CreateFileW(
             sourcePath,
-            DeleteAccess,
-            FileShareRead | FileShareWrite | FileShareDelete,
+            GenericRead | DeleteAccess,
+            FileShareRead,
             IntPtr.Zero,
             OpenExisting,
             0,
@@ -186,6 +205,18 @@ public sealed class SourceRemovalService : ISourceRemovalService
         }
 
         return Convert.ToHexString(hasher.GetHashAndReset()).ToLowerInvariant();
+    }
+
+    private sealed class OutputGuardSet : IDisposable
+    {
+        private readonly List<FileStream> _streams = new();
+
+        public void Add(FileStream stream) => _streams.Add(stream);
+
+        public void Dispose()
+        {
+            foreach (var stream in _streams) stream.Dispose();
+        }
     }
 
     [DllImport("kernel32.dll", EntryPoint = "CreateFileW", CharSet = CharSet.Unicode, SetLastError = true, BestFitMapping = false)]

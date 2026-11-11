@@ -13,8 +13,11 @@ public sealed record MpvLaunchOptions
     /// <summary>既定のハードウェアデコード方式。</summary>
     public string HwdecMode { get; init; } = "d3d11va";
 
-    /// <summary>D3D11 アダプター名。内蔵 GPU への誤選択を避けるため名前で指定する。</summary>
-    public string? D3D11AdapterName { get; init; } = "AMD Radeon RX 9070 XT";
+    /// <summary>
+    /// D3D11 アダプター名。null なら D3D11 の既定選択（一般に高性能 GPU）を使う。
+    /// 機種名を固定すると、別の GPU を積んだ環境で mpv 自体が起動できなくなる。
+    /// </summary>
+    public string? D3D11AdapterName { get; init; }
 
     /// <summary>音声出力を使うか。ヘッドレス検証では false にして --ao=null にする。</summary>
     public bool UseAudioOutput { get; init; } = true;

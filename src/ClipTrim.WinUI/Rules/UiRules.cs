@@ -12,25 +12,44 @@ public static class UiRules
         state is UiScreenState.Loading or UiScreenState.Editing;
 
     /// <summary>索引完成までの保存禁止（ui-spec §3）。</summary>
-    public static bool CanExport(UiScreenState state, bool hasIndex, int exportableClipCount, bool storageUsable) =>
-        state == UiScreenState.Editing && hasIndex && exportableClipCount > 0 && storageUsable;
+    /// <param name="blockedClipCount">
+    /// 保存できないクリップの数（安全境界の外・完全重複）。1件でもある間は保存しない
+    /// （画面に見える完成クリップが保存されないまま「保存成功」になるのを防ぐ）。
+    /// </param>
+    public static bool CanExport(
+        UiScreenState state,
+        bool hasIndex,
+        int exportableClipCount,
+        bool storageUsable,
+        int blockedClipCount = 0) =>
+        state == UiScreenState.Editing && hasIndex && exportableClipCount > 0 && storageUsable && blockedClipCount == 0;
 
     /// <summary>保存ボタンを無効にする理由。有効なら null。</summary>
-    public static string? ExportDisabledReason(UiScreenState state, bool hasIndex, int exportableClipCount, bool storageUsable, string? storageProblem)
+    public static string? ExportDisabledReason(
+        UiScreenState state,
+        bool hasIndex,
+        int exportableClipCount,
+        bool storageUsable,
+        string? storageProblem,
+        string? blockedReason = null)
     {
         if (state is UiScreenState.Exporting) return "保存中です";
         if (state is not UiScreenState.Editing) return "動画を開くと保存できます";
         if (!hasIndex) return "境界を計算中です（索引の完成後に保存できます）";
+        if (!string.IsNullOrEmpty(blockedReason)) return blockedReason;
         if (exportableClipCount <= 0) return "完成したクリップがありません";
         if (!storageUsable) return storageProblem ?? "保存先に書き込めません";
         return null;
     }
 
-    /// <summary>保存ボタンの文言。未完成を除外する場合は明示する（ui-spec §4.5）。</summary>
-    public static string ExportButtonText(int exportableCount, int incompleteCount)
+    /// <summary>保存ボタンの文言。除外するクリップがあれば明示する（ui-spec §4.5）。</summary>
+    public static string ExportButtonText(int exportableCount, int incompleteCount, int blockedCount = 0)
     {
         var baseText = exportableCount + "件を保存";
-        return incompleteCount > 0 ? baseText + "（未完成" + incompleteCount + "件を除く）" : baseText;
+        var notes = new List<string>();
+        if (incompleteCount > 0) notes.Add("未完成" + incompleteCount + "件");
+        if (blockedCount > 0) notes.Add("保存不可" + blockedCount + "件");
+        return notes.Count == 0 ? baseText : baseText + "（" + string.Join("・", notes) + "を除く）";
     }
 
     /// <summary>
@@ -43,7 +62,7 @@ public static class UiRules
         bool allClipsSaved,
         bool outputCheckFailed = false) =>
         !outputCheckFailed
-        && (state is UiScreenState.Saved or UiScreenState.ConfirmDelete)
+        && (state is UiScreenState.Editing or UiScreenState.Saved or UiScreenState.ConfirmDelete)
         && strongVerificationReady
         && allClipsSaved;
 

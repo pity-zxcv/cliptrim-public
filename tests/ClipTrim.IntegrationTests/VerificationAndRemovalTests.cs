@@ -58,17 +58,18 @@ public sealed class VerificationAndRemovalTests
         var compared = 0;
         foreach (var stream in probe.Document.Streams)
         {
-            var mine = (stream.IsVideo ? table.VideoTracks[0] : table.AudioTracks[0]).Samples;
+            var track = stream.IsVideo ? table.VideoTracks[0] : table.AudioTracks[0];
             var theirs = reference.Where(packet => packet.StreamIndex == stream.Index).ToList();
-            Assert.Equal(theirs.Count, mine.Count);
+            Assert.Equal(theirs.Count, track.SampleCount);
             for (var index = 0; index < theirs.Count; index++)
             {
-                Assert.Equal(theirs[index].Pts, mine[index].Pts);
-                Assert.Equal(theirs[index].Dts, mine[index].Dts);
-                Assert.Equal(theirs[index].Duration, mine[index].Duration);
-                Assert.Equal(theirs[index].Position, mine[index].Position);
-                Assert.Equal(theirs[index].Size, mine[index].Size);
-                Assert.Equal(theirs[index].IsKey, mine[index].IsKey);
+                var mine = track.SampleAt(index);
+                Assert.Equal(theirs[index].Pts, mine.Pts);
+                Assert.Equal(theirs[index].Dts, mine.Dts);
+                Assert.Equal(theirs[index].Duration, mine.Duration);
+                Assert.Equal(theirs[index].Position, mine.Position);
+                Assert.Equal(theirs[index].Size, mine.Size);
+                Assert.Equal(theirs[index].IsKey, mine.IsKey);
             }
 
             compared += theirs.Count;
@@ -93,8 +94,8 @@ public sealed class VerificationAndRemovalTests
         Assert.NotNull(table);
         Assert.Equal(2, table!.Tracks.Count);
         Assert.All(table.Tracks, track => Assert.True(table.HasNoOpEditList(track), "実素材の編集情報が no-op として扱えません"));
-        Assert.Equal(42_976, table.VideoTracks[0].Samples.Count);
-        Assert.Equal(8_393, table.AudioTracks[0].Samples.Count);
+        Assert.Equal(42_976, table.VideoTracks[0].SampleCount);
+        Assert.Equal(8_393, table.AudioTracks[0].SampleCount);
 
         var locator = MediaToolLocator.CreateDefault();
         await AssertMatchesFfprobeAsync(locator, source, expectNoOpEditList: true);
@@ -255,6 +256,8 @@ public sealed class VerificationAndRemovalTests
         var standardReceipt = await setup.Receipts.TryLoadAsync(setup.Plan.PlanId, clip.RangeId);
         Assert.NotNull(standardReceipt);
         Assert.Equal(VerificationLevel.Standard, standardReceipt!.VerifiedLevel);
+        Assert.Equal(64, setup.Plan.Source.Sha256.Length);
+        Assert.Equal(setup.Plan.Source.Sha256, standardReceipt.SourceSha256);
         await setup.Receipts.SaveWithSourceAsync(
             standardReceipt with { VerifiedLevel = VerificationLevel.Strong, Verified = true },
             setup.SourcePath);
@@ -267,6 +270,29 @@ public sealed class VerificationAndRemovalTests
         Assert.False(File.Exists(setup.SourcePath));
         Assert.Empty(Directory.GetFiles(Path.GetDirectoryName(setup.SourcePath)!, "*.mp4"));
         Assert.True(File.Exists(clip.OutputPath));
+    }
+
+    [Fact]
+    public async Task SourceRemoval_RefusesWhenSourceFingerprintChanged()
+    {
+        using var workspace = new TestWorkspace();
+        var locator = MediaToolLocator.CreateDefault();
+        var setup = await PrepareAsync(locator, workspace);
+        var clip = setup.Run.Clips.Single();
+        var receipt = await MarkStrongAsync(setup, clip);
+        // 同じ実体・同じサイズのまま、内容だけを書き換える。
+        using (var stream = new FileStream(setup.SourcePath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            stream.Position = stream.Length / 2;
+            var original = stream.ReadByte();
+            stream.Position--;
+            stream.WriteByte((byte)(original ^ 1));
+        }
+        var result = await new SourceRemovalService(workspace.Paths)
+            .RemoveSourceAsync(setup.Plan, setup.Run, new[] { receipt });
+        Assert.False(result.Removed);
+        Assert.Equal("source-changed", result.ErrorCode);
+        Assert.True(File.Exists(setup.SourcePath));
     }
 
     /// <summary>強検証の receipt が無い（Standard のまま）なら削除しない。</summary>
@@ -315,6 +341,24 @@ public sealed class VerificationAndRemovalTests
 
         Assert.False(result.Removed);
         Assert.Equal("output-changed", result.ErrorCode);
+        Assert.True(File.Exists(setup.SourcePath));
+    }
+
+    [Fact]
+    public async Task SourceRemoval_RefusesOutputThatCanStillBeChanged()
+    {
+        using var workspace = new TestWorkspace();
+        var locator = MediaToolLocator.CreateDefault();
+        var setup = await PrepareAsync(locator, workspace);
+        var clip = setup.Run.Clips.Single();
+        var receipt = await MarkStrongAsync(setup, clip);
+
+        using var mutableOutput = new FileStream(clip.OutputPath, FileMode.Open, FileAccess.ReadWrite, FileShare.Read);
+        var result = await new SourceRemovalService(workspace.Paths)
+            .RemoveSourceAsync(setup.Plan, setup.Run, new[] { receipt });
+
+        Assert.False(result.Removed);
+        Assert.Equal("output-in-use", result.ErrorCode);
         Assert.True(File.Exists(setup.SourcePath));
     }
 
@@ -581,6 +625,7 @@ public sealed class VerificationAndRemovalTests
                 VolumeSerial = identity.VolumeSerial,
                 FileId = identity.FileId,
                 Size = identity.Size,
+                Sha256 = FileFingerprint.ComputeSha256(sourcePath),
             },
         };
 

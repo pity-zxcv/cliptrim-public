@@ -101,9 +101,38 @@ internal static class ProcessRunner
         catch (OperationCanceledException)
         {
             Kill(process);
-            await process.WaitForExitAsync(CancellationToken.None).ConfigureAwait(false);
+            // kill したプロセスが終了しないまま待つと、無限にブロックしてアプリが応答しなくなる。
+            // 終了を待てるのは有限時間までにして、待てなければエラーとして扱う。
+            if (!await WaitExitBoundedAsync(process, KillGracePeriod).ConfigureAwait(false))
+            {
+                throw new MediaToolException($"外部ツールを終了できませんでした: {executablePath}");
+            }
+
             cancellationToken.ThrowIfCancellationRequested();
             throw new MediaToolException($"外部ツールが {timeout.TotalSeconds:0.#} 秒以内に終了しませんでした: {executablePath}");
+        }
+    }
+
+    /// <summary>kill してから終了を待つの上限時間。</summary>
+    public static readonly TimeSpan KillGracePeriod = TimeSpan.FromSeconds(5);
+
+    /// <summary>終了を有限時間だけ待つ。時間内に終了しなければ false。</summary>
+    public static async Task<bool> WaitExitBoundedAsync(Process process, TimeSpan grace)
+    {
+        using var source = new CancellationTokenSource(grace);
+        try
+        {
+            await process.WaitForExitAsync(source.Token).ConfigureAwait(false);
+            return true;
+        }
+        catch (OperationCanceledException)
+        {
+            return false;
+        }
+        catch (InvalidOperationException)
+        {
+            // 既に終了している。
+            return true;
         }
     }
 

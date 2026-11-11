@@ -138,4 +138,49 @@ internal static class TestMedia
 
     /// <summary>境界のない索引。</summary>
     public static PacketIndex WithoutBoundaries() => Create(Array.Empty<long>(), 1300);
+
+    /// <summary>
+    /// 分子が 1 でない time_base（例 1001/30000）を持つ索引。
+    /// 映像は 1 フレーム = <paramref name="videoFrameDuration"/> tick、音声は 1 access unit = 1024 サンプル。
+    /// </summary>
+    public static PacketIndex WithTimeBases(
+        TimeBase videoTimeBase,
+        TimeBase audioTimeBase,
+        int videoFrameCount = 300,
+        long videoFrameDuration = 1,
+        int audioUnitCount = 200)
+    {
+        var videoPackets = new PacketEntry[videoFrameCount];
+        for (var i = 0; i < videoFrameCount; i++)
+        {
+            var pts = i * videoFrameDuration;
+            videoPackets[i] = new PacketEntry(i, pts, pts, videoFrameDuration, i * 1000, 1000, PacketFlags.Key);
+        }
+
+        var videoEnd = videoFrameCount * videoFrameDuration;
+        var videoDescriptor = new StreamDescriptor(
+            Index: 0, Kind: StreamKind.Video, CodecName: "hevc", CodecTag: "hev1",
+            TimeBase: videoTimeBase, DurationTicks: videoEnd, CodecConfigHash: "sha256:video",
+            Video: new VideoStreamInfo(2560, 1440, 2560, 1440, "yuv420p", "Main", 153, "tv", "bt709", "bt709", "bt709", "1:1", "16:9", false, "30/1", 1234),
+            Audio: null, Language: null, HandlerName: "VideoHandler", IsDefault: true);
+
+        var audioPackets = new PacketEntry[audioUnitCount];
+        for (var ordinal = 0; ordinal < audioUnitCount; ordinal++)
+        {
+            var pts = (long)ordinal * AudioUnitSamples;
+            audioPackets[ordinal] = new PacketEntry(ordinal, pts, pts, AudioUnitSamples, ordinal * 400, 400, PacketFlags.Key);
+        }
+
+        var audioDescriptor = new StreamDescriptor(
+            Index: 1, Kind: StreamKind.Audio, CodecName: "aac", CodecTag: "mp4a",
+            TimeBase: audioTimeBase, DurationTicks: audioUnitCount * AudioUnitSamples, CodecConfigHash: "sha256:audio",
+            Video: null, Audio: new AudioStreamInfo(AudioSampleRate, 2, "stereo", "LC", null),
+            Language: "und", HandlerName: "SoundHandler", IsDefault: true);
+
+        var tracks = new List<PacketTrack> { new(videoDescriptor, videoPackets), new(audioDescriptor, audioPackets) };
+        var boundaries = new List<long>();
+        for (var pts = 0L; pts < videoEnd; pts += 30 * videoFrameDuration) boundaries.Add(pts);
+
+        return new PacketIndex(Source(), tracks, boundaries, MovieTimeBase);
+    }
 }

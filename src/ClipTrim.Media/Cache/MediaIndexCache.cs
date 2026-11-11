@@ -652,7 +652,23 @@ internal sealed class MediaIndexCache
         try
         {
             var key = ComputeKey(identity, tool, IndexSchema);
-            var buffer = new ArrayBufferWriter<byte>(2 * 1024 * 1024);
+
+            // 書き込み前にサイズを見積もる。上限を超える索引はキャッシュしない
+            // （巨大なバッファを確保してから捨てることを避ける）。
+            var estimated = IndexHeaderEstimatedBytes;
+            foreach (var track in build.Index.Tracks)
+            {
+                estimated += (long)track.Count * PacketContentEstimatedBytesPerPacket + PacketContentEstimatedOverheadBytes;
+            }
+
+            if (estimated > MaximumEntryBytes)
+            {
+                log?.Invoke("索引キャッシュ: サイズ上限を超えるため保存しません");
+                return;
+            }
+
+            var limit = (int)Math.Min(MaximumEntryBytes, int.MaxValue);
+            var buffer = new LimitedBufferWriter(limit);
             using (var writer = new Utf8JsonWriter(buffer))
             {
                 writer.WriteStartObject();
@@ -696,10 +712,58 @@ internal sealed class MediaIndexCache
             if (buffer.WrittenCount > MaximumEntryBytes) return;
             WriteAtomically(IndexPath(key), buffer.WrittenSpan);
         }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or JsonException or ArgumentException)
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or JsonException or ArgumentException or IndexEntryTooLargeException)
         {
             log?.Invoke("索引キャッシュを保存できません: " + exception.Message);
         }
+    }
+
+    /// <summary>索引ヘッダ部分のサイズ見積もり（バイト）。</summary>
+    private const long IndexHeaderEstimatedBytes = 8 * 1024;
+
+    /// <summary>1 パケットあたりの索引テキストの見積もり（バイト）。</summary>
+    private const long PacketContentEstimatedBytesPerPacket = 32;
+
+    /// <summary>トラックごとの余剰（ヘッダ等）の見積もり（バイト）。</summary>
+    private const long PacketContentEstimatedOverheadBytes = 512;
+
+    /// <summary>エントリが上限を超えたことを表す例外。</summary>
+    private sealed class IndexEntryTooLargeException : Exception
+    {
+        public IndexEntryTooLargeException(string message)
+            : base(message)
+        {
+        }
+    }
+
+    /// <summary>
+    /// 上限を超えたら書かなくするバッファ。
+    /// <see cref="ArrayBufferWriter{T}"/> は伸びるだけなので、上限をここで守る。
+    /// </summary>
+    private sealed class LimitedBufferWriter : IBufferWriter<byte>
+    {
+        private readonly ArrayBufferWriter<byte> _inner = new(64 * 1024);
+        private readonly int _limit;
+
+        public LimitedBufferWriter(int limit) => _limit = limit;
+
+        public int WrittenCount => _inner.WrittenCount;
+
+        public ReadOnlySpan<byte> WrittenSpan => _inner.WrittenSpan;
+
+        public void Advance(int count)
+        {
+            if (_inner.WrittenCount + count > _limit)
+            {
+                throw new IndexEntryTooLargeException("索引キャッシュがサイズ上限を超えました");
+            }
+
+            _inner.Advance(count);
+        }
+
+        public Memory<byte> GetMemory(int sizeHint = 0) => _inner.GetMemory(sizeHint);
+
+        public Span<byte> GetSpan(int sizeHint = 0) => _inner.GetSpan(sizeHint);
     }
 
     private static ArrayBufferWriter<byte> BuildPacketContent(PacketTrack track)

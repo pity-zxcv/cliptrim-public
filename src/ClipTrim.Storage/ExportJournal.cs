@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+using System.Text;
 using ClipTrim.Media.Win32;
 
 namespace ClipTrim.Storage;
@@ -24,13 +26,18 @@ public sealed record ExportJournalEntry(
 /// </summary>
 public sealed class ExportJournal
 {
+    /// <summary>プロセス間 mutex の接頭辞。journal ファイルのパスから作る。</summary>
+    private const string MutexNamePrefix = "Local\\ClipTrim.Journal.";
+
     private readonly string _journalPath;
     private readonly object _sync = new();
+    private readonly Mutex? _crossProcessMutex;
 
     public ExportJournal(ClipTrimPaths? paths = null)
     {
         Paths = paths ?? ClipTrimPaths.Default;
         _journalPath = Paths.JournalFilePath;
+        _crossProcessMutex = TryCreateMutex(_journalPath);
     }
 
     public ClipTrimPaths Paths { get; }
@@ -50,10 +57,15 @@ public sealed class ExportJournal
         ArgumentNullException.ThrowIfNull(entry);
         lock (_sync)
         {
-            var entries = LoadCore();
-            entries.RemoveAll(existing => string.Equals(existing.PartialPath, entry.PartialPath, StringComparison.OrdinalIgnoreCase));
-            entries.Add(entry);
-            SaveCore(entries);
+            // 読み→書きの区間をプロセス間でも直列化する。別プロセスとの競合で
+            // 記録が失われると、孤児 partial が永久に回収されなくなる。
+            WithCrossProcessMutex(() =>
+            {
+                var entries = LoadCore();
+                entries.RemoveAll(existing => string.Equals(existing.PartialPath, entry.PartialPath, StringComparison.OrdinalIgnoreCase));
+                entries.Add(entry);
+                SaveCore(entries);
+            });
         }
     }
 
@@ -62,9 +74,12 @@ public sealed class ExportJournal
         if (string.IsNullOrWhiteSpace(partialPath)) return;
         lock (_sync)
         {
-            var entries = LoadCore();
-            var removed = entries.RemoveAll(existing => string.Equals(existing.PartialPath, partialPath, StringComparison.OrdinalIgnoreCase));
-            if (removed > 0) SaveCore(entries);
+            WithCrossProcessMutex(() =>
+            {
+                var entries = LoadCore();
+                var removed = entries.RemoveAll(existing => string.Equals(existing.PartialPath, partialPath, StringComparison.OrdinalIgnoreCase));
+                if (removed > 0) SaveCore(entries);
+            });
         }
     }
 
@@ -77,38 +92,42 @@ public sealed class ExportJournal
         var fullDirectory = Path.GetFullPath(outputDirectory);
         lock (_sync)
         {
-            var entries = LoadCore();
             var residuals = new List<string>();
-            var changed = false;
-            foreach (var entry in entries.ToList())
+            WithCrossProcessMutex(() =>
             {
-                if (!File.Exists(entry.PartialPath))
+                var entries = LoadCore();
+                var changed = false;
+                foreach (var entry in entries.ToList())
                 {
-                    entries.Remove(entry);
-                    changed = true;
-                    continue;
+                    if (!File.Exists(entry.PartialPath))
+                    {
+                        entries.Remove(entry);
+                        changed = true;
+                        continue;
+                    }
+
+                    if (!string.Equals(Path.GetFullPath(entry.OutputDirectory), fullDirectory, StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+
+                    var identity = Win32FileIdentityReader.TryRead(entry.PartialPath);
+                    if (identity is null
+                        || !string.Equals(identity.VolumeSerial, entry.VolumeSerial, StringComparison.OrdinalIgnoreCase)
+                        || !string.Equals(identity.FileId, entry.FileId, StringComparison.OrdinalIgnoreCase))
+                    {
+                        // 記録したファイル実体と違う（差し替え・アプリ外の作成物）。整理対象にしない。
+                        entries.Remove(entry);
+                        changed = true;
+                        continue;
+                    }
+
+                    residuals.Add(entry.PartialPath);
                 }
 
-                if (!string.Equals(Path.GetFullPath(entry.OutputDirectory), fullDirectory, StringComparison.OrdinalIgnoreCase))
-                {
-                    continue;
-                }
+                if (changed) SaveCore(entries);
+            });
 
-                var identity = Win32FileIdentityReader.TryRead(entry.PartialPath);
-                if (identity is null
-                    || !string.Equals(identity.VolumeSerial, entry.VolumeSerial, StringComparison.OrdinalIgnoreCase)
-                    || !string.Equals(identity.FileId, entry.FileId, StringComparison.OrdinalIgnoreCase))
-                {
-                    // 記録したファイル実体と違う（差し替え・アプリ外の作成物）。整理対象にしない。
-                    entries.Remove(entry);
-                    changed = true;
-                    continue;
-                }
-
-                residuals.Add(entry.PartialPath);
-            }
-
-            if (changed) SaveCore(entries);
             return residuals;
         }
     }
@@ -118,13 +137,18 @@ public sealed class ExportJournal
     {
         lock (_sync)
         {
-            var entries = LoadCore();
-            var threshold = DateTimeOffset.UtcNow - maxAge;
-            var removed = entries.RemoveAll(entry =>
-                !File.Exists(entry.PartialPath)
-                || (!DateTimeOffset.TryParse(entry.CreatedAt, System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.RoundtripKind, out var created)
-                    || created < threshold));
-            if (removed > 0) SaveCore(entries);
+            var removed = 0;
+            WithCrossProcessMutex(() =>
+            {
+                var entries = LoadCore();
+                var threshold = DateTimeOffset.UtcNow - maxAge;
+                removed = entries.RemoveAll(entry =>
+                    !File.Exists(entry.PartialPath)
+                    || (!DateTimeOffset.TryParse(entry.CreatedAt, System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.RoundtripKind, out var created)
+                        || created < threshold));
+                if (removed > 0) SaveCore(entries);
+            });
+
             return removed;
         }
     }
@@ -151,5 +175,59 @@ public sealed class ExportJournal
         }
 
         AtomicJsonFile.Write(_journalPath, entries);
+    }
+
+    /// <summary>プロセス間 mutex を作る。作れない環境ではプロセス内の lock だけで書き続ける。</summary>
+    private static Mutex? TryCreateMutex(string fullPath)
+    {
+        try
+        {
+            var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(fullPath.ToLowerInvariant())));
+            return new Mutex(initiallyOwned: false, MutexNamePrefix + hash[..24]);
+        }
+        catch (Exception exception) when (exception is UnauthorizedAccessException or IOException or WaitHandleCannotBeOpenedException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>プロセス間 mutex 取って処理する（取れない環境ではそのまま実行する）。</summary>
+    private void WithCrossProcessMutex(Action action)
+    {
+        var taken = false;
+        if (_crossProcessMutex is not null)
+        {
+            try
+            {
+                taken = _crossProcessMutex.WaitOne(TimeSpan.FromSeconds(5));
+            }
+            catch (AbandonedMutexException)
+            {
+                // 前の保持者が終了した。ロックは引き継がれているので続行する。
+                taken = true;
+            }
+            catch (ObjectDisposedException)
+            {
+                taken = false;
+            }
+        }
+
+        try
+        {
+            action();
+        }
+        finally
+        {
+            if (taken && _crossProcessMutex is not null)
+            {
+                try
+                {
+                    _crossProcessMutex.ReleaseMutex();
+                }
+                catch (Exception exception) when (exception is ApplicationException or ObjectDisposedException)
+                {
+                }
+            }
+        }
     }
 }
