@@ -224,10 +224,10 @@ priming を物理保持しない経路（出力 153,920,473 bytes・物理 538 �
 | プロジェクト | 件数 | 実行方法 |
 | --- | --- | --- |
 | `ClipTrim.Core.Tests` | 172 | `dotnet test` |
-| `ClipTrim.Media.Tests` | 89 | `dotnet test`（実素材は `CLIPTRIM_MEDIA_TESTS=1`） |
+| `ClipTrim.Media.Tests` | 96 | `dotnet test`（実素材は `CLIPTRIM_MEDIA_TESTS=1`） |
 | `ClipTrim.Storage.Tests` | 75 | `dotnet test` |
 | `ClipTrim.IntegrationTests` | 33 | `CLIPTRIM_MEDIA_TESTS=1 dotnet test` |
-| `ClipTrim.WinUI.UiHarness` | 36 | `dotnet run --project src/ClipTrim.WinUI/UiHarness` |
+| `ClipTrim.WinUI.UiHarness` | 38 | `dotnet run --project src/ClipTrim.WinUI/UiHarness` |
 
 - Core は実素材の数値（time_base 1/15360、1 フレーム 64 tick、境界間隔 16000 tick、
   希望 10.20–20.10 秒 → 144000–320000 tick / 2750 フレーム / 音声 439..976 + priming 438）を合成索引で固定。
@@ -397,3 +397,31 @@ Media・Integration は `CLIPTRIM_MEDIA_TESTS=1` で実素材経路も実行）�
 （priming=used・153,920,865 bytes）→ 強検証 8,501 ms → 出力の再生 → 編集に戻る、まで成功。
 
 残る段階的な分割候補: 保存結果の再生、サムネイル取得。
+## 6c. コードレビュー残課題の対応（2026-11-11 続き）
+
+前回の対応で残った 3 点を実装した。
+
+| 項目 | 対応 | 実測 |
+| --- | --- | --- |
+| A: IPC 接続が壊れたときの自動再接続 | `MpvIpcClient` が「接続使用不可」を判定（書き込み段階の期限切れ・書き込みエラー・読み取りループ終了）。使用不可になった時点で待機中の要求を全失敗させ、以降は書き込みを試みず即失敗。`MpvPlaybackController` は共通送信ヘルパーで使用不可を検知すると `RestartAsync` → 元のコマンドを 1 回だけ再試行。10 秒に 1 回・連続 2 回までに制限し、超えたら Failed + 理由を通知。応答待ちの期限切れでは再接続しない（mpv が重い処理中の可能性） | 実 mpv を強制終了 → **118〜123 ms** で別 PID に復帰し位置 9.375 秒へ戻る（State は Paused）。クールダウン内の再切断は 1 ms で失敗通知。偽パイプで即失敗 0 ms も確認 |
+| B: 書き込みロック待ち段階の到達試験と実測 | 要求ごとの期限シーム（internal）を追加。1 本目（1 MiB・期限 3 秒）が write lock を保持している間に、2 本目（期限 200 ms）が「書き込みロック待ち」段階で期限切れになることを固定 | 2 本目は **202 ms** で段階付き期限切れ。実 mpv の get_property 往復 100 回は p50 **0.035〜0.044 ms** / p95 **0.174〜0.222 ms** / 失敗 0（期限追加の通常経路コストは観測されず） |
+| C: MainViewModel の残り 2 責務 | 保存結果の再生を `OutputPlaybackCoordinator`（202 行）、サムネイル取得を `ThumbnailCoordinator`（368 行）へ抽出。UI スレッド適用・切替キャンセル・古い世代の破棄・出力消失時の削除停止を契約として明記 | 公開 API・XAML バインディング不変。MainViewModel **3,559 → 3,350 行**。UiHarness **38 件**（36 + 2） |
+
+### mpv IPC の要求期限と段階（Media）
+
+- 要求 1 件の全体（書き込みロック取得・パイプ書き込み・flush・応答待ち）に単一の期限（既定 2 秒）を適用する。
+- 期限切れは段階名付きで報告する: 書き込みロック待ち / パイプ書き込み / 応答待ち。
+- 書き込み段階の期限切れ、書き込みエラー、読み取りループの終了では接続を「使用不可」とし、待機中の要求を
+  すべて失敗させたうえで、次の IPC 操作で接続を作り直して 1 回だけ再試行する。
+- 応答待ちの期限切れでは接続を使用不可にしない（mpv が重い処理中の可能性があり、作り直すと再生位置と読み込み状態を失うため）。
+  書き込みロック待ちの期限切れも同様に扱う。
+- 自動再接続は 10 秒に 1 回まで・連続 2 回まで。超えた場合は Failed と理由を通知し、利用者の明示的な再起動に委ねる。
+- 「書き込みロック待ち」段階は防御的経路であり、実 mpv では再現できない（共有の期限では保持側が先に諦めてロックを解放するため）。
+- 実測（2026-11-11 / mpv v0.42.0-3-g902818753）: get_property 往復 100 回で p50 0.04 ms / p95 0.2 ms / max 43.5 ms（外れ値 1 件）。
+  mpv 強制終了からの自動再接続は 118〜123 ms で別 PID に切り替わり、位置 9.375 秒へ復帰した。
+
+最終検証（2026-11-11・Lead 実測）: ビルド 0 警告 0 エラー、lint-grid 違反 0、
+テスト **414 件成功 / 失敗 0**（Core 172 / Media 96 / Storage 75 / Integration 33 / UiHarness 38。
+Media・Integration は `CLIPTRIM_MEDIA_TESTS=1` で実素材・実 mpv 経路も実行）。
+実アプリ: 開く→最初のフレーム 665 ms、索引 766 ms。--autotest で保存 2,444 ms → Standard 13 項目合格
+（priming=used・153,920,865 bytes）→ 強検証 10.7 秒 → 出力の再生 → 編集に戻る、まで成功。

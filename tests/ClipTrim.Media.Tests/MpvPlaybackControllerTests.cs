@@ -300,6 +300,170 @@ public sealed class MpvPlaybackControllerTests
         Assert.Equal(PlaybackState.Idle, controller.State);
     }
 
+[Fact]
+    public async Task Mpv_IPCが切れたら次のコマンドで自動再接続する()
+    {
+        if (!MediaTestEnvironment.CanRunSample(out var reason))
+        {
+            _output.WriteLine("SKIP: " + reason);
+            return;
+        }
+
+        await using var controller = new MpvPlaybackController(MpvLaunchOptions.Headless(), new TimeBase(1, 15360));
+        await controller.LoadAsync(MediaTestEnvironment.SamplePath, 144000, paused: true);
+
+        var firstPid = controller.ProcessId;
+        Assert.NotNull(firstPid);
+        var before = await controller.GetTimePositionSecondsAsync();
+        Assert.NotNull(before);
+        _output.WriteLine($"before pid={firstPid} timePos={before:0.######} state={controller.State}");
+
+        // mpv を強制終了して IPC を壊す（クライアントは Dispose しない = 異常終了の再現）。
+        using (var process = Process.GetProcessById(firstPid!.Value))
+        {
+            process.Kill();
+            process.WaitForExit(5000);
+        }
+
+        // 読み取りループが終わって接続が使用不可になるのを待つ。
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
+        while (DateTime.UtcNow < deadline && await controller.IsResponsiveAsync(TimeSpan.FromMilliseconds(100)))
+        {
+            await Task.Delay(20);
+        }
+
+        // 次のコマンドで自動再接続し、元のコマンドを再試行して成功するはず。
+        var stopwatch = Stopwatch.StartNew();
+        var after = await controller.GetTimePositionSecondsAsync().WaitAsync(TimeSpan.FromSeconds(20));
+        stopwatch.Stop();
+        var secondPid = controller.ProcessId;
+
+        _output.WriteLine($"after pid={secondPid} timePos={after:0.######} state={controller.State} autoReconnects={controller.AutoReconnectCount} elapsed_ms={stopwatch.ElapsedMilliseconds}");
+
+        Assert.NotNull(secondPid);
+        Assert.NotEqual(firstPid, secondPid);
+        Assert.Equal(1, controller.AutoReconnectCount);
+        Assert.NotNull(after);
+        Assert.Equal(before!.Value, after!.Value, 2);
+        Assert.NotEqual(PlaybackState.Failed, controller.State);
+
+        // 再接続後も通常の操作が続けられる。
+        await controller.SetSpeedAsync(2.0);
+        var speed = await controller.GetSpeedAsync();
+        Assert.Equal(2.0, speed!.Value, 3);
+    }
+
+    [Fact]
+    public async Task Mpv_get_propertyの往復100回を実測する()
+    {
+        if (!MediaTestEnvironment.CanRunSample(out var reason))
+        {
+            _output.WriteLine("SKIP: " + reason);
+            return;
+        }
+
+        await using var controller = new MpvPlaybackController(MpvLaunchOptions.Headless(), new TimeBase(1, 15360));
+        await controller.LoadAsync(MediaTestEnvironment.SamplePath, 0, paused: true);
+
+        const int iterations = 100;
+        var samples = new List<double>(iterations);
+        var failures = 0;
+        for (var i = 0; i < iterations; i++)
+        {
+            var stopwatch = Stopwatch.StartNew();
+            var value = await controller.GetTimePositionSecondsAsync();
+            stopwatch.Stop();
+            if (value is null) failures++;
+            samples.Add(stopwatch.Elapsed.TotalMilliseconds);
+        }
+
+        samples.Sort();
+        static double Percentile(IReadOnlyList<double> sorted, double fraction)
+        {
+            var index = (int)Math.Ceiling(fraction * sorted.Count) - 1;
+            return sorted[Math.Clamp(index, 0, sorted.Count - 1)];
+        }
+
+        var p50 = Percentile(samples, 0.50);
+        var p95 = Percentile(samples, 0.95);
+        var max = samples[^1];
+        var mean = samples.Average();
+        _output.WriteLine($"roundTrips={iterations} failures={failures} p50_ms={p50:0.000} p95_ms={p95:0.000} max_ms={max:0.000} mean_ms={mean:0.000}");
+
+        Assert.Equal(0, failures);
+        Assert.Equal(0, controller.AutoReconnectCount);
+
+        // 期限（既定 2 秒）の追加コストが通常経路に乗っていないことの目安。
+        Assert.True(p50 < 20.0, $"往復の中央値が {p50:0.0} ms です。IPC に余計な待ちが入っています。");
+        Assert.True(p95 < 100.0, $"往復の p95 が {p95:0.0} ms です。");
+    }
+
+[Fact]
+    public async Task Mpv_短時間に再び切断されたら自動再接続を控えて失敗を通知する()
+    {
+        if (!MediaTestEnvironment.CanRunSample(out var reason))
+        {
+            _output.WriteLine("SKIP: " + reason);
+            return;
+        }
+
+        await using var controller = new MpvPlaybackController(MpvLaunchOptions.Headless(), new TimeBase(1, 15360));
+        await controller.LoadAsync(MediaTestEnvironment.SamplePath, 144000, paused: true);
+
+        // 1 回目: mpv を落として次のコマンドで自動再接続させる。
+        KillProcess(controller.ProcessId);
+        await WaitUntilBrokenAsync(controller);
+        var recovered = await controller.GetTimePositionSecondsAsync().WaitAsync(TimeSpan.FromSeconds(20));
+        Assert.NotNull(recovered);
+        Assert.Equal(1, controller.AutoReconnectCount);
+        var pidAfterFirst = controller.ProcessId;
+        _output.WriteLine($"first_recovery pid={pidAfterFirst} autoReconnects={controller.AutoReconnectCount}");
+
+        // 2 回目: クールダウン（10 秒）内にまた落とす。作り直しを繰り返さず失敗を通知する。
+        // 失敗してよい要求（プロパティ取得）は null を返すため、例外を確認するには
+        // 失敗してはいけない操作（速度変更）で呼ぶ。
+        KillProcess(controller.ProcessId);
+        await WaitUntilBrokenAsync(controller);
+        var stopwatch = Stopwatch.StartNew();
+        var exception = await Record.ExceptionAsync(() =>
+            controller.SetSpeedAsync(1.5).WaitAsync(TimeSpan.FromSeconds(20)));
+        stopwatch.Stop();
+
+        _output.WriteLine($"second_elapsed_ms={stopwatch.ElapsedMilliseconds} state={controller.State} autoReconnects={controller.AutoReconnectCount}");
+        _output.WriteLine("failure=" + controller.LastFailureMessage);
+
+        Assert.IsType<MediaToolException>(exception);
+        Assert.Equal(1, controller.AutoReconnectCount);
+        Assert.Equal(PlaybackState.Failed, controller.State);
+        Assert.Contains("繰り返し切断", controller.LastFailureMessage!);
+        Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(5), $"失敗の通知まで {stopwatch.ElapsedMilliseconds} ms かかっています。");
+
+        // 利用者が明示的に再起動すれば復旧できる。
+        await controller.RestartAsync();
+        Assert.NotEqual(PlaybackState.Failed, controller.State);
+        var position = await controller.GetTimePositionSecondsAsync();
+        Assert.NotNull(position);
+    }
+
+    /// <summary>mpv のプロセスを強制終了する。コントローラーは Dispose しない（異常終了の再現）。</summary>
+    private static void KillProcess(int? processId)
+    {
+        Assert.NotNull(processId);
+        using var process = Process.GetProcessById(processId!.Value);
+        process.Kill();
+        process.WaitForExit(5000);
+    }
+
+    /// <summary>読み取りループが終わって接続が使用不可になるまで待つ。</summary>
+    private static async Task WaitUntilBrokenAsync(MpvPlaybackController controller)
+    {
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
+        while (DateTime.UtcNow < deadline && await controller.IsResponsiveAsync(TimeSpan.FromMilliseconds(100)))
+        {
+            await Task.Delay(20);
+        }
+    }
+
     private static PlaybackPosition? WaitForPosition(ConcurrentQueue<PlaybackPosition> positions, long expectedPts)
     {
         var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(3);

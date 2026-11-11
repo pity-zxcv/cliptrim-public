@@ -45,12 +45,35 @@ internal sealed class MpvIpcClient : IAsyncDisposable
     private long _nextRequestId;
     private int _disposed;
 
+    /// <summary>この接続が再利用できないと判定した理由。null なら使用可能。</summary>
+    private string? _brokenReason;
+
     private MpvIpcClient(NamedPipeClientStream pipe, TimeSpan requestTimeout)
     {
         _pipe = pipe;
         _requestTimeout = requestTimeout;
         _reader = new StreamReader(pipe, new UTF8Encoding(false), detectEncodingFromByteOrderMarks: false, bufferSize: 8192, leaveOpen: true);
     }
+
+    /// <summary>
+    /// この接続がもう使えないと判定したか。
+    /// <para>
+    /// パイプへの書き込みが期限切れになった場合や、書き込みが入出力エラーになった場合、
+    /// 読み取りループが終了した場合に真になる。書き込みが途中で止まった接続は、要求が
+    /// 一部だけパイプに残っていて再利用できないため。<see cref="MpvPlaybackController"/> は
+    /// これを検知して接続を作り直す。
+    /// </para>
+    /// <para>
+    /// 応答待ちの期限切れでは偽のまま。mpv 自体は生きている可能性があり、接続を作り直す理由にならない。
+    /// </para>
+    /// </summary>
+    internal bool IsBroken => Volatile.Read(ref _brokenReason) is not null;
+
+    /// <summary>使用不可と判定した理由（日本語）。使用可能なら null。</summary>
+    internal string? BrokenReason => Volatile.Read(ref _brokenReason);
+
+    /// <summary>このクライアントに設定された既定の要求期限。</summary>
+    internal TimeSpan RequestTimeout => _requestTimeout;
 
     /// <summary>読み取りループが終わったときに呼ばれる。引数は異常終了の原因（正常終了なら null）。</summary>
     public event Action<Exception?>? Closed;
@@ -114,9 +137,30 @@ internal sealed class MpvIpcClient : IAsyncDisposable
     /// その接続は継続利用せず、<c>MpvPlaybackController.RestartAsync</c> で作り直すこと。
     /// </para>
     /// </summary>
-    public async Task<string?> SendCommandAsync(IReadOnlyList<object?> arguments, CancellationToken cancellationToken)
+    public Task<string?> SendCommandAsync(IReadOnlyList<object?> arguments, CancellationToken cancellationToken)
+        => SendCommandCoreAsync(arguments, _requestTimeout, cancellationToken);
+
+    /// <summary>
+    /// 要求ごとの期限を指定して送る（試験・診断用）。
+    /// <para>
+    /// 通常の運用では <see cref="SendCommandAsync(IReadOnlyList{object?}, CancellationToken)"/> を使う。
+    /// 書き込みが詰まった状態で「長い期限の要求」と「短い期限の要求」を同時に送り、
+    /// 書き込みロック待ちの段階を再現するために用意している。
+    /// </para>
+    /// </summary>
+    internal Task<string?> SendCommandAsync(IReadOnlyList<object?> arguments, TimeSpan requestTimeout, CancellationToken cancellationToken)
+        => SendCommandCoreAsync(arguments, requestTimeout, cancellationToken);
+
+    private async Task<string?> SendCommandCoreAsync(IReadOnlyList<object?> arguments, TimeSpan requestTimeout, CancellationToken cancellationToken)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+
+        // 使用不可と判定済みの接続には書き込みを試みない（即座に失敗させる）。
+        var brokenReason = Volatile.Read(ref _brokenReason);
+        if (brokenReason is not null)
+        {
+            throw new MediaToolException(BuildUnusableMessage(brokenReason));
+        }
 
         var requestId = Interlocked.Increment(ref _nextRequestId);
         var completion = new TaskCompletionSource<MpvCommandResult>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -125,7 +169,7 @@ internal sealed class MpvIpcClient : IAsyncDisposable
         // 要求1件の全体で共有する単一の期限。呼び出し側のキャンセルと期限切れは
         // cancellationToken.IsCancellationRequested で区別する。
         using var deadlineSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        deadlineSource.CancelAfter(_requestTimeout);
+        deadlineSource.CancelAfter(requestTimeout);
         var deadline = deadlineSource.Token;
 
         var bytes = Encoding.UTF8.GetBytes(BuildRequest(requestId, arguments) + "\n");
@@ -138,7 +182,8 @@ internal sealed class MpvIpcClient : IAsyncDisposable
             }
             catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
             {
-                throw CreateTimeoutException(IpcRequestStage.WriteLock, arguments);
+                // ロック待ちの期限切れは接続自体の異常とは限らない（保持側が詰まっているだけ）。印は付けない。
+                throw CreateTimeoutException(IpcRequestStage.WriteLock, requestTimeout, arguments);
             }
 
             try
@@ -150,7 +195,16 @@ internal sealed class MpvIpcClient : IAsyncDisposable
                 }
                 catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
                 {
-                    throw CreateTimeoutException(IpcRequestStage.Write, arguments);
+                    // 書き込みが途中で止まった接続は要求が一部だけ残るため再利用できない。
+                    var reason = "パイプへの書き込みが期限切れになりました";
+                    MarkBroken(reason);
+                    throw CreateTimeoutException(IpcRequestStage.Write, requestTimeout, arguments);
+                }
+                catch (Exception ex) when (ex is IOException or ObjectDisposedException)
+                {
+                    var reason = "パイプへの書き込みに失敗しました: " + ex.Message;
+                    MarkBroken(reason);
+                    throw new MediaToolException(BuildUnusableMessage(reason), ex);
                 }
             }
             finally
@@ -165,7 +219,9 @@ internal sealed class MpvIpcClient : IAsyncDisposable
             }
             catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
             {
-                throw CreateTimeoutException(IpcRequestStage.Response, arguments);
+                // 応答待ちの期限切れでは接続を使用不可にしない。mpv が生きている可能性がある
+                // （重い処理中など）。再接続すると再生位置や読み込み状態を無駄に失う。
+                throw CreateTimeoutException(IpcRequestStage.Response, requestTimeout, arguments);
             }
 
             if (!string.Equals(result.Error, "success", StringComparison.Ordinal))
@@ -182,11 +238,25 @@ internal sealed class MpvIpcClient : IAsyncDisposable
     }
 
     /// <summary>要求のどの段階で期限切れになったかをメッセージに含めた例外を作る。</summary>
-    private MediaToolException CreateTimeoutException(string stage, IReadOnlyList<object?> arguments)
+    private MediaToolException CreateTimeoutException(string stage, TimeSpan requestTimeout, IReadOnlyList<object?> arguments)
     {
-        var message = BuildTimeoutMessage(stage, _requestTimeout, DescribeArguments(arguments));
+        var message = BuildTimeoutMessage(stage, requestTimeout, DescribeArguments(arguments));
         return new MediaToolException(message, new TimeoutException(message));
     }
+
+    /// <summary>
+    /// 接続を使用不可として印を付け、待機中の要求をすべて失敗させる。
+    /// 実体は最初の理由だけを保持する（後続の失敗で上書きしない）。
+    /// </summary>
+    private void MarkBroken(string reason)
+    {
+        if (Interlocked.CompareExchange(ref _brokenReason, reason, null) is not null) return;
+        FailAllPending(new MediaToolException(BuildUnusableMessage(reason)));
+    }
+
+    /// <summary>接続が使用不可であることを伝えるメッセージを組み立てる。</summary>
+    internal static string BuildUnusableMessage(string reason) =>
+        $"mpv の IPC 接続は使用できません（{reason}）。再接続が必要です。";
 
     /// <summary>
     /// 期限切れのメッセージを組み立てる。
@@ -297,6 +367,9 @@ internal sealed class MpvIpcClient : IAsyncDisposable
         }
         finally
         {
+            // 読み取りが終わった接続は書き込みを試みても意味がないため、使用不可として印を付ける。
+            // これ以降の SendCommandAsync は即座に失敗し、呼び出し側は再接続へ進める。
+            MarkBroken(failure is null ? "読み取りループが終了しました" : "読み取りループが失敗しました: " + failure.Message);
             FailAllPending(new MediaToolException("mpv の IPC が切断されました。", failure ?? new IOException("パイプが閉じられました")));
             try
             {

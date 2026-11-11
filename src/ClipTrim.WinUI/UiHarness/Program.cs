@@ -12,6 +12,9 @@ using ClipTrim.WinUI.Screens;
 using ClipTrim.WinUI.Services;
 using ClipTrim.WinUI.Timeline;
 using ClipTrim.WinUI.ViewModels;
+using ClipTrim.WinUI.ViewModels.Playback;
+using ClipTrim.WinUI.ViewModels.Session;
+using ClipTrim.WinUI.ViewModels.Thumbnails;
 
 namespace ClipTrim.WinUI.UiHarness;
 
@@ -59,6 +62,8 @@ internal static class Program
         await Run("ヘルプ: キーキャップ一覧がキー表を網羅し、幅が 4 の倍数で揃っている", TestHelpShortcuts);
         await Run("保存先: 既定・記憶・見つからない場合の尊重・フォルダーを開く", TestOutputDirectory);
         await Run("セッション: デバウンス・まとめ・切替キャンセル・破損無視・復元", TestSessionCoordinator);
+        await Run("保存結果の再生: 出力を開く・復元・消失時に削除を止める（担当の契約）", TestOutputPlaybackCoordinator);
+        await Run("サムネイル: 古い世代の破棄・切替キャンセル・キャッシュ上限（担当の契約）", TestThumbnailCoordinator);
         await Run("スレッド親和性: 通知はすべて UI スレッドで発火する（RPC_E_WRONG_THREAD の再発防止）", TestUiThreadAffinity);
         await Run("ObservableObject: 別スレッドからの通知を UI スレッドへ移送する", TestObservableDispatcherGuard);
 
@@ -1916,6 +1921,192 @@ internal static class Program
             Console.WriteLine("      保存 " + session.SaveCount + " 回 / 復元 " + restoredVm.ClipsState.Clips.Count +
                               " 件 / 再生位置 " + playhead + " tick / 表示幅 " + span.ToString("N2") + " 秒");
         }
+    }
+
+    // ---------------- 31. 保存結果の再生（切り出した担当の契約） ----------------
+
+    /// <summary>
+    /// OutputPlaybackCoordinator の契約: 出力を開く（元動画の区間再生で代用しない）・元動画と位置へ戻す・
+    /// 出力が無ければ通知して削除を止める（CheckFailed）。
+    /// </summary>
+    private static async Task TestOutputPlaybackCoordinator()
+    {
+        var playback = new FakePlaybackController();
+        var target = new RecordingOutputPlaybackTarget
+        {
+            SourcePath = FakeMediaProbe.SamplePath,
+            PlayheadPts = 300_000,
+        };
+        using var coordinator = new OutputPlaybackCoordinator(playback, new ImmediateUiDispatcher(), target);
+        coordinator.Changed += (_, _) => target.StateChanges++;
+
+        var outputPath = Path.Combine(Path.GetTempPath(), "ClipTrim.UiHarness", "out", "clip01.mp4");
+        var result = new ExportClipResult(Guid.NewGuid(), outputPath, true, 1024, null, null, null);
+
+        // 出力を開く
+        coordinator.Play(result);
+        await WaitUntil(() => coordinator.IsPlayingOutput, TimeSpan.FromSeconds(2), "出力の再生を開始");
+        CheckEqual(playback.Path, outputPath, "開いたのは出力ファイル");
+        CheckEqual(playback.LastLoadStartPts, 0L, "出力は先頭から");
+        Check(coordinator.Text.Contains("出力を再生中"), "再生中の表示: " + coordinator.Text);
+        Check(target.StateChanges > 0, "状態変化を画面へ通知する");
+
+        // 元動画と位置へ戻す
+        await coordinator.RestoreAsync();
+        Check(!coordinator.IsPlayingOutput, "復元すると出力再生は終わる");
+        CheckEqual(playback.Path, FakeMediaProbe.SamplePath, "戻り先は元動画");
+        CheckEqual(playback.LastLoadStartPts, 300_000L, "元動画の編集位置へ戻る");
+        CheckEqual(target.PlayheadPts, 300_000L, "画面の位置も戻る");
+        CheckEqual(coordinator.Text, "", "表示を消す");
+
+        // 出力が消えていたら通知して削除を止める（ui-spec §9）
+        var loadsBefore = playback.LoadCount;
+        target.OutputExists = _ => false;
+        coordinator.Play(result);
+        Check(coordinator.CheckFailed, "出力消失で削除を止める");
+        Check(!coordinator.IsPlayingOutput, "開けなかった出力で再生を始めない");
+        CheckEqual(playback.LoadCount, loadsBefore, "開けない出力は再生側へ渡さない");
+        Check(target.Problems.Any(p => p.Title.Contains("再確認")), "再確認の通知: " + string.Join(", ", target.Problems.Select(p => p.Title)));
+
+        // 元動画を開き直したら状態を捨てる
+        target.OutputExists = _ => true;
+        coordinator.Play(result);
+        await WaitUntil(() => coordinator.IsPlayingOutput, TimeSpan.FromSeconds(2), "再び出力の再生を開始");
+        coordinator.Reset();
+        Check(!coordinator.IsPlayingOutput, "Reset で出力再生の状態を捨てる");
+        Check(!coordinator.CheckFailed, "Reset で検査の失敗も戻す");
+        Console.WriteLine("      出力を開く " + playback.LoadedPaths.Count + " 回 / 復元先 " +
+                          Path.GetFileName(playback.Path) + " / 位置 " + playback.LastLoadStartPts + " tick");
+    }
+
+    // ---------------- 32. サムネイル（切り出した担当の契約） ----------------
+
+    /// <summary>
+    /// ThumbnailCoordinator の契約: 古い世代の応答を捨てる・ファイル切替で先回り取得をキャンセルする・
+    /// ホバー用キャッシュの上限を超えたら古い順に捨てる。
+    /// </summary>
+    private static async Task TestThumbnailCoordinator()
+    {
+        // (1) 古い世代の応答は適用しない（ポインターが続けて動いた場合）
+        {
+            var service = new FakeThumbnailService { Latency = TimeSpan.FromMilliseconds(30) };
+            var target = new RecordingThumbnailTarget();
+            using var coordinator = new ThumbnailCoordinator(service, null, new FakeWaveformService { Latency = TimeSpan.Zero }, new ImmediateUiDispatcher(), target);
+
+            const long first = 64_000;
+            const long second = 128_000;
+            coordinator.ShowHover(first);
+            coordinator.ShowHover(second);
+            await WaitUntil(() => target.AppliedHover.Count > 0, TimeSpan.FromSeconds(3), "ホバー画像の適用");
+
+            var expected = await service.GetAsync(new ThumbnailRequest(target.SourcePath!, second, target.VideoTimeBase, ThumbnailCoordinator.HoverPixelWidth));
+            var stale = await service.GetAsync(new ThumbnailRequest(target.SourcePath!, first, target.VideoTimeBase, ThumbnailCoordinator.HoverPixelWidth));
+            Check(target.AppliedHover.Count == 1, "適用されるのは 1 枚だけ: " + target.AppliedHover.Count);
+            Check(target.AppliedHover[0].BgraPixels.SequenceEqual(expected.BgraPixels), "最新の世代の画像だけを適用する");
+            Check(!target.AppliedHover[0].BgraPixels.SequenceEqual(stale.BgraPixels), "古い世代の画像は捨てる");
+        }
+
+        // (2) ファイル切替（Reset）で先回り取得をキャンセルし、キャッシュを捨てる
+        {
+            var service = new FakeThumbnailService { Latency = TimeSpan.FromMilliseconds(12) };
+            var target = new RecordingThumbnailTarget();
+            using var coordinator = new ThumbnailCoordinator(service, null, new FakeWaveformService { Latency = TimeSpan.Zero }, new ImmediateUiDispatcher(), target);
+
+            coordinator.SchedulePrefetch();
+            await WaitUntil(() => coordinator.PrefetchedCount >= 1, TimeSpan.FromSeconds(3), "先回り取得が始まる");
+            coordinator.Reset();
+            var afterReset = coordinator.PrefetchedCount;
+            CheckEqual(coordinator.CachedCount, 0, "切替でキャッシュを捨てる");
+            await Task.Delay(400);
+            CheckEqual(coordinator.PrefetchedCount, afterReset, "切替後に先回り取得が進まない");
+        }
+
+        // (3) キャッシュ上限を超えたら古い順に捨てる（先回りは無効にしてホバーだけで埋める）
+        {
+            var service = new FakeThumbnailService { Latency = TimeSpan.Zero };
+            var target = new RecordingThumbnailTarget { Boundaries = new List<long>() };
+            using var coordinator = new ThumbnailCoordinator(service, null, new FakeWaveformService { Latency = TimeSpan.Zero }, new ImmediateUiDispatcher(), target);
+
+            var points = Enumerable.Range(0, ThumbnailCoordinator.HoverCacheLimit + 8).Select(i => (long)i * 64).ToList();
+            for (var i = 0; i < points.Count; i++)
+            {
+                coordinator.ShowHover(points[i]);
+                var applied = i + 1;
+                await WaitUntil(() => target.AppliedHover.Count >= applied, TimeSpan.FromSeconds(2), "ホバー " + applied + " 枚目");
+            }
+
+            Check(coordinator.CachedCount <= ThumbnailCoordinator.HoverCacheLimit,
+                "キャッシュ上限以下: " + coordinator.CachedCount + " / 上限 " + ThumbnailCoordinator.HoverCacheLimit);
+            Check(coordinator.CachedCount == ThumbnailCoordinator.HoverCacheLimit, "上限まで保持する: " + coordinator.CachedCount);
+
+            // 最初の境界は捨てられている → 取り直しでミスになる
+            var missesBefore = coordinator.CacheMisses;
+            coordinator.ShowHover(points[0]);
+            await WaitUntil(() => coordinator.CacheMisses > missesBefore, TimeSpan.FromSeconds(2), "捨てた境界は再取得");
+            Console.WriteLine("      古い世代の破棄 / 切替キャンセル / キャッシュ " + coordinator.CachedCount +
+                              " 枚（上限 " + ThumbnailCoordinator.HoverCacheLimit + "）");
+        }
+    }
+
+    /// <summary>出力再生の対象を記録するだけの VM 代用。</summary>
+    private sealed class RecordingOutputPlaybackTarget : IOutputPlaybackTarget
+    {
+        public string? SourcePath { get; set; }
+
+        public long PlayheadPts { get; set; }
+
+        public bool IsPlaying { get; set; }
+
+        public bool IsDisposed { get; set; }
+
+        public int StateChanges { get; set; }
+
+        public Func<string, bool> OutputExists { get; set; } = _ => true;
+
+        public List<(string Title, string? Detail)> Problems { get; } = new();
+
+        public List<string> Results { get; } = new();
+
+        public bool OutputFileExists(string path) => OutputExists(path);
+
+        public void SetPlayheadPts(long pts) => PlayheadPts = pts;
+
+        public void NotifyOutputStateChanged() => StateChanges++;
+
+        public void ResetBoundaryCheck() { }
+
+        public void UpdateCommandStates() { }
+
+        public void NotifyResult(string message) => Results.Add(message);
+
+        public void NotifyProblem(string title, string? detail = null) => Problems.Add((title, detail));
+    }
+
+    /// <summary>サムネイル取得の対象を記録するだけの VM 代用。</summary>
+    private sealed class RecordingThumbnailTarget : IThumbnailTarget
+    {
+        public string? SourcePath { get; set; } = FakeMediaProbe.SamplePath;
+
+        public TimeBase VideoTimeBase => FakeMediaProbe.SampleVideoTimeBase;
+
+        public long FrameDuration => 64;
+
+        public long PlayheadPts { get; set; }
+
+        public bool IsDisposed { get; set; }
+
+        /// <summary>先回り対象。空なら先回りは動かない。</summary>
+        public List<long> Boundaries { get; set; } = Enumerable.Range(0, 50).Select(i => (long)i * 16_000).ToList();
+
+        public List<ThumbnailResult> AppliedHover { get; } = new();
+
+        public IReadOnlyList<ClipThumbnailSlot> CaptureClipSlots() => Array.Empty<ClipThumbnailSlot>();
+
+        public IReadOnlyList<long> BoundariesNear(long anchorPts, int max) => Boundaries.Take(max).ToList();
+
+        public void ApplyHoverThumbnail(ThumbnailResult result) => AppliedHover.Add(result);
+
+        public void ApplyWaveform(WaveformData? data) { }
     }
 
     /// <summary>昇順に並べた値の分位点（線形補間）。</summary>

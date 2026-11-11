@@ -126,11 +126,12 @@ public sealed class MpvIpcClientTimeoutTests
         // 1 本目は 1 MiB の書き込みが詰まって必ずパイプ書き込みの段階で期限切れになる。
         Assert.Contains(IpcRequestStage.Write, firstTimeout.Message);
 
-        // 2 本目は、1 本目が保持していた書き込みロックが解放されたあとの段階で期限切れになる。
-        // 共有の期限では保持側が自分の期限で先に諦めるため、ロック待ちではなく書き込みか応答待ちに
-        // なることが多い。ここで固定したいのは「どの段階でも期限内に段階名付きで戻る」こと。
-        Assert.Contains("（段階: ", secondTimeout.Message);
-        Assert.Contains(IpcRequestStage.All, stage => secondTimeout.Message.Contains(stage, StringComparison.Ordinal));
+        // 2 本目は期限内に戻ること。1 本目が接続を使用不可にした場合は「使用できません」で
+        // 待機中の要求が失敗し、そうでなければ段階名付きの期限切れになる。
+        Assert.True(
+            secondTimeout.Message.Contains("使用できません", StringComparison.Ordinal)
+            || secondTimeout.Message.Contains("（段階: ", StringComparison.Ordinal),
+            secondTimeout.Message);
         Assert.True(
             firstStopwatch.Elapsed < RequestTimeout + Slack,
             $"1 本目が {firstStopwatch.Elapsed.TotalMilliseconds:0} ms かかりました。");
@@ -188,6 +189,99 @@ public sealed class MpvIpcClientTimeoutTests
         Assert.Equal(3, IpcRequestStage.All.Count);
         Assert.Equal(IpcRequestStage.All.Count, IpcRequestStage.All.Distinct().Count());
         Assert.All(IpcRequestStage.All, stage => Assert.False(string.IsNullOrWhiteSpace(stage)));
+    }
+
+    [Fact]
+    public async Task 書き込みの期限切れで接続が使用不可になり以降は即座に失敗する()
+    {
+        await using var server = FakeMpvPipeServer.CreateSilent();
+        await using var client = await ConnectAsync(server);
+
+        var largeArgument = new string('x', 1024 * 1024);
+        var first = await Record.ExceptionAsync(() =>
+            client.SendCommandAsync(new object?[] { "set", "cliptrim-large", largeArgument }, CancellationToken.None).WaitAsync(Watchdog));
+        var firstTimeout = Assert.IsType<MediaToolException>(first);
+        _output.WriteLine($"first={firstTimeout.Message[..Math.Min(140, firstTimeout.Message.Length)]}");
+
+        // 書き込みが途中で止まった接続は再利用できない。
+        Assert.True(client.IsBroken, "書き込みの期限切れで接続が使用不可になっていません。");
+        Assert.False(string.IsNullOrWhiteSpace(client.BrokenReason));
+
+        // 以降のコマンドは書き込みを試みずに即座に失敗する（実測で 1 秒未満）。
+        var stopwatch = Stopwatch.StartNew();
+        var second = await Record.ExceptionAsync(() =>
+            client.SendCommandAsync(new object?[] { "get_property", "time-pos" }, CancellationToken.None).WaitAsync(Watchdog));
+        stopwatch.Stop();
+
+        var secondFailure = Assert.IsType<MediaToolException>(second);
+        _output.WriteLine($"second_elapsed_ms={stopwatch.ElapsedMilliseconds} message={secondFailure.Message}");
+        Assert.Contains("使用できません", secondFailure.Message);
+        Assert.Contains(client.BrokenReason!, secondFailure.Message);
+        Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(1), $"使用不可の判定後も {stopwatch.ElapsedMilliseconds} ms かかっています。");
+    }
+
+    [Fact]
+    public async Task 応答待ちの期限切れでは接続を使用不可にしない()
+    {
+        await using var server = FakeMpvPipeServer.CreateSilent();
+        await using var client = await ConnectAsync(server);
+
+        var first = await Record.ExceptionAsync(() =>
+            client.SendCommandAsync(new object?[] { "get_property", "time-pos" }, CancellationToken.None).WaitAsync(Watchdog));
+        Assert.IsType<MediaToolException>(first);
+        Assert.False(client.IsBroken, "応答待ちの期限切れで接続を使用不可にしています。mpv は生きている可能性があります。");
+        Assert.Null(client.BrokenReason);
+
+        // 2 回目も書き込みは試みられ、応答待ちの段階で期限切れになる（接続は使い続けられる）。
+        var second = await Record.ExceptionAsync(() =>
+            client.SendCommandAsync(new object?[] { "get_property", "time-pos" }, CancellationToken.None).WaitAsync(Watchdog));
+        var secondTimeout = Assert.IsType<MediaToolException>(second);
+        _output.WriteLine($"second={secondTimeout.Message}");
+        Assert.Contains(IpcRequestStage.Response, secondTimeout.Message);
+        Assert.False(client.IsBroken);
+    }
+
+    [Fact]
+    public async Task 書き込みロック待ちの段階で期限切れになる()
+    {
+        await using var server = FakeMpvPipeServer.CreateSilent();
+        await using var client = await ConnectAsync(server);
+
+        // 1 本目は長い期限（3 秒）で 1 MiB を書こうとして書き込みロックを保持したまま詰まる。
+        var largeArgument = new string('x', 1024 * 1024);
+        var holderTimeout = TimeSpan.FromSeconds(3);
+        var holder = client.SendCommandAsync(new object?[] { "set", "cliptrim-large", largeArgument }, holderTimeout, CancellationToken.None);
+
+        // 1 本目がロックを取って書き込みに入るのを待つ。
+        await Task.Delay(50);
+
+        // 2 本目は短い期限（200 ms）で、ロック待ちの段階で期限切れになる。
+        var stopwatch = Stopwatch.StartNew();
+        var second = await Record.ExceptionAsync(() =>
+            client.SendCommandAsync(new object?[] { "get_property", "time-pos" }, TimeSpan.FromMilliseconds(200), CancellationToken.None).WaitAsync(Watchdog));
+        stopwatch.Stop();
+
+        var secondTimeout = Assert.IsType<MediaToolException>(second);
+        _output.WriteLine($"second_elapsed_ms={stopwatch.ElapsedMilliseconds} message={secondTimeout.Message}");
+        Assert.Contains(IpcRequestStage.WriteLock, secondTimeout.Message);
+        Assert.Contains("0.2 秒以内に", secondTimeout.Message);
+        Assert.True(
+            stopwatch.Elapsed < TimeSpan.FromSeconds(1),
+            $"書き込みロック待ちの期限切れに {stopwatch.ElapsedMilliseconds} ms かかっています。");
+
+        // 1 本目は保持したまま自分の期限（3 秒）でパイプ書き込みの段階に達し、接続を使用不可にする。
+        var holderException = await Record.ExceptionAsync(() => holder.WaitAsync(Watchdog));
+        var holderFailure = Assert.IsType<MediaToolException>(holderException);
+        _output.WriteLine($"holder={holderFailure.Message[..Math.Min(140, holderFailure.Message.Length)]}");
+        Assert.Contains(IpcRequestStage.Write, holderFailure.Message);
+        Assert.True(client.IsBroken);
+    }
+
+    [Fact]
+    public void 要求ごとの期限は既定値を変えない()
+    {
+        // 既定は MpvLaunchOptions.RequestTimeout の 2 秒のまま（アプリの通常経路に影響しない）。
+        Assert.Equal(TimeSpan.FromSeconds(2), new MpvLaunchOptions().RequestTimeout);
     }
 
     private static Task<MpvIpcClient> ConnectAsync(FakeMpvPipeServer server) =>

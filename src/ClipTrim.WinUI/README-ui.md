@@ -46,6 +46,8 @@ island.Content = view;
 | ViewModels/MainViewModel.cs | 画面状態（ui-spec §8）、全コマンド、保存・削除・自動保存 |
 | ViewModels/ClipItemViewModel.cs | 一覧カードの表示値（編集の正本は Core の CutRange） |
 | ViewModels/Session/EditingSessionCoordinator.cs | セッションの自動保存（500ms デバウンス）・切替前の flush・終了時 flush・復元（内容同一のときだけ）。世代番号で古い保存/復元を捨てる。MainViewModel は ISessionStateTarget として状態の組み立てと適用だけを持つ |
+| ViewModels/Playback/OutputPlaybackCoordinator.cs | 保存結果の「再生」（出力ファイルを開く）・元動画と位置への復元・出力の存在/変更検査（ui-spec §5・§9）。MainViewModel は IOutputPlaybackTarget として位置・通知・コマンド状態を提供する |
+| ViewModels/Thumbnails/ThumbnailCoordinator.cs | クリップ先頭/末尾・ホバー・先回り（バッチ優先）・キャッシュ上限・世代番号による古い応答の破棄・波形。MainViewModel は IThumbnailTarget として対象と適用先を提供する |
 | Editing/ | IEditSession と CoreEditSession（Core の ClipListEditor へ委譲） |
 | Input/ | UiKey・KeyChord・ShortcutTable（ui-spec §10 の表と入力欄/部品の優先規則） |
 | Timeline/ | TimelineMetrics（目盛り・拡大・追従）、TimelineModel（描画データ）、TimelineScene（描画要素と差分） |

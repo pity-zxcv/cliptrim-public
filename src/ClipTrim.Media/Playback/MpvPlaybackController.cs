@@ -44,6 +44,12 @@ public sealed class MpvPlaybackController : IPlaybackController, IVideoHostAttac
 
     private static readonly TimeSpan SeekVerifyPollInterval = TimeSpan.FromMilliseconds(5);
 
+    /// <summary>自動再接続を試す間隔の下限。この期間に 1 回だけ試す（再起動ループの防止）。</summary>
+    private static readonly TimeSpan AutoReconnectCooldown = TimeSpan.FromSeconds(10);
+
+    /// <summary>連続して自動再接続を試す上限。超えたら諦めて Failed を通知する。</summary>
+    private const int MaximumConsecutiveAutoReconnects = 2;
+
     private readonly MpvLaunchOptions _options;
 
     /// <summary>実際の起動引数の元。<see cref="RestartWithoutHardwareDecodeAsync"/> で差し替える。</summary>
@@ -69,6 +75,18 @@ public sealed class MpvPlaybackController : IPlaybackController, IVideoHostAttac
     private TaskCompletionSource<bool>? _fileLoadedCompletion;
     private string? _pipePath;
     private bool _shuttingDown;
+
+    /// <summary>
+    /// 自動再接続を直列化する。複数の呼び出しが同時に壊れた接続を見ても作り直しは 1 回にする。
+    /// 待機ハンドルを作らない SemaphoreSlim なので明示的な破棄は不要。破棄すると
+    /// 終了処理中の呼び出しに ObjectDisposedException を投げるため、あえて破棄しない。
+    /// </summary>
+    private readonly SemaphoreSlim _reconnectGate = new(1, 1);
+
+    private DateTime _lastAutoReconnectAt = DateTime.MinValue;
+    private int _consecutiveAutoReconnects;
+    private int _autoReconnectCount;
+    private volatile bool _recovering;
 
     public MpvPlaybackController(MpvLaunchOptions? options = null, TimeBase? videoTimeBase = null, MediaToolLocator? locator = null)
     {
@@ -108,6 +126,9 @@ public sealed class MpvPlaybackController : IPlaybackController, IVideoHostAttac
 
     /// <summary>直近の失敗理由（日本語）。State が Failed のときの説明に使う。</summary>
     public string? LastFailureMessage => _lastFailureMessage;
+
+    /// <summary>IPC の自動再接続を実行した回数（診断・試験用）。</summary>
+    internal int AutoReconnectCount => Volatile.Read(ref _autoReconnectCount);
 
     /// <summary>mpv の標準出力・標準エラーの末尾（起動失敗の原因調査用、最大 8000 文字）。</summary>
     public string ToolOutputTail
@@ -235,7 +256,7 @@ public sealed class MpvPlaybackController : IPlaybackController, IVideoHostAttac
 
         try
         {
-            await _client!.SendCommandAsync(new object?[] { "seek", seconds, "absolute+exact" }, cancellationToken).ConfigureAwait(false);
+            await SendCommandWithRecoveryAsync(new object?[] { "seek", seconds, "absolute+exact" }, tolerateCommandError: false, cancellationToken).ConfigureAwait(false);
         }
         catch
         {
@@ -296,7 +317,7 @@ public sealed class MpvPlaybackController : IPlaybackController, IVideoHostAttac
         {
             before = await TryGetDoubleAsync("time-pos", cancellationToken).ConfigureAwait(false);
             var command = frames > 0 ? "frame-step" : "frame-back-step";
-            await _client!.SendCommandAsync(new object?[] { command }, cancellationToken).ConfigureAwait(false);
+            await SendCommandWithRecoveryAsync(new object?[] { command }, tolerateCommandError: false, cancellationToken).ConfigureAwait(false);
 
             var after = await WaitForTimePositionChangeAsync(before, cancellationToken).ConfigureAwait(false);
             var expectedShift = frameSeconds.Value * frames;
@@ -496,7 +517,7 @@ public sealed class MpvPlaybackController : IPlaybackController, IVideoHostAttac
         // get_property_string で文字列へ正規化して受け取る。
         try
         {
-            var text = await _client!.SendCommandAsync(new object?[] { "get_property_string", "aid" }, cancellationToken).ConfigureAwait(false);
+            var text = await SendCommandWithRecoveryAsync(new object?[] { "get_property_string", "aid" }, tolerateCommandError: false, cancellationToken).ConfigureAwait(false);
             return ReadString(text) ?? "no";
         }
         catch (MpvCommandException ex) when (ex.Error.Contains("unavailable", StringComparison.OrdinalIgnoreCase))
@@ -529,7 +550,7 @@ public sealed class MpvPlaybackController : IPlaybackController, IVideoHostAttac
     public async Task RawCommandAsync(IReadOnlyList<object?> arguments, CancellationToken cancellationToken = default)
     {
         EnsureReady();
-        await _client!.SendCommandAsync(arguments, cancellationToken).ConfigureAwait(false);
+        await SendCommandWithRecoveryAsync(arguments, tolerateCommandError: false, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>IPC が応答するか。hang の検出に使う。</summary>
@@ -634,7 +655,7 @@ public sealed class MpvPlaybackController : IPlaybackController, IVideoHostAttac
 
     private async Task EnsureStartedAsync(CancellationToken cancellationToken)
     {
-        if (_client is not null && _process is { HasExited: false } && !_shuttingDown) return;
+        if (_client is not null && !_client.IsBroken && _process is { HasExited: false } && !_shuttingDown) return;
 
         await ShutdownProcessAsync(CancellationToken.None).ConfigureAwait(false);
         _shuttingDown = false;
@@ -828,8 +849,16 @@ public sealed class MpvPlaybackController : IPlaybackController, IVideoHostAttac
     private void OnMpvClosed(Exception? failure)
     {
         if (_shuttingDown || Volatile.Read(ref _disposed) != 0) return;
-        var reason = failure is null ? "mpv との接続が切れました。" : "mpv との接続が切れました: " + failure.Message;
-        Fail(reason + " 再起動で復旧できます。", failure);
+
+        // ここで State を Failed にしない。接続が切れただけなら、次の IPC 操作で
+        // 自動再接続して元のコマンドを 1 回だけ再試行する（design §8 の「mpv の crash から
+        // 編集状態を失わず復旧」）。自動再接続にも失敗したときだけ Fail で通知する。
+        // 理由はクライアント側が BrokenReason として保持している。
+        lock (_sync)
+        {
+            // 途中だったシークの目標は破棄する（新しい接続では位置から取り直す）。
+            _pendingSeekTarget = null;
+        }
     }
 
     private void EmitPosition(double seconds, bool isPlaying)
@@ -899,16 +928,138 @@ public sealed class MpvPlaybackController : IPlaybackController, IVideoHostAttac
     /// </summary>
     private async Task SetPropertyAsync(string name, string value, CancellationToken cancellationToken)
     {
-        await _client!.SendCommandAsync(new object?[] { "set", name, value }, cancellationToken).ConfigureAwait(false);
+        await SendCommandWithRecoveryAsync(new object?[] { "set", name, value }, tolerateCommandError: false, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// IPC 経由の操作を送る。接続が使用不可になっていたら作り直して 1 回だけ再試行する。
+    /// <para>
+    /// 対象は利用者の操作（再生・シーク・コマ送り・速度・ループ・音声トラック・プロパティ取得）全般。
+    /// 接続の作り直しは <see cref="RestartAsync"/>（別 PID で起動し、ファイルと位置を復帰）を使う。
+    /// 再試行しても失敗した場合、または短期間に繰り返し切断された場合は、従来どおり
+    /// <see cref="PlaybackState.Failed"/> と <see cref="LastFailureMessage"/> で通知する。
+    /// </para>
+    /// <para>
+    /// 応答待ちの期限切れでは再接続しない（<see cref="MpvIpcClient.IsBroken"/> が偽のため）。
+    /// mpv が重い処理中で一時的に応答が遅れただけの可能性があり、作り直すと再生状態を無駄に失う。
+    /// </para>
+    /// </summary>
+    private async Task<string?> SendCommandWithRecoveryAsync(IReadOnlyList<object?> arguments, bool tolerateCommandError, CancellationToken cancellationToken)
+    {
+        var client = _client;
+        if (client is null)
+        {
+            if (tolerateCommandError) return null;
+            throw new MediaToolException("mpv が起動していません。先に LoadAsync を呼んでください。");
+        }
+
+        for (var attempt = 0; ; attempt++)
+        {
+            try
+            {
+                var result = await client.SendCommandAsync(arguments, cancellationToken).ConfigureAwait(false);
+                if (attempt > 0) Volatile.Write(ref _consecutiveAutoReconnects, 0);
+                return result;
+            }
+            catch (MpvCommandException)
+            {
+                if (tolerateCommandError) return null;
+                throw;
+            }
+            catch (MediaToolException) when (client.IsBroken && attempt == 0 && !_recovering)
+            {
+                var reason = client.BrokenReason ?? "接続が切断されました";
+                if (!await TryAutoReconnectAsync(client, reason, cancellationToken).ConfigureAwait(false))
+                {
+                    // 失敗してよい要求（プロパティ取得など）は、従来どおり null を返して呼び出し元を止めない。
+                    if (tolerateCommandError) return null;
+                    throw;
+                }
+
+                var recovered = _client;
+                if (recovered is null)
+                {
+                    if (tolerateCommandError) return null;
+                    throw;
+                }
+
+                client = recovered;
+                continue;
+            }
+            catch (MediaToolException)
+            {
+                // 再接続を試みない（応答待ちの期限切れ・再試行後・自動再接続中）場合。
+                // 失敗してよい要求では null を返し、それ以外はそのまま伝える。
+                if (tolerateCommandError) return null;
+                throw;
+            }
+        }
+    }
+
+    /// <summary>
+    /// 壊れた接続を作り直す。同時に呼ばれても再起動は 1 回にし、他の呼び出しは
+    /// 新しい接続で再試行する。短期間の繰り返し切断では再起動を控え、Fail で通知する。
+    /// </summary>
+    private async Task<bool> TryAutoReconnectAsync(MpvIpcClient failedClient, string reason, CancellationToken cancellationToken)
+    {
+        await _reconnectGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            // 別の呼び出しが先に作り直した場合は、その接続で再試行すればよい。
+            if (!ReferenceEquals(_client, failedClient))
+            {
+                Volatile.Write(ref _consecutiveAutoReconnects, 0);
+                return true;
+            }
+
+            if (Volatile.Read(ref _consecutiveAutoReconnects) >= MaximumConsecutiveAutoReconnects)
+            {
+                Fail($"mpv の IPC が繰り返し切断されました（{reason}）。自動再接続を中止しました。", null);
+                return false;
+            }
+
+            var now = DateTime.UtcNow;
+            if (_lastAutoReconnectAt != DateTime.MinValue && now - _lastAutoReconnectAt < AutoReconnectCooldown)
+            {
+                Fail(
+                    $"mpv の IPC が短時間に繰り返し切断されました（{reason}）。自動再接続を控えました。"
+                    + "再試行するか、CPU で再生をやり直してください。",
+                    null);
+                return false;
+            }
+
+            _lastAutoReconnectAt = now;
+            Interlocked.Increment(ref _consecutiveAutoReconnects);
+            Interlocked.Increment(ref _autoReconnectCount);
+
+            _recovering = true;
+            try
+            {
+                await RestartAsync(cancellationToken).ConfigureAwait(false);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Fail($"mpv の IPC が切断されたため再接続しましたが失敗しました（{reason}）。", ex);
+                return false;
+            }
+            finally
+            {
+                _recovering = false;
+            }
+        }
+        finally
+        {
+            _reconnectGate.Release();
+        }
     }
 
     private static string FormatSeconds(double seconds) => seconds.ToString("0.######", CultureInfo.InvariantCulture);
 
     private async Task<string?> TryGetPropertyAsync(string name, CancellationToken cancellationToken)
     {
-        if (_client is null) return null;
-        var data = await _client.TrySendCommandAsync(new object?[] { "get_property", name }, cancellationToken).ConfigureAwait(false);
-        return data;
+        // 存在しないプロパティの取得は失敗してよい。接続が壊れていれば作り直して 1 回だけ再試行する。
+        return await SendCommandWithRecoveryAsync(new object?[] { "get_property", name }, tolerateCommandError: true, cancellationToken).ConfigureAwait(false);
     }
 
     private async Task<double?> TryGetDoubleAsync(string name, CancellationToken cancellationToken)
