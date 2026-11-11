@@ -69,9 +69,14 @@ public sealed class MainViewModel
     private long _positionEventCount;
     private long _positionApplyCount;
 
-    // 再生の失敗（GPU 再生に失敗したときの導線。ui-spec §9）
+    // 再生の失敗（GPU 再生の失敗・IPC の再接続上限に達したときの導線。ui-spec §9）
     private bool _playbackFailed;
+    private string _playbackFailureTitle = "GPU再生を開始できませんでした";
     private string _playbackFailureDetail = string.Empty;
+    private string? _playbackFailureNoticeTitle;
+    private string? _playbackFailureNoticeDetail;
+    private bool _playbackRecovering;
+    private bool _playbackEverLoaded;
 
     // 起動時の未完成出力の案内（technical-spec §8）
     private IReadOnlyList<string> _residualOutputs = Array.Empty<string>();
@@ -204,8 +209,12 @@ public sealed class MainViewModel
         BeginPositionInputCommand = new RelayCommand(BeginPositionInput);
         CommitPositionInputCommand = new RelayCommand(CommitPositionInput);
         CancelPositionInputCommand = new RelayCommand(CancelPositionInput);
-        RetryPlaybackCommand = new RelayCommand(() => _ = RecoverPlaybackAsync(useCpu: false), () => PlaybackFailureVisible);
-        PlayWithCpuCommand = new RelayCommand(() => _ = RecoverPlaybackAsync(useCpu: true), () => PlaybackFailureVisible && PlaybackCpuAvailable);
+        RetryPlaybackCommand = new RelayCommand(
+            () => _ = RecoverPlaybackAsync(useCpu: false),
+            () => PlaybackFailureVisible && !IsPlaybackRecovering);
+        PlayWithCpuCommand = new RelayCommand(
+            () => _ = RecoverPlaybackAsync(useCpu: true),
+            () => PlaybackFailureVisible && PlaybackCpuAvailable && !IsPlaybackRecovering);
         OpenRecentCommand = new RelayCommand<string>(path =>
         {
             if (!string.IsNullOrEmpty(path)) _ = OpenAsync(path);
@@ -572,7 +581,10 @@ public sealed class MainViewModel
 
     public bool PlaybackFailureVisible => _playbackFailed;
 
-    public string PlaybackFailureText => "GPU再生を開始できませんでした";
+    public string PlaybackFailureText => _playbackFailureTitle;
+
+    /// <summary>復旧操作の実行中か（ボタンを無効にして二重実行を防ぐ）。</summary>
+    public bool IsPlaybackRecovering => _playbackRecovering;
 
     public string PlaybackFailureDetail => _playbackFailureDetail;
 
@@ -965,7 +977,11 @@ public sealed class MainViewModel
         _outputPlayback.Reset();
         _thumbnails.Reset();
         _playbackFailed = false;
+        _playbackFailureTitle = "GPU再生を開始できませんでした";
         _playbackFailureDetail = string.Empty;
+        _playbackFailureNoticeTitle = null;
+        _playbackFailureNoticeDetail = null;
+        _playbackEverLoaded = false;
         _hoverThumbnail = null;
         _pendingClips.Clear();
         _indexCts?.Cancel();
@@ -1045,6 +1061,7 @@ public sealed class MainViewModel
                 await _services.Playback.LoadAsync(path, 0, paused: true, cancellationToken).ConfigureAwait(false);
                 await EnsureUiThreadAsync().ConfigureAwait(false);
                 _canPlay = true;
+                _playbackEverLoaded = true;
                 firstFrameMs = openWatch.Elapsed.TotalMilliseconds;
 
                 // 索引の完成を待たずに再生・I/O を使えるようにする（ui-spec §3-3）。
@@ -1054,9 +1071,7 @@ public sealed class MainViewModel
             }
             catch (Exception ex)
             {
-                ShowPlaybackFailure();
-                _playbackFailureDetail = ex.Message;
-                _notification.SetProblem(PlaybackFailureText, ex.Message);
+                ShowPlaybackFailure(ex.Message);
             }
 
             await LoadRecordingsAsync(path, cancellationToken).ConfigureAwait(true);
@@ -1462,24 +1477,58 @@ public sealed class MainViewModel
             _outputPlayback.HandlePlaybackState(state);
         });
 
-    private void ShowPlaybackFailure()
+    /// <summary>
+    /// 再生が止まったことを通知帯へ出す（ui-spec §9）。
+    /// 起動時の失敗は「GPU再生を開始できませんでした」、再生中に止まった場合（IPC の再接続上限など）は
+    /// 「再生を続けられませんでした」とし、理由（LastFailureMessage）と次にやることを添える。
+    /// 同じ内容の失敗が続いたときは通知を重ねない。
+    /// </summary>
+    private void ShowPlaybackFailure(string? detail = null)
     {
         _playbackFailed = true;
-        _playbackFailureDetail = _services.Playback is ClipTrim.Core.Abstractions.IPlaybackRecovery
-            ? "CPUで再生するか、再試行してください"
-            : "再試行してください";
-        _notification.SetProblem(PlaybackFailureText, _playbackFailureDetail);
-        OnPropertiesChanged(nameof(PlaybackFailureVisible), nameof(PlaybackFailureText), nameof(PlaybackFailureDetail), nameof(PlaybackCpuAvailable));
+        _playbackFailureTitle = _playbackEverLoaded ? "再生を続けられませんでした" : "GPU再生を開始できませんでした";
+
+        var reason = _services.PlaybackFailureMessage?.Invoke();
+        if (string.IsNullOrWhiteSpace(reason)) reason = detail;
+        _playbackFailureDetail = !string.IsNullOrWhiteSpace(reason)
+            ? reason!
+            : _playbackEverLoaded
+                ? "自動の再接続を控えました。CPU で再生するか、再試行してください。"
+                : "CPU で再生するか、再試行してください。";
+
+        OnPropertiesChanged(
+            nameof(PlaybackFailureVisible),
+            nameof(PlaybackFailureText),
+            nameof(PlaybackFailureDetail),
+            nameof(PlaybackCpuAvailable),
+            nameof(IsPlaybackRecovering));
         UpdateCommandStates();
+
+        // 同じ内容が続いたときは通知を作り直さない（重複表示しない）。
+        if (string.Equals(_playbackFailureNoticeTitle, _playbackFailureTitle, StringComparison.Ordinal)
+            && string.Equals(_playbackFailureNoticeDetail, _playbackFailureDetail, StringComparison.Ordinal))
+        {
+            return;
+        }
+        _playbackFailureNoticeTitle = _playbackFailureTitle;
+        _playbackFailureNoticeDetail = _playbackFailureDetail;
+        _notification.SetProblem(_playbackFailureTitle, _playbackFailureDetail);
     }
 
     private void ClearPlaybackFailure()
     {
         if (!_playbackFailed) return;
         _playbackFailed = false;
+        _playbackFailureTitle = "GPU再生を開始できませんでした";
         _playbackFailureDetail = string.Empty;
+        _playbackFailureNoticeTitle = null;
+        _playbackFailureNoticeDetail = null;
         _notification.Clear();
-        OnPropertiesChanged(nameof(PlaybackFailureVisible), nameof(PlaybackFailureText), nameof(PlaybackFailureDetail));
+        OnPropertiesChanged(
+            nameof(PlaybackFailureVisible),
+            nameof(PlaybackFailureText),
+            nameof(PlaybackFailureDetail),
+            nameof(IsPlaybackRecovering));
         UpdateCommandStates();
     }
 
@@ -1491,7 +1540,10 @@ public sealed class MainViewModel
     {
         if (_sourcePath is null || _disposed) return;
 
-        _notification.SetResult(useCpu ? "CPU再生で再試行しています" : "再生を再試行しています");
+        // 復旧中はボタンを無効にする（二重実行を防ぐ）。復旧の成否は通知で示す。
+        _playbackRecovering = true;
+        OnPropertiesChanged(nameof(IsPlaybackRecovering));
+        UpdateCommandStates();
         try
         {
             if (_services.Playback is ClipTrim.Core.Abstractions.IPlaybackRecovery recovery)
@@ -1524,14 +1576,20 @@ public sealed class MainViewModel
             }
 
             _canPlay = true;
+            _playbackEverLoaded = true;
             ClearPlaybackFailure();
-            _notification.SetResult(useCpu ? "CPU再生に切り替えました" : "再生を再試行しました");
             UpdateDerived();
         }
         catch (Exception ex)
         {
             await EnsureUiThreadAsync().ConfigureAwait(false);
             _notification.SetProblem(PlaybackFailureText, ex.Message);
+        }
+        finally
+        {
+            _playbackRecovering = false;
+            OnPropertiesChanged(nameof(IsPlaybackRecovering));
+            UpdateCommandStates();
         }
     }
 
@@ -2802,6 +2860,22 @@ public sealed class MainViewModel
         Timeline.SetWaveform(data);
         RaiseTimelineChanged();
     }
+
+    void IThumbnailTarget.ApplyBandThumbnail(long boundaryPts, ThumbnailResult result) =>
+        BandThumbnailReady?.Invoke(this, boundaryPts);
+
+    /// <summary>タイムラインの帯セルの画像が用意できた（View は該当セルだけ差し替える）。</summary>
+    public event EventHandler<long>? BandThumbnailReady;
+
+    /// <summary>帯セルの画像がキャッシュにあるか（あれば同期的に即表示する）。</summary>
+    public bool TryGetBandThumbnail(long boundaryPts, out ThumbnailResult result) =>
+        _thumbnails.TryGetCached(boundaryPts, out result);
+
+    /// <summary>
+    /// 可視範囲の安全境界の画像をまとめて要求する（低優先度・古い世代は捨てる）。
+    /// スクロール・ズームのたびに呼ばれるが、キャッシュ済みは取得しない。
+    /// </summary>
+    public void EnsureBandThumbnails(IReadOnlyList<long> boundaryPts) => _thumbnails.RequestBand(boundaryPts);
 
     /// <summary>ホバー吹き出しの画像を画面へ反映する（コーディネータから UI スレッドで呼ばれる）。</summary>
     private void ApplyHoverThumbnail(ThumbnailResult result)

@@ -55,6 +55,12 @@ public sealed record UiServices(
     /// <summary>OS のシェル操作（任意）。null のときは「フォルダーを開く」を無効にする。</summary>
     public IShellService? Shell { get; init; }
 
+    /// <summary>
+    /// 再生側の最後の失敗理由（任意）。IPC の再接続上限に達したときなどに、
+    /// 「なぜ止まったか」を通知帯の詳細として出す。null なら定型文だけを出す。
+    /// </summary>
+    public Func<string?>? PlaybackFailureMessage { get; init; }
+
     public IEditSession CreateEditSession(PacketIndex index, CutPlanner planner, ClipSet? initial) =>
         EditSessionFactory(index, planner, initial);
 

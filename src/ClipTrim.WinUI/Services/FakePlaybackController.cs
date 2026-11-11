@@ -57,6 +57,9 @@ public sealed class FakePlaybackController : IPlaybackController, IPlaybackTimeB
     /// <summary>false にすると CPU への切り替えに失敗する実装を模す。</summary>
     public bool CpuFallbackSupported { get; set; } = true;
 
+    /// <summary>再生側の最後の失敗理由（MpvPlaybackController.LastFailureMessage 相当）。</summary>
+    public string? LastFailureMessage { get; set; }
+
     /// <summary>最後に読み込んだパス。</summary>
     public string? Path { get; private set; }
 

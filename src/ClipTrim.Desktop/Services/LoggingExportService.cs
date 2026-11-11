@@ -48,10 +48,17 @@ internal sealed class LoggingExportService : IExportService
             Log.Write($"export: clip {clip.OrdinalInList} {clip.OutputFileName} video={clip.VideoInPts}..{clip.VideoOutPtsExclusive} frames={clip.VideoFrameCount} audio={clip.Audio.Count} sampleBytes={clip.SampleBytes}");
         }
 
+        // 進捗メッセージ（AAC priming のフォールバック理由など）を後から追えるようにログへ残す。
+        var loggingProgress = new Progress<ExportProgress>(value =>
+        {
+            if (!string.IsNullOrEmpty(value.Message)) Log.Write("export: progress " + value.Message);
+            progress?.Report(value);
+        });
+
         ExportRunResult result;
         try
         {
-            result = await _inner.RunAsync(plan, progress, cancellationToken).ConfigureAwait(false);
+            result = await _inner.RunAsync(plan, loggingProgress, cancellationToken).ConfigureAwait(false);
         }
         catch (Exception ex)
         {

@@ -224,10 +224,10 @@ priming を物理保持しない経路（出力 153,920,473 bytes・物理 538 �
 | プロジェクト | 件数 | 実行方法 |
 | --- | --- | --- |
 | `ClipTrim.Core.Tests` | 172 | `dotnet test` |
-| `ClipTrim.Media.Tests` | 96 | `dotnet test`（実素材は `CLIPTRIM_MEDIA_TESTS=1`） |
+| `ClipTrim.Media.Tests` | 98 | `dotnet test`（実素材は `CLIPTRIM_MEDIA_TESTS=1`） |
 | `ClipTrim.Storage.Tests` | 75 | `dotnet test` |
 | `ClipTrim.IntegrationTests` | 33 | `CLIPTRIM_MEDIA_TESTS=1 dotnet test` |
-| `ClipTrim.WinUI.UiHarness` | 38 | `dotnet run --project src/ClipTrim.WinUI/UiHarness` |
+| `ClipTrim.WinUI.UiHarness` | 40 | `dotnet run --project src/ClipTrim.WinUI/UiHarness` |
 
 - Core は実素材の数値（time_base 1/15360、1 フレーム 64 tick、境界間隔 16000 tick、
   希望 10.20–20.10 秒 → 144000–320000 tick / 2750 フレーム / 音声 439..976 + priming 438）を合成索引で固定。
@@ -425,3 +425,25 @@ Media・Integration は `CLIPTRIM_MEDIA_TESTS=1` で実素材経路も実行）�
 Media・Integration は `CLIPTRIM_MEDIA_TESTS=1` で実素材・実 mpv 経路も実行）。
 実アプリ: 開く→最初のフレーム 665 ms、索引 766 ms。--autotest で保存 2,444 ms → Standard 13 項目合格
 （priming=used・153,920,865 bytes）→ 強検証 10.7 秒 → 出力の再生 → 編集に戻る、まで成功。
+## 6d. 残り候補の対応（2026-11-11 さらに続き）
+
+前回残した 4 つの候補を実装した。
+
+| 候補 | 対応 | 実測 |
+| --- | --- | --- |
+| IPC 再接続の軽量経路 | 復旧順序を「軽量（クライアント再接続）→ 重量（プロセス再起動）」に変更。軽量は mpv をそのまま使いつつ IPC クライアントを同じパイプへ接続し直し、observe_property の再登録と pause/time-pos の読み直しだけを行う（**シークしない**）。失敗時のみ RestartAsync へフォールバック | 軽量復旧 **11.5〜12.7 ms**（旧 122〜159 ms）、PID 不変、位置 9.375 秒のまま。プロセス Kill 時は従来どおり ProcessRestart（122〜159 ms）。診断値 LastRecoveryKind |
+| 実 mpv での書き込み詰まり再現 | テストから NtSuspendProcess / NtResumeProcess（PROCESS_SUSPEND_RESUME、管理者権限不要）で mpv の全スレッドを一時停止し、1 MiB のコマンドを送る | **601 ms で「段階: パイプ書き込み」の期限切れ**（RequestTimeout 600 ms）→ 直後のコマンドは 0 ms で即失敗 → 再開後の軽量復旧 2〜40 ms で位置復帰 |
+| 再接続上限時の UI 文言と導線 | 起動時の失敗と再生中の停止で見出しを分け、再生中は「再生を続けられませんでした」＋理由（LastFailureMessage）＋次にやることを通知。同じ失敗の重複抑止、復旧中は CPU/再試行を無効化、成功で通知を消す。理由の取得口として UiServices.PlaybackFailureMessage（任意）を追加し Desktop から配線 | UiHarness 追加テストで (a) 理由付き通知 (b) 2 ボタン各 1 回 (c) 復旧で通知が消える (d) 重複なし を実測 |
+| タイムライン帯の実画像 | 帯セルに安全境界 PTS を持たせ、ThumbnailCoordinator のキャッシュ（ホバーと共有・上限 96）から Image を敷く。可視範囲をまとめて要求（バッチ優先）、スクロール/ズームで世代を進めて古い応答を破棄、セル要素は差分適用で作り直さない | 実アプリの帯領域で 222 色（従来の面色セルより描画が増えた）。ハーネスで画像割当・上限解放・スクロールで再生成しない・古い世代破棄を固定 |
+
+補足:
+- 実アプリ --autotest を 2 回実行したところ、1 回目だけ AAC priming が fallback-single-input になり（単一入力でも 13 項目合格・保存は成功）、
+  2 回目は priming=used（153,920,865 bytes）だった。フォールバックは設計どおりの安全動作だが理由を追えなかったため、
+  保存進捗メッセージ（フォールバック理由を含む）を desktop.log に残すようにした。
+- 通知帯の NotificationCoordinator への切り出しは未実施（次回候補）。
+
+最終検証（2026-11-11・Lead 実測）: ビルド 0 警告 0 エラー、lint-grid 違反 0、
+テスト **418 件成功 / 失敗 0**（Core 172 / Media **98** / Storage 75 / Integration 33 / UiHarness **40**。
+Media・Integration は CLIPTRIM_MEDIA_TESTS=1 で実素材・実 mpv 経路も実行）。
+実アプリ: 開く→最初のフレーム 383 ms、索引 514 ms。--autotest で保存 → Standard 13 項目合格
+（priming=used・153,920,865 bytes）→ 強検証 8.5 秒 → 出力の再生 → 編集に戻る、まで成功。

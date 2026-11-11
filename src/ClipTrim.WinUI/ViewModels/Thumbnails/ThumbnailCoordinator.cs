@@ -35,6 +35,9 @@ public interface IThumbnailTarget
 
     /// <summary>波形を反映する（UI スレッド）。</summary>
     void ApplyWaveform(WaveformData? data);
+
+    /// <summary>タイムラインの帯セルの画像を反映する（UI スレッド）。古い世代は呼ばれない。</summary>
+    void ApplyBandThumbnail(long boundaryPts, ThumbnailResult result);
 }
 
 /// <summary>
@@ -77,8 +80,10 @@ public sealed class ThumbnailCoordinator : IDisposable
     private readonly Queue<long> _order = new();
 
     private CancellationTokenSource? _prefetchCts;
+    private CancellationTokenSource? _bandCts;
     private long _prefetchAnchorPts = -1;
     private int _generation;
+    private int _bandGeneration;
     private bool _disposed;
 
     private long _cacheHits;
@@ -114,12 +119,104 @@ public sealed class ThumbnailCoordinator : IDisposable
     /// <summary>いまのホバー世代（古い応答の破棄に使う）。</summary>
     public int Generation => Volatile.Read(ref _generation);
 
+    /// <summary>いまの帯の世代（古い応答の破棄に使う）。</summary>
+    public int BandGeneration => Volatile.Read(ref _bandGeneration);
+
+    /// <summary>キャッシュ済みなら同期的に返す（帯はキャッシュヒットで即表示する）。</summary>
+    public bool TryGetCached(long boundaryPts, out ThumbnailResult result) => _cache.TryGetValue(boundaryPts, out result!);
+
+    /// <summary>
+    /// タイムラインの帯に出す画像を、可視範囲の安全境界についてまとめて要求する。
+    /// スクロール・ズームのたびに世代を進め、古い要求はキャンセルする（古い応答は捨てる）。
+    /// 取得は低優先度（少し待ってから 1 回のバッチ／逐次）で行い、結果は UI スレッドへ渡す。
+    /// </summary>
+    public void RequestBand(IReadOnlyList<long> boundaryPts)
+    {
+        if (_disposed) return;
+        if (_target.SourcePath is null || _target.IsDisposed) return;
+
+        var generation = Interlocked.Increment(ref _bandGeneration);
+        _bandCts?.Cancel();
+        _bandCts?.Dispose();
+        var cts = new CancellationTokenSource();
+        _bandCts = cts;
+        _ = LoadBandAsync(boundaryPts, generation, cts.Token);
+    }
+
+    private async Task LoadBandAsync(IReadOnlyList<long> boundaryPts, int generation, CancellationToken cancellationToken)
+    {
+        if (_target.SourcePath is not { } sourcePath) return;
+
+        // キャッシュにある分は同期的に使える（呼び出し側が TryGetCached で先に表示している）。
+        var missing = new List<long>(boundaryPts.Count);
+        foreach (var pts in boundaryPts)
+        {
+            if (!_cache.ContainsKey(pts)) missing.Add(pts);
+        }
+        if (missing.Count == 0) return;
+
+        try
+        {
+            // スクロール・ズームの直後に走らないよう少し待つ（低優先度）。
+            await Task.Delay(30, cancellationToken).ConfigureAwait(true);
+            await EnsureUiThreadAsync().ConfigureAwait(false);
+            if (generation != BandGeneration || cancellationToken.IsCancellationRequested) return;
+
+            if (_batch is { } batch)
+            {
+                var requests = new List<ThumbnailRequest>(missing.Count);
+                foreach (var pts in missing) requests.Add(new ThumbnailRequest(sourcePath, pts, _target.VideoTimeBase, HoverPixelWidth));
+
+                var items = await batch.BatchAsync(requests, null, cancellationToken).ConfigureAwait(true);
+                await EnsureUiThreadAsync().ConfigureAwait(false);
+                if (generation != BandGeneration || cancellationToken.IsCancellationRequested || _disposed) return;
+
+                foreach (var item in items)
+                {
+                    if (item.Result.IsEmpty) continue;
+                    Store(item.Request.VideoPts, item.Result);
+                    _target.ApplyBandThumbnail(item.Request.VideoPts, item.Result);
+                }
+                return;
+            }
+
+            foreach (var pts in missing)
+            {
+                var thumb = await _thumbnails
+                    .GetAsync(new ThumbnailRequest(sourcePath, pts, _target.VideoTimeBase, HoverPixelWidth), cancellationToken)
+                    .ConfigureAwait(true);
+                await EnsureUiThreadAsync().ConfigureAwait(false);
+                if (generation != BandGeneration || cancellationToken.IsCancellationRequested || _disposed) return;
+                if (thumb.IsEmpty) continue;
+                Store(pts, thumb);
+                _target.ApplyBandThumbnail(pts, thumb);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // スクロール・ズームで作り直された。
+        }
+        catch (Exception)
+        {
+            // 帯の画像が無くても編集は続けられる。
+        }
+    }
+
+    private void CancelBand()
+    {
+        _bandCts?.Cancel();
+        _bandCts?.Dispose();
+        _bandCts = null;
+    }
+
     /// <summary>
     /// 元動画を開き直したとき。先回り取得をキャンセルし、キャッシュと世代を捨てる。
     /// </summary>
     public void Reset()
     {
         CancelPrefetch();
+        CancelBand();
+        Interlocked.Increment(ref _bandGeneration);
         _cache.Clear();
         _order.Clear();
         _prefetchAnchorPts = -1;
@@ -361,6 +458,7 @@ public sealed class ThumbnailCoordinator : IDisposable
         if (_disposed) return;
         _disposed = true;
         CancelPrefetch();
+        CancelBand();
         _cache.Clear();
         _order.Clear();
     }

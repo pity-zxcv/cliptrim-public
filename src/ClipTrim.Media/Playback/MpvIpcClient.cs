@@ -82,7 +82,29 @@ internal sealed class MpvIpcClient : IAsyncDisposable
     public event Action<MpvEvent>? EventReceived;
 
     /// <summary>名前付きパイプへ接続する。mpv の起動直後はサーバーがまだ無いので、期限内で再試行する。</summary>
-    public static async Task<MpvIpcClient> ConnectAsync(string ipcPipePath, TimeSpan timeout, TimeSpan requestTimeout, CancellationToken cancellationToken)
+    public static Task<MpvIpcClient> ConnectAsync(string ipcPipePath, TimeSpan timeout, TimeSpan requestTimeout, CancellationToken cancellationToken)
+        => ConnectCoreAsync(ipcPipePath, timeout, requestTimeout, ConnectAttemptTimeout, cancellationToken);
+
+    /// <summary>1 回の接続試行で待つ時間の既定値。mpv の起動待ちでは長めに取る。</summary>
+    private static readonly TimeSpan ConnectAttemptTimeout = TimeSpan.FromMilliseconds(200);
+
+    /// <summary>
+    /// 動いている mpv の同じパイプへ、IPC クライアントだけを作り直して接続し直す。
+    /// <para>
+    /// mpv の <c>--input-ipc-server</c> は、クライアントが切断したあとに別のクライアントの接続を
+    /// 受け付ける（実測）。そのため mpv プロセスを終了せずに IPC だけ復旧でき、再生位置と
+    /// 読み込み状態を失わない。呼び出し側は、この呼び出しの前に古いクライアントを破棄して
+    /// パイプを閉じておくこと（mpv は同時に 1 クライアントしか扱わない）。
+    /// </para>
+    /// <para>接続試行の間隔を短くしてあるので、動いている mpv 相手なら数ミリ秒で戻る。</para>
+    /// </summary>
+    internal static Task<MpvIpcClient> ReconnectAsync(string ipcPipePath, TimeSpan timeout, TimeSpan requestTimeout, CancellationToken cancellationToken)
+        => ConnectCoreAsync(ipcPipePath, timeout, requestTimeout, ReconnectAttemptTimeout, cancellationToken);
+
+    /// <summary>再接続時の 1 回あたりの接続試行の待ち時間。短くして復帰を速くする。</summary>
+    private static readonly TimeSpan ReconnectAttemptTimeout = TimeSpan.FromMilliseconds(25);
+
+    private static async Task<MpvIpcClient> ConnectCoreAsync(string ipcPipePath, TimeSpan timeout, TimeSpan requestTimeout, TimeSpan attemptTimeout, CancellationToken cancellationToken)
     {
         var pipeName = ToPipeName(ipcPipePath);
         var pipe = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
@@ -94,7 +116,7 @@ internal sealed class MpvIpcClient : IAsyncDisposable
             cancellationToken.ThrowIfCancellationRequested();
             try
             {
-                await pipe.ConnectAsync(200, cancellationToken).ConfigureAwait(false);
+                await pipe.ConnectAsync((int)attemptTimeout.TotalMilliseconds, cancellationToken).ConfigureAwait(false);
                 break;
             }
             catch (TimeoutException)
@@ -248,7 +270,7 @@ internal sealed class MpvIpcClient : IAsyncDisposable
     /// 接続を使用不可として印を付け、待機中の要求をすべて失敗させる。
     /// 実体は最初の理由だけを保持する（後続の失敗で上書きしない）。
     /// </summary>
-    private void MarkBroken(string reason)
+    internal void MarkBroken(string reason)
     {
         if (Interlocked.CompareExchange(ref _brokenReason, reason, null) is not null) return;
         FailAllPending(new MediaToolException(BuildUnusableMessage(reason)));

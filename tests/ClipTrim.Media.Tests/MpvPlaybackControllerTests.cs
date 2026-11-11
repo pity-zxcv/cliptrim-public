@@ -343,6 +343,8 @@ public sealed class MpvPlaybackControllerTests
         Assert.NotNull(secondPid);
         Assert.NotEqual(firstPid, secondPid);
         Assert.Equal(1, controller.AutoReconnectCount);
+        // mpv のプロセスが終わっているので、軽量復旧ではなく重量復旧（プロセス作り直し）になる。
+        Assert.Equal(PlaybackRecoveryKind.ProcessRestart, controller.LastRecoveryKind);
         Assert.NotNull(after);
         Assert.Equal(before!.Value, after!.Value, 2);
         Assert.NotEqual(PlaybackState.Failed, controller.State);
@@ -443,6 +445,121 @@ public sealed class MpvPlaybackControllerTests
         Assert.NotEqual(PlaybackState.Failed, controller.State);
         var position = await controller.GetTimePositionSecondsAsync();
         Assert.NotNull(position);
+    }
+
+[Fact]
+    public async Task Mpv_接続だけ壊れたときはクライアント再接続だけで復帰する()
+    {
+        if (!MediaTestEnvironment.CanRunSample(out var reason))
+        {
+            _output.WriteLine("SKIP: " + reason);
+            return;
+        }
+
+        await using var controller = new MpvPlaybackController(MpvLaunchOptions.Headless(), new TimeBase(1, 15360));
+        await controller.LoadAsync(MediaTestEnvironment.SamplePath, 144000, paused: true);
+
+        var processId = controller.ProcessId;
+        Assert.NotNull(processId);
+        var before = await controller.GetTimePositionSecondsAsync();
+        Assert.NotNull(before);
+
+        // mpv はそのままに、IPC 接続だけを使用不可にする。
+        Assert.True(controller.SimulateConnectionBroken("試験: 接続だけ壊す"));
+
+        var stopwatch = Stopwatch.StartNew();
+        var after = await controller.GetTimePositionSecondsAsync().WaitAsync(TimeSpan.FromSeconds(20));
+        stopwatch.Stop();
+
+        _output.WriteLine($"recovery_ms={stopwatch.Elapsed.TotalMilliseconds:0.0} kind={controller.LastRecoveryKind} pid_before={processId} pid_after={controller.ProcessId} before={before:0.######} after={after:0.######}");
+
+        // 軽量復旧（クライアントだけ作り直し）で復帰し、プロセスは変わらない。
+        Assert.Equal(PlaybackRecoveryKind.ClientReconnect, controller.LastRecoveryKind);
+        Assert.Equal(processId, controller.ProcessId);
+        Assert.NotNull(after);
+
+        // シークし直していないので再生位置は保たれる。
+        Assert.Equal(before!.Value, after!.Value, 3);
+        Assert.NotEqual(PlaybackState.Failed, controller.State);
+        Assert.True(
+            stopwatch.Elapsed < TimeSpan.FromMilliseconds(100),
+            $"クライアント再接続に {stopwatch.Elapsed.TotalMilliseconds:0.0} ms かかりました（目標 30 ms 未満）。");
+
+        // 復帰後も通常の操作が続けられる。
+        await controller.SetSpeedAsync(2.0);
+        var speed = await controller.GetSpeedAsync();
+        Assert.Equal(2.0, speed!.Value, 3);
+    }
+
+    [Fact]
+    public async Task Mpv_プロセスを一時停止すると書き込み段階で期限切れになり復旧できる()
+    {
+        if (!MediaTestEnvironment.CanRunSample(out var reason))
+        {
+            _output.WriteLine("SKIP: " + reason);
+            return;
+        }
+
+        var options = MpvLaunchOptions.Headless() with { RequestTimeout = TimeSpan.FromMilliseconds(600) };
+        await using var controller = new MpvPlaybackController(options, new TimeBase(1, 15360));
+        await controller.LoadAsync(MediaTestEnvironment.SamplePath, 144000, paused: true);
+
+        var processId = controller.ProcessId;
+        Assert.NotNull(processId);
+        var before = await controller.GetTimePositionSecondsAsync();
+        Assert.NotNull(before);
+
+        // 復旧に隠されずに段階を観測したいので、いったん自動復旧を止める。
+        controller.AutoRecoveryEnabled = false;
+
+        if (!NativeProcessControl.TrySuspend(processId!.Value, out var suspendError))
+        {
+            _output.WriteLine("SKIP: mpv を一時停止できませんでした: " + suspendError);
+            controller.AutoRecoveryEnabled = true;
+            return;
+        }
+
+        try
+        {
+            // 全スレッド停止中の mpv はパイプを読まない。1 MiB の要求は書き込みで詰まる。
+            var largeArgument = new string('x', 1024 * 1024);
+            var writeStopwatch = Stopwatch.StartNew();
+            var exception = await Record.ExceptionAsync(() =>
+                controller.RawCommandAsync(new object?[] { "set", "cliptrim-large", largeArgument }).WaitAsync(TimeSpan.FromSeconds(30)));
+            writeStopwatch.Stop();
+
+            var timeout = Assert.IsType<MediaToolException>(exception);
+            _output.WriteLine($"write_timeout_ms={writeStopwatch.ElapsedMilliseconds} message={timeout.Message[..Math.Min(160, timeout.Message.Length)]}");
+            Assert.Contains(IpcRequestStage.Write, timeout.Message);
+            Assert.True(writeStopwatch.Elapsed < TimeSpan.FromSeconds(5), $"書き込みの期限切れに {writeStopwatch.ElapsedMilliseconds} ms かかりました。");
+
+            // 接続は使用不可になっているので、次のコマンドは書き込みを試みずに即座に失敗する。
+            var immediateStopwatch = Stopwatch.StartNew();
+            var second = await Record.ExceptionAsync(() =>
+                controller.RawCommandAsync(new object?[] { "get_property", "time-pos" }).WaitAsync(TimeSpan.FromSeconds(10)));
+            immediateStopwatch.Stop();
+            var unusable = Assert.IsType<MediaToolException>(second);
+            _output.WriteLine($"immediate_ms={immediateStopwatch.ElapsedMilliseconds} message={unusable.Message}");
+            Assert.Contains("使用できません", unusable.Message);
+            Assert.True(immediateStopwatch.Elapsed < TimeSpan.FromMilliseconds(500), "使用不可の判定後も書き込みを試みています。");
+        }
+        finally
+        {
+            Assert.True(NativeProcessControl.TryResume(processId.Value, out var resumeError), resumeError);
+        }
+
+        // 復旧できること。mpv は生きているので軽量復旧で戻り、再生位置も保たれる。
+        controller.AutoRecoveryEnabled = true;
+        var recoveryStopwatch = Stopwatch.StartNew();
+        var after = await controller.GetTimePositionSecondsAsync().WaitAsync(TimeSpan.FromSeconds(20));
+        recoveryStopwatch.Stop();
+
+        _output.WriteLine($"recovery_ms={recoveryStopwatch.ElapsedMilliseconds} kind={controller.LastRecoveryKind} pid_before={processId} pid_after={controller.ProcessId} before={before:0.######} after={after:0.######}");
+
+        Assert.NotNull(after);
+        Assert.Equal(1, controller.AutoReconnectCount);
+        Assert.Equal(before!.Value, after!.Value, 2);
+        Assert.NotEqual(PlaybackState.Failed, controller.State);
     }
 
     /// <summary>mpv のプロセスを強制終了する。コントローラーは Dispose しない（異常終了の再現）。</summary>

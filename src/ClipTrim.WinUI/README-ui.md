@@ -229,6 +229,27 @@ IFileOpenDialog を使う。UI 側は次の配線だけを持つ。
   シェルが無い環境では「この環境ではフォルダーを開けません」を通知するだけ（落ちない）。
   保存結果の「フォルダーで表示」も同じシェルサービスを通す。
 - UiHarness: 「保存先: 既定・記憶・見つからない場合の尊重・フォルダーを開く」を追加（29 項目）。
+### 再生の失敗（IPC の再接続上限）と復旧導線
+
+- 再生が Failed になったときの通知帯: 起動時の失敗は「GPU再生を開始できませんでした」、
+  再生中に止まった場合（IPC の再接続上限など）は「再生を続けられませんでした」。
+  詳細に理由（`UiServices.PlaybackFailureMessage` 経由で読む LastFailureMessage）と次にやることを出す。
+- 同じ内容の失敗が続いたときは通知を作り直さない（重複表示しない）。
+- 「CPU で再生」（RestartWithoutHardwareDecodeAsync）と「再試行」（RestartAsync）は復旧中に無効化し、
+  成功したら失敗の通知を消す。復旧しても編集状態は破棄しない。
+- Desktop 側の配線: `UiServices` を作るときに `PlaybackFailureMessage = () => playback.LastFailureMessage` を渡す。
+  渡さない場合は定型文だけを出す（Failed だけでも動く）。
+
+### タイムラインのサムネイル帯（実画像）
+
+- `TimelineScene` の帯セル（`TimelineSceneKind.ThumbnailCell`）は `ImagePts`（安全境界の PTS）を持つ。
+  View はセルを内側に `Image` を持つ `Border` にし、取得できるまでは面色のプレースホルダを出す。
+- 画像は `ThumbnailCoordinator` の共有キャッシュ（上限 96 枚）から引く。キャッシュヒットは同期的に即表示し、
+  ミスは可視範囲の PTS をまとめて低優先度で要求（`EnsureBandThumbnails` → `RequestBand`）して、
+  届いた分だけセルを差し替える（`BandThumbnailReady`）。
+- バッチ実装（`IThumbnailBatchService`）があれば可視範囲を 1 回にまとめる。スクロール・ズームのたびに
+  世代を進め、古い応答は捨てる。セルの要素は差分適用で使い回す（作り直さない）。
+- 表示はセル幅×帯高に縮小してアスペクト比を保つ（`UniformToFill` で埋め、はみ出す分は切り取る）。
 ## 未実装・未確認
 
 - 実際の Desktop 上での目視確認（レイアウトの微調整、狭い幅での見え方）。DPI と 960/1120 DIP の

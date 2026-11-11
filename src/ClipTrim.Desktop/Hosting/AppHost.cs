@@ -111,6 +111,7 @@ internal sealed class AppHost
             SourceRemoval = removal,
             Dispatcher = new DispatcherQueueUiDispatcher(dispatcherQueue),
             Dialogs = _fileDialogs,
+            PlaybackFailureMessage = () => playback.LastFailureMessage,
             Settings = settings,
             Shell = new ExplorerShellService(),
         };

@@ -64,6 +64,8 @@ internal static class Program
         await Run("セッション: デバウンス・まとめ・切替キャンセル・破損無視・復元", TestSessionCoordinator);
         await Run("保存結果の再生: 出力を開く・復元・消失時に削除を止める（担当の契約）", TestOutputPlaybackCoordinator);
         await Run("サムネイル: 古い世代の破棄・切替キャンセル・キャッシュ上限（担当の契約）", TestThumbnailCoordinator);
+        await Run("再生の失敗: 再接続上限の理由を通知し、CPU 復旧・再試行で 1 回で戻る", TestPlaybackFailureNotice);
+        await Run("帯のサムネイル: セルへ画像・上限で解放・スクロールで作り直さない・古い世代を破棄", TestTimelineBandImages);
         await Run("スレッド親和性: 通知はすべて UI スレッドで発火する（RPC_E_WRONG_THREAD の再発防止）", TestUiThreadAffinity);
         await Run("ObservableObject: 別スレッドからの通知を UI スレッドへ移送する", TestObservableDispatcherGuard);
 
@@ -2107,6 +2109,158 @@ internal static class Program
         public void ApplyHoverThumbnail(ThumbnailResult result) => AppliedHover.Add(result);
 
         public void ApplyWaveform(WaveformData? data) { }
+
+        /// <summary>帯セルへ割り当てられた画像（PTS と結果）。</summary>
+        public List<(long Pts, ThumbnailResult Result)> AppliedBand { get; } = new();
+
+        public void ApplyBandThumbnail(long boundaryPts, ThumbnailResult result) => AppliedBand.Add((boundaryPts, result));
+    }
+
+    // ---------------- 33. 再生の失敗（IPC 再接続上限の文言と復旧導線） ----------------
+
+    /// <summary>
+    /// 再生中に Failed（IPC の再接続上限など）になったとき:
+    /// (a) 理由付きの通知が出る (b) 「CPU で再生」「再試行」が 1 回ずつ呼ばれる
+    /// (c) 復旧成功で通知が消える (d) 同じ失敗が続いても通知が重複しない。
+    /// </summary>
+    private static async Task TestPlaybackFailureNotice()
+    {
+        var (services, _, _) = CreateServices(indexDelayMs: 20);
+        var playback = (FakePlaybackController)services.Playback;
+        const string reason = "mpv の IPC が短時間に繰り返し切断されました。自動再接続を控えました。";
+        playback.LastFailureMessage = reason;
+
+        var withSeam = services with { PlaybackFailureMessage = () => playback.LastFailureMessage };
+        using var vm = new MainViewModel(withSeam);
+        await vm.OpenAsync(FakeMediaProbe.SamplePath);
+        Check(!vm.PlaybackFailureVisible, "開いた直後は失敗していない");
+
+        var notifications = 0;
+        vm.PropertyChanged += (_, e) =>
+        {
+            if (e.PropertyName == nameof(MainViewModel.NotificationText)) notifications++;
+        };
+
+        // (a) 再生中に止まった（再接続上限）
+        playback.PublishState(PlaybackState.Failed);
+        await WaitUntil(() => vm.PlaybackFailureVisible, TimeSpan.FromSeconds(2), "失敗を表示");
+        CheckEqual(vm.PlaybackFailureText, "再生を続けられませんでした", "(a) 再生中に止まったときの見出し");
+        Check(vm.NotificationText.Contains("再生を続けられませんでした"), "(a) 通知帯の見出し: " + vm.NotificationText);
+        Check(vm.NotificationDetail.Contains("IPC"), "(a) 理由を出す: " + vm.NotificationDetail);
+        var afterFirst = notifications;
+        Check(afterFirst >= 1, "(a) 通知が出る: " + afterFirst);
+
+        // (d) 同じ失敗が連続しても通知を作り直さない
+        playback.PublishState(PlaybackState.Failed);
+        playback.PublishState(PlaybackState.Failed);
+        await Task.Delay(150);
+        CheckEqual(notifications, afterFirst, "(d) 同じ失敗で通知を重ねない: " + notifications + " 回");
+        Check(vm.PlaybackFailureVisible, "(d) 失敗の表示は残る");
+
+        // (b) 「CPU で再生」が 1 回だけ呼ばれ、(c) 復旧で通知が消える
+        Check(((System.Windows.Input.ICommand)vm.PlayWithCpuCommand).CanExecute(null), "(b) CPU で再生が押せる");
+        ((System.Windows.Input.ICommand)vm.PlayWithCpuCommand).Execute(null);
+        await WaitUntil(() => playback.CpuRestartCount == 1, TimeSpan.FromSeconds(3), "(b) CPU で再生");
+        CheckEqual(playback.CpuRestartCount, 1, "(b) CPU で再生は 1 回");
+        await WaitUntil(() => !vm.PlaybackFailureVisible, TimeSpan.FromSeconds(3), "(c) 復旧で失敗表示が消える");
+        Check(!vm.NotificationVisible || !vm.NotificationText.Contains("再生を続けられませんでした"),
+            "(c) 復旧後は失敗の通知が消える: " + vm.NotificationText);
+
+        // (b) 「再試行」も 1 回だけ
+        playback.PublishState(PlaybackState.Failed);
+        await WaitUntil(() => vm.PlaybackFailureVisible, TimeSpan.FromSeconds(2), "再び失敗を表示");
+        var restartsBefore = playback.RestartCount;
+        ((System.Windows.Input.ICommand)vm.RetryPlaybackCommand).Execute(null);
+        await WaitUntil(() => playback.RestartCount > restartsBefore, TimeSpan.FromSeconds(3), "(b) 再試行");
+        CheckEqual(playback.RestartCount, restartsBefore + 1, "(b) 再試行は 1 回");
+        await WaitUntil(() => !vm.PlaybackFailureVisible, TimeSpan.FromSeconds(3), "再試行で復旧");
+        Console.WriteLine("      通知 " + afterFirst + " 回（重複なし）/ CPU 復旧 " + playback.CpuRestartCount +
+                          " 回 / 再試行 " + (playback.RestartCount - restartsBefore) + " 回");
+    }
+
+    // ---------------- 34. 帯のサムネイル画像（レイアウトとキャッシュ） ----------------
+
+    /// <summary>
+    /// タイムラインの帯セルに実画像を割り当てるための契約:
+    /// セルが安全境界の PTS を持つ／取得した画像がキャッシュされ割り当てられる／上限で古いものが解放される／
+    /// スクロール・ズームでセルを作り直さない／古い世代の画像は捨てる。
+    /// </summary>
+    private static async Task TestTimelineBandImages()
+    {
+        // (1) セルに画像の PTS が入り、取得した画像が割り当てられる
+        {
+            var service = new FakeThumbnailService { Latency = TimeSpan.Zero };
+            var target = new RecordingThumbnailTarget();
+            using var coordinator = new ThumbnailCoordinator(service, null, new FakeWaveformService { Latency = TimeSpan.Zero }, new ImmediateUiDispatcher(), target);
+
+            var pts = new long[] { 0, 16000, 32000, 48000 };
+            coordinator.RequestBand(pts);
+            await WaitUntil(() => target.AppliedBand.Count >= pts.Length, TimeSpan.FromSeconds(3), "帯の画像を取得");
+            foreach (var p in pts) Check(coordinator.TryGetCached(p, out _), "(1) キャッシュに載る: " + p);
+            Check(target.AppliedBand.Select(b => b.Pts).OrderBy(v => v).SequenceEqual(pts), "(1) 要求した PTS に割り当てる");
+        }
+
+        // (2) キャッシュ上限を超えたら古いセルから解放する
+        {
+            var service = new FakeThumbnailService { Latency = TimeSpan.Zero };
+            var target = new RecordingThumbnailTarget();
+            using var coordinator = new ThumbnailCoordinator(service, null, new FakeWaveformService { Latency = TimeSpan.Zero }, new ImmediateUiDispatcher(), target);
+
+            var pts = Enumerable.Range(0, ThumbnailCoordinator.HoverCacheLimit + 8).Select(i => (long)i * 16000).ToList();
+            coordinator.RequestBand(pts);
+            await WaitUntil(() => coordinator.CachedCount >= ThumbnailCoordinator.HoverCacheLimit, TimeSpan.FromSeconds(5), "帯の画像でキャッシュが埋まる");
+            Check(coordinator.CachedCount <= ThumbnailCoordinator.HoverCacheLimit,
+                "(2) 上限以下: " + coordinator.CachedCount);
+            Check(!coordinator.TryGetCached(pts[0], out _), "(2) 古いセルは解放される");
+            Check(coordinator.TryGetCached(pts[^1], out _), "(2) 新しいセルは残る");
+        }
+
+        // (3) スクロール・ズームでセルを作り直さない（差分のキーが安定）
+        {
+            var (services, _, _) = CreateServices(indexDelayMs: 20);
+            using var vm = new MainViewModel(services);
+            await vm.OpenAsync(FakeMediaProbe.SamplePath);
+            vm.ZoomTimeline(600, 4.0);
+
+            var width = 1000.0;
+            var height = 172.0;
+            var before = TimelineSceneBuilder.Build(
+                vm.Timeline.BuildSnapshot(width, height, vm.ClipsState, vm.ClipsState.TargetClipId, vm.PlayheadPts),
+                vm.ClipsState.Clips.Count == 0);
+            var beforeCells = before.Items.Count(i => i.Kind == TimelineSceneKind.ThumbnailCell);
+            Check(beforeCells > 0, "(3) 帯のセルがある: " + beforeCells);
+            Check(before.Items.Where(i => i.Kind == TimelineSceneKind.ThumbnailCell).All(i => i.ImagePts is not null),
+                "(3) セルは画像の PTS を持つ");
+
+            vm.PanTimelineTo(2.0);
+            var afterPan = TimelineSceneBuilder.Build(
+                vm.Timeline.BuildSnapshot(width, height, vm.ClipsState, vm.ClipsState.TargetClipId, vm.PlayheadPts),
+                vm.ClipsState.Clips.Count == 0);
+            var change = TimelineSceneBuilder.Compare(before.Items, afterPan.Items);
+            CheckEqual(change.Created, 0, "(3) スクロールでセルを作り直さない（作成 " + change.Created + "）");
+            CheckEqual(change.Removed, 0, "(3) スクロールでセルを破棄しない（削除 " + change.Removed + "）");
+            Check(change.Updated > 0, "(3) 位置は更新される: " + change.Updated);
+            Console.WriteLine("      帯セル " + beforeCells + " 個 / スクロールでの作成 " + change.Created +
+                              "・削除 " + change.Removed + "・更新 " + change.Updated);
+        }
+
+        // (4) 古い世代の画像が後から届いても捨てる
+        {
+            var service = new FakeThumbnailService { Latency = TimeSpan.FromMilliseconds(40) };
+            var target = new RecordingThumbnailTarget();
+            using var coordinator = new ThumbnailCoordinator(service, null, new FakeWaveformService { Latency = TimeSpan.Zero }, new ImmediateUiDispatcher(), target);
+
+            var staleSet = new long[] { 64000, 80000, 96000, 112000 };
+            var freshSet = new long[] { 64000, 80000 };
+            coordinator.RequestBand(staleSet);
+            await Task.Delay(10);
+            coordinator.RequestBand(freshSet);
+            await WaitUntil(() => target.AppliedBand.Count > 0, TimeSpan.FromSeconds(3), "(4) 新しい世代の画像が届く");
+            await Task.Delay(300);
+
+            var applied = target.AppliedBand.Select(b => b.Pts).ToList();
+            Check(applied.All(freshSet.Contains), "(4) 古い世代の画像を適用しない: " + string.Join(",", applied));
+        }
     }
 
     /// <summary>昇順に並べた値の分位点（線形補間）。</summary>

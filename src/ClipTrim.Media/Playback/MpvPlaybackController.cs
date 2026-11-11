@@ -86,6 +86,7 @@ public sealed class MpvPlaybackController : IPlaybackController, IVideoHostAttac
     private DateTime _lastAutoReconnectAt = DateTime.MinValue;
     private int _consecutiveAutoReconnects;
     private int _autoReconnectCount;
+    private int _lastRecoveryKind;
     private volatile bool _recovering;
 
     public MpvPlaybackController(MpvLaunchOptions? options = null, TimeBase? videoTimeBase = null, MediaToolLocator? locator = null)
@@ -129,6 +130,32 @@ public sealed class MpvPlaybackController : IPlaybackController, IVideoHostAttac
 
     /// <summary>IPC の自動再接続を実行した回数（診断・試験用）。</summary>
     internal int AutoReconnectCount => Volatile.Read(ref _autoReconnectCount);
+
+    /// <summary>
+    /// 直近の自動復旧の種類（診断・試験用）。軽量復旧は IPC クライアントだけを作り直し、
+    /// 重量復旧は mpv プロセスごと作り直す。
+    /// </summary>
+    internal PlaybackRecoveryKind LastRecoveryKind => (PlaybackRecoveryKind)Volatile.Read(ref _lastRecoveryKind);
+
+    /// <summary>
+    /// 接続が壊れた状態を試験から再現する。実際に行うのは現在の IPC 接続に「使用不可」の印を付けるだけで、
+    /// 以降の IPC 操作が自動復旧の経路に入る。mpv の --input-ipc-server は同時に 1 クライアントしか
+    /// 受け付けないため、プロセスを壊さずに接続だけを壊す手段がほかに無い。
+    /// </summary>
+    internal bool SimulateConnectionBroken(string reason)
+    {
+        var client = _client;
+        if (client is null) return false;
+        client.MarkBroken(reason);
+        return true;
+    }
+
+    /// <summary>
+    /// 自動復旧（軽量復旧・プロセス再起動）を有効にするか。既定は有効。
+    /// 偽にすると、接続が壊れたときの例外をそのまま呼び出し側へ返す。
+    /// 「書き込みが詰まった段階を、復旧に隠されずに観測する」ための試験・診断用の切り替え。
+    /// </summary>
+    internal bool AutoRecoveryEnabled { get; set; } = true;
 
     /// <summary>mpv の標準出力・標準エラーの末尾（起動失敗の原因調査用、最大 8000 文字）。</summary>
     public string ToolOutputTail
@@ -700,15 +727,24 @@ public sealed class MpvPlaybackController : IPlaybackController, IVideoHostAttac
 
         try
         {
-            await _client.SendCommandAsync(new object?[] { "observe_property", ObserveTimePosition, "time-pos" }, cancellationToken).ConfigureAwait(false);
-            await _client.SendCommandAsync(new object?[] { "observe_property", ObservePause, "pause" }, cancellationToken).ConfigureAwait(false);
-            await _client.SendCommandAsync(new object?[] { "observe_property", ObserveEofReached, "eof-reached" }, cancellationToken).ConfigureAwait(false);
+            await RegisterObserversAsync(_client, cancellationToken).ConfigureAwait(false);
         }
         catch (MediaToolException ex)
         {
             Fail("mpv の IPC を初期化できませんでした。", ex);
             throw;
         }
+    }
+
+    /// <summary>
+    /// time-pos / pause / eof-reached の監視を登録する。接続を作り直したときは必ず呼び直す
+    /// （observe_property は接続ごとの登録であり、新しい接続では無効になる）。
+    /// </summary>
+    private static async Task RegisterObserversAsync(MpvIpcClient client, CancellationToken cancellationToken)
+    {
+        await client.SendCommandAsync(new object?[] { "observe_property", ObserveTimePosition, "time-pos" }, cancellationToken).ConfigureAwait(false);
+        await client.SendCommandAsync(new object?[] { "observe_property", ObservePause, "pause" }, cancellationToken).ConfigureAwait(false);
+        await client.SendCommandAsync(new object?[] { "observe_property", ObserveEofReached, "eof-reached" }, cancellationToken).ConfigureAwait(false);
     }
 
     private async Task<string> ResolveExecutableAsync(CancellationToken cancellationToken)
@@ -966,7 +1002,7 @@ public sealed class MpvPlaybackController : IPlaybackController, IVideoHostAttac
                 if (tolerateCommandError) return null;
                 throw;
             }
-            catch (MediaToolException) when (client.IsBroken && attempt == 0 && !_recovering)
+            catch (MediaToolException) when (client.IsBroken && attempt == 0 && !_recovering && AutoRecoveryEnabled)
             {
                 var reason = client.BrokenReason ?? "接続が切断されました";
                 if (!await TryAutoReconnectAsync(client, reason, cancellationToken).ConfigureAwait(false))
@@ -1035,7 +1071,17 @@ public sealed class MpvPlaybackController : IPlaybackController, IVideoHostAttac
             _recovering = true;
             try
             {
+                // 1) 軽量復旧: mpv プロセスはそのままで、IPC クライアントだけを作り直す。
+                //    成功すれば再生位置も読み込み状態も失わない（数ミリ秒で戻る）。
+                if (await TryReconnectClientAsync(reason, cancellationToken).ConfigureAwait(false))
+                {
+                    Volatile.Write(ref _lastRecoveryKind, (int)PlaybackRecoveryKind.ClientReconnect);
+                    return true;
+                }
+
+                // 2) 重量復旧: プロセスを作り直し、直前のファイルと位置へ復帰する。
                 await RestartAsync(cancellationToken).ConfigureAwait(false);
+                Volatile.Write(ref _lastRecoveryKind, (int)PlaybackRecoveryKind.ProcessRestart);
                 return true;
             }
             catch (Exception ex)
@@ -1051,6 +1097,101 @@ public sealed class MpvPlaybackController : IPlaybackController, IVideoHostAttac
         finally
         {
             _reconnectGate.Release();
+        }
+    }
+
+    /// <summary>軽量復旧で接続を試みる上限。動いている mpv なら数ミリ秒で繋がる。</summary>
+    private static readonly TimeSpan ClientReconnectTimeout = TimeSpan.FromMilliseconds(400);
+
+    /// <summary>
+    /// 軽量復旧。mpv プロセスはそのままに、壊れた IPC クライアントを破棄して同じパイプへ接続し直す。
+    /// <para>
+    /// mpv の --input-ipc-server は、クライアントが切断したあとに別のクライアントの接続を受け付ける（実測）。
+    /// そのため再生位置と読み込み状態を保ったまま復旧できる。接続し直したら observe_property を登録し直し、
+    /// pause と time-pos を読み直して状態を同期する（シークはしない）。
+    /// </para>
+    /// <para>mpv のプロセスが終わっている場合や、新しい接続が張れない場合は false を返す。</para>
+    /// </summary>
+    private async Task<bool> TryReconnectClientAsync(string reason, CancellationToken cancellationToken)
+    {
+        var previous = _client;
+        var pipePath = _pipePath;
+        if (previous is null || string.IsNullOrEmpty(pipePath)) return false;
+
+        // プロセスが終わっていれば軽量復旧は無意味。すぐ重量復旧へ回す。
+        if (_process is null || _process.HasExited) return false;
+
+        previous.EventReceived -= OnMpvEvent;
+        previous.Closed -= OnMpvClosed;
+        _client = null;
+
+        // 途中だったシークの目標は破棄する（積んだ要求は新しい接続へ引き継げない）。
+        lock (_sync) _pendingSeekTarget = null;
+
+        try
+        {
+            // mpv は同時に 1 クライアントしか扱わないため、先に古いパイプを閉じる。
+            await previous.DisposeAsync().ConfigureAwait(false);
+        }
+        catch (Exception)
+        {
+            // 壊れた接続の破棄は失敗してよい。
+        }
+
+        MpvIpcClient? reconnect = null;
+        try
+        {
+            reconnect = await MpvIpcClient
+                .ReconnectAsync(pipePath, ClientReconnectTimeout, _options.RequestTimeout, cancellationToken)
+                .ConfigureAwait(false);
+
+            reconnect.EventReceived += OnMpvEvent;
+            reconnect.Closed += OnMpvClosed;
+            _client = reconnect;
+
+            await RegisterObserversAsync(reconnect, cancellationToken).ConfigureAwait(false);
+            await ResyncStateAfterReconnectAsync(cancellationToken).ConfigureAwait(false);
+            return true;
+        }
+        catch (Exception)
+        {
+            if (reconnect is not null)
+            {
+                reconnect.EventReceived -= OnMpvEvent;
+                reconnect.Closed -= OnMpvClosed;
+                try
+                {
+                    await reconnect.DisposeAsync().ConfigureAwait(false);
+                }
+                catch (Exception)
+                {
+                    // 破棄の失敗は無視する。
+                }
+            }
+
+            if (ReferenceEquals(_client, reconnect)) _client = null;
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// 接続を作り直したあと、mpv 側の状態を読み直してアプリ側と合わせる。
+    /// 位置は動かさない（シークしない）ので、編集中の再生位置はそのまま残る。
+    /// </summary>
+    private async Task ResyncStateAfterReconnectAsync(CancellationToken cancellationToken)
+    {
+        if (ReadBoolean(await TryGetPropertyAsync("pause", cancellationToken).ConfigureAwait(false)) is { } isPaused)
+        {
+            _paused = isPaused;
+            if (_state is PlaybackState.Playing or PlaybackState.Paused)
+            {
+                SetState(isPaused ? PlaybackState.Paused : PlaybackState.Playing);
+            }
+        }
+
+        if (await TryGetDoubleAsync("time-pos", cancellationToken).ConfigureAwait(false) is { } seconds)
+        {
+            EmitPosition(seconds, !_paused);
         }
     }
 
@@ -1124,6 +1265,9 @@ public sealed class MpvPlaybackController : IPlaybackController, IVideoHostAttac
         _process = null;
         _pipePath = null;
 
+        // 接続が既に壊れている場合、quit は届かないので正常終了を待つ意味がない。待ち時間を復旧に回す。
+        var connectionBroken = client is null || client.IsBroken;
+
         if (client is not null)
         {
             client.EventReceived -= OnMpvEvent;
@@ -1142,6 +1286,8 @@ public sealed class MpvPlaybackController : IPlaybackController, IVideoHostAttac
 
         if (process is not null)
         {
+            if (connectionBroken) ProcessRunner.Kill(process);
+
             try
             {
                 using var exitSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -1224,4 +1370,17 @@ public sealed class MpvPlaybackController : IPlaybackController, IVideoHostAttac
     }
 
     private sealed record LoadRequest(string Path, long StartPts, bool Paused);
+}
+
+/// <summary>IPC の切断から自動復旧した方法。</summary>
+internal enum PlaybackRecoveryKind
+{
+    /// <summary>まだ自動復旧していない。</summary>
+    None = 0,
+
+    /// <summary>mpv プロセスはそのままで、IPC クライアントだけを作り直した（軽量復旧）。</summary>
+    ClientReconnect = 1,
+
+    /// <summary>mpv プロセスごと作り直した（重量復旧）。</summary>
+    ProcessRestart = 2,
 }

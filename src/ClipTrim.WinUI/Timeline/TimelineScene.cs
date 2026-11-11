@@ -48,7 +48,11 @@ public sealed record TimelineSceneItem(
     double Thickness = 1,
     string? Text = null,
     IReadOnlyList<(double X, double Y)>? Points = null,
-    int ZIndex = 0);
+    int ZIndex = 0)
+{
+    /// <summary>帯セルの画像を引くための安全境界 PTS（サムネイルのみ）。</summary>
+    public long? ImagePts { get; init; }
+}
 
 /// <summary>タイムライン全体の描画データ。Changed が無ければ要素を作り直さない。</summary>
 public sealed record TimelineScene(IReadOnlyList<TimelineSceneItem> Items, bool HasContent, TimelineSceneItem? EmptyHint = null);
@@ -175,7 +179,11 @@ public static class TimelineSceneBuilder
                 Math.Max(1, cell.Width - 1),
                 TimelineLayout.ThumbnailBandHeight,
                 ColorHex: colors.CellHex,
-                Opacity: 1));
+                Opacity: 1)
+            {
+                // 表示する画像は安全境界（キーフレーム）の PTS で引く。色は取得までのプレースホルダ。
+                ImagePts = cell.BoundaryPts,
+            });
         }
         items.Add(new TimelineSceneItem(
             "band-separator:thumbnail",

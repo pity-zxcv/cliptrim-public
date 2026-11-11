@@ -15,6 +15,7 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Media.Imaging;
 using Microsoft.UI.Xaml.Shapes;
 using Windows.UI.ViewManagement;
 using Windows.Foundation;
@@ -75,6 +76,10 @@ public sealed partial class MainView : UserControl, IAppShellView, IExternalNoti
 
     // タイムラインの子要素はキーで使い回す（スクロール・ズームで全消し＋全作成をしない）。
     private readonly Dictionary<string, FrameworkElement> _sceneElements = new(StringComparer.Ordinal);
+    // タイムラインの帯（安全境界のサムネイル）。セルは差分で使い回し、画像だけ差し替える。
+    private readonly Dictionary<string, long> _bandCellPts = new(StringComparer.Ordinal);
+    private readonly Dictionary<long, List<Image>> _bandImagesByPts = new();
+    private readonly Dictionary<long, BitmapImage> _bandBitmaps = new();
     private readonly Dictionary<string, SolidColorBrush> _brushCache = new(StringComparer.Ordinal);
     private IReadOnlyList<TimelineSceneItem> _sceneItems = Array.Empty<TimelineSceneItem>();
     private int _lastSceneCreated;
@@ -110,6 +115,7 @@ public sealed partial class MainView : UserControl, IAppShellView, IExternalNoti
         ViewModel.TimelineChanged += OnTimelineChanged;
         ViewModel.PropertyChanged += OnViewModelPropertyChanged;
         ViewModel.HoverThumbnailChanged += OnHoverThumbnailChanged;
+        ViewModel.BandThumbnailReady += OnBandThumbnailReady;
 
         AddHandler(KeyDownEvent, new KeyEventHandler(OnRootKeyDown), true);
         LayoutUpdated += OnLayoutUpdated;
@@ -328,6 +334,7 @@ public sealed partial class MainView : UserControl, IAppShellView, IExternalNoti
         ViewModel.TimelineChanged -= OnTimelineChanged;
         ViewModel.PropertyChanged -= OnViewModelPropertyChanged;
         ViewModel.HoverThumbnailChanged -= OnHoverThumbnailChanged;
+        ViewModel.BandThumbnailReady -= OnBandThumbnailReady;
         _caption.Changed -= OnCaptionChanged;
         _caption.Detach();
         ActualThemeChanged -= OnActualThemeChanged;
@@ -564,6 +571,7 @@ public sealed partial class MainView : UserControl, IAppShellView, IExternalNoti
             var snapshot = ViewModel.Timeline.BuildSnapshot(width, height, ViewModel.ClipsState, ViewModel.ClipsState.TargetClipId, ViewModel.PlayheadPts);
             var scene = TimelineSceneBuilder.Build(snapshot, ViewModel.ClipsState.Clips.Count == 0, ResolveSceneColors());
             ApplyScene(scene);
+            RefreshBandImages();
             DrawHover(snapshot, width);
             DrawDragGuide();
         }
@@ -625,7 +633,12 @@ public sealed partial class MainView : UserControl, IAppShellView, IExternalNoti
                 Opacity = item.Opacity,
                 Foreground = brush,
             },
-            TimelineSceneKind.ThumbnailCell => new Rectangle { Fill = brush },
+            // 帯のセルは面色（プレースホルダ）＋画像。画像は取得でき次第はめる。
+            TimelineSceneKind.ThumbnailCell => new Border
+            {
+                Background = brush,
+                Child = new Image { Stretch = Stretch.UniformToFill },
+            },
             TimelineSceneKind.ClipBar => new Border { CornerRadius = new CornerRadius(3) },
             TimelineSceneKind.ClipHandle => new Border { CornerRadius = new CornerRadius(3) },
             TimelineSceneKind.Waveform => new Polyline { Stroke = brush, StrokeThickness = item.Thickness },
@@ -694,13 +707,29 @@ public sealed partial class MainView : UserControl, IAppShellView, IExternalNoti
             }
             case TimelineSceneKind.ThumbnailCell:
             {
-                var rectangle = (Rectangle)element;
-                rectangle.Width = item.Width;
-                rectangle.Height = item.Height;
-                rectangle.Fill = brush;
-                rectangle.Opacity = item.Opacity;
-                Canvas.SetLeft(rectangle, item.X);
-                Canvas.SetTop(rectangle, item.Y);
+                var cell = (Border)element;
+                cell.Width = item.Width;
+                cell.Height = item.Height;
+                cell.Background = brush;
+                cell.Opacity = item.Opacity;
+                Canvas.SetLeft(cell, item.X);
+                Canvas.SetTop(cell, item.Y);
+
+                if (item.ImagePts is { } pts && cell.Child is Image image)
+                {
+                    var reused = _bandCellPts.TryGetValue(item.Key, out var current) && current == pts;
+                    _bandCellPts[item.Key] = pts;
+                    if (!reused)
+                    {
+                        // スクロールで別の境界のセルになった。キャッシュがあれば即、無ければ面色のまま取得を待つ。
+                        if (_bandBitmaps.TryGetValue(pts, out var bitmap)) image.Source = bitmap;
+                        else
+                        {
+                            image.Source = null;
+                            _ = ApplyBandImageAsync(pts);
+                        }
+                    }
+                }
                 return;
             }
             case TimelineSceneKind.ClipBar:
@@ -863,6 +892,58 @@ public sealed partial class MainView : UserControl, IAppShellView, IExternalNoti
     }
 
     private void OnHoverThumbnailChanged(object? sender, EventArgs e) => RunOnUiThread(UpdateHoverThumbnail);
+
+    // ---- タイムラインの帯（安全境界のサムネイル） ----
+
+    /// <summary>
+    /// 帯のセルと PTS の対応を組み直し、見えている範囲の画像をまとめて要求する。
+    /// セル自体は差分適用で使い回し、画像だけを差し替える（スクロール中も作り直さない）。
+    /// </summary>
+    private void RefreshBandImages()
+    {
+        _bandImagesByPts.Clear();
+        var ptsOrder = new List<long>();
+        foreach (var item in _sceneItems)
+        {
+            if (item.Kind != TimelineSceneKind.ThumbnailCell || item.ImagePts is not { } pts) continue;
+            if (!_sceneElements.TryGetValue(item.Key, out var element)) continue;
+            if (element is not Border { Child: Image image }) continue;
+
+            if (!_bandImagesByPts.TryGetValue(pts, out var images))
+            {
+                images = new List<Image>(1);
+                _bandImagesByPts[pts] = images;
+                ptsOrder.Add(pts);
+            }
+            images.Add(image);
+        }
+
+        // 可視範囲の分だけ低優先度で取得する（キャッシュ済みは何もしない）。
+        if (ptsOrder.Count > 0) ViewModel.EnsureBandThumbnails(ptsOrder);
+    }
+
+    private void OnBandThumbnailReady(object? sender, long boundaryPts) =>
+        RunOnUiThread(() => _ = ApplyBandImageAsync(boundaryPts));
+
+    /// <summary>帯セルの画像を用意する。キャッシュに無ければ何もしない（面色のまま）。</summary>
+    private async Task ApplyBandImageAsync(long boundaryPts)
+    {
+        if (_disposed) return;
+        if (!ViewModel.TryGetBandThumbnail(boundaryPts, out var result) || result.IsEmpty) return;
+
+        var bitmap = await Imaging.BgraBitmap.CreateAsync(result.BgraPixels, result.Width, result.Height);
+        if (bitmap is null || _disposed) return;
+        RunOnUiThread(() => ApplyBandBitmap(boundaryPts, bitmap));
+    }
+
+    private void ApplyBandBitmap(long boundaryPts, BitmapImage bitmap)
+    {
+        // 表示用のビットマップも上限を設ける（古いものは捨てる）。
+        if (_bandBitmaps.Count > 200) _bandBitmaps.Clear();
+        _bandBitmaps[boundaryPts] = bitmap;
+        if (!_bandImagesByPts.TryGetValue(boundaryPts, out var images)) return;
+        foreach (var image in images) image.Source = bitmap;
+    }
 
     private void DrawDragGuide()
     {
