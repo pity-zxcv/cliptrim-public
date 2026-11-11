@@ -58,6 +58,7 @@ internal static class Program
         await Run("自前キャプション: 最小化・最大化/元に戻す・閉じる・ドラッグ・ダブルタップ", TestWindowCaption);
         await Run("ヘルプ: キーキャップ一覧がキー表を網羅し、幅が 4 の倍数で揃っている", TestHelpShortcuts);
         await Run("保存先: 既定・記憶・見つからない場合の尊重・フォルダーを開く", TestOutputDirectory);
+        await Run("セッション: デバウンス・まとめ・切替キャンセル・破損無視・復元", TestSessionCoordinator);
         await Run("スレッド親和性: 通知はすべて UI スレッドで発火する（RPC_E_WRONG_THREAD の再発防止）", TestUiThreadAffinity);
         await Run("ObservableObject: 別スレッドからの通知を UI スレッドへ移送する", TestObservableDispatcherGuard);
 
@@ -1781,6 +1782,139 @@ internal static class Program
         {
             try { Directory.Delete(workspace, recursive: true); } catch (IOException) { }
             catch (UnauthorizedAccessException) { }
+        }
+    }
+
+    // ---------------- 30. セッションの保存・復元（切り出した担当の契約） ----------------
+
+    /// <summary>
+    /// EditingSessionCoordinator へ切り出した契約を固定する:
+    /// (a) 500ms デバウンスで 1 回だけ保存 (b) 連続編集はまとめる (c) 切替で進行中の保存をキャンセルし
+    /// 古い状態を新しいソースへ書かない (d) 破損・内容不一致のセッションは無視 (e) 復元で境界・対象・
+    /// 再生位置・拡大率が戻る。
+    /// </summary>
+    private static async Task TestSessionCoordinator()
+    {
+        // (a) デバウンス 500ms で 1 回だけ / 追加の保存が来ない
+        {
+            var (services, session, _) = CreateServices(indexDelayMs: 20);
+            using var vm = new MainViewModel(services);
+            await vm.OpenAsync(FakeMediaProbe.SamplePath);
+            var baseline = session.SaveCount;
+
+            await vm.ScrubAsync(5.0, committed: true);
+            await vm.ExecuteCommandAsync(UiCommand.SetIn);
+            await WaitUntil(() => session.SaveCount > baseline, TimeSpan.FromSeconds(2), "デバウンス保存");
+            CheckEqual(session.SaveCount, baseline + 1, "(a) 500ms 後に 1 回だけ保存");
+            await Task.Delay(700);
+            CheckEqual(session.SaveCount, baseline + 1, "(a) その後は余計に保存しない");
+
+            // (b) 連続編集は 1 回にまとまる
+            var before = session.SaveCount;
+            await vm.ScrubAsync(8.0, committed: true);
+            await vm.ExecuteCommandAsync(UiCommand.SetOut);
+            await vm.ScrubAsync(10.0, committed: true);
+            await vm.ExecuteCommandAsync(UiCommand.SetIn);
+            await vm.ScrubAsync(12.0, committed: true);
+            await vm.ExecuteCommandAsync(UiCommand.SetOut);
+            await Task.Delay(700);
+            CheckEqual(session.SaveCount, before + 1, "(b) 連続した 3 回の編集は 1 回の保存にまとまる");
+        }
+
+        // (c) 切替で進行中の自動保存をキャンセルし、古い状態を新しい録画へ書かない
+        {
+            var (services, session, _) = CreateServices(indexDelayMs: 20);
+            using var vm = new MainViewModel(services);
+            await vm.OpenAsync(FakeMediaProbe.SamplePath);
+            await vm.ScrubAsync(10.20, committed: true);
+            await vm.ExecuteCommandAsync(UiCommand.SetIn);
+            await vm.ScrubAsync(20.10, committed: true);
+            await vm.ExecuteCommandAsync(UiCommand.SetOut);
+
+            // デバウンス待ちのまま別の録画へ切り替える
+            const string otherPath = "D:\\obs\\Replay Other.mp4";
+            await vm.OpenAsync(otherPath).ConfigureAwait(false);
+            var afterSwitch = session.SaveCount;
+            await Task.Delay(700);
+            CheckEqual(session.SaveCount, afterSwitch, "(c) 切替後に古いデバウンス保存が走らない");
+
+            var oldState = await session.TryLoadAsync(FakeMediaProbe.SamplePath);
+            Check(oldState is not null, "(c) 切替前の状態は flush で残る");
+            CheckEqual(oldState!.Clips.Count, 1, "(c) 切替前のクリップが残る: " + oldState.Clips.Count);
+            var newState = await session.TryLoadAsync(otherPath);
+            Check(newState is not null, "(c) 新しい録画の状態も保存される");
+            CheckEqual(newState!.Clips.Count, 0, "(c) 新しい録画へ古いクリップを書かない");
+        }
+
+        // (d) 内容が違うセッション・壊れたセッションは無視して既定状態で開く
+        {
+            var (services, session, _) = CreateServices(indexDelayMs: 20);
+            var changedIdentity = FakeMediaProbe.SampleIdentity with { Sha256 = new string('b', 64) };
+            var foreignClip = new ClipRangeSnapshot(
+                Guid.NewGuid().ToString("D"), null, null, null, "144000", "320000");
+            session.Put(new EditingSessionState(
+                FakeMediaProbe.SamplePath,
+                changedIdentity,
+                new[] { foreignClip },
+                null,
+                5000,
+                4.0,
+                DateTimeOffset.UtcNow));
+
+            using (var vm = new MainViewModel(services))
+            {
+                await vm.OpenAsync(FakeMediaProbe.SamplePath);
+                CheckEqual(vm.Screen, UiScreenState.Editing, "(d) 内容が違っても開ける");
+                CheckEqual(vm.ClipsState.Clips.Count, 0, "(d) 内容が違うセッションは適用しない");
+                CheckEqual(vm.PlayheadPts, 0, "(d) 再生位置も戻さない");
+            }
+
+            var (brokenServices, brokenSession, _) = CreateServices(indexDelayMs: 20);
+            brokenSession.ThrowOnLoad = true;
+            using (var vm = new MainViewModel(brokenServices))
+            {
+                await vm.OpenAsync(FakeMediaProbe.SamplePath);
+                CheckEqual(vm.Screen, UiScreenState.Editing, "(d) 壊れたセッションでも開ける");
+                CheckEqual(vm.ClipsState.Clips.Count, 0, "(d) 壊れたセッションは無視する");
+            }
+        }
+
+        // (e) 復元で境界・対象・再生位置・拡大率が戻る
+        {
+            var (services, session, _) = CreateServices(indexDelayMs: 20);
+            Guid targetId;
+            long playhead;
+            double span;
+            using (var vm = new MainViewModel(services))
+            {
+                await vm.OpenAsync(FakeMediaProbe.SamplePath);
+                await vm.ScrubAsync(10.20, committed: true);
+                await vm.ExecuteCommandAsync(UiCommand.SetIn);
+                await vm.ScrubAsync(20.10, committed: true);
+                await vm.ExecuteCommandAsync(UiCommand.SetOut);
+                vm.ZoomTimeline(400, 4.0);
+                await vm.ScrubAsync(12.0, committed: true);
+
+                targetId = vm.ClipsState.TargetClipId!.Value;
+                playhead = vm.PlayheadPts;
+                span = vm.Timeline.Window.SpanSeconds;
+                vm.FlushSessionNow(); // 終了時の同期保存と同じ経路
+            }
+
+            var (restoredServices, _, _) = CreateServices(indexDelayMs: 20);
+            var shared = restoredServices with { Session = session };
+            using var restoredVm = new MainViewModel(shared);
+            await restoredVm.OpenAsync(FakeMediaProbe.SamplePath);
+
+            CheckEqual(restoredVm.ClipsState.Clips.Count, 1, "(e) クリップが復元される");
+            CheckEqual(restoredVm.ClipsState.Clips[0].StartPts, 144_000L, "(e) 開始境界が復元される");
+            CheckEqual(restoredVm.ClipsState.Clips[0].EndPts, 320_000L, "(e) 終了境界が復元される");
+            CheckEqual(restoredVm.ClipsState.TargetClipId, targetId, "(e) 対象クリップが復元される");
+            CheckEqual(restoredVm.PlayheadPts, playhead, "(e) 再生位置が復元される");
+            Check(Math.Abs(restoredVm.Timeline.Window.SpanSeconds - span) < 0.01,
+                "(e) 拡大率が復元される: " + restoredVm.Timeline.Window.SpanSeconds + " 期待 " + span);
+            Console.WriteLine("      保存 " + session.SaveCount + " 回 / 復元 " + restoredVm.ClipsState.Clips.Count +
+                              " 件 / 再生位置 " + playhead + " tick / 表示幅 " + span.ToString("N2") + " 秒");
         }
     }
 

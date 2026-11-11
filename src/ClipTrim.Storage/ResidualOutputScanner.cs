@@ -210,15 +210,15 @@ public sealed class ResidualOutputScanner
 
     private IEnumerable<ExportJournalEntry> SafeLoadJournal(List<string> warnings)
     {
-        try
+        // 参照用の寛容な読み込み。読めない場合は空として扱うが、理由は案内に出す
+        // （「残骸なし」と「記録が壊れていて確認できない」を取り違えないため）。
+        var entries = _journal.TryLoad(out var error);
+        if (error is not null)
         {
-            return _journal.Load();
+            warnings.Add("未完成出力の記録を読めません: " + error);
         }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
-        {
-            warnings.Add("未完成出力の記録を読めません: " + exception.Message);
-            return Array.Empty<ExportJournalEntry>();
-        }
+
+        return entries;
     }
 
     private static void AddDirectory(List<string> directories, string? directory)

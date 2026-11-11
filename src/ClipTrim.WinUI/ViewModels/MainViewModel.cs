@@ -17,6 +17,7 @@ using ClipTrim.WinUI.Rules;
 using ClipTrim.WinUI.Screens;
 using ClipTrim.WinUI.Services;
 using ClipTrim.WinUI.Timeline;
+using ClipTrim.WinUI.ViewModels.Session;
 
 namespace ClipTrim.WinUI.ViewModels;
 
@@ -24,7 +25,7 @@ namespace ClipTrim.WinUI.ViewModels;
 /// 1画面（ui-spec §2）全体の ViewModel。WinUI の型を持たないので、ヘッドレスで状態遷移とキー操作を検証できる。
 /// 画面状態は <see cref="UiScreenState"/>、編集の正本は IEditSession、再生の正本は IPlaybackController。
 /// </summary>
-public sealed class MainViewModel : ObservableObject, IClipActions, IExportResultActions, IDisposable
+public sealed class MainViewModel : ObservableObject, IClipActions, IExportResultActions, ISessionStateTarget, IDisposable
 {
     private const long FrameTicksFallback = 64;
 
@@ -60,7 +61,8 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
     private readonly ObservableCollection<ExportResultItemViewModel> _exportResults = new();
 
     private ITimer? _notificationTimer;
-    private ITimer? _autosaveTimer;
+    /// <summary>セッションの自動保存・復元（ui-spec §11）。切り出した担当へ委譲する。</summary>
+    private readonly EditingSessionCoordinator _sessionCoordinator;
     private bool _disposed;
 
     // 再生位置の間引き（240fps 素材の通知を UI 上は 60Hz 程度にまとめる）
@@ -231,7 +233,8 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
         // タイマーはスレッドプール上で発火する。XAML へ通知する処理は必ず UI スレッドへ渡す
         // （渡さないと PropertyChanged が RPC_E_WRONG_THREAD で落ちる）。
         _notificationTimer = _time.CreateTimer(_ => _ui.Post(TickNotification), null, TimeSpan.FromMilliseconds(250), TimeSpan.FromMilliseconds(250));
-        _autosaveTimer = _time.CreateTimer(_ => _ui.Post(() => _ = SaveSessionDebouncedAsync()), null, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+        // セッションの自動保存（500ms デバウンス）・flush・復元は EditingSessionCoordinator が持つ。
+        _sessionCoordinator = new EditingSessionCoordinator(_services.Session, _ui, _time, this);
 
         UpdateDerived();
     }
@@ -912,7 +915,7 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
     private async Task RecordRecentVideoAsync()
     {
         if (_sourcePath is null || _index is null) return;
-        var state = BuildSessionState();
+        var state = _sessionCoordinator.CaptureState();
         if (state is null) return;
         try
         {
@@ -963,6 +966,8 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
         var probeDoneMs = 0.0;
         var firstFrameMs = 0.0;
 
+        // 順序: 進行中の自動保存・復元を捨てる → いまの状態を 1 回 flush → 新しいソースを開く。
+        CancelPendingSessionWork();
         await FlushSessionAsync().ConfigureAwait(true);
         await EnsureUiThreadAsync().ConfigureAwait(false);
         await StopPlaybackAsync().ConfigureAwait(true);
@@ -1351,6 +1356,8 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
         var next = _recordingIndex + direction;
         if (_recordingIndex < 0 || next < 0 || next >= _recordings.Count) return;
 
+        // 切替時は「キャンセル → 現状態を 1 回 flush → 新しい録画へ」の順。
+        CancelPendingSessionWork();
         await FlushSessionAsync().ConfigureAwait(true);
         await EnsureUiThreadAsync().ConfigureAwait(false);
         var target = _recordings[next];
@@ -1888,7 +1895,7 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
             _clips = result.State;
             RebuildClips();
             RaiseTimelineChanged();
-            ScheduleAutosave();
+            _sessionCoordinator.ScheduleAutosave();
             _ = EstimateAsync();
             _ = ApplyLoopAsync();
         }
@@ -2675,42 +2682,19 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
     }
 
     // ---- 編集状態の自動保存（ui-spec §11） ----
-
-    private void ScheduleAutosave()
-    {
-        _autosaveTimer?.Change(TimeSpan.FromMilliseconds(500), Timeout.InfiniteTimeSpan);
-    }
-
-    /// <summary>
-    /// 自動保存。タイマーはスレッドプールで発火するので、状態の読み取りとビルドは UI スレッド上で行う
-    /// （呼び出し元が UI スレッドでなければ移送してから実行する）。
-    /// </summary>
-    private async Task SaveSessionDebouncedAsync()
-    {
-        if (_disposed) return;
-        if (!_ui.IsOnUiThread)
-        {
-            _ui.Post(() => _ = SaveSessionDebouncedAsync());
-            return;
-        }
-
-        var state = BuildSessionState();
-        if (state is null) return;
-        try
-        {
-            await _services.Session.SaveAsync(state).ConfigureAwait(false);
-        }
-        catch (Exception)
-        {
-            // 自動保存の失敗で操作を止めない。
-        }
-    }
+    //
+    // 保存・復元の実体は ViewModels/Session/EditingSessionCoordinator へ移した（第 1 段の分割）。
+    // ここは契約を満たすための薄い委譲だけを持つ。
+    //   - デバウンス 500ms / 切替前の即時 flush / 終了時の同期 flush
+    //   - 切替時は呼び出し側が「キャンセル → flush → 新しいソース」の順で使う
+    //   - 復元は内容同一（SameContentAs）のときだけ（判定は coordinator）
+    //   - 状態の読み取りと画面への適用は UI スレッドのみ
 
     private async Task FlushSessionAsync()
     {
         try
         {
-            await PersistSessionAsync().ConfigureAwait(true);
+            await _sessionCoordinator.FlushAsync().ConfigureAwait(true);
             await EnsureUiThreadAsync().ConfigureAwait(false);
         }
         catch (Exception)
@@ -2723,31 +2707,28 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
     /// 終了時の最終保存（同期）。自動保存は 500ms のデバウンスなので、
     /// 終了直前の編集がデバウンス待ちの間に失われる。終了時は同期で残す（ui-spec §11）。
     /// </summary>
-    public void FlushSessionNow()
+    public void FlushSessionNow() => _sessionCoordinator.FlushNow();
+
+    /// <summary>切替・開き直しの直前に、進行中の自動保存と復元を捨てる（古い状態を書かない）。</summary>
+    private void CancelPendingSessionWork() => _sessionCoordinator.CancelInFlight();
+
+    private async Task RestoreSessionAsync()
     {
+        if (_session is null) return;
         try
         {
-            if (_sourcePath is null || _index is null) return;
-            var state = BuildSessionState();
-            if (state is null) return;
-            _services.Session.SaveNow(state);
+            await _sessionCoordinator.RestoreAsync().ConfigureAwait(true);
+            await EnsureUiThreadAsync().ConfigureAwait(false);
         }
         catch (Exception)
         {
-            // 終了時の保存失敗は致命ではない（編集状態は失われるが操作は止めない）。
+            // 復元できなくても編集は続けられる。
         }
     }
 
-    private async Task PersistSessionAsync()
-    {
-        if (_sourcePath is null || _index is null) return;
-        var state = BuildSessionState();
-        if (state is null) return;
-        await _services.Session.SaveAsync(state).ConfigureAwait(true);
-        await EnsureUiThreadAsync().ConfigureAwait(false);
-    }
+    // ---- ISessionStateTarget（EditingSessionCoordinator からの口。UI スレッドのみ） ----
 
-    private EditingSessionState? BuildSessionState()
+    EditingSessionState? ISessionStateTarget.CaptureSessionState()
     {
         if (_sourcePath is null || _index is null) return null;
         var snapshots = _clips.Clips.Select(ClipRangeSnapshot.From).ToList();
@@ -2764,33 +2745,33 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
             _time.GetUtcNow());
     }
 
-    private async Task RestoreSessionAsync()
+    SourceIdentity? ISessionStateTarget.CurrentSourceIdentity => _index?.Source;
+
+    Task ISessionStateTarget.ApplySessionAsync(EditingSessionState state, CancellationToken cancellationToken) =>
+        ApplySessionStateAsync(state, cancellationToken);
+
+    /// <summary>保存された状態を画面へ戻す（内容同一の判定済みの状態だけが来る）。</summary>
+    private async Task ApplySessionStateAsync(EditingSessionState state, CancellationToken cancellationToken)
     {
-        if (_sourcePath is null || _session is null || _index is null) return;
-        try
+        if (_session is null) return;
+        cancellationToken.ThrowIfCancellationRequested();
+
+        var ranges = state.Clips.Select(snapshot => snapshot.ToCutRange(_videoTimeBase)).ToList();
+        var restored = _session.Load(new ClipSet(ranges, state.TargetClipId, Math.Max(1, _clips.Revision)));
+        _clips = restored.State;
+        _playheadPts = state.PlayheadPts;
+        await _services.Playback.SeekAsync(_playheadPts, cancellationToken).ConfigureAwait(false);
+        await EnsureUiThreadAsync().ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
+
+        if (_durationSeconds > 0 && state.Zoom > 0)
         {
-            var state = await _services.Session.TryLoadAsync(_sourcePath).ConfigureAwait(true);
-            await EnsureUiThreadAsync().ConfigureAwait(false);
-            if (state is null || !state.Source.SameContentAs(_index.Source)) return;
-            var ranges = state.Clips.Select(snapshot => snapshot.ToCutRange(_videoTimeBase)).ToList();
-            var restored = _session.Load(new ClipSet(ranges, state.TargetClipId, Math.Max(1, _clips.Revision)));
-            _clips = restored.State;
-            _playheadPts = state.PlayheadPts;
-            await _services.Playback.SeekAsync(_playheadPts).ConfigureAwait(false);
-            await EnsureUiThreadAsync().ConfigureAwait(false);
-            if (_durationSeconds > 0 && state.Zoom > 0)
-            {
-                var span = Math.Clamp(_durationSeconds / state.Zoom, TimelineMetrics.MinimumSpanSeconds, _durationSeconds);
-                Timeline.SetWindow(new TimelineWindow(0, span));
-            }
-            RebuildClips();
-            UpdateTimelineScrollProperties();
-            RaiseTimelineChanged();
+            var span = Math.Clamp(_durationSeconds / state.Zoom, TimelineMetrics.MinimumSpanSeconds, _durationSeconds);
+            Timeline.SetWindow(new TimelineWindow(0, span));
         }
-        catch (Exception)
-        {
-            // 復元できなくても編集は続けられる。
-        }
+        RebuildClips();
+        UpdateTimelineScrollProperties();
+        RaiseTimelineChanged();
     }
 
     // ---- サムネイル・波形（低優先度。編集操作を待たせない） ----
@@ -3541,8 +3522,7 @@ public sealed class MainViewModel : ObservableObject, IClipActions, IExportResul
 
         _notificationTimer?.Dispose();
         _notificationTimer = null;
-        _autosaveTimer?.Dispose();
-        _autosaveTimer = null;
+        _sessionCoordinator.Dispose();
         _thumbnailPrefetchCts?.Cancel();
         _thumbnailPrefetchCts?.Dispose();
         _thumbnailPrefetchCts = null;

@@ -19,7 +19,8 @@
     <Compile Include="..\Notifications\*.cs" />
     <Compile Include="..\Editing\*.cs" />
     <Compile Include="..\Timeline\*.cs" />
-    <Compile Include="..\ViewModels\*.cs" />
+    <!-- ViewModels は下位フォルダ（Session など）も含める。 -->
+    <Compile Include="..\ViewModels\**\*.cs" />
     <Compile Include="..\Services\*.cs" />
   </ItemGroup>
   <ItemGroup>

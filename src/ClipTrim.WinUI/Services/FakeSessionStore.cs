@@ -10,9 +10,16 @@ public sealed class FakeSessionStore : ISessionStore
 
     public int SaveCount { get; private set; }
 
+    /// <summary>読み込みで例外を投げる（壊れたセッションの扱いを確認する）。</summary>
+    public bool ThrowOnLoad { get; set; }
+
+    /// <summary>保存済みの状態を外から置く（復元の検証用）。</summary>
+    public void Put(EditingSessionState state) => _states[state.SourcePath] = state;
+
     public Task SaveAsync(EditingSessionState state, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(state);
+        cancellationToken.ThrowIfCancellationRequested();
         _states[state.SourcePath] = state;
         SaveCount++;
         return Task.CompletedTask;
@@ -25,8 +32,12 @@ public sealed class FakeSessionStore : ISessionStore
         SaveCount++;
     }
 
-    public Task<EditingSessionState?> TryLoadAsync(string sourcePath, CancellationToken cancellationToken = default) =>
-        Task.FromResult(_states.TryGetValue(sourcePath, out var state) ? state : null);
+    public Task<EditingSessionState?> TryLoadAsync(string sourcePath, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (ThrowOnLoad) throw new InvalidDataException("セッションが壊れています（Fake）");
+        return Task.FromResult(_states.TryGetValue(sourcePath, out var state) ? state : null);
+    }
 
     public Task<IReadOnlyList<EditingSessionState>> LoadRecentAsync(int max, CancellationToken cancellationToken = default)
     {

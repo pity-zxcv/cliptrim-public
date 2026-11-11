@@ -22,15 +22,18 @@ internal sealed record MpvEvent(string Name, string? PropertyName, long? Observe
 /// <summary>
 /// mpv の JSON IPC（名前付きパイプ）クライアント。
 /// <para>
-/// 1接続・非同期の読み取りループ・要求 ID による対応付け。応答は
-/// <see cref="MpvLaunchOptions.RequestTimeout"/>（既定 2 秒）で打ち切り、UI スレッドで待たない
-/// （technical-spec §2）。読み取りループの終了時は未完了の要求をすべて失敗させ、呼び出し側が
-/// hang したと誤認したまま待ち続けないようにする。
+/// 1接続・非同期の読み取りループ・要求 ID による対応付け。要求1件の全体（書き込みロックの取得・
+/// パイプへの書き込み・flush・応答の待ち受け）を <see cref="MpvLaunchOptions.RequestTimeout"/>
+/// （既定 2 秒）で打ち切り、UI スレッドで待たない（technical-spec §2）。読み取りループの終了時は
+/// 未完了の要求をすべて失敗させ、呼び出し側が hang したと誤認したまま待ち続けないようにする。
 /// </para>
 /// </summary>
 internal sealed class MpvIpcClient : IAsyncDisposable
 {
     private const string PipePathPrefix = @"\\.\pipe\";
+
+    /// <summary>例外メッセージに載せる引数表現の上限文字数。</summary>
+    private const int MaximumDescribedArgumentsLength = 200;
 
     private readonly NamedPipeClientStream _pipe;
     private readonly StreamReader _reader;
@@ -93,7 +96,24 @@ internal sealed class MpvIpcClient : IAsyncDisposable
         return client;
     }
 
-    /// <summary>コマンドを送り、応答の data を返す。</summary>
+    /// <summary>
+    /// コマンドを送り、応答の data を返す。
+    /// <para>
+    /// 期限 <see cref="MpvLaunchOptions.RequestTimeout"/> は「応答待ち」だけではなく、要求1件の全体
+    /// （書き込みロックの取得・パイプへの書き込み・flush・応答の待ち受け）に適用する。mpv がパイプを
+    /// 読まない場合や書き込みが詰まった場合でも、呼び出し側が無期限に待たされない。
+    /// </para>
+    /// <para>
+    /// 期限切れは <see cref="MediaToolException"/> とし、どの段階で止まったかをメッセージに日本語で含める
+    /// （書き込みロック待ち / パイプ書き込み / 応答待ち）。呼び出し側が渡した
+    /// <paramref name="cancellationToken"/> によるキャンセルは期限切れと区別し、
+    /// <see cref="OperationCanceledException"/> のまま伝える。
+    /// </para>
+    /// <para>
+    /// 注意: パイプ書き込みの段階で期限切れになった場合、パイプには要求の一部だけが残りうる。
+    /// その接続は継続利用せず、<c>MpvPlaybackController.RestartAsync</c> で作り直すこと。
+    /// </para>
+    /// </summary>
     public async Task<string?> SendCommandAsync(IReadOnlyList<object?> arguments, CancellationToken cancellationToken)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
@@ -102,15 +122,36 @@ internal sealed class MpvIpcClient : IAsyncDisposable
         var completion = new TaskCompletionSource<MpvCommandResult>(TaskCreationOptions.RunContinuationsAsynchronously);
         _pending[requestId] = completion;
 
+        // 要求1件の全体で共有する単一の期限。呼び出し側のキャンセルと期限切れは
+        // cancellationToken.IsCancellationRequested で区別する。
+        using var deadlineSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        deadlineSource.CancelAfter(_requestTimeout);
+        var deadline = deadlineSource.Token;
+
+        var bytes = Encoding.UTF8.GetBytes(BuildRequest(requestId, arguments) + "\n");
+
         try
         {
-            var payload = BuildRequest(requestId, arguments);
-            var bytes = Encoding.UTF8.GetBytes(payload + "\n");
-            await _writeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
-                await _pipe.WriteAsync(bytes, cancellationToken).ConfigureAwait(false);
-                await _pipe.FlushAsync(cancellationToken).ConfigureAwait(false);
+                await _writeLock.WaitAsync(deadline).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+            {
+                throw CreateTimeoutException(IpcRequestStage.WriteLock, arguments);
+            }
+
+            try
+            {
+                try
+                {
+                    await _pipe.WriteAsync(bytes, deadline).ConfigureAwait(false);
+                    await _pipe.FlushAsync(deadline).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+                {
+                    throw CreateTimeoutException(IpcRequestStage.Write, arguments);
+                }
             }
             finally
             {
@@ -120,13 +161,11 @@ internal sealed class MpvIpcClient : IAsyncDisposable
             MpvCommandResult result;
             try
             {
-                result = await completion.Task.WaitAsync(_requestTimeout, cancellationToken).ConfigureAwait(false);
+                result = await completion.Task.WaitAsync(deadline).ConfigureAwait(false);
             }
-            catch (TimeoutException ex)
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
             {
-                throw new MediaToolException(
-                    $"mpv が {_requestTimeout.TotalSeconds:0.#} 秒以内に応答しませんでした: {DescribeArguments(arguments)}",
-                    ex);
+                throw CreateTimeoutException(IpcRequestStage.Response, arguments);
             }
 
             if (!string.Equals(result.Error, "success", StringComparison.Ordinal))
@@ -140,6 +179,29 @@ internal sealed class MpvIpcClient : IAsyncDisposable
         {
             _pending.TryRemove(requestId, out _);
         }
+    }
+
+    /// <summary>要求のどの段階で期限切れになったかをメッセージに含めた例外を作る。</summary>
+    private MediaToolException CreateTimeoutException(string stage, IReadOnlyList<object?> arguments)
+    {
+        var message = BuildTimeoutMessage(stage, _requestTimeout, DescribeArguments(arguments));
+        return new MediaToolException(message, new TimeoutException(message));
+    }
+
+    /// <summary>
+    /// 期限切れのメッセージを組み立てる。
+    /// <para>
+    /// 応答待ちの段階は従来どおり「mpv が N 秒以内に応答しませんでした」で始め、
+    /// 送信側（書き込みロック待ち・パイプ書き込み）は「mpv への要求が N 秒以内に送れませんでした」とする。
+    /// どちらも末尾に段階名を付ける。
+    /// </para>
+    /// </summary>
+    internal static string BuildTimeoutMessage(string stage, TimeSpan timeout, string argumentsText)
+    {
+        var seconds = timeout.TotalSeconds.ToString("0.###", CultureInfo.InvariantCulture);
+        return string.Equals(stage, IpcRequestStage.Response, StringComparison.Ordinal)
+            ? $"mpv が {seconds} 秒以内に応答しませんでした（段階: {stage}）: {argumentsText}"
+            : $"mpv への要求が {seconds} 秒以内に送れませんでした（段階: {stage}）: {argumentsText}";
     }
 
     /// <summary>失敗してよいコマンド（存在しないプロパティの取得など）。</summary>
@@ -362,11 +424,37 @@ internal sealed class MpvIpcClient : IAsyncDisposable
         return Encoding.UTF8.GetString(buffer.ToArray());
     }
 
+    /// <summary>
+    /// 例外メッセージ用に引数を短く表す。
+    /// 大きな文字列引数（書き込み詰まりの再現などで 1 MiB を渡す場合がある）をそのまま連結すると
+    /// 例外メッセージとログが肥大するため、上限を設けて省略する。
+    /// </summary>
     private static string DescribeArguments(IReadOnlyList<object?> arguments)
     {
-        if (arguments.Count == 0) return "(空)";
-        return string.Join(" ", arguments.Select(a => Convert.ToString(a, CultureInfo.InvariantCulture) ?? "null"));
+        var text = arguments.Count == 0
+            ? "(空)"
+            : string.Join(" ", arguments.Select(a => Convert.ToString(a, CultureInfo.InvariantCulture) ?? "null"));
+        return text.Length <= MaximumDescribedArgumentsLength
+            ? text
+            : string.Concat(text.AsSpan(0, MaximumDescribedArgumentsLength), "...(省略)");
     }
+}
+
+/// <summary>
+/// mpv の IPC 要求がどの段階で止まったか。期限切れのメッセージに日本語で含める。
+/// </summary>
+internal static class IpcRequestStage
+{
+    /// <summary>書き込みロックの取得待ち。</summary>
+    public const string WriteLock = "書き込みロック待ち";
+
+    /// <summary>パイプへの書き込みと flush。</summary>
+    public const string Write = "パイプ書き込み";
+
+    /// <summary>mpv からの応答の待ち受け。</summary>
+    public const string Response = "応答待ち";
+
+    public static IReadOnlyList<string> All { get; } = new[] { WriteLock, Write, Response };
 }
 
 /// <summary>mpv がコマンドを拒否したことを表す。</summary>

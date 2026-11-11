@@ -223,11 +223,11 @@ priming を物理保持しない経路（出力 153,920,473 bytes・物理 538 �
 
 | プロジェクト | 件数 | 実行方法 |
 | --- | --- | --- |
-| `ClipTrim.Core.Tests` | 170 | `dotnet test` |
-| `ClipTrim.Media.Tests` | 80 | `dotnet test`（実素材は `CLIPTRIM_MEDIA_TESTS=1`） |
-| `ClipTrim.Storage.Tests` | 54 | `dotnet test` |
-| `ClipTrim.IntegrationTests` | 32 | `CLIPTRIM_MEDIA_TESTS=1 dotnet test` |
-| `ClipTrim.WinUI.UiHarness` | 31 | `dotnet run --project src/ClipTrim.WinUI/UiHarness` |
+| `ClipTrim.Core.Tests` | 172 | `dotnet test` |
+| `ClipTrim.Media.Tests` | 89 | `dotnet test`（実素材は `CLIPTRIM_MEDIA_TESTS=1`） |
+| `ClipTrim.Storage.Tests` | 75 | `dotnet test` |
+| `ClipTrim.IntegrationTests` | 33 | `CLIPTRIM_MEDIA_TESTS=1 dotnet test` |
+| `ClipTrim.WinUI.UiHarness` | 36 | `dotnet run --project src/ClipTrim.WinUI/UiHarness` |
 
 - Core は実素材の数値（time_base 1/15360、1 フレーム 64 tick、境界間隔 16000 tick、
   希望 10.20–20.10 秒 → 144000–320000 tick / 2750 フレーム / 音声 439..976 + priming 438）を合成索引で固定。
@@ -379,3 +379,21 @@ $env:PATH = "$env:DOTNET_ROOT;$env:PATH"
 - P4: 固定バージョンの FFmpeg/mpv を同梱した x64 配布物（.NET / Windows App SDK を同梱）、
   クリーン環境での起動確認。
 - UI: サムネイル帯への実画像表示、DPI 実機での目視調整。
+
+## 6b. コードレビュー（2026-11-11）の対応
+
+[docs/code-review-2026-11-11.md](code-review-2026-11-11.md) の未修正 3 項目を実装した。
+
+| 項目 | 対応 | 実測 |
+| --- | --- | --- |
+| P1: journal の安全な更新 | 参照用（寛容）と更新用（厳格）の読み込みを分離。更新は mutex 取得時のみ。取得不可・破損・読めない場合は空リスト上書きを中止し `ExportJournalUnavailableException`（IOException 派生・Reason）を返す。BeginAsync は partial と active lease を残さず失敗。Remove/Prune の書き戻しは best-effort。ResidualOutputScanner は「残骸なし」と「記録が読めない」を区別 | Storage **75**（+13）。mutex 保持・破損 JSON・読取不能・構造不正・残留なし・解放後成功を固定 |
+| P2: mpv の要求期限 | 1 要求 = 1 期限（リンク CTS + CancelAfter）。書き込みロック取得・パイプ書き込み・flush・応答待ちを同じ期限で待ち、期限切れは段階付き `MediaToolException`。呼び出し側キャンセルは区別。期限切れメッセージの引数は 200 文字上限 | Media **89**（+9）。応答しない/詰まる偽サーバーで期限+余裕内に復帰、2 本目、キャンセル、文言を固定 |
+| P3: MainViewModel 分割（第 1 段） | セッション保存・復元を `EditingSessionCoordinator`（284 行）へ抽出。UI スレッド復帰・切替時キャンセル・flush 順・内容同一時のみ復元・保存失敗で操作を止めない、を契約として明記。公開 API と XAML バインディングは不変 | UiHarness **36**（+1）。MainViewModel 3,579 → 3,560 行 |
+
+最終検証（2026-11-11・Lead 実測）: ビルド 0 警告 0 エラー、lint-grid 違反 0、
+テスト **405 件成功 / 失敗 0**（Core 172 / Media 89 / Storage 75 / Integration 33 / UiHarness 36。
+Media・Integration は `CLIPTRIM_MEDIA_TESTS=1` で実素材経路も実行）。
+実アプリ: 開く→最初のフレーム 452 ms、索引 1,303 ms。--autotest で保存 2,057 ms → Standard 13 項目合格
+（priming=used・153,920,865 bytes）→ 強検証 8,501 ms → 出力の再生 → 編集に戻る、まで成功。
+
+残る段階的な分割候補: 保存結果の再生、サムネイル取得。

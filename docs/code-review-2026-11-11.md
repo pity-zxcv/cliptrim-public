@@ -13,7 +13,7 @@
 2. **P2: mpvコマンドの期限を送信待ちにも適用する。** `MpvIpcClient.SendCommandAsync` の `_requestTimeout` は応答待ちにだけ適用され、書き込みロック取得とパイプ書き込みは呼び出し側のキャンセルに依存する。mpvがパイプを読まない場合、応答待ちへ到達する前に停止しうる。要求全体の期限を共有し、読み取らない名前付きパイプサーバーで回帰試験する。
 3. **P3: MainViewModelの責務を段階的に分離する。** 現在3,579行。セッション保存・復元、保存結果の再生、サムネイル取得を候補とする。UIスレッドへの復帰と読み込み切り替え時のキャンセルを契約として明示し、既存UiHarnessを使って小さく移す。
 
-## 検証
+## 検証（レビュー時点）
 
 - ビルド: 0警告 / 0エラー。
 - テスト: Core 172 / Media 80 / Storage 62 / Integration 33、計347件成功。
@@ -21,3 +21,35 @@
 - UiHarness: 35成功 / 0失敗（ヘッドレス・模擬サービスを含む）。
 - `git diff --check`: エラーなし。
 - `CLIPTRIM_MEDIA_TESTS=1` の明示指定による実素材試験および実アプリの画面操作は今回実施していない。通常テストの成功数には、環境条件によって早期returnする実素材テストも含まれうる。
+
+## 対応結果（2026-11-11 実装済み）
+
+### 1. P1 journal（対応済み）
+- 読み込みを「参照用=寛容」「更新用=厳格」に分離。更新系（Add/Remove/Prune/FindResidual の書き戻し）は mutex 取得時のみ実行。
+- mutex 未取得・記録が読めない・JSON 破損のときは**空リストで上書きせず中止**。Add は ExportJournalUnavailableException（IOException 派生・Reason 付き）で理由を返す。
+- 保存経路は既存の IoError マッピングに乗り、BeginAsync が **partial と active lease を残さず**失敗することを試験で固定。
+- Remove/Prune の書き戻しは best-effort（理由は LastError）。ResidualOutputScanner は「残骸なし」と「記録が読めず確認できない」を区別して Warnings に出す。
+- 試験: Storage **75 件**（既存 62 + 13）。
+
+### 2. P2 mpv 期限（対応済み）
+- 1 要求 = 1 期限（リンク CTS + CancelAfter）。**書き込みロック取得・パイプ書き込み・flush・応答待ち**を同じ期限で待つ。
+- 期限切れは段階（書き込みロック待ち / パイプ書き込み / 応答待ち）付きの MediaToolException。呼び出し側キャンセルは従来どおり区別。
+- 期限切れメッセージの引数表示を 200 文字に制限（1 MiB 引数で 1 MiB メッセージになっていた）。
+- 試験: Media **89 件**（既存 80 + 9）。応答しない偽サーバー・詰まる書き込み・2 本目・キャンセル・文言を固定（各 10 秒の見張り付き）。
+
+### 3. P3 MainViewModel 分割（第 1 段 対応済み）
+- セッション保存・復元を **EditingSessionCoordinator（284 行）** へ抽出。契約（UI スレッド復帰 / 切替時キャンセル / flush 順 / 内容同一時のみ復元 / 保存失敗で操作を止めない）を XML doc に明記。
+- 公開 API・XAML バインディングは不変。MainViewModel 3,579 → 3,560 行。
+- 試験: UiHarness **36 件**（既存 35 + 1）。デバウンス 1 回・連続編集のまとめ・切替キャンセル・破損無視・復元を固定。
+- 次回候補: 保存結果の再生、サムネイル取得の切り出し。
+
+## 最終検証（Lead 実測）
+
+- ビルド: **0 警告 / 0 エラー**、tools/lint-grid.ps1 **違反 0**。
+- テスト: Core **172** / Media **89** / Storage **75** / Integration **33** / UiHarness **36** = **405 件成功・失敗 0**
+  （Media・Integration は CLIPTRIM_MEDIA_TESTS=1 で実素材・実 mpv・実 ffmpeg 経路も実行。今回の集計は「早期 return を含む」数ではなく、実行した結果の成功数）。
+- 実アプリ: 起動・Mica・自前キャプション OK。開く→最初のフレーム 452 ms、索引 1,303 ms。
+  --autotest: 保存 2,057 ms → Standard 13 項目合格（priming=used、153,920,865 bytes）→ 強検証 8,501 ms →
+  出力の再生 → 編集に戻る、まで成功。
+- 残課題: 書き込み段階で期限切れした IPC 接続は再利用せず RestartAsync で作り直す運用（コントローラーの自動再接続は別タスク）。
+  「書き込みロック待ち」段階は防御的経路で、実 mpv での実測は未実施。MainViewModel の残り 2 責務も段階的に分離する。

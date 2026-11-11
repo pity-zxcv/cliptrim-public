@@ -482,12 +482,12 @@
                         <RowDefinition Height="Auto" />
                     </Grid.RowDefinitions>
 
-                    <Grid Grid.Row="0" ColumnSpacing="8" Margin="0,0,0,6">
+                    <Grid Grid.Row="0" ColumnSpacing="8" Margin="0,0,0,8">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="Auto" />
                             <ColumnDefinition Width="*" />
                         </Grid.ColumnDefinitions>
-                        <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6">
+                        <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8">
                             <TextBlock Text="マウス編集" Style="{StaticResource CT.SectionTitle}" VerticalAlignment="Center" />
                             <Button Content="開始をここに" Style="{StaticResource CT.ButtonSmall}"
                                     Command="{Binding MarkInCommand}"
@@ -506,11 +506,11 @@
                                     ToolTipService.ToolTip="選択中のクリップを一覧から削除する" />
                             <Button Style="{StaticResource CT.ButtonIcon}" Command="{Binding UndoCommand}"
                                     ToolTipService.ToolTip="元に戻す (Ctrl+Z)">
-                                <FontIcon Glyph="&#xE7A7;" FontSize="15" />
+                                <FontIcon Glyph="&#xE7A7;" FontSize="16" />
                             </Button>
                             <Button Style="{StaticResource CT.ButtonIcon}" Command="{Binding RedoCommand}"
                                     ToolTipService.ToolTip="やり直す (Ctrl+Y)">
-                                <FontIcon Glyph="&#xE7A6;" FontSize="15" />
+                                <FontIcon Glyph="&#xE7A6;" FontSize="16" />
                             </Button>
                         </StackPanel>
                         <TextBlock Grid.Column="1" Text="空き部分をドラッグして作成・端をドラッグして調整・中央をドラッグして移動"

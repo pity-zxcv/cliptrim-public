@@ -45,6 +45,7 @@ island.Content = view;
 | Views/ClipCard.xaml(.cs) | 一覧カード（先頭/末尾サムネイル、境界の◀▶、名前変更） |
 | ViewModels/MainViewModel.cs | 画面状態（ui-spec §8）、全コマンド、保存・削除・自動保存 |
 | ViewModels/ClipItemViewModel.cs | 一覧カードの表示値（編集の正本は Core の CutRange） |
+| ViewModels/Session/EditingSessionCoordinator.cs | セッションの自動保存（500ms デバウンス）・切替前の flush・終了時 flush・復元（内容同一のときだけ）。世代番号で古い保存/復元を捨てる。MainViewModel は ISessionStateTarget として状態の組み立てと適用だけを持つ |
 | Editing/ | IEditSession と CoreEditSession（Core の ClipListEditor へ委譲） |
 | Input/ | UiKey・KeyChord・ShortcutTable（ui-spec §10 の表と入力欄/部品の優先規則） |
 | Timeline/ | TimelineMetrics（目盛り・拡大・追従）、TimelineModel（描画データ）、TimelineScene（描画要素と差分） |
