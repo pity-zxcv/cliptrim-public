@@ -140,9 +140,10 @@ public sealed class MainViewModel
     private readonly HashSet<string> _savedClipKeys = new(StringComparer.Ordinal);
     private readonly HashSet<string> _existingOutputNames = new(StringComparer.OrdinalIgnoreCase);
 
-    // 保存対象の判定（安全境界の外・完全重複のクリップを保存対象から外す）
+    // 保存対象の判定（安全境界の外・完全重複・提案の未確認を保存対象から外す）
     private IReadOnlyList<CutRange> _exportableClips = Array.Empty<CutRange>();
     private IReadOnlyList<EditNotification> _blockingExportIssues = Array.Empty<EditNotification>();
+    private int _pendingReviewCount;
 
     // 強検証・削除
     private StrongVerificationState? _strongVerification;
@@ -255,6 +256,27 @@ public sealed class MainViewModel
 
     /// <summary>描画用の編集状態（View は読み取りだけ）。</summary>
     public ClipSet ClipsState => _clips;
+
+    /// <summary>
+    /// 保存ゲート（保存できるクリップ・保存を妨げる理由・未確認の提案の件数）を取り直して通知する。
+    /// </summary>
+    /// <remarks>
+    /// 通常は <see cref="HandleEditResult"/> と索引完成の経路が自動で呼ぶ。提案を画面の外から
+    /// 追加する検証（UiHarness）が、編集セッションへ直接触った後に同じ経路を通すための公開口。
+    /// 提案の配置が画面に入ったら（M3）この口は不要になる。
+    /// </remarks>
+    public void RefreshExportGateForTests()
+    {
+        RefreshExportableClips();
+        OnPropertiesChanged(
+            nameof(CanExport),
+            nameof(SaveButtonText),
+            nameof(PendingReviewCount),
+            nameof(ExportDisabledReasonText),
+            nameof(ExportDisabledReasonVisible),
+            nameof(ExportBlockedReasonText));
+        UpdateCommandStates();
+    }
 
     /// <summary>描画用の現在位置（映像 time_base の tick）。</summary>
     public long PlayheadPts => _playheadPts;
@@ -444,22 +466,31 @@ public sealed class MainViewModel
         _clips.IncompleteClips.Count,
         _blockingExportIssues.Count);
 
-    public bool CanExport => UiRules.CanExport(
+    /// <summary>
+    /// 提案クリップのうち未確認の件数（docs/auto-cut-learning-plan.md §6.1）。
+    /// 承認まで保存させない（不変条件 I2）。件数は Core の編集セッションから取る。
+    /// </summary>
+    public int PendingReviewCount => _pendingReviewCount;
+
+    public bool CanExport => _pendingReviewCount == 0 && UiRules.CanExport(
         _screen,
         _index is not null,
         _exportableClips.Count,
         StorageUsable,
         _blockingExportIssues.Count);
 
-    public string ExportDisabledReasonText => _screen is UiScreenState.Saved or UiScreenState.PartialSuccess
-        ? "保存が終わっています（編集に戻ると再度保存できます）"
-        : UiRules.ExportDisabledReason(
-            _screen,
-            _index is not null,
-            _exportableClips.Count,
-            StorageUsable,
-            _storage?.Problem,
-            ExportBlockedReasonText) ?? string.Empty;
+    public string ExportDisabledReasonText =>
+        _screen is UiScreenState.Saved or UiScreenState.PartialSuccess
+            ? "保存が終わっています（編集に戻ると再度保存できます）"
+            // 編集画面で提案が未確認なら、他の理由より先に「なぜ押せないか」を出す。
+            : (_screen is UiScreenState.Editing ? UiRules.PendingReviewReason(_pendingReviewCount) : null)
+                ?? UiRules.ExportDisabledReason(
+                    _screen,
+                    _index is not null,
+                    _exportableClips.Count,
+                    StorageUsable,
+                    _storage?.Problem,
+                    ExportBlockedReasonText) ?? string.Empty;
 
     public bool ExportDisabledReasonVisible => !string.IsNullOrEmpty(ExportDisabledReasonText);
 
@@ -2028,6 +2059,7 @@ public sealed class MainViewModel
         {
             _exportableClips = Array.Empty<CutRange>();
             _blockingExportIssues = Array.Empty<EditNotification>();
+            _pendingReviewCount = 0;
             return;
         }
 
@@ -2035,12 +2067,15 @@ public sealed class MainViewModel
         {
             _exportableClips = _session.ExportableClips();
             _blockingExportIssues = _session.BlockingExportIssues();
+            _pendingReviewCount = _session.PendingReviewCount;
         }
         catch (Exception)
         {
             // 判定できなくても編集は続けられる。保存は Core 側の計画でも除外される。
+            // 未確認の件数は 0 にせず「保存できない」を保つ（0 と誤って報せると承認なしで保存できてしまう）。
             _exportableClips = Array.Empty<CutRange>();
             _blockingExportIssues = Array.Empty<EditNotification>();
+            _pendingReviewCount = _session.State.Clips.Count(clip => clip.IsAwaitingReview);
         }
     }
 
@@ -2107,6 +2142,10 @@ public sealed class MainViewModel
             nameof(TargetText),
             nameof(ShowEmptyClipsHint),
             nameof(SaveButtonText),
+            nameof(PendingReviewCount),
+            nameof(CanExport),
+            nameof(ExportDisabledReasonText),
+            nameof(ExportDisabledReasonVisible),
             nameof(SessionStatusText));
     }
 
@@ -2309,6 +2348,15 @@ public sealed class MainViewModel
         // 保存できないクリップがあれば保存しない（画面に見えるクリップが保存されないまま
         // 「保存成功」になり、後から元動画を削除すると場面を失うため）。
         RefreshExportableClips();
+
+        // 未確認の提案クリップが残っていれば保存しない（不変条件 I2）。
+        // Core の保存計画でも同じ規則で止まるが、押せないことをその場で伝える。
+        if (_pendingReviewCount > 0)
+        {
+            _notification.SetProblem(ExportDisabledReasonText, "各提案を最後まで再生して承認すると保存できます。");
+            return;
+        }
+
         if (_blockingExportIssues.Count > 0)
         {
             _notification.SetProblem(ExportBlockedReasonText, "該当のクリップを一覧から削除するか、境界を安全境界へ戻してください。");
@@ -2667,11 +2715,11 @@ public sealed class MainViewModel
             return;
         }
 
-        var receipts = BuildReceipts(_currentPlan, _exportRun);
+        // receipt は削除サービスが保存領域から読み直す（UI は receipt を渡さない, learning-plan §2 A3）。
         try
         {
             var result = await _services.SourceRemoval
-                .RemoveSourceAsync(_currentPlan, _exportRun, receipts)
+                .RemoveSourceAsync(_currentPlan, _exportRun)
                 .ConfigureAwait(true);
             await EnsureUiThreadAsync().ConfigureAwait(false);
             if (result.Removed)
@@ -2695,33 +2743,6 @@ public sealed class MainViewModel
             _notification.SetProblem("元動画を削除できませんでした", ex.Message);
         }
         UpdateDerived();
-    }
-
-    /// <summary>
-    /// 削除時の receipt。実装では保存トランザクションが出力した receipt を使う。
-    /// 画面の検証では保存結果から同じ内容の receipt を組み立てる。
-    /// </summary>
-    private IReadOnlyList<OutputReceipt> BuildReceipts(ExportPlan plan, ExportRunResult run)
-    {
-        var receipts = new List<OutputReceipt>();
-        var now = _time.GetUtcNow();
-        foreach (var clip in run.Succeeded)
-        {
-            receipts.Add(new OutputReceipt(
-                clip.RangeId,
-                clip.OutputPath,
-                "FAKEVOL",
-                "FAKEFILE",
-                new string('c', 64),
-                clip.Size,
-                plan.PlanId,
-                plan.EditRevision,
-                now,
-                VerificationLevel.Strong,
-                true,
-                plan.Source.Sha256));
-        }
-        return receipts;
     }
 
     // ---- 編集状態の自動保存（ui-spec §11） ----
@@ -3114,6 +3135,7 @@ public sealed class MainViewModel
             nameof(ExportDisabledReasonText),
             nameof(ExportDisabledReasonVisible),
             nameof(ExportBlockedReasonText),
+            nameof(PendingReviewCount),
             nameof(OutputDirectoryText),
             nameof(FreeSpaceText),
             nameof(EstimatedIncreaseText),

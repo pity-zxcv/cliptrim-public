@@ -54,7 +54,8 @@ internal sealed class AppHost
         _paths = new ClipTrimPaths();
         _paths.EnsureDirectories();
         _cache = new CacheManager(_paths);
-        var settings = new AppSettingsStore(_paths);
+        // 設定の保存失敗（既定の保存先へ戻るだけ）を後から切り分けられるよう、ログへ流す。
+        var settings = new AppSettingsStore(_paths) { Log = message => Log.Write(message) };
 
         // --- 解析・再生（Media） ---
         // 索引のディスクキャッシュ（technical-spec §5）。内容が同一のときだけ再利用する。

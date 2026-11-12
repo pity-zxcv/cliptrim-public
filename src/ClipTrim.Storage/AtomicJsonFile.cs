@@ -56,15 +56,23 @@ internal static class AtomicJsonFile
         }
     }
 
-    public static void Write<T>(string path, T value)
+    public static void Write<T>(string path, T value) => Write(path, value, Options);
+
+    /// <summary>
+    /// シリアライズ設定を指定して書く。既定の設定（インデント・null 省略）を変えたくない
+    /// 呼び出し（設定 JSON は既存のキー名・表記を保つ必要がある）のために分けている。
+    /// 一時ファイル → flush → 置換の手順は同じ。
+    /// </summary>
+    public static void Write<T>(string path, T value, JsonSerializerOptions options)
     {
+        ArgumentNullException.ThrowIfNull(options);
         var directory = Path.GetDirectoryName(path);
         if (!string.IsNullOrEmpty(directory)) Directory.CreateDirectory(directory);
 
         var tempPath = path + ".tmp-" + Guid.NewGuid().ToString("N");
         try
         {
-            var json = JsonSerializer.Serialize(value, Options);
+            var json = JsonSerializer.Serialize(value, options);
             using (var stream = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             {
                 var bytes = Encoding.UTF8.GetBytes(json);

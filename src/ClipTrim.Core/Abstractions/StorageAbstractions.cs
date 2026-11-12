@@ -133,7 +133,15 @@ public sealed record StrongVerificationState(bool Running, bool Ready, double? F
 /// <summary>最後の確認操作のあとで、対象と出力の同一性を再確認してから元動画を削除する。</summary>
 public interface ISourceRemovalService
 {
-    Task<SourceRemovalResult> RemoveSourceAsync(ExportPlan plan, ExportRunResult result, IReadOnlyList<OutputReceipt> receipts, CancellationToken cancellationToken = default);
+    /// <summary>
+    /// 元動画を削除する。receipt は保存領域から自分で読み直す。
+    /// <para>
+    /// UI が組み立てた receipt は受け取らない（technical-spec §9、learning-plan §2 A3）。
+    /// 引数で receipt を受け取ると、呼び出し側が偽の receipt を渡すだけで検証を素通りできる形になるため、
+    /// 「receipt の正本は保存領域（OutputReceiptStore）」を型で表す。検証は弱めない（不変条件 I4）。
+    /// </para>
+    /// </summary>
+    Task<SourceRemovalResult> RemoveSourceAsync(ExportPlan plan, ExportRunResult result, CancellationToken cancellationToken = default);
 }
 
 public sealed record SourceRemovalResult(bool Removed, long FreedBytes, string? ErrorCode, string? ErrorMessage);

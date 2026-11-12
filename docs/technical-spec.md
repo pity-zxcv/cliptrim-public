@@ -143,6 +143,8 @@ Sout = min { k in K or videoEOF | k >= Rout }
 
 **保存計画は安全境界の外を含まない。** 開始・終了が安全境界（または映像先頭・映像終端）の上にない範囲は、保存計画に入れない（fail-closed）。したがって、画面に表示した範囲＝保存される範囲が計画の段階で保証される。保存計画の区間（`VideoInPts` / `VideoOutPtsExclusive`）は宣言値ではなく、**実際に保存する連続パケット列の端点**にする。完全に重複した範囲も保存計画に入れない（`ExportableClipSelector` が判定を一か所に集約し、容量見積もりと保存前検査と同じ規則を使う）。
 
+**提案から作ったクリップは、プレビュー確認が済むまで保存計画に入れない。** クリップは由来（手動 / 提案）と確認状態（不要 / 未確認 / 承認済み）を持ち、未確認が1件でもあれば保存全体を止める（除外して残りを保存する、ではない）。境界を動かす編集をすると未確認へ戻り、再びプレビューを最後まで流すまで承認できない。この規則はUIのボタン制御だけでなく `ExportableClipSelector.BlockingIssues` でも止める（画面を迂回した保存経路を作らない。learning-plan I2）。
+
 time_baseの分子が1でない場合（例 `1001/30000`）もある。映像tickと音声tickの比較は交差乗算に**分子も含める**（`audioPts × audioTB.Numerator × videoTB.Denominator` ⟷ `videoPts × videoTB.Numerator × audioTB.Denominator`）。分子を落とすと音声の選択区間が別物になる。
 
 今回の実録画は映像time_base=1/15360、1フレーム64 tick、安全境界間隔16000 tick。希望10.20〜20.10秒のfixtureは:
@@ -221,6 +223,8 @@ JSONの記録（セッション・receipt・journal）は、同じパスに対�
 
 完全削除は初版では元動画1件だけ。元フォルダー全体や似た名前の録画へ拡張しない。アプリ外での元動画削除を防ぐことや、システム障害に対するバックアップ提供は製品機能に含めない。
 
+削除サービス（`ISourceRemovalService`）はreceiptを引数で受け取らない。receiptの正本は保存領域（`OutputReceiptStore`）で、削除サービスが自分で読み直す。UIが組み立てたreceiptを渡せる形にすると、呼び出し側が偽のreceiptを渡すだけで照合を素通りできる。実体・内容指紋の再確認は、receiptを引数に取る低レベル実装（`SourceRemovalService`）が行い、公開APIはそれを内部に持つラッパー（Desktopの`VerifiedSourceRemovalService`）だけが実装する。
+
 ## 10. キャッシュ・セッション・ログ
 
 ```text
@@ -229,9 +233,18 @@ JSONの記録（セッション・receipt・journal）は、同じパスに対�
   receipts/       保存と検証の記録
   cache/          索引、サムネイル、波形、最大256 MiB
   logs/           ローテーションログ、合計最大20 MiB
+  learning/       切り方の学習データ（examples / features / pending / models）
 ```
 
+`learning/` は `cache/` の下に置かない。`CacheManager` は上限を守るために更新時刻の古いものから削除するので、
+そこへ学習データを置くと黙って失われる。学習データは元動画を削除した後から作り直せないため、
+セッション・receipt と同じ「消してはいけない側」に置く（learning-plan I7）。
+
 セッションは一時JSON→flush→置換で更新する。sourceと同じフォルダーへ勝手にsidecarを増やさない。キャッシュ上限超過は再生成可能な古いデータから整理し、セッション/receiptを消さない。receiptはsourceと出力が存在しない記録を30日後に整理する方針とする。
+
+設定（`settings.json`）も同じ原子置換で書く。以前は `File.WriteAllText` と `File.Move(overwrite)` を直に使っていたため、書き込み途中で落ちると途中までのJSONが残った。設定の保存失敗はアプリを止めないが、握り潰さずログへ1行残す。
+
+自動保存（`ISessionStore.SaveAsync`）のディスク書き込み（flush と置換の retry）はUIスレッドで行わない。呼び出し順に直列化し、古い状態が新しい状態を上書きしないようにする。終了時の `SaveNow` だけは同期で行う（デバウンス待ちの取りこぼしを防ぐ）。
 
 バグ報告にログを添付する際は、元動画のフルパスやファイル名が含まれることを確認できるようにする。自動アップロードはしない。ネット接続は通常動作に不要。
 

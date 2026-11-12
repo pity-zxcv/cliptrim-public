@@ -49,6 +49,15 @@ public interface IEditSession
     /// <summary>空き部分のドラッグ: 両端を安全境界へ吸着させて新しいクリップを作る。</summary>
     EditResult AddClip(long requestedStartPts, long requestedEndPts);
 
+    /// <summary>
+    /// 提案から来たクリップを未確認として追加する（docs/auto-cut-learning-plan.md §6.1・§6.3）。
+    /// <paramref name="endPts"/> は排他。承認するまで保存対象にならない。
+    /// </summary>
+    EditResult AddSuggestedClip(long startPts, long endPts, Guid suggestionId);
+
+    /// <summary>提案クリップの確認状態を変える（プレビュー再生を最後まで流せたことを記録する）。</summary>
+    EditResult SetReview(Guid clipId, ReviewState state);
+
     EditResult Undo();
 
     EditResult Redo();
@@ -60,6 +69,12 @@ public interface IEditSession
     /// <summary>保存対象になるクリップ（安全境界の外・完全重複は含まない）。</summary>
     IReadOnlyList<CutRange> ExportableClips();
 
-    /// <summary>保存を妨げるクリップの指摘（安全境界の外・完全重複）。</summary>
+    /// <summary>保存を妨げるクリップの指摘（安全境界の外・完全重複・提案の未確認）。</summary>
     IReadOnlyList<EditNotification> BlockingExportIssues();
+
+    /// <summary>
+    /// 提案から作られたクリップのうち、まだ確認されていない件数
+    /// （docs/auto-cut-learning-plan.md §6.1・不変条件 I2）。保存ボタンの無効理由に使う。
+    /// </summary>
+    int PendingReviewCount { get; }
 }

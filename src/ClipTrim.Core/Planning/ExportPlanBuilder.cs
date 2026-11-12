@@ -89,6 +89,8 @@ public sealed record ExportPlanOptions
 /// <item><description>
 /// 開始・終了が未設定、空・逆転、映像フレーム0件のクリップは計画に含めない。
 /// 安全境界（映像の独立復号開始点）の上にない範囲と、完全に重複した範囲も計画に含めない（fail-closed）。
+/// さらに、提案から作られた未確認のクリップ（<see cref="CutRange.Review"/> が
+/// <see cref="ReviewState.Pending"/>）は計画に含めない（docs/auto-cut-learning-plan.md §6.1・不変条件 I2）。
 /// 除外の判定は <see cref="ExportableClipSelector"/> に集約し、保存前検査
 /// （<see cref="ClipListEditor.ValidateBeforeExport"/>）と同じ規則を使う。
 /// </description></item>

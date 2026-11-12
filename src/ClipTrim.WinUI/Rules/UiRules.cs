@@ -24,6 +24,16 @@ public static class UiRules
         int blockedClipCount = 0) =>
         state == UiScreenState.Editing && hasIndex && exportableClipCount > 0 && storageUsable && blockedClipCount == 0;
 
+    /// <summary>
+    /// 提案クリップが未確認のときに保存ボタンを無効にする理由（docs/auto-cut-learning-plan.md §6.1）。
+    /// 承認するまでは保存させない（不変条件 I2）。Core の保存計画でも止まるが、
+    /// 押せてしまうと「押したのに保存されない」体験になるため、UI 側でも同じ条件で止める。
+    /// </summary>
+    public static string? PendingReviewReason(int pendingReviewCount) =>
+        pendingReviewCount <= 0
+            ? null
+            : "提案クリップ " + pendingReviewCount + " 件が未確認です（N キーで確認）";
+
     /// <summary>保存ボタンを無効にする理由。有効なら null。</summary>
     public static string? ExportDisabledReason(
         UiScreenState state,

@@ -36,6 +36,7 @@ public static class EditNotificationText
             EditNotificationCode.RangeIncomplete => "未完成のクリップです（保存対象外）",
             EditNotificationCode.RangeEmptyOrReversed => "長さがありません",
             EditNotificationCode.RangeOffBoundary => "安全境界の上にありません",
+            EditNotificationCode.SuggestionNotReviewed => detail ?? "提案が未確認です（プレビュー再生を最後まで流して承認してください）",
             _ => detail,
         };
     }

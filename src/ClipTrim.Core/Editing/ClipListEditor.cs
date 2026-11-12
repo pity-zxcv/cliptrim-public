@@ -26,6 +26,12 @@ namespace ClipTrim.Core.Editing;
 /// 対象の切り替えは履歴を作らず、元に戻した後も現在の対象が残っていれば維持する。
 /// 再生位置はこのクラスが持たないため履歴に入らない。
 /// </para>
+/// <para>
+/// 提案から作ったクリップ（<see cref="ClipOrigin.Suggested"/>）は確認状態を持つ
+/// （docs/auto-cut-learning-plan.md §6.1）。範囲が変わる編集では <see cref="ReviewState.Pending"/> へ戻るので、
+/// 承認には改めてプレビューの完了が要る。履歴はクリップ集合ごとなので、Undo/Redo で
+/// 承認状態もそのまま戻る（この遷移に追加の実装は要らない）。
+/// </para>
 /// </remarks>
 public sealed class ClipListEditor
 {
@@ -79,7 +85,7 @@ public sealed class ClipListEditor
 
         // 行2/行4: 対象の開始を変更する。
         var updated = target with { StartPts = startPts, RequestedInPts = displayPts };
-        return CommitClip(updated, EditNotificationCode.StartChanged);
+        return CommitClip(RequiringReview(updated, target), EditNotificationCode.StartChanged);
     }
 
     /// <summary>O キー。</summary>
@@ -114,7 +120,7 @@ public sealed class ClipListEditor
 
         // 行2/行3: 対象の終了を変更（行3 は延長）。
         var updated = target with { EndPts = endPts, RequestedOutPts = displayPts };
-        return CommitClip(updated, EditNotificationCode.EndChanged);
+        return CommitClip(RequiringReview(updated, target), EditNotificationCode.EndChanged);
     }
 
     /// <summary>対象を切り替える。履歴には残さない（ui-spec §4.5）。</summary>
@@ -158,7 +164,7 @@ public sealed class ClipListEditor
         }
 
         var updated = clip with { StartPts = start, RequestedInPts = requestedPts };
-        return CommitClip(updated, EditNotificationCode.StartChanged);
+        return CommitClip(RequiringReview(updated, clip), EditNotificationCode.StartChanged);
     }
 
     /// <summary>
@@ -181,7 +187,7 @@ public sealed class ClipListEditor
         }
 
         var updated = clip with { EndPts = end, RequestedOutPts = requestedPts };
-        return CommitClip(updated, EditNotificationCode.EndChanged);
+        return CommitClip(RequiringReview(updated, clip), EditNotificationCode.EndChanged);
     }
 
     /// <summary>クリップ中央のドラッグ: 長さを保ったまま開始位置を安全境界へ吸着させる。</summary>
@@ -212,7 +218,7 @@ public sealed class ClipListEditor
             RequestedInPts = requested,
             RequestedOutPts = checked(requested + duration),
         };
-        return CommitClip(updated, EditNotificationCode.ClipMoved);
+        return CommitClip(RequiringReview(updated, clip), EditNotificationCode.ClipMoved);
     }
 
     /// <summary>
@@ -241,6 +247,88 @@ public sealed class ClipListEditor
     }
 
     /// <summary>
+    /// 提案から作ったクリップを追加し、対象にする（docs/auto-cut-learning-plan.md §6.1・§6.3）。
+    /// </summary>
+    /// <param name="startPts">希望開始位置（この位置を含む）。安全境界へ床寄せして吸着する。</param>
+    /// <param name="endPts">
+    /// 希望終了位置（<b>排他</b>。<see cref="CutRange.EndPts"/> と同じ意味）。希望範囲を含む後ろの安全境界
+    /// （無ければ映像終端）へ吸着する。
+    /// </param>
+    /// <param name="suggestionId">提案ID。<see cref="CutRange.SuggestionId"/> に残し、保存成功時の記録に使う。</param>
+    /// <remarks>
+    /// 吸着・逆転の拒否・完全重複の拒否は <see cref="AddClip"/> と同じ規則にする（保存計画に入らない範囲を
+    /// 作らない）。作ったクリップは <see cref="ClipOrigin.Suggested"/> かつ
+    /// <see cref="ReviewState.Pending"/> で、プレビュー再生を最後まで流して承認するまで保存できない（不変条件 I2）。
+    /// <para>
+    /// 終了は排他なので <see cref="CutPlanner.SnapEndPts"/> には 1 tick 手前を渡す（提案の終端が既に安全境界の
+    /// 上なら、その境界がそのまま終了になる）。
+    /// </para>
+    /// </remarks>
+    public EditResult AddSuggestedClip(long startPts, long endPts, Guid suggestionId)
+    {
+        var start = Planner.SnapStartPts(startPts);
+        var end = SnapExclusiveEndPts(endPts);
+        if (end <= start)
+        {
+            return EditResult.Unchanged(State, EditNotificationCode.RangeEmptyOrReversed, null, "開始が終了以降になります");
+        }
+
+        var clip = new CutRange(Guid.NewGuid(), null, startPts, endPts, start, end, Planner.VideoTimeBase)
+        {
+            Origin = ClipOrigin.Suggested,
+            SuggestionId = suggestionId,
+            Review = ReviewState.Pending,
+        };
+        if (IsDuplicateOfAnother(clip, clip.Id))
+        {
+            return EditResult.Unchanged(State, EditNotificationCode.RangeFullyDuplicate, null, "完全に重複しています");
+        }
+
+        var clips = new List<CutRange>(State.Clips.Count + 1);
+        clips.AddRange(State.Clips);
+        clips.Add(clip);
+        return Record(State with { Clips = clips, TargetClipId = clip.Id }, EditNotificationCode.ClipCreated, clip.Id);
+    }
+
+    /// <summary>
+    /// 提案クリップの確認状態を変える（docs/auto-cut-learning-plan.md §6.2）。
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// 由来（<see cref="CutRange.Origin"/>）は変えない。状態を戻すかどうか（プレビューが最後まで流れて
+    /// 承認できるか）は UI 層が判定し、ここは記録するだけ。手動クリップも呼べるが、その場合の
+    /// 既定値は <see cref="ReviewState.NotRequired"/>。
+    /// </para>
+    /// <para>
+    /// 境界を動かす編集（<see cref="SetStartPts"/> / <see cref="SetEndPts"/> / <see cref="MoveStartBoundary"/> /
+    /// <see cref="MoveEndBoundary"/> / <see cref="SetClipPosition"/> / <see cref="Split"/> /
+    /// <see cref="ApplyIn"/> / <see cref="ApplyOut"/>）は、提案クリップの範囲が変わった時点で自動的に
+    /// <see cref="ReviewState.Pending"/> へ戻す（＝再プレビューが必要）。
+    /// </para>
+    /// </remarks>
+    public EditResult SetReview(Guid clipId, ReviewState state)
+    {
+        var clip = State.Find(clipId);
+        if (clip is null)
+        {
+            return EditResult.Unchanged(State, EditNotificationCode.None, clipId);
+        }
+
+        if (clip.Review == state)
+        {
+            return EditResult.Unchanged(State, EditNotificationCode.None, clipId);
+        }
+
+        var clips = new List<CutRange>(State.Clips.Count);
+        foreach (var item in State.Clips)
+        {
+            clips.Add(item.Id == clipId ? item with { Review = state } : item);
+        }
+
+        return Record(State with { Clips = clips }, EditNotificationCode.None, clipId);
+    }
+
+    /// <summary>
     /// 現在位置の直近の安全境界で2つに分ける（ui-spec §4.5）。
     /// 分割位置が対象クリップの端と一致する場合は分割しない。
     /// </summary>
@@ -259,15 +347,24 @@ public sealed class ClipListEditor
         }
 
         var requestedOut = target.RequestedOutPts ?? end;
-        var firstHalf = target with { EndPts = cut, RequestedOutPts = cut };
-        var secondHalf = new CutRange(
-            Guid.NewGuid(),
-            null,
-            cut,
-            Math.Min(end, Math.Max(cut, requestedOut)),
-            cut,
-            end,
-            target.VideoTimeBase);
+        // 分割は前半・後半の両方の範囲が変わる。提案クリップなら両方とも再確認にする（§6.2）。
+        var firstHalf = RequiringReview(target with { EndPts = cut, RequestedOutPts = cut }, target);
+        var secondHalf = RequiringReview(
+            new CutRange(
+                Guid.NewGuid(),
+                null,
+                cut,
+                Math.Min(end, Math.Max(cut, requestedOut)),
+                cut,
+                end,
+                target.VideoTimeBase)
+            {
+                // 提案由来の分割は後半も提案として扱い、確認を引き継ぐ（提案IDと由来を残す）。
+                Origin = target.Origin,
+                SuggestionId = target.SuggestionId,
+                Review = target.Review,
+            },
+            target);
 
         // 分割した後半が既存クリップと完全に一致するなら分割しない（ui-spec §4.5）。
         if (IsDuplicateOfAnother(secondHalf, secondHalf.Id))
@@ -354,7 +451,7 @@ public sealed class ClipListEditor
         }
 
         var updated = clip with { StartPts = value, RequestedInPts = value };
-        return CommitClip(updated, EditNotificationCode.BoundaryMoved);
+        return CommitClip(RequiringReview(updated, clip), EditNotificationCode.BoundaryMoved);
     }
 
     /// <summary>一覧行の ◀▶: 終了境界を1つ動かす。direction は -1（前）/ +1（次）。</summary>
@@ -379,7 +476,7 @@ public sealed class ClipListEditor
         }
 
         var updated = clip with { EndPts = value, RequestedOutPts = value };
-        return CommitClip(updated, EditNotificationCode.BoundaryMoved);
+        return CommitClip(RequiringReview(updated, clip), EditNotificationCode.BoundaryMoved);
     }
 
     public EditResult Undo()
@@ -472,8 +569,21 @@ public sealed class ClipListEditor
     /// </summary>
     public IReadOnlyList<EditNotification> BlockingExportIssues() => ExportableClipSelector.BlockingIssues(Planner, State);
 
+    /// <summary>
+    /// 提案クリップのうちまだ確認されていない件数。保存ボタンの無効理由に使う
+    /// （docs/auto-cut-learning-plan.md §6.1・不変条件 I2）。
+    /// </summary>
+    public int PendingReviewCount =>
+        State.Clips.Count(clip => clip.IsAwaitingReview);
+
     /// <summary>確定済み編集の履歴上限（ui-spec §4.5: 100 操作）。</summary>
     public const int UndoLimit = 100;
+
+    /// <summary>排他の終了位置を含む安全境界へ吸着させる（映像終端も候補）。</summary>
+    private long SnapExclusiveEndPts(long endPtsExclusive) =>
+        endPtsExclusive == long.MinValue
+            ? Planner.VideoStartPts
+            : Planner.SnapEndPts(endPtsExclusive - 1, 1);
 
     private static int NormalizeDirection(int direction) => direction switch
     {
@@ -490,6 +600,30 @@ public sealed class ClipListEditor
         clips.Add(clip);
         return Record(State with { Clips = clips, TargetClipId = clip.Id }, EditNotificationCode.ClipCreated, clip.Id);
     }
+
+    /// <summary>
+    /// 提案クリップの実効範囲が変わったら確認状態を <see cref="ReviewState.Pending"/> へ戻す
+    /// （docs/auto-cut-learning-plan.md §6.1・§6.2）。
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// 承認できるのは「その (開始, 終了) に対するプレビュー再生が最後まで流れた」クリップだけなので、範囲が
+    /// 変われば確認は無効になる。希望位置（<see cref="CutRange.RequestedInPts"/> /
+    /// <see cref="CutRange.RequestedOutPts"/>）だけの変化では戻さない（実際に保存される範囲は変わらないため）。
+    /// 手動クリップは確認が要らないので触らない。
+    /// </para>
+    /// <para>
+    /// Undo/Redo はクリップ集合ごと履歴から戻すので、承認済みから未確認へ戻った状態もそのまま復元される
+    /// （記録単位で戻るため、この状態遷移に追加の実装は要らない）。
+    /// </para>
+    /// </remarks>
+    /// <param name="updated">差し替え後のクリップ。</param>
+    /// <param name="previous">差し替え前のクリップ（実効範囲の比較元）。</param>
+    private static CutRange RequiringReview(CutRange updated, CutRange previous) =>
+        updated.Origin == ClipOrigin.Suggested
+        && (updated.StartPts != previous.StartPts || updated.EndPts != previous.EndPts)
+            ? updated with { Review = ReviewState.Pending }
+            : updated;
 
     /// <summary>1つのクリップを差し替える。完全重複になる場合は編集を拒否する（ui-spec §4.5）。</summary>
     private EditResult CommitClip(CutRange updated, EditNotificationCode code)

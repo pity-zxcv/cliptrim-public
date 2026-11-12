@@ -51,6 +51,24 @@ public sealed record CutRange(
 
     /// <summary>表示名。未設定なら空。</summary>
     public string DisplayName => string.IsNullOrWhiteSpace(Name) ? string.Empty : Name!;
+
+    /// <summary>
+    /// このクリップの由来。既定は手動（<see cref="ClipOrigin.Manual"/>）。
+    /// 位置引数を増やさないため init プロパティで持つ（既存の呼び出しはそのまま通る）。
+    /// </summary>
+    public ClipOrigin Origin { get; init; } = ClipOrigin.Manual;
+
+    /// <summary>提案から作られたクリップの提案ID。手動なら null。</summary>
+    public Guid? SuggestionId { get; init; }
+
+    /// <summary>
+    /// プレビュー確認の状態。既定は <see cref="ReviewState.NotRequired"/>（手動クリップ）。
+    /// 提案由来のクリップは <see cref="ReviewState.Pending"/> で作り、保存には承認が要る（不変条件 I2）。
+    /// </summary>
+    public ReviewState Review { get; init; } = ReviewState.NotRequired;
+
+    /// <summary>提案由来で、まだ確認されていない。保存対象から外し保存も止める。</summary>
+    public bool IsAwaitingReview => Review == ReviewState.Pending;
 }
 
 /// <summary>
@@ -122,6 +140,10 @@ public enum EditNotificationCode
 
     /// <summary>実効範囲が安全境界の上に無い（復元後に境界集合が変わった場合など）。保存できない。</summary>
     RangeOffBoundary,
+
+    // 学習・提案（docs/auto-cut-learning-plan.md §6.1）。既存値の数値を変えないよう末尾に足す。
+    /// <summary>提案クリップが未確認。そのクリップのプレビュー再生を最後まで流して承認するまで保存できない（I2）。</summary>
+    SuggestionNotReviewed,
 }
 
 public sealed record EditNotification(EditNotificationCode Code, Guid? ClipId = null, string? Detail = null)

@@ -3,6 +3,7 @@ using ClipTrim.Core;
 using ClipTrim.Core.Abstractions;
 using ClipTrim.Core.Editing;
 using ClipTrim.Core.Time;
+using ClipTrim.WinUI.Editing;
 using ClipTrim.WinUI.Formatting;
 using ClipTrim.WinUI.Hosting;
 using ClipTrim.WinUI.Input;
@@ -48,6 +49,7 @@ internal static class Program
         await Run("MainViewModel: 500ms デバウンス自動保存", TestAutosave);
         await Run("MainViewModel: 終了時の最終保存（デバウンス取りこぼしの防止）", TestSessionFlushOnClose);
         await Run("MainViewModel: 保存 → 強検証 → 削除確認 → 削除", TestExportAndDelete);
+        await Run("MainViewModel: 未確認の提案クリップがある間は保存しない（承認で保存できる・境界変更で戻る）", TestSuggestionReviewGate);
         await Run("MainViewModel: 部分保存を再試行した後は元動画の削除を許可しない", TestRetryBlocksSourceDeletion);
         await Run("MainViewModel: 保存中は別の動画を開かない", TestOpenBlockedDuringExport);
         await Run("MainViewModel: 再保存後の古い強検証通知を破棄する", TestStaleStrongVerification);
@@ -331,6 +333,13 @@ internal static class Program
             "保存できないクリップがあります",
             "保存不可の理由を出せる");
         CheckEqual(UiRules.ExportButtonText(2, 1, 1), "2件を保存（未完成1件・保存不可1件を除く）", "未完成と保存不可を明示");
+
+        // 提案クリップの未確認は保存させない（docs/auto-cut-learning-plan.md §6.1・不変条件 I2）。
+        CheckEqual(UiRules.PendingReviewReason(0), null, "未確認が0件なら理由を出さない");
+        CheckEqual(
+            UiRules.PendingReviewReason(2),
+            "提案クリップ 2 件が未確認です（N キーで確認）",
+            "未確認の件数と確認方法を出す");
         Check(!UiRules.CanDeleteSource(UiScreenState.Saved, false, true), "強検証前は削除不可");
         Check(UiRules.CanDeleteSource(UiScreenState.Saved, true, true), "検証後に削除可");
         Check(UiRules.CanDeleteSource(UiScreenState.Editing, true, true), "保存内容が未変更なら編集画面でも削除可");
@@ -613,6 +622,80 @@ internal static class Program
         await WaitUntil(() => vm.Screen == UiScreenState.SourceRemoved, TimeSpan.FromSeconds(5), "削除が終わる");
         Console.WriteLine($"      実測: 段階 {string.Join(" → ", stages)} / 結果 {vm.ResultsSummaryText}");
     }
+
+    /// <summary>
+    /// 提案クリップの未確認は保存させない（docs/auto-cut-learning-plan.md §6.1・不変条件 I2）。
+    /// M0 の時点では画面に提案を配置する経路が無いため、編集セッションへ直接入れて画面のゲートを見る。
+    /// M3 で提案の配置が入ったら、この試験はその経路から作る形に置き換える。
+    /// </summary>
+    private static async Task TestSuggestionReviewGate()
+    {
+        // 画面から提案を置く経路は M3 で入る。ここでは編集セッションを捕まえて直接入れる。
+        var (baseServices, _, _) = CreateServices();
+        IEditSession? session = null;
+        var services = baseServices with
+        {
+            EditSessionFactory = (index, planner, initial) =>
+            {
+                var created = baseServices.CreateEditSession(index, planner, initial);
+                session = created;
+                return created;
+            },
+        };
+
+        using var vm = new MainViewModel(services);
+        await vm.OpenAsync(FakeMediaProbe.SamplePath);
+        Check(session is not null, "編集セッションができている");
+
+        // 手動クリップ 1 件（これは保存できる）。
+        await vm.ScrubAsync(10.20, committed: true);
+        await vm.ExecuteCommandAsync(UiCommand.SetIn);
+        await vm.ScrubAsync(20.10, committed: true);
+        await vm.ExecuteCommandAsync(UiCommand.SetOut);
+        Check(vm.CanExport, "手動クリップだけなら保存できる");
+
+        // 未確認の提案クリップを 1 件足す（開始 30 秒〜終了 40 秒。終了は排他）。
+        // 提案の開始・終了は安全境界の上に置く（境界は 1.04 秒弱間隔）。
+        var boundaries = vm.Timeline.BoundaryPts;
+        var startPts = boundaries.First(b => b >= 30L * 15360);
+        var endPts = boundaries.First(b => b >= 40L * 15360);
+        var proposal = session!.AddSuggestedClip(startPts, endPts, Guid.NewGuid());
+        Check(proposal.Changed, "提案クリップを追加できた: " + proposal.Notification.Code);
+
+        // 画面の保存ゲートを取り直す（M0 では画面から提案を置かないため、ここで明示的に再評価する。
+        // M3 で提案の配置が画面に入ったら、この1行は不要になる）。
+        vm.RefreshExportGateForTests();
+
+        CheckEqual(vm.PendingReviewCount, 1, "未確認の件数");
+        Check(!vm.CanExport, "未確認の提案がある間は保存できない");
+        Check(vm.ExportDisabledReasonText.Contains("未確認"), "無効の理由を出す: " + vm.ExportDisabledReasonText);
+        Check(vm.SaveButtonText.Contains("1件を保存"), "保存ボタンは保存できる件数だけを示す: " + vm.SaveButtonText);
+
+        // 押しても保存は始まらない（保存計画に未確認が入らない）。
+        await vm.ExecuteCommandAsync(UiCommand.Export);
+        CheckEqual(vm.Screen, UiScreenState.Editing, "未確認のままでは保存を始めない");
+
+        // 承認すると保存できる。画面の _clips は編集セッション経由の反映を待つので、正本から引く。
+        var suggestionClip = session.State.Clips.Single(clip => clip.Origin == ClipOrigin.Suggested);
+        CheckEqual(suggestionClip.Review, ReviewState.Pending, "追加直後は未確認");
+        var approved = session.SetReview(suggestionClip.Id, ReviewState.Approved);
+        Check(approved.Changed, "承認できた");
+        vm.RefreshExportGateForTests();
+
+        CheckEqual(vm.PendingReviewCount, 0, "承認で未確認が 0 件になる");
+        Check(vm.CanExport, "全件承認すると保存できる");
+
+        // 境界を動かすと未確認へ戻る（再プレビューが必要）。
+        var moved = session.MoveEndBoundary(suggestionClip.Id, +1);
+        Check(moved.Changed, "終了境界を動かせた");
+        vm.RefreshExportGateForTests();
+        CheckEqual(vm.PendingReviewCount, 1, "境界を動かすと未確認に戻る");
+        Check(!vm.CanExport, "戻った後は保存できない");
+
+        Console.WriteLine($"      実測: 未確認1件で保存不可 → 承認で保存可 → 境界変更で未確認へ戻る / 理由「{vm.ExportDisabledReasonText}」");
+    }
+
+    private static long _tick(double seconds) => (long)Math.Round(seconds * 15360.0);
 
     private static async Task TestStaleStrongVerification()
     {

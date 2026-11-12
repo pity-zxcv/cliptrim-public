@@ -17,6 +17,8 @@
   <!-- WinUIを起動せず、実際のDesktopサービスと永続化の結合を試験する。 -->
   <ItemGroup>
     <Compile Include="..\..\src\ClipTrim.Desktop\Services\ReceiptVerificationService.cs" Link="DesktopServices\ReceiptVerificationService.cs" />
+    <!-- 元動画削除の入口（receipt を保存領域から読み直すゲート）。本番と同じ実装を試験する（learning-plan §2 A3）。 -->
+    <Compile Include="..\..\src\ClipTrim.Desktop\Services\VerifiedSourceRemovalService.cs" Link="DesktopServices\VerifiedSourceRemovalService.cs" />
     <Compile Include="..\..\src\ClipTrim.Desktop\Interop\Log.cs" Link="DesktopServices\Log.cs" />
   </ItemGroup>
 </Project>

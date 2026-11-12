@@ -11,14 +11,20 @@ using Microsoft.Win32.SafeHandles;
 namespace ClipTrim.Storage;
 
 /// <summary>
-/// 元動画の完全削除（<see cref="ISourceRemovalService"/> の実装、technical-spec §9）。
+/// 元動画の完全削除の低レベル実装（technical-spec §9）。
 /// <para>
 /// 削除前に、保存計画・出力 receipt・元動画の実体と内容指紋を再確認する。強検証が済んでいない
 /// receipt しか無い場合は削除しない（検証を省略する経路を設けない）。削除はパスではなく
 /// ファイルハンドルに対して行い、パスの差し替え競合で別ファイルを消さない。
 /// </para>
+/// <para>
+/// このクラスは「検証済み receipt を受け取る低レベル実装」で、<see cref="ISourceRemovalService"/> は
+/// 実装しない（learning-plan §2 A3）。公開 API は Desktop の VerifiedSourceRemovalService 経由で使い、
+/// そこが保存領域から receipt を読み直してから呼ぶ。receipt を引数で受け取る形は、
+/// 呼び出し側が偽の receipt を渡すと照合が素通りになるため、上位の公開契約には置かない。
+/// </para>
 /// </summary>
-public sealed class SourceRemovalService : ISourceRemovalService
+public sealed class SourceRemovalService
 {
     private const uint GenericRead = 0x80000000;
     private const uint DeleteAccess = 0x00010000;

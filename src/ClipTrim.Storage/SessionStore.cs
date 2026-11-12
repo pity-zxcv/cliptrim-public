@@ -16,7 +16,21 @@ public sealed class SessionStore : ISessionStore
 {
     private const int CurrentSchemaVersion = 1;
 
+    /// <summary>
+    /// 終了時の同期保存が、残っている自動保存の完了を待つ上限。
+    /// 通常のセッション 1 件は数ミリ秒で書けるので、これを超えるのは異常時だけ。
+    /// </summary>
+    private static readonly TimeSpan SaveNowDrainTimeout = TimeSpan.FromSeconds(5);
+
     private readonly ClipTrimPaths _paths;
+
+    /// <summary>自動保存の書き込み順を保つための直列化。</summary>
+    private readonly object _saveGate = new();
+
+    /// <summary>
+    /// 直前に積んだ書き込み。失敗しても次の保存が走るよう、例外は捨てたものを保持する。
+    /// </summary>
+    private Task _saveChain = Task.CompletedTask;
 
     public SessionStore(ClipTrimPaths? paths = null)
     {
@@ -26,19 +40,79 @@ public sealed class SessionStore : ISessionStore
 
     public ClipTrimPaths Paths => _paths;
 
+    /// <summary>
+    /// 自動保存。ディスクへの書き込み（flush と置換の retry）はスレッドプールで行う。
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// 以前はここで同期の <see cref="SaveNow"/> を呼んでいたため、UI スレッドから呼ぶ
+    /// <c>EditingSessionCoordinator.SaveAsync</c> が編集のたびに
+    /// <c>Flush(flushToDisk: true)</c> と置換 retry の待ち時間を UI スレッドで払っていた
+    /// （docs/auto-cut-learning-plan.md §2 A6）。保存の実体（<see cref="AtomicJsonFile"/> 経由・
+    /// DTO・スキーマ）は変えないので、書かれる内容は <see cref="SaveNow"/> と同一。
+    /// </para>
+    /// <para>
+    /// 呼び出し順に 1 本の鎖へつないで書く。並行に走らせると「古い状態が新しい状態を上書きする」
+    /// 順序逆転が起こりうる（デバウンス保存と切替時の flush が重なる場合）。
+    /// 鎖は失敗しても切らさない（1 回の失敗で以降の保存を止めない）。待つのは書き込みだけで、
+    /// 呼び出し元のスレッドは待たない（戻り値の Task は呼び出し側が任意に await する）。
+    /// </para>
+    /// </remarks>
     public Task SaveAsync(EditingSessionState state, CancellationToken cancellationToken = default)
     {
+        ArgumentNullException.ThrowIfNull(state);
         cancellationToken.ThrowIfCancellationRequested();
-        SaveNow(state);
-        return Task.CompletedTask;
+        // 状態は呼び出し時に確定させる（呼び出し側が後から編集を続けても、保存内容がぶれない）。
+        var path = GetPath(state.Source.CanonicalPath);
+        var record = ToRecord(state);
+
+        lock (_saveGate)
+        {
+            var previous = _saveChain;
+            var current = previous.ContinueWith(
+                _ => WriteCore(path, record, cancellationToken),
+                CancellationToken.None,
+                TaskContinuationOptions.DenyChildAttach,
+                TaskScheduler.Default);
+
+            // 次回はこの保存を待つ。失敗は次回へ持ち越さない（呼び出し側が await しない場合に
+            // 未処理例外を残さないため、鎖の側では例外を握る）。
+            _saveChain = current.ContinueWith(
+                static task => _ = task.Exception,
+                CancellationToken.None,
+                TaskContinuationOptions.DenyChildAttach | TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+            return current;
+        }
+    }
+
+    /// <summary>書き込み本体。鎖の上（スレッドプール）でだけ呼ぶ。</summary>
+    private static void WriteCore(string path, SessionFile record, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        AtomicJsonFile.Write(path, record);
     }
 
     /// <summary>
     /// 同期保存。終了時の最終 flush 用。自動保存のデバウンスで取りこぼした最後の編集を残す（ui-spec §11）。
     /// </summary>
+    /// <remarks>
+    /// 自動保存（<see cref="SaveAsync"/>）の書き込みが残っている場合は、先にその完了を待つ。
+    /// 待たずに書くと、遅れて終わった自動保存が「終了時の最後の状態」を古い内容で上書きしうる。
+    /// 終了経路なのでここで待つのは妥当。待ちは上限つきで、超えたら書いて先へ進む
+    /// （終了が固まらないことを優先する）。
+    /// </remarks>
     public void SaveNow(EditingSessionState state)
     {
         ArgumentNullException.ThrowIfNull(state);
+
+        Task pending;
+        lock (_saveGate) pending = _saveChain;
+        if (!pending.Wait(SaveNowDrainTimeout))
+        {
+            // 残っている書き込みは中断できない。書いてから終わる（最終状態が残ることを優先）。
+        }
+
         AtomicJsonFile.Write(GetPath(state.Source.CanonicalPath), ToRecord(state));
     }
 

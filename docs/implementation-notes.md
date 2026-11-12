@@ -106,6 +106,28 @@ UiHarness 30 成功、実機アプリ exit=0。
 - 保存バーへ「元動画を削除」を常設した。保存・強検証後、保存後に編集範囲が変わっていなければ、編集画面からも確認画面へ進める。
 - UiHarnessは**35件成功**。Coreのマウス移動試験を含め、開始・終了・移動・選択削除ボタンの経路をヘッドレスで確認した。
 
+## 0j. カット位置の学習 準備（M0）（2026-11-12）
+
+[docs/auto-cut-learning-plan.md](auto-cut-learning-plan.md) の M0。学習そのもの（M1〜M6）は未着手で、
+**後続が載せられる土台と、学習以前に効く不具合の修正**だけを入れた。
+
+| 項目 | 変更 |
+| --- | --- |
+| Core の保存ゲート | `CutRange` に由来（`ClipOrigin`）・提案ID・確認状態（`ReviewState`）を init プロパティで追加（位置引数は増やさない）。`ClipListEditor.AddSuggestedClip` / `SetReview` を追加し、境界を動かす8経路は提案クリップを未確認へ戻す。`ExportableClipSelector` が未確認を保存対象から外し、`BlockingIssues` に `SuggestionNotReviewed` を返す。UI のボタン制御を迂回しても保存計画に入らない（I2） |
+| セッションの互換 | `ClipRangeSnapshot` に任意項目を追加。旧セッションJSONは手動・確認不要として読む。既定値は書き出さないので、手動クリップの保存形は従来と同一。schemaVersion は1のまま |
+| 偽 receipt の除去（A3） | `ISourceRemovalService.RemoveSourceAsync` から receipts 引数を外した。receipt の正本は保存領域で、削除サービスが読み直す。receipt を引数に取る実装（`SourceRemovalService`）はインターフェースを実装しないので、`MainViewModel` の `BuildReceipts`（`FAKEVOL`/`FAKEFILE`）ごと削除できた。検証ロジックは不変 |
+| 設定の原子化（A5） | `AppSettingsStore` を `AtomicJsonFile` 経由へ。失敗は握り潰さず `Log` へ1行。JSON のキー名・表記・スキーマ・破損時フォールバックは不変 |
+| 自動保存のスレッド（A6） | `SessionStore.SaveAsync` のディスク書き込みをスレッドプールへ移し、呼び出し順に直列化。`SaveNow`（終了時）は同期のまま、保留中の自動保存を待ってから書く |
+| 学習データの置き場所（I7） | `ClipTrimPaths` に `LearningDirectory` と配下4つ（examples / features / pending / models）を追加。`CacheManager` の整理対象外であることをテストで固定 |
+| 画面のゲート | `UiRules.PendingReviewReason` と `MainViewModel.PendingReviewCount` を追加。未確認がある間は保存ボタンを無効にし、理由に「提案クリップ N 件が未確認です（N キーで確認）」を出す。押されても `StartExportAsync` が止める |
+
+実測: ビルド 0 警告/0 エラー、試験 **455 件**すべて成功（Core 213 / Media 98 / Storage 105 / Integration 39）、
+UiHarness **41 件**成功（新規1件: 未確認1件で保存不可 → 承認で保存可 → 境界変更で未確認へ戻る）。
+
+**まだ入っていないもの**: 基礎信号の抽出と学習データの保存（M1）、学習・評価・復号（M2）、
+提案の配置と確認モード・N/A キー・捨てる部分の確認（M3）、再学習と自動化レベル（M4）、録画キュー（M5）。
+学習データの記録は M1 なので、**この時点でアプリを使っても学習データは貯まらない**。
+
 ## 1. 実装した構成
 
 | プロジェクト | 内容 | 実測 |
