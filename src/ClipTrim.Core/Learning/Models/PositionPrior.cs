@@ -254,6 +254,27 @@ public sealed class PositionPrior
         return Math.Clamp(probability, MinimumProbability, 1 - MinimumProbability);
     }
 
+    /// <summary>
+    /// セグメントごとの事前確率を、層 B の入力用の対数オッズへ変換する（<see cref="Models.SegmentMatrix"/> の契約）。
+    /// </summary>
+    /// <remarks>
+    /// 確率のまま渡すと 0〜1 に張り付いてしまい、層 B の係数が層 A を上書きできない。
+    /// 学習（<c>Trainer</c>）と推論（<see cref="TrainedModel.Score"/>）で必ず同じ変換を通すこと。
+    /// </remarks>
+    public static double[] ToLogOdds(double[] probabilities)
+    {
+        ArgumentNullException.ThrowIfNull(probabilities);
+
+        var result = new double[probabilities.Length];
+        for (var i = 0; i < probabilities.Length; i++)
+        {
+            var probability = Math.Clamp(probabilities[i], 1e-6, 1 - 1e-6);
+            result[i] = Math.Log(probability / (1 - probability));
+        }
+
+        return result;
+    }
+
     /// <summary>層 B-1 の入力に使う対数オッズ。</summary>
     public double LogOdds(SegmentGrid grid, int segment, double secondsPerTick, PositionAnchor? anchor = null)
     {

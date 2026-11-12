@@ -165,7 +165,7 @@ public static class RangeDecoder
 
         var grid = features.Context.Grid;
         var mask = Decode(features, probabilities, parameters);
-        var runs = PostProcess(grid, mask, probabilities, parameters);
+        var runs = PostProcess(grid, mask, probabilities, parameters, SecondsPerTick(features));
 
         var result = new List<DecodedRange>(runs.Count);
         foreach (var (startSegment, endSegment) in runs)
@@ -184,12 +184,15 @@ public static class RangeDecoder
         SegmentGrid grid,
         bool[] mask,
         IReadOnlyList<double> probabilities,
-        DecoderParameters parameters)
+        DecoderParameters parameters,
+        double? secondsPerTick = null)
     {
         ArgumentNullException.ThrowIfNull(grid);
         ArgumentNullException.ThrowIfNull(mask);
         ArgumentNullException.ThrowIfNull(probabilities);
         ArgumentNullException.ThrowIfNull(parameters);
+
+        var tickToSeconds = secondsPerTick ?? DefaultSecondsPerTick(grid);
 
         var runs = new List<(int Start, int End)>();
         var index = 0;
@@ -211,7 +214,7 @@ public static class RangeDecoder
         // 1. 最短長未満を捨てる（セグメント数へ換算。1 セグメントは必ず残す）。
         if (parameters.MinimumLengthSeconds > 0)
         {
-            var minimumSegments = MinimumSegments(grid, parameters.MinimumLengthSeconds);
+            var minimumSegments = MinimumSegments(grid, parameters.MinimumLengthSeconds, tickToSeconds);
             if (minimumSegments > 1)
             {
                 runs = runs.Where(run => (run.End - run.Start + 1) >= minimumSegments).ToList();
@@ -221,11 +224,12 @@ public static class RangeDecoder
         // 2. 小さい隙間を結合する。
         if (parameters.MergeGapSeconds > 0 && runs.Count > 1)
         {
+            var secondsPerSegment = SecondsPerSegment(grid, tickToSeconds);
             var merged = new List<(int Start, int End)> { runs[0] };
             for (var run = 1; run < runs.Count; run++)
             {
                 var gapSegments = runs[run].Start - merged[^1].End - 1;
-                var gapSeconds = gapSegments * SecondsPerSegment(grid);
+                var gapSeconds = gapSegments * secondsPerSegment;
                 if (gapSeconds <= parameters.MergeGapSeconds)
                 {
                     merged[^1] = (merged[^1].Start, runs[run].End);
@@ -275,25 +279,51 @@ public static class RangeDecoder
     }
 
     /// <summary>最短長（秒）をセグメント数へ換算する（1 以上）。</summary>
-    public static int MinimumSegments(SegmentGrid grid, double minimumLengthSeconds)
+    public static int MinimumSegments(SegmentGrid grid, double minimumLengthSeconds, double? secondsPerTick = null)
     {
         ArgumentNullException.ThrowIfNull(grid);
         if (grid.Count == 0 || !(minimumLengthSeconds > 0)) return 1;
 
-        var secondsPerSegment = SecondsPerSegment(grid);
+        var tickToSeconds = secondsPerTick ?? DefaultSecondsPerTick(grid);
+        var secondsPerSegment = SecondsPerSegment(grid, tickToSeconds);
         if (!(secondsPerSegment > 0)) return 1;
         return Math.Max(1, (int)Math.Ceiling(minimumLengthSeconds / secondsPerSegment));
     }
 
-    /// <summary>セグメント長の中央値（tick）。</summary>
-    private static double SecondsPerSegment(SegmentGrid grid)
+    /// <summary>セグメント長の中央値（<b>秒</b>）。</summary>
+    /// <remarks>
+    /// 以前は tick の中央値をそのまま返していたため、隙間の秒数
+    /// （<c>gapSegments * SecondsPerSegment</c>）が tick のまま扱われ、<see cref="DecoderParameters.MergeGapSeconds"/>
+    /// が少しでも正の値ならすべての隙間が「しきい値より長い」と判定されて結合されていた。
+    /// </remarks>
+    private static double SecondsPerSegment(SegmentGrid grid, double secondsPerTick)
     {
-        if (grid.Count == 0) return 0;
+        if (grid.Count == 0 || !(secondsPerTick > 0)) return 0;
+
+        var totalTicks = grid.SpanTicks;
+        if (totalTicks <= 0) return 0;
+
         var lengths = new double[grid.Count];
         for (var i = 0; i < grid.Count; i++) lengths[i] = grid.LengthTicks(i);
 
-        // tick のままでも比（隙間の長さ）は変わらないので、秒への換算はしない。
-        return RobustScale.Median(lengths);
+        // 中央値を tick→秒 の比で換算する。
+        return RobustScale.Median(lengths) * secondsPerTick;
+    }
+
+    /// <summary>秒/tick が分からないときの既定（1 tick = 1 秒として扱う → 長さは tick のまま）。</summary>
+    private static double DefaultSecondsPerTick(SegmentGrid grid)
+    {
+        var span = grid.SpanTicks;
+        return span > 0 ? 1.0 / span : 0;
+    }
+
+    /// <summary>特徴量から秒/tick を求める（録画全体の tick と秒から）。</summary>
+    private static double SecondsPerTick(RecordingFeatures features)
+    {
+        var grid = features.Context.Grid;
+        if (grid.Count == 0) return 0;
+        var span = grid.SpanTicks;
+        return span > 0 ? features.Context.DurationSeconds / span : 0;
     }
 
     private static double TransitionCost(int from, int to, DecoderParameters parameters)

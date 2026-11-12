@@ -5,7 +5,12 @@
 この文書だけで実装に着手できるように書いている。行番号は対象コミット時点の目安で、ずれていたらシンボル名で探すこと。
 しきい値・既定値は「提案」と明記したものは実データで調整してよい。「不変条件」は変更不可。
 
-> **進捗（2026-11-12）: M0 のみ完了。M1〜M6 は未着手。**
+> **進捗（2026-11-13）: M0 完了 / M1・M2・M3a は実装済み。ただし M2 は学習の質が未達で、M4〜M6 は未着手。**
+> **M2 の CV クリップ再現率が §8 の 0.9 に届いていない（実測 0.00〜0.07）。層 B が「全否定」に落ちる。
+> 特徴量は分離しているので、最適化（LogisticModel の IRLS）が原因。M4 は M2 の評価が前提なので着手していない。**
+> 詳細と実測は [implementation-notes.md](implementation-notes.md) §0k。
+>
+> **進捗（2026-11-12）: M0 完了。M1 以降はこの行の下。**
 > M0 で入ったもの: Core の保存ゲート（§6.1）、`ClipRangeSnapshot` の任意項目、A3・A5・A6 の修正、
 > `ClipTrimPaths.LearningDirectory`（§4.1 の4ディレクトリ）、画面側の未確認ゲート（`UiRules.PendingReviewReason`）。
 > 確定した公開 API: `ClipListEditor.AddSuggestedClip(startPts, endPtsExclusive, suggestionId)` / `SetReview` /

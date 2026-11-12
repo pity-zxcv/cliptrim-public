@@ -1,6 +1,6 @@
 # 実装記録 — ClipTrim（無劣化クリップ編集）
 
-最終更新: 2026-11-11 / 対象: このリポジトリの実装。設計は [design.md](design.md)・[technical-spec.md](technical-spec.md)・[ui-spec.md](ui-spec.md) を正本とする。
+最終更新: 2026-11-13 / 対象: このリポジトリの実装。設計は [design.md](design.md)・[technical-spec.md](technical-spec.md)・[ui-spec.md](ui-spec.md) を正本とする。
 設計との差分・最適化の判断は [improvements.md](improvements.md) にまとめてある。
 
 この文書は「何を実装し、何を実測で確認し、何が未達か」を設計文書から分離して記録する。
@@ -127,6 +127,59 @@ UiHarness **41 件**成功（新規1件: 未確認1件で保存不可 → 承認
 **まだ入っていないもの**: 基礎信号の抽出と学習データの保存（M1）、学習・評価・復号（M2）、
 提案の配置と確認モード・N/A キー・捨てる部分の確認（M3）、再学習と自動化レベル（M4）、録画キュー（M5）。
 学習データの記録は M1 なので、**この時点でアプリを使っても学習データは貯まらない**。
+
+## 0k. 学習の収集・学習・提案（M1〜M3a）（2026-11-13）
+
+[docs/auto-cut-learning-plan.md](auto-cut-learning-plan.md) の M1・M2・M3a を実装した。
+**M2 は「動くこと」と「学習できること」を分けて記録する。** 前者は達成、後者は未達。
+
+### 入ったもの
+
+| マイルストーン | 内容 |
+| --- | --- |
+| M1 収集 | `FfmpegAudioFeatureExtractor` / `AudioFrameAnalyzer`（トラックごとに PCM 化 → 50ms 窓・ハン窓・自前 radix-2 FFT → RMS / ピーク / ゼロ交差率 / 6 帯域 / スペクトルフラックス）、`BaseSignalExtractor`（PacketIndex → SegmentGrid と映像パケット統計）、`LearningRecorder`（保存成功時に keptRanges を和集合で記録、提案との差分を IoU 0.5 で自動対応付け）、`LearningExportService` の配線、CLI `learn status / import` |
+| M2 学習 | `FeatureBuilder`（98 列・録画内正規化・前後 10 秒の文脈窓・禁止特徴なし）、`PositionPrior`（層 A）、`LogisticModel`（層 B-1）、`BoostedTrees`（層 B-2）、`RangeDecoder`（Viterbi＋後処理）、`Evaluation`（録画単位 CV）、`AutomationPolicy`、`Trainer` |
+| M3a 提案と確認 | `SuggestionCoordinator`（世代番号で古い提案を破棄）、`ReviewCoordinator`（プレビュー完了まで承認不可）、`DiscardReviewCoordinator`（捨てる部分の確認）、N / A キー、削除ゲートに `discardReviewDone` |
+
+学習は fail-open（I5）、学習データは `learning/` だけに書く（I7）。保存・削除のゲートは従来どおり。
+
+### M2 の未達（重要）
+
+**合成データ（計画書 §8）で CV クリップ再現率 ≥ 0.9 を満たしていない。** 実測は 0.00〜0.07。
+層 B は「すべて捨てる」側に倒れており、`audio0_rms_z` が kept 7.5 / drop 0.2 と
+強く分離しているにもかかわらず、学習後の出力が kept 0.003 / drop 0.000 になっている。
+**特徴量は正しく、符号も揃っているのに、最適化が発散して「全否定」に落ちている**
+（`LogisticModel` の対角 Newton 反復）。したがって:
+
+- 計画書 §8 の「合成データでレベル 2 に昇格」「陰性対照がレベル 1 に昇格しない」は**未達**。
+- 陰性対照は再現率 0.06 で「昇格しない」という結論だけは成り立っているが、
+  これは学習が機能していないことの裏返しなので、漏洩・過学習の検出には使えない。
+- **M4（継続学習・自動化レベルの昇降格）は M2 の評価が前提なので着手していない。**
+- `Trainer` はアプリの保存経路に**接続していない**（M1 の記録だけを配線）。
+  したがって「学習モデルが実際の提案に使われる」状態にはなっていない。
+
+### Lead が直した不具合（いずれも「通ってしまうが提案だけ壊れる」種類）
+
+| 箇所 | 症状 |
+| --- | --- |
+| `SegmentMatrix` の層 A の列 | 確率（0〜1）を渡していた。契約は対数オッズ。学習・推論の 3 か所すべてで取り違え。共有ヘルパー `PositionPrior.ToLogOdds` に統一 |
+| `RangeDecoder.SecondsPerSegment` | tick の中央値を秒として返していた。`MergeGapSeconds` が正の値ならすべての隙間が結合され、録画全体が 1 本のクリップになっていた |
+| `Trainer` の指標併合 | 存在しない `EvaluationMetrics.Add` を呼んでいた。`EvaluationAccumulator` へ（中央値と秒の被覆率は録画ごとの平均では出せない） |
+| `PreparedRecording` | `Trainer` の入れ子で、`Evaluation` から参照できなかった。名前空間レベルへ |
+| `AudioFrameAnalyzerTests` | 期待値 2 件が物理的に誤り（FFT のビン幅 15.625 Hz より細かい境目は分解できない / 窓端の 0 番フレームは減衰する） |
+| 削除試験 | 捨てる部分の確認（§6.4）を挟んだので、既存の保存→削除の試験を操作込みに更新 |
+
+### 実測
+
+クリーンビルド 0 警告 / 0 エラー、試験 **498 件**すべて成功
+（Core 245 / Media 109 / Storage 105 / Integration 39）、UiHarness **41 件**成功。
+
+### 次の作業
+
+1. `LogisticModel` の最適化を直す（行探索つき勾配上昇、または L-BFGS の小実装）。
+   「全否定」に落ちないことを、まず in-sample で kept / drop の分離として確認する。
+2. 合成データで再現率 ≥ 0.9 と陰性対照の非昇格を試験で固定する（§8）。
+3. それが済んでから M4（継続学習・自動化レベル）。M3b（画面）と M5（キュー）は独立。
 
 ## 1. 実装した構成
 

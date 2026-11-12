@@ -161,4 +161,7 @@ public sealed class SegmentGrid
 
     /// <summary>セグメント <paramref name="index"/> の長さ（tick）。</summary>
     public long LengthTicks(int index) => EndPtsExclusive(index) - StartPts(index);
+
+    /// <summary>点列の張り（tick）。最後の点 − 最初の点。</summary>
+    public long SpanTicks => _points[^1] - _points[0];
 }

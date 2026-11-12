@@ -129,18 +129,19 @@ public sealed record TrainedModel
         ArgumentNullException.ThrowIfNull(features);
         ArgumentNullException.ThrowIfNull(prior);
 
-        var logOdds = prior.Scores(features.Context.Grid, secondsPerTick, Anchor);
+        var priorProbabilities = prior.Scores(features.Context.Grid, secondsPerTick, Anchor);
         if (prior.IsInsufficient)
         {
             // 学習不足なら層 A だけ（それも無ければ一様）。
-            return prior.Scores(features.Context.Grid, secondsPerTick, Anchor);
+            return priorProbabilities;
         }
 
-        if (!UsesSupervisedModel) return prior.Scores(features.Context.Grid, secondsPerTick, Anchor);
+        if (!UsesSupervisedModel) return priorProbabilities;
 
         var scorer = ToScorer();
-        if (scorer is null) return logOdds;
-        return scorer.Score(SegmentMatrix.Create(features, logOdds));
+        if (scorer is null) return priorProbabilities;
+
+        return scorer.Score(SegmentMatrix.Create(features, PositionPrior.ToLogOdds(priorProbabilities)));
     }
 
     /// <summary>保存された値から推論器を組み立てる。使えない（版が違う）なら null。</summary>

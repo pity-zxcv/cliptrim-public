@@ -407,7 +407,9 @@ public static class Trainer
         foreach (var index in trainingIndices)
         {
             var feature = features[index];
-            matrices.Add(SegmentMatrix.Create(feature, localPrior.Scores(feature.Context.Grid, SecondsPerTick(feature), anchor)));
+            matrices.Add(SegmentMatrix.Create(
+                feature,
+                PositionPrior.ToLogOdds(localPrior.Scores(feature.Context.Grid, SecondsPerTick(feature), anchor))));
             labels.Add(KeepMask(prepared[index]));
         }
 
@@ -423,7 +425,7 @@ public static class Trainer
 
         var evaluationMatrix = SegmentMatrix.Create(
             evaluationFeatures,
-            localPrior.Scores(evaluationFeatures.Context.Grid, secondsPerTick, anchor));
+            PositionPrior.ToLogOdds(localPrior.Scores(evaluationFeatures.Context.Grid, secondsPerTick, anchor)));
         return scorer.Score(evaluationMatrix);
     }
 
@@ -437,9 +439,10 @@ public static class Trainer
         var prior = TrainPrior(prepared, Enumerable.Range(0, prepared.Count).ToList(), anchor);
         foreach (var feature in features)
         {
+            // 層 A の列は「対数オッズ」で渡す（SegmentMatrix の契約）。
             matrices.Add(SegmentMatrix.Create(
                 feature,
-                prior.Scores(feature.Context.Grid, SecondsPerTick(feature), anchor)));
+                PositionPrior.ToLogOdds(prior.Scores(feature.Context.Grid, SecondsPerTick(feature), anchor))));
         }
 
         return matrices;
