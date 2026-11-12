@@ -25,8 +25,11 @@ public sealed class LogisticModel : ISegmentScorer
     /// <summary>L2 正則化の強さ（既定）。</summary>
     public const double DefaultL2 = 1.0;
 
-    /// <summary>IRLS の反復回数（固定。収束待ちをしないので決定的）。</summary>
+    /// <summary>Newton 反復の回数（固定。収束待ちをしないので決定的）。</summary>
     public const int MaximumIterations = 40;
+
+    /// <summary>行探索で幅を半分にする回数（1 → 2⁻¹⁰ まで）。</summary>
+    public const int MaximumLineSearchSteps = 10;
 
     /// <summary>係数の絶対値の上限（壊れた入力で発散させない）。</summary>
     private const double MaximumWeight = 50.0;
@@ -205,13 +208,20 @@ public sealed class LogisticModel : ISegmentScorer
             for (var i = 0; i < dimension; i++) values[i] = (values[i] - mean[i]) / scale[i];
         }
 
-        // ---- IRLS（Newton 法・対角ヘッセ近似）----
+        // ---- 減衰つき Newton（対角ヘッセ近似＋行探索）----
+        //
+        // 素の IRLS は、特徴量が強く分離していると 1 ステップで発散し、係数が ±上限へ飛んで
+        // 「すべて捨てる」に落ちる（実測: 学習後の出力が kept 0.003 / drop 0.000）。
+        // そこで Newton 方向を対角ヘッセで近似し、L2 罰則つき対数尤度が「必ず増える」幅だけ進む。
+        // 乱数を使わず、同じ入力なら同じ係数になる（決定性。計画書 §5.5）。
         var parameters = new double[dimension + 1];
         var baseRate = Math.Clamp(positives / total, 0.01, 0.99);
         parameters[^1] = Math.Log(baseRate / (1 - baseRate));
 
         var hessian = new double[dimension + 1];
         var gradient = new double[dimension + 1];
+        var direction = new double[dimension + 1];
+        var trial = new double[dimension + 1];
 
         for (var iteration = 0; iteration < MaximumIterations; iteration++)
         {
@@ -241,17 +251,42 @@ public sealed class LogisticModel : ISegmentScorer
                 hessian[^1] += curvature;
             }
 
-            // L2（切片は正則化しない）。
+            // L2（切片は正則化しない）。罰則つき対数尤度の勾配。
             for (var i = 0; i < dimension; i++) gradient[i] -= l2 * parameters[i];
 
-            // 更新量は (X'WX + λ)⁻¹ X'Wr の対角近似。
-            for (var i = 0; i < dimension; i++)
+            // Newton 方向（対角近似）: (X'WX + λ)⁻¹ ∇。
+            for (var i = 0; i <= dimension; i++)
             {
-                var denominator = hessian[i] + l2;
-                if (denominator > 1e-12) parameters[i] += gradient[i] / denominator;
+                var denominator = hessian[i] + (i < dimension ? l2 : 0);
+                direction[i] = denominator > 1e-12 ? gradient[i] / denominator : 0;
             }
 
-            if (hessian[^1] > 1e-12) parameters[^1] += gradient[^1] / hessian[^1];
+            // 行探索: 罰則つき対数尤度が増えるまで幅を半分にする。
+            // direction は書き換えず、試行点は trial に作る。
+            var current = PenalizedLogLikelihood(design, targets, rowWeights, parameters, l2, dimension);
+            var step = 1.0;
+            var improved = false;
+            for (var attempt = 0; attempt < MaximumLineSearchSteps; attempt++)
+            {
+                for (var i = 0; i <= dimension; i++)
+                {
+                    var value = parameters[i] + (step * direction[i]);
+                    trial[i] = double.IsNaN(value) || double.IsInfinity(value) ? parameters[i] : value;
+                }
+
+                var next = PenalizedLogLikelihood(design, targets, rowWeights, trial, l2, dimension);
+                if (next > current + 1e-12)
+                {
+                    Array.Copy(trial, parameters, parameters.Length);
+                    improved = true;
+                    break;
+                }
+
+                step *= 0.5;
+            }
+
+            // これ以上良くならないなら打ち切る（決定的）。
+            if (!improved) break;
         }
 
         for (var i = 0; i < parameters.Length; i++)
@@ -261,6 +296,45 @@ public sealed class LogisticModel : ISegmentScorer
         }
 
         return new LogisticModel(FeatureBuilder.FeatureSetVersion, dimension, mean, scale, parameters, l2);
+    }
+
+    /// <summary>
+    /// L2 罰則つきの対数尤度。行探索の受理判定にだけ使う（勾配は別途計算する）。
+    /// </summary>
+    private static double PenalizedLogLikelihood(
+        List<double[]> design,
+        List<double> targets,
+        List<double> rowWeights,
+        double[] parameters,
+        double l2,
+        int dimension)
+    {
+        var intercept = parameters[^1];
+        var result = 0.0;
+        for (var row = 0; row < design.Count; row++)
+        {
+            var weight = rowWeights[row];
+            if (!(weight > 0)) continue;
+
+            var values = design[row];
+            var logit = intercept;
+            for (var i = 0; i < dimension; i++) logit += parameters[i] * values[i];
+
+            // log σ(z) = −log(1 + e^{−z}) を安定に計算する。
+            var logLikelihood = -Log1PlusExp(-logit);
+            result += weight * (targets[row] * logit - logLikelihood);
+        }
+
+        for (var i = 0; i < dimension; i++) result -= 0.5 * l2 * parameters[i] * parameters[i];
+        return result;
+    }
+
+    /// <summary>`log(1 + e^x)` をオーバーフローさせずに計算する。</summary>
+    private static double Log1PlusExp(double x)
+    {
+        if (x > 30) return x + Math.Exp(-x);
+        if (x < -30) return Math.Exp(x);
+        return Math.Log(1 + Math.Exp(x));
     }
 
     /// <summary>層 A の対数オッズを除いた「特徴量だけ」の係数（理由の説明に使う）。</summary>

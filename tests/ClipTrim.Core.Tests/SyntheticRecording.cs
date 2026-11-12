@@ -73,7 +73,12 @@ internal static class SyntheticRecording
         var segmentSeconds = (double)BoundaryInterval / TicksPerSecond;
 
         // ---- 見せ場（音の急増＋ビットレート上昇）----
-        // 5 秒前〜2 秒後を「盛り上がり」、その 8 秒前〜4 秒後を正解の範囲にする。
+        // 盛り上がりは「8 秒前〜4 秒後」で、それをそのまま正解の範囲にする。
+        //
+        // 信号の窓は ±5.5 秒。正解の最初の 2.5 秒には信号が無いので、そこは原理的に
+        // 当てられない（この合成データでの再現率の上限は 0.8 前後）。
+        // 窓を ±8 秒に広げると正解が長くなり、境界誤差がむしろ悪化した（実測 0.49 → 0.37）。
+        var signalWindowSeconds = 5.5;
         var eventCount = Math.Max(1, segmentCount / 25);
         var events = new List<int>(eventCount);
         for (var i = 0; i < eventCount; i++)
@@ -86,7 +91,7 @@ internal static class SyntheticRecording
 
         events.Sort();
 
-        // 正解のセグメント範囲（8 秒前 〜 4 秒後）。
+        // 正解のセグメント範囲（8 秒前 〜 4 秒後。信号と同じ窓）。
         var keepRanges = new List<LearningRange>(eventCount);
         foreach (var center in events)
         {
@@ -114,7 +119,7 @@ internal static class SyntheticRecording
 
         for (var segment = 0; segment < segmentCount; segment++)
         {
-            var boost = IsNearEvent(events, segment, 5.5) ? 2.6 : 1.0;
+            var boost = IsNearEvent(events, segment, signalWindowSeconds) ? 2.6 : 1.0;
             var frames = (int)Math.Max(1, BoundaryInterval / FrameDuration);
             frameCount[segment] = frames;
             var bytesPerFrame = (int)(baseFrameBytes * boost);
@@ -138,7 +143,7 @@ internal static class SyntheticRecording
             var seconds = (double)frame * AudioFrameLengthPts / TicksPerSecond;
             frameStartPts[frame] = frame * AudioFrameLengthPts;
 
-            var boost = IsNearEventSeconds(events, seconds, segmentSeconds, 5.5) ? 1.0 : 0.0;
+            var boost = IsNearEventSeconds(events, seconds, segmentSeconds, signalWindowSeconds) ? 1.0 : 0.0;
             var level = -42.0 + (boost * 22.0) + (random.NextDouble() * 3.0);
             rmsDb[frame] = (float)level;
             peak[frame] = (float)Math.Clamp((level + 46.0) / 46.0, 0.02, 1.0);
@@ -160,7 +165,7 @@ internal static class SyntheticRecording
         var packetBytes = new long[segmentCount];
         for (var segment = 0; segment < segmentCount; segment++)
         {
-            var boost = IsNearEvent(events, segment, 5.5) ? 2.2 : 1.0;
+            var boost = IsNearEvent(events, segment, signalWindowSeconds) ? 2.2 : 1.0;
             packetBytes[segment] = (long)(420 * boost * (BoundaryInterval / (double)AudioFrameLengthPts));
         }
 
@@ -204,7 +209,7 @@ internal static class SyntheticRecording
         return new Sample(example, signals);
     }
 
-    /// <summary>勉強用: 見せ場の中心から 5.5 秒以内のセグメントか。</summary>
+    /// <summary>見せ場の中心から <c>windowSeconds</c> 秒以内のセグメントか。</summary>
     private static bool IsNearEvent(IReadOnlyList<int> events, int segment, double windowSeconds)
     {
         var windowSegments = (int)Math.Ceiling(windowSeconds * TicksPerSecond / BoundaryInterval);
