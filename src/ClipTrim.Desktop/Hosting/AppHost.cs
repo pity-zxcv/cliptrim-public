@@ -1,7 +1,9 @@
+using ClipTrim.Core;
 using ClipTrim.Core.Abstractions;
 using ClipTrim.Desktop.Interop;
 using ClipTrim.Desktop.Diagnostics;
 using ClipTrim.Desktop.Services;
+using ClipTrim.Media.Analysis;
 using ClipTrim.Media.Export;
 using ClipTrim.Media.Imaging;
 using ClipTrim.Media.Index;
@@ -76,16 +78,37 @@ internal sealed class AppHost
 
         // --- 保存と検証（Media/Export） ---
         var verifier = new OutputVerifier(Tools);
-        var exporter = new LoggingExportService(
-            new FfmpegExportService(
-                Tools,
-                verifier,
-                new ExportTransactionFactory(journal),
-                receipts,
-                Path.Combine(_paths.CacheDirectory, "temp")),
-            _fingerprints);
+
+        // --- 学習の記録（learning-plan §3・§4）。学習データは learning/ の下にだけ書く（I7） ---
+        // 学習の失敗で保存・削除を止めない（I5）。記録は保存が全成功したときだけ行う。
+        var learningRecorder = new LearningRecorder(
+            _paths,
+            new BaseSignalExtractor(new FfmpegAudioFeatureExtractor(Tools)),
+            (path, cancellationToken) => BuildIndexForLearningAsync(indexer, path, cancellationToken))
+        {
+            Log = message => Log.Write(message),
+        };
+
+        var exporter = new LearningExportService(
+            new LoggingExportService(
+                new FfmpegExportService(
+                    Tools,
+                    verifier,
+                    new ExportTransactionFactory(journal),
+                    receipts,
+                    Path.Combine(_paths.CacheDirectory, "temp")),
+                _fingerprints),
+            learningRecorder)
+        {
+            Log = message => Log.Write(message),
+        };
         var strongVerification = new ReceiptVerificationService(new StrongVerificationService(verifier), receipts);
-        var removal = new VerifiedSourceRemovalService(new SourceRemovalService(_paths), receipts, _sourceLease);
+        var removal = new VerifiedSourceRemovalService(
+            new SourceRemovalService(_paths),
+            receipts,
+            _sourceLease,
+            // 削除の前に特徴量の書き込み完了を待つ（学習は fail-open。I5）。
+            learningRecorder);
         var thumbnails = new FfmpegThumbnailService(Tools, _paths.CacheDirectory);
 
         _fileDialogs = new ShellFileDialogService(
@@ -115,6 +138,8 @@ internal sealed class AppHost
             PlaybackFailureMessage = () => playback.LastFailureMessage,
             Settings = settings,
             Shell = new ExplorerShellService(),
+            // 学習の記録役と状態（状態は M4 で実装。今は記録だけを配線する）。
+            LearningRecorder = learningRecorder,
         };
 
         _view = new MainView(Services);
@@ -290,6 +315,28 @@ internal sealed class AppHost
         {
             await _playback.DisposeAsync().ConfigureAwait(false);
             _playback = null;
+        }
+    }
+
+    /// <summary>
+    /// 学習用の索引。索引のディスクキャッシュを使う実装なので、開いた直後と同じ内容なら
+    /// ffprobe を起動せずに返る（学習データの抽出を保存後すぐ始められる）。
+    /// 失敗しても学習を止めない（null を返すだけ。I5）。
+    /// </summary>
+    private static async Task<PacketIndex?> BuildIndexForLearningAsync(IPacketIndexer indexer, string path, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await indexer.BuildAsync(path, progress: null, cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            return null;
+        }
+        catch (Exception exception)
+        {
+            Log.Write("learning: index build failed: " + exception.Message);
+            return null;
         }
     }
 

@@ -12,6 +12,9 @@ using ClipTrim.Media.Export;
 using ClipTrim.Media.Index;
 using ClipTrim.Media.Probe;
 using ClipTrim.Media.Tools;
+using ClipTrim.Core.Learning;
+using ClipTrim.Media.Analysis;
+using ClipTrim.Storage.Learning;
 using ClipTrim.Storage;
 
 namespace ClipTrim.Cli;
@@ -695,4 +698,266 @@ internal static class VerifyCommand
         CliProgress.Info(passed ? "検証に合格しました。" : "検証に失敗した出力があります。");
         return passed ? Program.ExitSuccess : Program.ExitVerificationFailed;
     }
+}
+
+/// <summary>
+/// 学習データの状態表示と取り込み（docs/auto-cut-learning-plan.md §4.4・§9 M1）。
+/// <para>
+/// 学習データは <see cref="ClipTrimPaths.LearningDirectory"/> の下だけを対象にする（I7）。
+/// <c>cache/</c> には一切触らない。
+/// </para>
+/// </summary>
+internal static class LearnCommand
+{
+    public static async Task<int> RunAsync(CommandLine line)
+    {
+        var subcommand = line.Positionals.Count > 0 ? line.Positionals[0] : null;
+        return subcommand switch
+        {
+            "status" => Status(line),
+            "import" => await ImportAsync(line).ConfigureAwait(false),
+            null => throw new CliUsageException("learn には status または import を指定してください。"),
+            _ => throw new CliUsageException($"learn の未知の副コマンドです: {subcommand}"),
+        };
+    }
+
+    /// <summary>
+    /// 学習例・特徴・ディスク使用量を出す。人間向けの要約は stderr、機械向けの結果は stdout（既存のコマンドと同じ流儀）。
+    /// </summary>
+    private static int Status(CommandLine line)
+    {
+        var paths = new ClipTrimPaths(line.Value("data-dir"));
+        paths.EnsureDirectories();
+        var examples = new LearningExampleStore(paths);
+        var features = new FeatureStore(paths);
+
+        var all = examples.LoadAll();
+        var trainable = all.Where(example => example.IsTrainable).ToList();
+        var withFeatures = trainable.Count(example => features.Exists(example.SourceSha256));
+        var totalKeptSeconds = trainable.Sum(example => example.KeptSeconds);
+
+        var latest = all.OrderByDescending(example => example.UpdatedAt).FirstOrDefault();
+        var exampleBytes = DirectoryBytes(paths.ExamplesDirectory);
+        var featureBytes = DirectoryBytes(paths.FeaturesDirectory);
+        var modelBytes = DirectoryBytes(paths.ModelsDirectory);
+
+        CliJson.Write(new
+        {
+            command = "learn",
+            subcommand = "status",
+            learningDirectory = paths.LearningDirectory,
+            examples = all.Count,
+            trainableExamples = trainable.Count,
+            examplesWithFeatures = withFeatures,
+            examplesMissingFeatures = trainable.Count - withFeatures,
+            keptSeconds = Math.Round(totalKeptSeconds, 3),
+            bytes = new { examples = exampleBytes, features = featureBytes, models = modelBytes },
+            latestExample = latest is null
+                ? null
+                : new
+                {
+                    fileName = latest.FileName,
+                    directory = latest.Directory,
+                    profileKey = latest.ProfileKey,
+                    keptRanges = latest.KeptRanges.Count,
+                    commits = latest.Commits.Count,
+                    updatedAt = latest.UpdatedAt.ToString("O", CultureInfo.InvariantCulture),
+                },
+        });
+
+        CliProgress.Info("学習データ: " + paths.LearningDirectory);
+        CliProgress.Info("  学習例: " + all.Count.ToString(CultureInfo.InvariantCulture) + " 本（学習に使える "
+            + trainable.Count.ToString(CultureInfo.InvariantCulture) + " 本）");
+        CliProgress.Info("  特徴量: あり " + withFeatures.ToString(CultureInfo.InvariantCulture) + " 本 / 不足 "
+            + (trainable.Count - withFeatures).ToString(CultureInfo.InvariantCulture) + " 本");
+        CliProgress.Info("  学習の合計: " + FormatSeconds(totalKeptSeconds));
+        CliProgress.Info("  使用量: 例 " + FormatBytes(exampleBytes)
+            + " / 特徴 " + FormatBytes(featureBytes)
+            + " / モデル " + FormatBytes(modelBytes));
+        if (latest is not null)
+        {
+            CliProgress.Info("  最新: " + latest.FileName + "（" + latest.KeptRanges.Count.ToString(CultureInfo.InvariantCulture) + " 区間、"
+                + latest.UpdatedAt.ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture) + "）");
+        }
+
+        if (trainable.Count < 5)
+        {
+            CliProgress.Info("  次のレベルまで: 学習例があと " + (5 - trainable.Count).ToString(CultureInfo.InvariantCulture) + " 本（提案は 5 本から）");
+        }
+
+        return Program.ExitSuccess;
+    }
+
+    /// <summary>
+    /// 既存のセッションと receipt から学習例を取り込む（計画書 §4.4、任意・1 回）。
+    /// <paramref name="line"/> に <c>--data-dir</c> があれば保存領域を差し替える。
+    /// </summary>
+    private static async Task<int> ImportAsync(CommandLine line)
+    {
+        var paths = new ClipTrimPaths(line.Value("data-dir"));
+        paths.EnsureDirectories();
+
+        var sessions = new SessionStore(paths);
+        var receipts = new OutputReceiptStore(paths);
+        var examples = new LearningExampleStore(paths);
+        var features = new FeatureStore(paths);
+
+        var states = await sessions.LoadRecentAsync(int.MaxValue).ConfigureAwait(false);
+        if (states.Count == 0)
+        {
+            CliProgress.Info("セッションがありません。取り込むものがありません。");
+            return Program.ExitSuccess;
+        }
+
+        var allReceipts = await receipts.LoadAllAsync().ConfigureAwait(false);
+        var verifiedByRange = allReceipts
+            .Where(receipt => receipt.Verified && receipt.VerifiedLevel == VerificationLevel.Strong)
+            .GroupBy(receipt => receipt.RangeId)
+            .ToDictionary(group => group.Key, group => group.First());
+
+        var locator = MediaToolLocator.CreateDefault();
+        var probe = new FfprobeProbe(locator);
+        var indexer = new FfprobePacketIndexer(locator, probe);
+        var extractor = new BaseSignalExtractor(new FfmpegAudioFeatureExtractor(locator));
+
+        var imported = 0;
+        var skippedNoSource = 0;
+        var skippedNoRanges = 0;
+        var failed = 0;
+
+        foreach (var state in states)
+        {
+            var sourcePath = state.Source.CanonicalPath;
+            if (string.IsNullOrWhiteSpace(sourcePath) || !File.Exists(sourcePath))
+            {
+                // 元動画を消した過去分は復元できない（計画書 §2 A1）。
+                skippedNoSource++;
+                continue;
+            }
+
+            var ranges = new List<LearningRange>();
+            foreach (var clip in state.Clips)
+            {
+                if (!Guid.TryParse(clip.Id, out var rangeId)) continue;
+                if (!verifiedByRange.ContainsKey(rangeId)) continue;
+                if (!long.TryParse(clip.StartPts, NumberStyles.Integer, CultureInfo.InvariantCulture, out var start)) continue;
+                if (!long.TryParse(clip.EndPts, NumberStyles.Integer, CultureInfo.InvariantCulture, out var end)) continue;
+                if (end > start) ranges.Add(new LearningRange(start, end));
+            }
+
+            if (ranges.Count == 0)
+            {
+                skippedNoRanges++;
+                continue;
+            }
+
+            CliProgress.Info($"[取り込み] {Path.GetFileName(sourcePath)}（{ranges.Count} 区間）");
+            try
+            {
+                var sha256 = await FileFingerprint
+                    .ComputeSha256Async(sourcePath, CliProgress.ByteProgress("SHA-256", new FileInfo(sourcePath).Length))
+                    .ConfigureAwait(false);
+                if (!LearningExampleStore.IsUsableKey(sha256))
+                {
+                    CliProgress.Info("  SHA-256 を確定できないため飛ばします。");
+                    failed++;
+                    continue;
+                }
+
+                // 同じ録画を複数回取り込んでも範囲は和集合になる（重なりは結合）。
+                IReadOnlyList<LearningRange> merged = ranges;
+                foreach (var range in ranges) merged = LearningExample.Merge(merged, range);
+                var now = DateTimeOffset.UtcNow;
+                examples.Update(sha256, current =>
+                {
+                    if (current is null)
+                    {
+                        return new LearningExample(
+                            sha256,
+                            Path.GetFileName(sourcePath),
+                            Path.GetDirectoryName(sourcePath) ?? string.Empty,
+                            LearningProfile.CreateKey(Path.GetDirectoryName(sourcePath), Path.GetFileName(sourcePath)),
+                            BaseSignals.FeatureSchemaVersion,
+                            merged,
+                            Array.Empty<LearningCommit>(),
+                            ExcludedFromTraining: false,
+                            now,
+                            now);
+                    }
+
+                    var union = current.KeptRanges;
+                    foreach (var range in merged) union = LearningExample.Merge(union, range);
+                    return current with { KeptRanges = union, UpdatedAt = now };
+                });
+
+                if (!features.Exists(sha256))
+                {
+                    var index = await indexer.BuildAsync(sourcePath).ConfigureAwait(false);
+                    var signals = await extractor.ExtractAsync(index).ConfigureAwait(false);
+                    features.Save(sha256, signals);
+                    CliProgress.Info($"  特徴量: {signals.SegmentCount} セグメント / 音声 {signals.Audio.Count} トラック");
+                }
+
+                imported++;
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception exception)
+            {
+                CliProgress.Info("  失敗: " + exception.Message);
+                failed++;
+            }
+        }
+
+        var exampleCount = examples.LoadAll().Count;
+        CliJson.Write(new
+        {
+            command = "learn",
+            subcommand = "import",
+            learningDirectory = paths.LearningDirectory,
+            imported,
+            skippedNoSource,
+            skippedNoRanges,
+            failed,
+            examples = exampleCount,
+        });
+        CliProgress.Info($"取り込み: {imported} 本 / 元動画なし {skippedNoSource} 本 / 検証済み区間なし {skippedNoRanges} 本 / 失敗 {failed} 本");
+        CliProgress.Info("  学習例: " + exampleCount.ToString(CultureInfo.InvariantCulture) + " 本");
+        return failed > 0 && imported == 0 ? Program.ExitError : Program.ExitSuccess;
+    }
+
+    private static long DirectoryBytes(string directory)
+    {
+        if (!Directory.Exists(directory)) return 0;
+        var total = 0L;
+        foreach (var path in Directory.EnumerateFiles(directory, "*", SearchOption.AllDirectories))
+        {
+            try
+            {
+                total += new FileInfo(path).Length;
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+            }
+        }
+
+        return total;
+    }
+
+    private static string FormatSeconds(double seconds)
+    {
+        var span = TimeSpan.FromSeconds(seconds);
+        return ((int)span.TotalHours).ToString("0", CultureInfo.InvariantCulture) + ":"
+            + span.Minutes.ToString("00", CultureInfo.InvariantCulture) + ":"
+            + span.Seconds.ToString("00", CultureInfo.InvariantCulture);
+    }
+
+    private static string FormatBytes(long bytes) => bytes switch
+    {
+        < 1024 => bytes.ToString(CultureInfo.InvariantCulture) + " B",
+        < 1024 * 1024 => (bytes / 1024.0).ToString("0.0", CultureInfo.InvariantCulture) + " KiB",
+        _ => (bytes / (1024.0 * 1024.0)).ToString("0.0", CultureInfo.InvariantCulture) + " MiB",
+    };
 }

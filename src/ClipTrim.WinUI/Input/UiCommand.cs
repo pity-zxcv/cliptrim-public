@@ -92,6 +92,15 @@ public enum UiCommand
     /// <summary>? / F1: ショートカット一覧。</summary>
     ToggleHelp,
 
+    /// <summary>
+    /// N: 次の未確認クリップを対象にしてプレビュー再生を始める
+    /// （docs/auto-cut-learning-plan.md §7.4。提案が未採用なら採用してから）。
+    /// </summary>
+    ReviewNextSuggestion,
+
+    /// <summary>A: 対象の提案クリップを承認する（プレビュー再生を最後まで流した後だけ有効。§7.4・§6.2）。</summary>
+    ApproveSuggestion,
+
     /// <summary>入力欄の取り消し（Esc）。入力欄にフォーカスがあるときだけ使う。</summary>
     CancelTextInput,
 }

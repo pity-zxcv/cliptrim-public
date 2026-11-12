@@ -29,6 +29,8 @@ public static class HelpShortcutTable
         new HelpShortcut("Enter", "対象クリップを再生", Narrow),
         new HelpShortcut("Shift+Enter", "境界確認再生", Wide),
         new HelpShortcut("S", "現在位置で分割", Narrow),
+        new HelpShortcut("N", "次の未確認の提案をプレビュー再生", Narrow),
+        new HelpShortcut("A", "提案を承認（プレビュー完了後）", Narrow),
         new HelpShortcut("PageUp Down", "前 / 次のクリップを対象に", Wide),
         new HelpShortcut("F2 Delete", "名前変更 / 一覧から削除", Wide),
         new HelpShortcut("Z", "対象クリップに合わせる / 全体表示", Narrow),

@@ -47,6 +47,7 @@ internal static class Program
                 "index" => await IndexCommand.RunAsync(line).ConfigureAwait(false),
                 "export" => await ExportCommand.RunAsync(line).ConfigureAwait(false),
                 "verify" => await VerifyCommand.RunAsync(line).ConfigureAwait(false),
+                "learn" => await LearnCommand.RunAsync(line).ConfigureAwait(false),
                 _ => UnknownCommand(command),
             };
         }
@@ -91,6 +92,10 @@ internal static class Program
         Console.Error.WriteLine("      区間を1本ずつ無劣化保存し、全パケット照合・時刻・境界復号を検証します。");
         Console.Error.WriteLine("  cliptrim verify <plan.json|出力フォルダー> [--verify strong] [--out <出力フォルダー>]");
         Console.Error.WriteLine("      保存済み出力を再検証します。plan が無いフォルダーは構造検証のみ（合格にしません）。");
+        Console.Error.WriteLine("  cliptrim learn status [--data-dir <dir>]");
+        Console.Error.WriteLine("      学習例・特徴量・使用量を表示します（人間向けの要約は stderr）。");
+        Console.Error.WriteLine("  cliptrim learn import [--data-dir <dir>]");
+        Console.Error.WriteLine("      既存のセッションと検証済み receipt から学習例を取り込みます（元動画が必要）。");
         Console.Error.WriteLine();
         Console.Error.WriteLine("終了コード: 0=成功 / 2=検証失敗 / 1=実行エラー");
     }

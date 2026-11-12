@@ -66,15 +66,31 @@ public static class UiRules
     /// 元動画の削除可否。強検証が完了し、保存が全成功しているときだけ有効（ui-spec §7）。
     /// 出力の確認再生で出力が消えていた・変わっていた場合は削除を止める（ui-spec §9）。
     /// </summary>
+    /// <param name="discardReviewPending">
+    /// 「捨てる部分の確認」が済んでいない（docs/auto-cut-learning-plan.md §6.4・不変条件 I4）。
+    /// 見逃し候補のすべてに「再生」か「残さない」を押すまで削除させない。
+    /// </param>
     public static bool CanDeleteSource(
         UiScreenState state,
         bool strongVerificationReady,
         bool allClipsSaved,
-        bool outputCheckFailed = false) =>
+        bool outputCheckFailed = false,
+        bool discardReviewPending = false) =>
         !outputCheckFailed
+        && !discardReviewPending
         && (state is UiScreenState.Editing or UiScreenState.Saved or UiScreenState.ConfirmDelete)
         && strongVerificationReady
         && allClipsSaved;
+
+    /// <summary>
+    /// 「元動画を完全削除」の可否。既存の削除可否に加えて、捨てる部分の確認が済んでいること
+    /// （docs/auto-cut-learning-plan.md §6.4-3・不変条件 I4）。確認は削除確認の画面でだけ求める。
+    /// </summary>
+    public static bool CanConfirmDeleteSource(
+        UiScreenState state,
+        bool canRequestDelete,
+        bool discardReviewDone) =>
+        state == UiScreenState.ConfirmDelete && canRequestDelete && discardReviewDone;
 
     /// <summary>録画の切り替え可否。一括保存中は無効（ui-spec §3）。</summary>
     public static bool CanSwitchRecording(UiScreenState state) =>

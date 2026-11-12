@@ -615,8 +615,26 @@ internal static class Program
         await vm.ExecuteCommandAsync(UiCommand.None);
         ((System.Windows.Input.ICommand)vm.RequestDeleteCommand).Execute(null);
         await WaitUntil(() => vm.Screen == UiScreenState.ConfirmDelete, TimeSpan.FromSeconds(3), "削除確認へ");
-        Check(vm.CanConfirmDelete, "確認中でも削除できる");
         Check(vm.ConfirmWarningText.Contains("選んでいない場面は失われます"), "警告文");
+
+        // 捨てる部分の確認（docs/auto-cut-learning-plan.md §6.4・不変条件 I4）。
+        // 保存範囲の外に見逃し候補がある間は削除できない。候補が 0 件ならそのまま削除できる。
+        if (!vm.IsDiscardReviewDone)
+        {
+            Check(!vm.CanConfirmDelete, "見逃し候補が残っている間は削除できない");
+            Check(!string.IsNullOrEmpty(vm.DiscardReviewBlockingReason), "削除できない理由を出す");
+            Check(vm.DiscardCandidates.Count > 0, "見逃し候補が出ている: " + vm.DiscardReviewSummaryText);
+
+            for (var i = 0; i < vm.DiscardCandidates.Count; i++)
+            {
+                vm.KeepDiscardCandidateDiscarded(i);
+            }
+
+            await WaitUntil(() => vm.IsDiscardReviewDone, TimeSpan.FromSeconds(3), "捨てる部分の確認が済む");
+        }
+
+        Check(vm.CanConfirmDelete, "確認が済めば削除できる");
+        Console.WriteLine("      捨てる部分の確認: 候補 " + vm.DiscardCandidates.Count + " 件 / " + vm.DiscardReviewSummaryText);
 
         ((System.Windows.Input.ICommand)vm.ConfirmDeleteCommand).Execute(null);
         await WaitUntil(() => vm.Screen == UiScreenState.SourceRemoved, TimeSpan.FromSeconds(5), "削除が終わる");

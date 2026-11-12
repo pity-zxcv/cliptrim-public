@@ -56,6 +56,27 @@ public sealed record UiServices(
     public IShellService? Shell { get; init; }
 
     /// <summary>
+    /// カット位置の提案（任意）。docs/auto-cut-learning-plan.md §3・§9 M2/M3。
+    /// null のときは提案を一切出さない（学習がまだ足りない・モデルが無い・実装が無い、を同じ扱いにする）。
+    /// 学習の失敗と区別できるよう、実装は例外を外へ出さず null を返す契約（I5）。
+    /// </summary>
+    public IClipSuggestionService? ClipSuggestion { get; init; }
+
+    /// <summary>
+    /// 学習の状態（任意）。null のときはヘッダーのチップと学習パネルを出さない（§7.3）。
+    /// 学習データの全消去・モデルの巻き戻しはこの口から行う。
+    /// </summary>
+    public ILearningStatusProvider? LearningStatus { get; init; }
+
+    /// <summary>
+    /// 学習の記録役（任意）。保存が全成功したときの記録は
+    /// <c>LearningExportService</c>（Desktop）が行うので、画面側は提案の控え
+    /// （<c>LearningRecorder.NoteSuggestion</c>）や「この録画を学習から除外」にだけ使う。
+    /// null のときは記録しない（学習データを作らない）。
+    /// </summary>
+    public ILearningRecorder? LearningRecorder { get; init; }
+
+    /// <summary>
     /// 再生側の最後の失敗理由（任意）。IPC の再接続上限に達したときなどに、
     /// 「なぜ止まったか」を通知帯の詳細として出す。null なら定型文だけを出す。
     /// </summary>

@@ -19,6 +19,7 @@ using ClipTrim.WinUI.Services;
 using ClipTrim.WinUI.Timeline;
 using ClipTrim.WinUI.ViewModels.Playback;
 using ClipTrim.WinUI.ViewModels.Session;
+using ClipTrim.WinUI.ViewModels.Suggestions;
 using ClipTrim.WinUI.ViewModels.Thumbnails;
 
 namespace ClipTrim.WinUI.ViewModels;
@@ -28,7 +29,8 @@ namespace ClipTrim.WinUI.ViewModels;
 /// 画面状態は <see cref="UiScreenState"/>、編集の正本は IEditSession、再生の正本は IPlaybackController。
 /// </summary>
 public sealed class MainViewModel
-    : ObservableObject, IClipActions, IExportResultActions, ISessionStateTarget, IOutputPlaybackTarget, IThumbnailTarget, IDisposable
+    : ObservableObject, IClipActions, IExportResultActions, ISessionStateTarget, IOutputPlaybackTarget,
+      IThumbnailTarget, ISuggestionTarget, IReviewTarget, IDiscardReviewTarget, IDisposable
 {
     private const long FrameTicksFallback = 64;
 
@@ -58,6 +60,17 @@ public sealed class MainViewModel
     private readonly OutputPlaybackCoordinator _outputPlayback;
     /// <summary>サムネイル取得（先頭/末尾・ホバー・先回り・キャッシュ・波形）。切り出した担当へ委譲する。</summary>
     private readonly ThumbnailCoordinator _thumbnails;
+    /// <summary>切り方の提案の取得・保持・採用（docs/auto-cut-learning-plan.md §6.3）。</summary>
+    private readonly SuggestionCoordinator _suggestions;
+    /// <summary>提案クリップのプレビュー確認と承認（§6.2）。</summary>
+    private readonly ReviewCoordinator _review;
+    /// <summary>元動画の削除前の「捨てる部分の確認」（§6.4）。</summary>
+    private readonly DiscardReviewCoordinator _discardReview;
+
+    // 提案・確認（M3）。サービスは任意（null なら機能ごと無効。編集と保存はそのままできる）。
+    private IClipSuggestionService? _suggestionService;
+    private ILearningStatusProvider? _learningStatus;
+    private CancellationTokenSource? _suggestionCts;
     private bool _disposed;
 
     // 再生位置の間引き（240fps 素材の通知を UI 上は 60Hz 程度にまとめる）
@@ -163,6 +176,8 @@ public sealed class MainViewModel
     private int _hoverThumbnailHeight;
     private double _timelineWidthDip = 800;
     private double _timelineHeightDip = 172;
+    // 音声波形（捨てる部分の確認で、モデルが無い時期の「音量上位」の代用に使う。§6.4-1）。
+    private IReadOnlyList<float>? _waveformPeaks;
 
     public MainViewModel(UiServices services)
     {
@@ -223,6 +238,12 @@ public sealed class MainViewModel
         RestoreSourcePlaybackCommand = new RelayCommand(() => _ = RestoreSourcePlaybackAsync(), () => IsPlayingOutput);
         CleanupResidualsCommand = new RelayCommand(() => _ = CleanupResidualsAsync(), () => ResidualNoticeVisible);
         OpenOutputFolderCommand = new RelayCommand(OpenOutputFolder, () => CanOpenOutputFolder);
+        // N / A キーと同じ操作をボタンからも呼べるようにする（1キー1機能・入口は1つ）。
+        ReviewNextSuggestionCommand = new RelayCommand(() => _ = StartSuggestionPreviewAsync(), () => CanStartSuggestionPreview);
+        ApproveSuggestionCommand = new RelayCommand(() => ApproveSuggestion(), () => CanApproveSuggestion);
+        RejectSuggestionCommand = new RelayCommand(RejectSuggestion, () => CanRejectSuggestion);
+        PlayDiscardCandidateCommand = new RelayCommand<int>(index => PlayDiscardCandidate(index));
+        KeepDiscardCandidateCommand = new RelayCommand<int>(index => KeepDiscardCandidateDiscarded(index));
 
         // タイマーはスレッドプール上で発火する。XAML へ通知する処理は必ず UI スレッドへ渡す
         // （渡さないと PropertyChanged が RPC_E_WRONG_THREAD で落ちる）。
@@ -233,6 +254,10 @@ public sealed class MainViewModel
         _outputPlayback = new OutputPlaybackCoordinator(_services.Playback, _ui, this);
         _outputPlayback.Changed += (_, _) => OnPropertiesChanged(nameof(IsPlayingOutput), nameof(OutputPlaybackText));
         _thumbnails = new ThumbnailCoordinator(_services.Thumbnails, _services.ThumbnailBatch, _services.Waveform, _ui, this);
+        // 提案・プレビュー確認・捨てる部分の確認も切り出した担当へ委譲する（MainViewModel を肥大させない）。
+        _suggestions = new SuggestionCoordinator(_ui, this);
+        _review = new ReviewCoordinator(_services.Playback, _ui, this);
+        _discardReview = new DiscardReviewCoordinator(_ui, this);
 
         UpdateDerived();
     }
@@ -472,6 +497,168 @@ public sealed class MainViewModel
     /// </summary>
     public int PendingReviewCount => _pendingReviewCount;
 
+    // ---- 提案と確認（docs/auto-cut-learning-plan.md §6.2・§6.3・§6.4。M3a） ----
+    //
+    // 状態の正本は担当クラス（ViewModels/Suggestions）にあり、ここは画面へ渡す薄い射影だけを持つ。
+    // M3b はこのプロパティとコマンドを使って描く（ViewModel 側の追加実装は要らない）。
+
+    /// <summary>
+    /// 切り方の提案を出すサービス（任意。null なら提案の機能ごと無効）。
+    /// 配線は AppHost が行う。後から設定できるよう init ではなくメソッドで受ける。
+    /// </summary>
+    public void ConfigureLearning(IClipSuggestionService? suggestions, ILearningStatusProvider? status)
+    {
+        _suggestionService = suggestions;
+        _learningStatus = status;
+        OnPropertiesChanged(nameof(LearningLevel), nameof(SuggestionStatusText), nameof(HasLearningStatus));
+        UpdateCommandStates();
+    }
+
+    /// <summary>学習の状態（任意。null なら学習の表示を出さない）。</summary>
+    public LearningStatus? LearningStatus => _learningStatus?.Current;
+
+    /// <summary>学習の状態を表示できるか（ILearningStatusProvider が接続されているか）。</summary>
+    public bool HasLearningStatus => _learningStatus is not null;
+
+    /// <summary>いまの自動化レベル（§5.7）。学習が未接続なら収集のみ。</summary>
+    public AutomationLevel LearningLevel => _learningStatus?.Current.Level ?? AutomationLevel.Collecting;
+
+    /// <summary>提案の状態（§6.5）。「提案なし」と「計算できなかった」を区別する。</summary>
+    public SuggestionStatus SuggestionStatus => _suggestions.Status;
+
+    /// <summary>提案の状態文。学習が未接続なら空。</summary>
+    public string SuggestionStatusText => _suggestionService is null ? string.Empty : _suggestions.StatusText;
+
+    /// <summary>提案の状態を表示するか（提案サービスが接続されているか）。</summary>
+    public bool HasSuggestions => _suggestionService is not null;
+
+    /// <summary>まだ採用していない提案（レベル 1 のタイムライン表示に使う）。</summary>
+    public IReadOnlyList<SuggestedRange> PendingSuggestions => _suggestions.Pending;
+
+    /// <summary>まだ採用していない提案の数。</summary>
+    public int PendingSuggestionCount => _suggestions.UnadoptedCount;
+
+    /// <summary>提案クリップの確認の進み具合（「提案 2 / 3 を確認済み」）。</summary>
+    public string ReviewSummaryText => _review.SummaryText;
+
+    /// <summary>いま確認中の提案クリップ。確認していなければ null。</summary>
+    public Guid? ReviewClipId => _review.ReviewClipId;
+
+    /// <summary>プレビューの進み具合（「先頭を再生中」など）。</summary>
+    public string ReviewProgressText => _review.ProgressText;
+
+    /// <summary>承認できるか（プレビュー再生を最後まで流した後だけ true。§6.2・不変条件 I2）。</summary>
+    public bool CanApproveSuggestion => _review.CanApprove;
+
+    /// <summary>承認できない理由（承認できるときは空）。</summary>
+    public string ApproveSuggestionDisabledReason => _review.ApproveDisabledReason ?? string.Empty;
+
+    /// <summary>承認の理由表示を出すか。</summary>
+    public bool ApproveSuggestionReasonVisible => !_review.CanApprove && _review.ReviewClipId is not null;
+
+    /// <summary>提案の確認モードを出すか（未確認の提案クリップがある）。</summary>
+    public bool IsReviewMode => _pendingReviewCount > 0;
+
+    /// <summary>次の未確認の提案をプレビュー再生できるか（N キー・「プレビュー」ボタン）。</summary>
+    public bool CanStartSuggestionPreview =>
+        HasSource
+        && _session is not null
+        && UiRules.IsEditingEnabled(_screen)
+        && (_pendingReviewCount > 0 || _suggestions.UnadoptedCount > 0);
+
+    /// <summary>提案を却下できるか（対象が提案クリップのとき）。</summary>
+    public bool CanRejectSuggestion =>
+        HasSource && _session is not null && UiRules.IsEditingEnabled(_screen) && _session.State.Target is { Origin: ClipOrigin.Suggested };
+
+    /// <summary>タイムラインのスコア帯に使う、セグメントごとの「残す」確率。無ければ null。</summary>
+    public IReadOnlyList<float>? SuggestionSegmentScores => _suggestions.SegmentScores;
+
+    /// <summary>提案の理由（人の読める文）。</summary>
+    public IReadOnlyList<string> SuggestionReasons(SuggestedRange range) => range.Reasons;
+
+    // ---- 捨てる部分の確認（§6.4。M3a。描画は M3b） ----
+
+    /// <summary>見逃し候補（保存範囲の外でスコアが高い順、最大 5 件）。</summary>
+    public IReadOnlyList<MissedCandidate> DiscardCandidates => _discardReview.Candidates;
+
+    /// <summary>捨てる区間の一覧（時刻順。サムネイルの実描画は M3b）。</summary>
+    public IReadOnlyList<DiscardSegment> DiscardSegments => _discardReview.DiscardSegments;
+
+    /// <summary>「捨てる部分の確認」が済んだか（候補 0 件なら true）。</summary>
+    public bool IsDiscardReviewDone => _discardReview.IsDone;
+
+    /// <summary>削除できない理由（捨てる部分の確認が済んでいなければ非空。§6.4-3・不変条件 I4）。</summary>
+    public string DiscardReviewBlockingReason => _discardReview.BlockingReason ?? string.Empty;
+
+    /// <summary>削除確認に出す案内（「見逃し候補 3 件（残り 2 件を確認してください）」）。</summary>
+    public string DiscardReviewSummaryText => _discardReview.SummaryText;
+
+    /// <summary>捨てる部分の確認の見出し。</summary>
+    public string DiscardReviewTitle => _discardReview.Title;
+
+    /// <summary>音声波形が読めているか（捨てる部分の確認で、モデルが無い時期の音量の代用に使う）。</summary>
+    public bool HasWaveform => _waveformPeaks is { Count: > 0 };
+
+    /// <summary>見逃し候補を「再生」で確認する（元動画のその位置へ移動して再生する）。</summary>
+    public void PlayDiscardCandidate(int index)
+    {
+        _discardReview.Play(index);
+        UpdateDerived();
+    }
+
+    /// <summary>見逃し候補を「残さない」で確認する。</summary>
+    public void KeepDiscardCandidateDiscarded(int index)
+    {
+        _discardReview.KeepDiscarded(index);
+        UpdateDerived();
+    }
+
+    /// <summary>
+    /// 提案のプレビュー再生を始める（N キー・「プレビュー」ボタン）。
+    /// 提案が未採用なら先に採用する（docs/auto-cut-learning-plan.md §7.4）。
+    /// </summary>
+    public async Task StartSuggestionPreviewAsync()
+    {
+        if (_session is null) return;
+        if (!UiRules.IsEditingEnabled(_screen)) return;
+
+        if (_pendingReviewCount == 0 && _suggestions.UnadoptedCount > 0)
+        {
+            // まだクリップとして置かれていない提案がある。1 件採用してから確認する。
+            var next = _suggestions.Pending[0];
+            _suggestions.Adopt(next.SuggestionId);
+        }
+
+        await _review.StartAsync().ConfigureAwait(true);
+        UpdateDerived();
+    }
+
+    /// <summary>対象の提案クリップを承認する（A キー・「承認」ボタン。プレビュー完了後のみ有効）。</summary>
+    public bool ApproveSuggestion()
+    {
+        var approved = _review.Approve();
+        UpdateDerived();
+        return approved;
+    }
+
+    /// <summary>提案候補を 1 件採用して未確認クリップとして置く（レベル 1）。</summary>
+    public bool AdoptSuggestion(Guid suggestionId)
+    {
+        var adopted = _suggestions.Adopt(suggestionId);
+        UpdateDerived();
+        return adopted;
+    }
+
+    public ICommand ReviewNextSuggestionCommand { get; private set; } = null!;
+
+    public ICommand ApproveSuggestionCommand { get; private set; } = null!;
+
+    public ICommand RejectSuggestionCommand { get; private set; } = null!;
+
+    public ICommand PlayDiscardCandidateCommand { get; private set; } = null!;
+
+    public ICommand KeepDiscardCandidateCommand { get; private set; } = null!;
+
     public bool CanExport => _pendingReviewCount == 0 && UiRules.CanExport(
         _screen,
         _index is not null,
@@ -596,7 +783,12 @@ public sealed class MainViewModel
             ? "確認中 " + UiText.Percent(fraction) + "（完了するまで削除できません）"
             : "確認を待っています（完了するまで削除できません）";
 
-    public bool CanConfirmDelete => CanRequestDelete && _screen == UiScreenState.ConfirmDelete;
+    /// <summary>
+    /// 「元動画を完全削除」の可否。既存の条件に加えて、<b>捨てる部分の確認</b>が済んでいること
+    /// （docs/auto-cut-learning-plan.md §6.4-3・不変条件 I4）。見逃し候補のすべてに
+    /// 「再生」か「残さない」を押すまで有効にしない。
+    /// </summary>
+    public bool CanConfirmDelete => UiRules.CanConfirmDeleteSource(_screen, CanRequestDelete, _discardReview.IsDone);
 
     public bool IsConfirmProgressVisible => !(_strongVerification?.Ready ?? false);
 
@@ -664,6 +856,7 @@ public sealed class MainViewModel
         "[ / ]: 対象クリップの最初/最後のフレームへ",
         "Enter / Shift+Enter: 対象クリップを再生 / 境界確認再生",
         "S: 対象クリップを現在位置で分割",
+        "N: 次の未確認の提案をプレビュー再生 / A: 提案を承認（プレビュー完了後）",
         "PageUp / PageDown: 前/次のクリップを対象にする",
         "F2 / Delete: 名前変更 / 一覧から削除",
         "Z: 対象クリップに合わせる / 全体表示",
@@ -1007,6 +1200,14 @@ public sealed class MainViewModel
         // 保存結果の再生と サムネイルは担当側で状態を捨てる（キャッシュ・先回り取得・世代）。
         _outputPlayback.Reset();
         _thumbnails.Reset();
+        // 提案・確認・捨てる部分の確認も、録画の切り替えで古い世代を捨てる（§8 の UiHarness 試験）。
+        _suggestionCts?.Cancel();
+        _suggestionCts?.Dispose();
+        _suggestionCts = null;
+        _suggestions.Reset();
+        _review.Reset();
+        _discardReview.Reset();
+        _waveformPeaks = null;
         _playbackFailed = false;
         _playbackFailureTitle = "GPU再生を開始できませんでした";
         _playbackFailureDetail = string.Empty;
@@ -1205,6 +1406,9 @@ public sealed class MainViewModel
             await RestoreSessionAsync().ConfigureAwait(true);
             await EnsureUiThreadAsync().ConfigureAwait(false);
             UpdateDerived();
+
+            // 切り方の提案を求める（§6.3）。結果は後から反映し、編集は止めない（I5）。
+            RequestSuggestions();
 
             // サムネイル・波形は低優先度で、編集操作を待たせない（ui-spec §0-6）。
             _ = _thumbnails.LoadExtrasAsync(_indexCts.Token);
@@ -1475,6 +1679,9 @@ public sealed class MainViewModel
         // 表示窓が動いたときだけスクロールバーの値を通知する（毎フレームは通知しない）。
         if (Timeline.FollowPlayhead(_playheadPts)) UpdateTimelineScrollProperties();
 
+        // 提案クリップのプレビュー確認（§6.2）。タイマーではなく再生位置で「区間の終わり」への到達を見る。
+        _review.OnPositionChanged(_playheadPts);
+
         // 境界確認再生（先頭2秒 → 末尾2秒）
         if (_boundaryCheckPhase == 1 && _clips.Target is { IsComplete: true } target && _playheadPts >= target.StartPts!.Value + BoundaryCheckSpan)
         {
@@ -1506,6 +1713,9 @@ public sealed class MainViewModel
 
             // 出力の確認再生が終わったら、元動画と編集位置へ戻す（ui-spec §5）。
             _outputPlayback.HandlePlaybackState(state);
+
+            // 提案のプレビュー中に本人以外の理由で止まったら未完了に戻す（§6.2）。
+            _review.OnPlaybackStateChanged(state);
         });
 
     /// <summary>
@@ -1643,6 +1853,8 @@ public sealed class MainViewModel
     private async Task SeekAsync(long pts)
     {
         _playingClipEndPts = null;
+        // 提案のプレビュー中にシークしたら未完了に戻す（§6.2。境界確認再生の自動シークは除く）。
+        if (_review.Phase is ReviewPhase.Head or ReviewPhase.Tail or ReviewPhase.Middle) _review.NotifySeeked();
         var clamped = Math.Clamp(pts, 0, Math.Max(0, _videoEndPts - _frameDuration));
         _playheadPts = clamped;
         OnPropertiesChanged(nameof(PositionText), nameof(FrameText), nameof(PlayheadSeconds));
@@ -1834,6 +2046,15 @@ public sealed class MainViewModel
                 await EnsureUiThreadAsync().ConfigureAwait(false);
                 break;
 
+            case UiCommand.ReviewNextSuggestion:
+                await StartSuggestionPreviewAsync().ConfigureAwait(true);
+                await EnsureUiThreadAsync().ConfigureAwait(false);
+                break;
+
+            case UiCommand.ApproveSuggestion:
+                ApproveSuggestion();
+                break;
+
             case UiCommand.ToggleHelp:
                 IsHelpVisible = !IsHelpVisible;
                 break;
@@ -1979,6 +2200,9 @@ public sealed class MainViewModel
             var text = EditNotificationText.For(result.Notification.Code, LabelForId(result.Notification.ClipId), result.Notification.Detail);
             if (!string.IsNullOrEmpty(text)) _notification.SetResult(text);
         }
+
+        // 境界が動いたらプレビュー確認は未完了に戻る（Core が Pending へ戻すのに合わせる。§6.2）。
+        if (result.Changed) _review.NotifyClipsChanged();
 
         UpdateDerived();
     }
@@ -2698,12 +2922,28 @@ public sealed class MainViewModel
             _notification.SetResult("削除前の確認が終わっていません");
             return;
         }
+
+        // 削除確認では「捨てる部分の確認」を必ず出す（§6.4。提案由来かどうかに関係なく常に適用・I4）。
+        _discardReview.Reset();
+        _discardReview.Prepare();
         Screen = UiScreenState.ConfirmDelete;
+        OnPropertiesChanged(
+            nameof(DiscardCandidates),
+            nameof(DiscardSegments),
+            nameof(IsDiscardReviewDone),
+            nameof(DiscardReviewBlockingReason),
+            nameof(DiscardReviewSummaryText),
+            nameof(CanConfirmDelete));
     }
 
     private void CancelDeleteConfirm()
     {
-        if (_screen == UiScreenState.ConfirmDelete) Screen = UiScreenState.Saved;
+        if (_screen == UiScreenState.ConfirmDelete)
+        {
+            // 「編集に戻る」で確認をやめたら、見逃し候補の記録も捨てる（次に開いたら最初から）。
+            _discardReview.Reset();
+            Screen = UiScreenState.Saved;
+        }
     }
 
     private async Task ConfirmDeleteAsync()
@@ -2711,7 +2951,9 @@ public sealed class MainViewModel
         if (_currentPlan is null || _exportRun is null) return;
         if (!CanConfirmDelete)
         {
-            _notification.SetResult("確認が終わるまで削除できません");
+            // 捨てる部分の確認が済んでいないなら、その理由をそのまま伝える（§6.4-3・I4）。
+            _notification.SetResult(
+                _discardReview.BlockingReason ?? "確認が終わるまで削除できません");
             return;
         }
 
@@ -2878,6 +3120,7 @@ public sealed class MainViewModel
 
     void IThumbnailTarget.ApplyWaveform(WaveformData? data)
     {
+        _waveformPeaks = data?.Peaks;
         Timeline.SetWaveform(data);
         RaiseTimelineChanged();
     }
@@ -3182,7 +3425,30 @@ public sealed class MainViewModel
             nameof(ResidualNoticeVisible),
             nameof(ResidualNoticeText),
             nameof(ResidualCleanupButtonText),
-            nameof(CanOpenOutputFolder));
+            nameof(CanOpenOutputFolder),
+            nameof(SuggestionStatus),
+            nameof(SuggestionStatusText),
+            nameof(HasSuggestions),
+            nameof(PendingSuggestions),
+            nameof(PendingSuggestionCount),
+            nameof(SuggestionSegmentScores),
+            nameof(ReviewSummaryText),
+            nameof(ReviewClipId),
+            nameof(ReviewProgressText),
+            nameof(CanApproveSuggestion),
+            nameof(ApproveSuggestionDisabledReason),
+            nameof(ApproveSuggestionReasonVisible),
+            nameof(IsReviewMode),
+            nameof(CanStartSuggestionPreview),
+            nameof(CanRejectSuggestion),
+            nameof(DiscardCandidates),
+            nameof(DiscardSegments),
+            nameof(IsDiscardReviewDone),
+            nameof(DiscardReviewBlockingReason),
+            nameof(DiscardReviewSummaryText),
+            nameof(HasWaveform),
+            nameof(LearningLevel),
+            nameof(HasLearningStatus));
         UpdateTimelineScrollProperties();
         UpdateCommandStates();
         RaiseTimelineChanged();
@@ -3209,6 +3475,9 @@ public sealed class MainViewModel
         (RestoreSourcePlaybackCommand as RelayCommand)?.RaiseCanExecuteChanged();
         (CleanupResidualsCommand as RelayCommand)?.RaiseCanExecuteChanged();
         (OpenOutputFolderCommand as RelayCommand)?.RaiseCanExecuteChanged();
+        (ReviewNextSuggestionCommand as RelayCommand)?.RaiseCanExecuteChanged();
+        (ApproveSuggestionCommand as RelayCommand)?.RaiseCanExecuteChanged();
+        (RejectSuggestionCommand as RelayCommand)?.RaiseCanExecuteChanged();
     }
 
     /// <summary>通知帯の期限切れ処理と、保存中の経過時間の更新。タイマーからは必ず UI スレッド経由で呼ぶ。</summary>
@@ -3360,6 +3629,178 @@ public sealed class MainViewModel
         }
     }
 
+    // ---- 提案・確認・捨てる部分の確認（M3a。担当クラスからの口。UI スレッドのみ） ----
+
+    /// <summary>次の未確認の提案を対象にしてプレビュー再生を始める（N キー）。</summary>
+    private void ReviewNextSuggestion() => _ = StartSuggestionPreviewAsync();
+
+    /// <summary>対象の提案クリップを却下する（一覧から削除する。Delete と同じ経路）。</summary>
+    private void RejectSuggestion()
+    {
+        var rejected = _session?.State.Target?.SuggestionId;
+        if (!_review.Reject()) return;
+        if (rejected is { } id) _suggestions.NotifyRejected(id);
+        RebuildClips();
+        RaiseTimelineChanged();
+        _ = EstimateAsync();
+        UpdateDerived();
+    }
+
+    /// <summary>索引の完成後に提案を求める（§6.3）。編集は止めない（結果は後から反映する）。</summary>
+    private void RequestSuggestions()
+    {
+        if (_suggestionService is null)
+        {
+            _suggestions.Reset();
+            OnPropertiesChanged(nameof(SuggestionStatus), nameof(SuggestionStatusText), nameof(HasSuggestions));
+            return;
+        }
+
+        _suggestionCts?.Cancel();
+        _suggestionCts?.Dispose();
+        _suggestionCts = new CancellationTokenSource();
+        _ = RequestSuggestionsSafeAsync(_suggestionService, _suggestionCts.Token);
+    }
+
+    /// <summary>提案の要求。失敗しても編集・保存を止めない（I5: 学習は fail-open）。</summary>
+    private async Task RequestSuggestionsSafeAsync(IClipSuggestionService service, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await _suggestions.RequestAsync(service, cancellationToken).ConfigureAwait(true);
+            await EnsureUiThreadAsync().ConfigureAwait(false);
+            UpdateDerived();
+        }
+        catch (Exception)
+        {
+            // 提案が出なくても開く・編集・保存は続けられる。
+        }
+    }
+
+    // ---- ISuggestionTarget ----
+
+    string? ISuggestionTarget.SourcePath => _sourcePath;
+
+    bool ISuggestionTarget.IsDisposed => _disposed;
+
+    PacketIndex? ISuggestionTarget.Index => _index;
+
+    IEditSession? ISuggestionTarget.EditSession => _session is null ? null : _session;
+
+    bool ISuggestionTarget.HasExistingClips => _clips.Clips.Count > 0;
+
+    AutomationLevel ISuggestionTarget.LearningLevel => LearningLevel;
+
+    void ISuggestionTarget.ApplySuggestedEdit(EditResult result)
+    {
+        HandleEditResult(result, notify: false);
+        _notification.SetResult("提案を採用しました（プレビューで最後まで確かめてから承認してください）");
+    }
+
+    void ISuggestionTarget.NotifySuggestionStateChanged() =>
+        OnPropertiesChanged(
+            nameof(SuggestionStatus),
+            nameof(SuggestionStatusText),
+            nameof(PendingSuggestions),
+            nameof(PendingSuggestionCount),
+            nameof(HasSuggestions),
+            nameof(SuggestionSegmentScores),
+            nameof(IsReviewMode),
+            nameof(CanStartSuggestionPreview),
+            nameof(CanRejectSuggestion),
+            nameof(CanExport),
+            nameof(ExportDisabledReasonText),
+            nameof(ExportDisabledReasonVisible));
+
+    void ISuggestionTarget.NotifyResult(string message) => _notification.SetResult(message);
+
+    void ISuggestionTarget.UpdateCommandStates() => UpdateCommandStates();
+
+    // ---- IReviewTarget ----
+
+    bool IReviewTarget.IsDisposed => _disposed;
+
+    IEditSession? IReviewTarget.EditSession => _session is null ? null : _session;
+
+    TimeBase IReviewTarget.VideoTimeBase => _videoTimeBase;
+
+    long IReviewTarget.FrameDuration => _frameDuration;
+
+    double IReviewTarget.PlaybackSpeed => SpeedValues[Math.Clamp(_speedIndex, 0, SpeedValues.Length - 1)];
+
+    void IReviewTarget.NotifyPlayheadChanged(long pts)
+    {
+        _playheadPts = Math.Clamp(pts, 0, Math.Max(0, _videoEndPts));
+        OnPropertiesChanged(nameof(PositionText), nameof(FrameText), nameof(PlayheadSeconds));
+        RaiseTimelineChanged();
+    }
+
+    void IReviewTarget.ApplyReviewEdit(EditResult result)
+    {
+        // 承認・却下・対象の切り替えは編集として確定させる（保存ゲート・自動保存・容量見積もりの経路をそろえる）。
+        HandleEditResult(result, notify: false);
+    }
+
+    void IReviewTarget.NotifyReviewStateChanged() =>
+        OnPropertiesChanged(
+            nameof(ReviewSummaryText),
+            nameof(ReviewClipId),
+            nameof(ReviewProgressText),
+            nameof(CanApproveSuggestion),
+            nameof(ApproveSuggestionDisabledReason),
+            nameof(ApproveSuggestionReasonVisible),
+            nameof(CanRejectSuggestion));
+
+    void IReviewTarget.ResetBoundaryCheck() => _boundaryCheckPhase = 0;
+
+    void IReviewTarget.NotifyResult(string message) => _notification.SetResult(message);
+
+    void IReviewTarget.UpdateCommandStates() => UpdateCommandStates();
+
+    void IReviewTarget.NotifyAllReviewed()
+    {
+        // 全件の確認が終わったら保存ボタンへフォーカスを移す（§7.2）。
+        SaveRequested?.Invoke(this, EventArgs.Empty);
+        OnPropertiesChanged(nameof(CanExport), nameof(ExportDisabledReasonText));
+    }
+
+    /// <summary>保存ボタンへフォーカスを移す（View が拾う。§7.2「全件終わると保存ボタンへフォーカスを移す」）。</summary>
+    public event EventHandler? SaveRequested;
+
+    // ---- IDiscardReviewTarget ----
+
+    bool IDiscardReviewTarget.IsDisposed => _disposed;
+
+    IEditSession? IDiscardReviewTarget.EditSession => _session is null ? null : _session;
+
+    TimeBase IDiscardReviewTarget.VideoTimeBase => _videoTimeBase;
+
+    double IDiscardReviewTarget.DurationSeconds => _durationSeconds;
+
+    IReadOnlyList<float>? IDiscardReviewTarget.SegmentScores => _suggestions.SegmentScores;
+
+    IReadOnlyList<long> IDiscardReviewTarget.BoundaryPts => Timeline.BoundaryPts;
+
+    IReadOnlyList<float>? IDiscardReviewTarget.WaveformPeaks => _waveformPeaks;
+
+    void IDiscardReviewTarget.SeekForDiscardReview(long pts)
+    {
+        // 見逃し候補の「再生」: その位置へ移動して再生する（元動画のその場面を見せる）。
+        _ = SeekAsync(pts);
+        _ = _services.Playback.PlayAsync();
+    }
+
+    void IDiscardReviewTarget.NotifyDiscardReviewChanged() =>
+        OnPropertiesChanged(
+            nameof(DiscardCandidates),
+            nameof(DiscardSegments),
+            nameof(IsDiscardReviewDone),
+            nameof(DiscardReviewBlockingReason),
+            nameof(DiscardReviewSummaryText),
+            nameof(CanConfirmDelete));
+
+    void IDiscardReviewTarget.NotifyResult(string message) => _notification.SetResult(message);
+
     // ---- 保存先 ----
 
     /// <summary>「フォルダーを開く」が使えるか（シェルがあり、保存先が実在するとき）。</summary>
@@ -3415,6 +3856,12 @@ public sealed class MainViewModel
         _sessionCoordinator.Dispose();
         _outputPlayback.Dispose();
         _thumbnails.Dispose();
+        _suggestionCts?.Cancel();
+        _suggestionCts?.Dispose();
+        _suggestionCts = null;
+        _suggestions.Dispose();
+        _review.Dispose();
+        _discardReview.Dispose();
 
         _indexCts?.Cancel();
         _indexCts?.Dispose();
