@@ -20,5 +20,10 @@
     <!-- 元動画削除の入口（receipt を保存領域から読み直すゲート）。本番と同じ実装を試験する（learning-plan §2 A3）。 -->
     <Compile Include="..\..\src\ClipTrim.Desktop\Services\VerifiedSourceRemovalService.cs" Link="DesktopServices\VerifiedSourceRemovalService.cs" />
     <Compile Include="..\..\src\ClipTrim.Desktop\Interop\Log.cs" Link="DesktopServices\Log.cs" />
+    <!-- 保存成功時の学習記録（learning-plan 3・4.3）。保存のたびにラベルが残ること、
+         学習の失敗で保存を止めないこと（I5）を試験する。 -->
+    <Compile Include="..\..\src\ClipTrim.Desktop\Services\LearningRecorder.cs" Link="DesktopServices\LearningRecorder.cs" />
+    <!-- BaseSignalExtractor / FfmpegAudioFeatureExtractor は ClipTrim.Media を参照しているので
+         Link しない（二重定義で CS0436 になる）。 -->
   </ItemGroup>
 </Project>
