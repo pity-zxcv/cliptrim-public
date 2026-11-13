@@ -57,6 +57,34 @@ public sealed class AppSettingsStore : IAppSettingsStore, IAutomationLevelStore
         lock (_gate) _file = _file with { LastOutputDirectory = string.IsNullOrWhiteSpace(directory) ? null : directory };
     }
 
+    /// <summary>「末尾から N 秒を残す」の N（秒）。未設定・範囲外は 30。</summary>
+    public int KeepLastSeconds
+    {
+        get
+        {
+            lock (_gate) return _file.KeepLastSeconds is >= 1 and <= 3600 ? _file.KeepLastSeconds.Value : 30;
+        }
+    }
+
+    public void SetKeepLastSeconds(int seconds)
+    {
+        lock (_gate) _file = _file with { KeepLastSeconds = Math.Clamp(seconds, 1, 3600) };
+    }
+
+    /// <summary>レベル 1（提案）到達の案内を出し終えたか。未設定は false。</summary>
+    public bool LevelOneNoticeShown
+    {
+        get
+        {
+            lock (_gate) return _file.LevelOneNoticeShown ?? false;
+        }
+    }
+
+    public void SetLevelOneNoticeShown(bool shown)
+    {
+        lock (_gate) _file = _file with { LevelOneNoticeShown = shown };
+    }
+
     /// <summary>
     /// 自動化レベルの上限（「提案まで」などに固定する。docs/auto-cut-learning-plan.md §5.7）。
     /// 既定は <see cref="AutomationLevel.Queue"/>（連続確認まで自動で上げる）。
@@ -159,6 +187,12 @@ public sealed class AppSettingsStore : IAppSettingsStore, IAutomationLevelStore
         public int SchemaVersion { get; init; } = 1;
 
         public string? LastOutputDirectory { get; init; }
+
+        /// <summary>「末尾から N 秒を残す」の N。null は既定（30）。</summary>
+        public int? KeepLastSeconds { get; init; }
+
+        /// <summary>レベル 1 到達の案内を出し終えたか。null は未表示。</summary>
+        public bool? LevelOneNoticeShown { get; init; }
 
         /// <summary>自動化レベルの上限（0 収集中 〜 3 連続確認）。null は既定（3）。</summary>
         public int? AutomationLevelCap { get; init; }

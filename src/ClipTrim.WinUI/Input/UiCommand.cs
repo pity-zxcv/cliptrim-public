@@ -101,6 +101,18 @@ public enum UiCommand
     /// <summary>A: 対象の提案クリップを承認する（プレビュー再生を最後まで流した後だけ有効。§7.4・§6.2）。</summary>
     ApproveSuggestion,
 
+    /// <summary>J: 再生中なら遅くする（1× なら一時停止）。止まっているときは 5 秒戻る（ui-spec §5）。</summary>
+    ShuttleReverse,
+
+    /// <summary>K: 一時停止して速度を 1× に戻す。</summary>
+    ShuttlePause,
+
+    /// <summary>L: 順方向に再生。再生中に押すたびに 1× → 2× → 4× → 8× と速くする。</summary>
+    ShuttleForward,
+
+    /// <summary>T: 末尾から N 秒を残すクリップを作る（OBS のリプレイバッファー録画向け。ui-spec §4.6）。</summary>
+    KeepLastSeconds,
+
     /// <summary>入力欄の取り消し（Esc）。入力欄にフォーカスがあるときだけ使う。</summary>
     CancelTextInput,
 }

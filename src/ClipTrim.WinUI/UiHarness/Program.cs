@@ -55,6 +55,8 @@ internal static class Program
         await Run("MainViewModel: 再保存後の古い強検証通知を破棄する", TestStaleStrongVerification);
         await Run("MainViewModel: 時刻・フレーム番号の入力", TestPositionInput);
         await Run("MainViewModel: Undo / Redo と S 分割", TestUndoAndSplit);
+        await Run("再生: J / K / L のシャトルと速度の状態機械（Space は従来どおり）", TestShuttleKeys);
+        await Run("MainViewModel: 末尾から N 秒を残す（吸着・Undo・秒数の記憶）", TestKeepLastSeconds);
         await Run("MainViewModel: 保存結果の「再生」は出力ファイルを開き、終了で元動画へ戻る", TestOutputPlayback);
         await Run("MainViewModel: GPU再生の失敗 → CPUで再生 / 再試行の導線", TestPlaybackFailure);
         await Run("MainViewModel: 最近使った動画（最大10件・起動時に一覧）", TestRecentVideos);
@@ -193,6 +195,10 @@ internal static class Program
             (new KeyChord(UiKey.End), UiCommand.GoToEnd),
             (new KeyChord(UiKey.I), UiCommand.SetIn),
             (new KeyChord(UiKey.O), UiCommand.SetOut),
+            (new KeyChord(UiKey.J), UiCommand.ShuttleReverse),
+            (new KeyChord(UiKey.K), UiCommand.ShuttlePause),
+            (new KeyChord(UiKey.L), UiCommand.ShuttleForward),
+            (new KeyChord(UiKey.T), UiCommand.KeepLastSeconds),
             (new KeyChord(UiKey.Escape), UiCommand.ClearTarget),
             (new KeyChord(UiKey.BracketLeft), UiCommand.GoToTargetStart),
             (new KeyChord(UiKey.BracketRight), UiCommand.GoToTargetEnd),
@@ -220,8 +226,38 @@ internal static class Program
             CheckEqual(command, expected, chord.ToString());
         }
 
+        // 1 キー 1 機能: 操作はすべてキー表のどこかから解決でき、同じ操作が別のキーに二重に割り当たっていない
+        // （Alt+←/→ は ↑/↓ の別名として表に明記済み、?/F1/Shift+/ はヘルプの別名）。
+        var reachable = new Dictionary<UiCommand, int>();
+        foreach (UiKey key in Enum.GetValues(typeof(UiKey)))
+        {
+            foreach (var control in new[] { false, true })
+            foreach (var shift in new[] { false, true })
+            foreach (var alt in new[] { false, true })
+            {
+                if (ShortcutTable.TryResolve(new KeyChord(key, control, shift, alt), out var resolved))
+                {
+                    reachable[resolved] = reachable.GetValueOrDefault(resolved) + 1;
+                }
+            }
+        }
+        foreach (UiCommand value in Enum.GetValues(typeof(UiCommand)))
+        {
+            if (value is UiCommand.None or UiCommand.CancelTextInput) continue;
+            Check(reachable.ContainsKey(value), "キー表から解決できる操作: " + value);
+        }
+        foreach (var single in new[] { UiCommand.ShuttleReverse, UiCommand.ShuttlePause, UiCommand.ShuttleForward, UiCommand.KeepLastSeconds, UiCommand.TogglePlay })
+        {
+            CheckEqual(reachable[single], 1, "割り当てが 1 キーだけ: " + single);
+        }
+
         // 入力欄では Esc 以外を奪わない（ui-spec §10）。
         Check(!ShortcutTable.TryRoute(new KeyChord(UiKey.I), FocusContext.TextInput, out _), "入力欄で I は奪わない");
+        foreach (var letter in new[] { UiKey.J, UiKey.K, UiKey.L, UiKey.T })
+        {
+            Check(!ShortcutTable.TryRoute(new KeyChord(letter), FocusContext.TextInput, out _), "入力欄で " + letter + " は奪わない");
+            Check(ShortcutTable.TryRoute(new KeyChord(letter), FocusContext.Button, out _), "ボタン上でも " + letter + " は効く");
+        }
         Check(ShortcutTable.TryRoute(new KeyChord(UiKey.Escape), FocusContext.TextInput, out var cancel), "入力欄の Esc");
         CheckEqual(cancel, UiCommand.CancelTextInput, "入力欄の Esc");
 
@@ -1786,7 +1822,7 @@ internal static class Program
         // ui-spec §10 のキー表がすべて載っている（表示形式だけ変え、機能を減らさない）。
         var expected = new[]
         {
-            "Space", "← →", "Shift+← →", "↑ ↓", "Home End", "I O", "Esc", "[ ]", "Enter",
+            "Space", "← →", "Shift+← →", "↑ ↓", "Home End", "I O", "J K L", "T", "Esc", "[ ]", "Enter",
             "Shift+Enter", "S", "PageUp", "F2", "Z", "Ctrl+Z", "Ctrl+O", "Ctrl+PageUp", "Ctrl+Enter", "? F1",
         };
         foreach (var key in expected)
@@ -2371,6 +2407,147 @@ internal static class Program
         var ordered = values.OrderBy(value => value).ToList();
         var index = Math.Clamp((int)Math.Round((ordered.Count - 1) * fraction), 0, ordered.Count - 1);
         return ordered[index];
+    }
+
+    // ---------------- J / K / L のシャトル ----------------
+
+    /// <summary>
+    /// L = 順方向（押すたびに 1×→2×→4×→8×）、K = 一時停止して 1× へ、
+    /// J = 再生中なら一段遅く（1× なら一時停止）、止まっていれば 5 秒戻る。Space の再生/停止は従来どおり。
+    /// </summary>
+    private static async Task TestShuttleKeys()
+    {
+        var (services, _, _) = CreateServices();
+        var playback = (FakePlaybackController)services.Playback;
+        playback.AutoAdvance = false;
+        using var vm = new MainViewModel(services);
+        await vm.OpenAsync(FakeMediaProbe.SamplePath);
+        await vm.ExecuteCommandAsync(UiCommand.TogglePlay);
+        if (playback.State == PlaybackState.Playing) await vm.ExecuteCommandAsync(UiCommand.TogglePlay);
+        CheckEqual(playback.State, PlaybackState.Paused, "最初は停止");
+        CheckEqual(vm.SelectedSpeedIndex, 2, "既定は 1×");
+
+        // L: 停止中なら 1× で再生を始める。
+        await vm.ExecuteCommandAsync(UiCommand.ShuttleForward);
+        CheckEqual(playback.State, PlaybackState.Playing, "L で再生");
+        CheckEqual(playback.Speed, 1.0, "L の最初は 1×");
+
+        // L を重ねるたびに 2× → 4× → 8×。上限で止まる。
+        var expected = new[] { 2.0, 4.0, 8.0, 8.0 };
+        foreach (var speed in expected)
+        {
+            await vm.ExecuteCommandAsync(UiCommand.ShuttleForward);
+            CheckEqual(playback.Speed, speed, "L で速くなる");
+            CheckEqual(vm.SpeedItems[vm.SelectedSpeedIndex], speed == 8.0 ? "8×" : speed == 4.0 ? "4×" : "2×", "速度の表示に反映");
+        }
+
+        // J: 一段ずつ遅くなり、1× で再生中なら一時停止する。
+        foreach (var speed in new[] { 4.0, 2.0, 1.0 })
+        {
+            await vm.ExecuteCommandAsync(UiCommand.ShuttleReverse);
+            CheckEqual(playback.Speed, speed, "J で遅くなる");
+            CheckEqual(playback.State, PlaybackState.Playing, "J で遅くなるだけでは止まらない");
+        }
+        await vm.ExecuteCommandAsync(UiCommand.ShuttleReverse);
+        CheckEqual(playback.State, PlaybackState.Paused, "1× で J は一時停止");
+        CheckEqual(playback.Speed, 1.0, "一時停止しても 1×");
+
+        // J: 停止中は 5 秒戻る（再生は始めない）。先頭より前へは行かない。
+        await vm.ScrubAsync(30.0, committed: true);
+        var before = vm.PlayheadSeconds;
+        await vm.ExecuteCommandAsync(UiCommand.ShuttleReverse);
+        CheckEqual(playback.State, PlaybackState.Paused, "停止中の J は停止のまま");
+        Check(Math.Abs((before - vm.PlayheadSeconds) - MainViewModel.ShuttleBackSeconds) < 0.1,
+            "停止中の J は " + MainViewModel.ShuttleBackSeconds + " 秒戻る: " + before + " → " + vm.PlayheadSeconds);
+        await vm.ScrubAsync(2.0, committed: true);
+        await vm.ExecuteCommandAsync(UiCommand.ShuttleReverse);
+        Check(vm.PlayheadSeconds >= 0 && vm.PlayheadSeconds < 0.1, "先頭でとどまる: " + vm.PlayheadSeconds);
+
+        // K: 早送り中でも一時停止して 1× に戻る。
+        await vm.ExecuteCommandAsync(UiCommand.ShuttleForward);
+        await vm.ExecuteCommandAsync(UiCommand.ShuttleForward);
+        await vm.ExecuteCommandAsync(UiCommand.ShuttleForward);
+        CheckEqual(playback.Speed, 4.0, "L L L で 4×");
+        await vm.ExecuteCommandAsync(UiCommand.ShuttlePause);
+        CheckEqual(playback.State, PlaybackState.Paused, "K で一時停止");
+        CheckEqual(playback.Speed, 1.0, "K で 1× に戻る");
+        CheckEqual(vm.SelectedSpeedIndex, 2, "K で速度の表示も 1×");
+
+        // 遅い速度を選んでいても L は 1× から始める。再生中の 0.5× で L を押すと 1× になる。
+        vm.SelectedSpeedIndex = 1;
+        await vm.ExecuteCommandAsync(UiCommand.ShuttleForward);
+        CheckEqual(playback.Speed, 1.0, "停止中の 0.5× から L は 1×");
+        vm.SelectedSpeedIndex = 1;
+        await vm.ExecuteCommandAsync(UiCommand.ShuttleForward);
+        CheckEqual(playback.Speed, 1.0, "再生中の 0.5× から L は 1×");
+        await vm.ExecuteCommandAsync(UiCommand.ShuttlePause);
+
+        // Space は従来どおり再生/停止だけ（速度は変えない）。
+        vm.SelectedSpeedIndex = 3;
+        await vm.ExecuteCommandAsync(UiCommand.TogglePlay);
+        CheckEqual(playback.State, PlaybackState.Playing, "Space で再生");
+        CheckEqual(playback.Speed, 2.0, "Space は速度を変えない");
+        await vm.ExecuteCommandAsync(UiCommand.TogglePlay);
+        CheckEqual(playback.State, PlaybackState.Paused, "Space で停止");
+        Console.WriteLine("      実測: L 1×→2×→4×→8×（上限）/ J 8×→…→1×→停止→5 秒戻る / K で停止＋1×");
+    }
+
+    // ---------------- 末尾から N 秒を残す ----------------
+
+    private static async Task TestKeepLastSeconds()
+    {
+        var settings = new FakeAppSettingsStore();
+        var (services, _, _) = CreateServices(settings: settings);
+        using var vm = new MainViewModel(services);
+        CheckEqual(vm.KeepLastSecondsValue, 30, "未設定なら既定は 30 秒");
+        Check(!vm.CanKeepLast, "動画を開く前は使えない");
+        await vm.OpenAsync(FakeMediaProbe.SamplePath);
+        Check(vm.CanKeepLast, "索引完成後は使える");
+
+        var videoEnd = FakePacketIndexer.BuildIndex().Video.EndPts;
+        var boundaries = vm.Timeline.BoundaryPts;
+
+        await vm.ExecuteCommandAsync(UiCommand.KeepLastSeconds);
+        CheckEqual(vm.ClipsState.Clips.Count, 1, "T で 1 件できる");
+        var clip = vm.ClipsState.Clips[0];
+        CheckEqual(clip.EndPts, (long?)videoEnd, "終了は動画の終端");
+        Check(clip.IsComplete && clip.Review == ReviewState.NotRequired, "手動クリップとして確認済み扱い");
+        Check(boundaries.Contains(clip.StartPts!.Value), "開始は安全境界に吸着している");
+        var seconds = clip.LengthSeconds!.Value;
+        Check(seconds >= 30.0 && seconds < 30.0 + 1.1, "N 秒以上で、境界 1 つ分以内の余りだけ: " + seconds);
+        Check(vm.CanExport, "そのまま保存できる");
+        Check(vm.NotificationText.Contains("末尾 30 秒"), "通知で知らせる: " + vm.NotificationText);
+
+        // Undo / Redo（ClipListEditor の履歴）。
+        await vm.ExecuteCommandAsync(UiCommand.Undo);
+        CheckEqual(vm.ClipsState.Clips.Count, 0, "元に戻すと 0 件");
+        await vm.ExecuteCommandAsync(UiCommand.Redo);
+        CheckEqual(vm.ClipsState.Clips.Count, 1, "やり直すと 1 件");
+
+        // 同じ範囲の 2 回目は完全重複として作らない。
+        await vm.ExecuteCommandAsync(UiCommand.KeepLastSeconds);
+        CheckEqual(vm.ClipsState.Clips.Count, 1, "2 回押しても重複を作らない");
+
+        // 秒数を変えると記憶し、次の VM でも使われる。
+        vm.SelectedKeepLastIndex = 3;
+        await WaitUntil(() => settings.KeepLastSeconds == 90, TimeSpan.FromSeconds(2), "90 秒を記憶");
+        CheckEqual(vm.KeepLastButtonText, "末尾 90 秒を残す", "ボタンの文言");
+        await vm.ExecuteCommandAsync(UiCommand.KeepLastSeconds);
+        CheckEqual(vm.ClipsState.Clips.Count, 2, "90 秒のクリップが増える");
+        var long90 = vm.ClipsState.Clips.Single(c => c.Id != clip.Id).LengthSeconds!.Value;
+        Check(long90 >= 90.0 && long90 < 91.1, "90 秒以上: " + long90);
+        Check(settings.SaveCount >= 1, "設定を保存した");
+
+        using var next = new MainViewModel(services);
+        CheckEqual(next.KeepLastSecondsValue, 90, "次の起動でも 90 秒");
+
+        // 手で書き換えた中途半端な値は最も近い選択肢へ丸める。
+        var odd = new FakeAppSettingsStore();
+        odd.SetKeepLastSeconds(40);
+        var (oddServices, _, _) = CreateServices(settings: odd);
+        using var oddVm = new MainViewModel(oddServices);
+        CheckEqual(oddVm.KeepLastSecondsValue, 30, "40 秒は 30 秒へ丸める");
+        Console.WriteLine($"      実測: 30 秒指定 → {seconds:0.00} 秒 / 90 秒指定 → {long90:0.00} 秒（開始は安全境界）");
     }
 
     // ---------------- 補助 ----------------
