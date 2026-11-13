@@ -25,7 +25,7 @@ namespace ClipTrim.Desktop.Services;
 /// 持っているので追加の保存は要らない。
 /// </para>
 /// </remarks>
-public sealed class LearningSuggestionService : IClipSuggestionService, ILearningStatusProvider, ILearningPanelProvider
+public sealed class LearningSuggestionService : IClipSuggestionService, ILearningWarmUp, ILearningStatusProvider, ILearningPanelProvider
 {
     private readonly LearningExampleStore _examples;
     private readonly FeatureStore _features;
@@ -33,7 +33,11 @@ public sealed class LearningSuggestionService : IClipSuggestionService, ILearnin
     private readonly object _gate = new();
     private readonly List<string> _log = new();
 
-    private readonly BaseSignalExtractor _extractor = new(extractAudio: false);
+    /// <summary>
+    /// 基礎信号の抽出（記録側と共有）。学習時と同じ特徴（音声フレーム特徴を含む）で採点するため、
+    /// 本番では記録側と同じ抽出器のキャッシュを渡す。
+    /// </summary>
+    private readonly LearningSignalCache _signals;
     private readonly IAutomationLevelSettings? _levelSettings;
 
     /// <summary>
@@ -61,16 +65,22 @@ public sealed class LearningSuggestionService : IClipSuggestionService, ILearnin
     /// 自動化レベルの上限・しきい値（設定）。null なら計画書 §5.7 の既定値・上限なし。
     /// 画面の学習パネルから上限を変えられるように、ホストが <see cref="AppSettingsAutomationLevels"/> を渡す。
     /// </param>
+    /// <param name="signals">
+    /// 基礎信号の抽出キャッシュ。ホストは <see cref="LearningRecorder"/> と同じものを渡す（二重抽出の防止）。
+    /// null なら音声デコードをしない簡易版（試験用）。
+    /// </param>
     public LearningSuggestionService(
         LearningExampleStore examples,
         FeatureStore features,
         ModelStore models,
-        IAutomationLevelSettings? levelSettings = null)
+        IAutomationLevelSettings? levelSettings = null,
+        LearningSignalCache? signals = null)
     {
         _examples = examples ?? throw new ArgumentNullException(nameof(examples));
         _features = features ?? throw new ArgumentNullException(nameof(features));
         _models = models ?? throw new ArgumentNullException(nameof(models));
         _levelSettings = levelSettings;
+        _signals = signals ?? new LearningSignalCache(new BaseSignalExtractor(extractAudio: false));
     }
 
     /// <inheritdoc />
@@ -208,26 +218,64 @@ public sealed class LearningSuggestionService : IClipSuggestionService, ILearnin
         }
     }
 
+    /// <summary>
+    /// 録画を開いた直後に基礎信号の抽出を先回りで始める（<see cref="ILearningWarmUp"/>）。
+    /// 待たずに戻り、失敗しても例外を出さない（I5）。
+    /// </summary>
+    public void WarmUp(PacketIndex index)
+    {
+        if (index is null) return;
+        try
+        {
+            var task = _signals.GetOrStart(index);
+            // 結果は使わない（キャッシュに載せるだけ）。失敗は観測してログへ。
+            _ = task.ContinueWith(
+                finished => Write($"warm-up failed: {finished.Exception?.GetBaseException().Message}"),
+                CancellationToken.None,
+                TaskContinuationOptions.OnlyOnFaulted,
+                TaskScheduler.Default);
+        }
+        catch (Exception exception)
+        {
+            WriteException("warm-up failed", exception);
+        }
+    }
+
+    /// <summary>
+    /// 提案を計算する。<b>UI スレッドを塞がない</b>：重い処理（音声デコードの待ち・特徴の組み立て・採点）は
+    /// すべてスレッドプール上で行い、呼び出し側へは未完了の Task をすぐ返す。
+    /// </summary>
+    /// <remarks>
+    /// <paramref name="cancellationToken"/> が取り消されたら <see cref="OperationCanceledException"/> を投げる
+    /// （呼び出し側は時間切れを「計算できなかった」と表示するため。計画書 §6.5）。
+    /// それ以外の失敗は fail-open（I5）で、ログに残して null を返す。
+    /// </remarks>
     public Task<SuggestionSet?> SuggestAsync(string path, PacketIndex index, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(index);
+        return Task.Run(() => SuggestCoreAsync(index, cancellationToken), cancellationToken);
+    }
 
+    private async Task<SuggestionSet?> SuggestCoreAsync(PacketIndex index, CancellationToken cancellationToken)
+    {
         try
         {
-            var model = CurrentModel();
+            TrainedModel? model;
+            lock (_gate) model = CurrentModel();
             if (model is null || !model.IsValid())
             {
                 Write("suggestion: モデルが無いので提案しません");
-                return Task.FromResult<SuggestionSet?>(null);
+                return null;
             }
 
             var source = index.Source;
-            var signals = _extractor.ExtractAsync(index, null, cancellationToken).GetAwaiter().GetResult();
+            // 抽出は共有の Task。取り消されるのは「待つこと」だけで、抽出は続けて次回に使い回す。
+            var signals = await _signals.GetOrStart(index).WaitAsync(cancellationToken).ConfigureAwait(false);
             var grid = signals.Grid;
             if (grid.Count == 0)
             {
                 Write("suggestion: セグメントが無いので提案しません");
-                return Task.FromResult<SuggestionSet?>(null);
+                return null;
             }
 
             var features = FeatureBuilder.Build(signals);
@@ -241,7 +289,7 @@ public sealed class LearningSuggestionService : IClipSuggestionService, ILearnin
             if (ranges.Count == 0)
             {
                 Write("suggestion: 復号結果が空でした");
-                return Task.FromResult<SuggestionSet?>(null);
+                return null;
             }
 
             var suggestionSet = new SuggestionSet(
@@ -258,17 +306,18 @@ public sealed class LearningSuggestionService : IClipSuggestionService, ILearnin
                 CreatedAt: DateTimeOffset.UtcNow);
 
             Write($"suggestion: {ranges.Count} 件 / {model.ModelId}");
-            return Task.FromResult<SuggestionSet?>(suggestionSet);
+            return suggestionSet;
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
-            return Task.FromResult<SuggestionSet?>(null);
+            // 時間切れ・録画の切り替え。null（＝提案なし）にすると「計算できなかった」と区別できないので投げ直す。
+            throw;
         }
         catch (Exception exception)
         {
             // 学習は fail-open。提案の失敗で編集・保存を止めない（I5）。
             Write($"suggestion failed: {exception.GetType().Name}: {exception.Message}");
-            return Task.FromResult<SuggestionSet?>(null);
+            return null;
         }
     }
 
@@ -280,6 +329,7 @@ public sealed class LearningSuggestionService : IClipSuggestionService, ILearnin
             _examples.ForgetAll();
             _features.ForgetAll();
             _models.ForgetAll();
+            _signals.Clear();
             lock (_gate)
             {
                 _cachedModel = null;
@@ -467,10 +517,21 @@ public sealed class LearningSuggestionService : IClipSuggestionService, ILearnin
         NotifyChanged();
     }
 
-    private void Write(string message) => _log.Add(message);
+    /// <summary>診断ログの保持行数（古い行から捨てる）。提案のたびに増えるので上限が要る。</summary>
+    private const int MaximumLogLines = 200;
+
+    private void Write(string message)
+    {
+        // 提案はスレッドプールで走るので、ログへの追加は排他する。
+        lock (_gate)
+        {
+            _log.Add(message);
+            if (_log.Count > MaximumLogLines) _log.RemoveRange(0, _log.Count - MaximumLogLines);
+        }
+    }
 
     private void WriteException(string message, Exception exception) =>
-        _log.Add($"learning: {message}: {exception.GetType().Name}: {exception.Message}");
+        Write($"learning: {message}: {exception.GetType().Name}: {exception.Message}");
 
     private static string ShortSha(string? sha256) =>
         string.IsNullOrEmpty(sha256) ? string.Empty : (sha256.Length <= 8 ? sha256 : sha256[..8]);

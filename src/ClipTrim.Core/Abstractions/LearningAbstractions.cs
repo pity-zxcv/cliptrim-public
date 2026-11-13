@@ -65,6 +65,20 @@ public interface IClipSuggestionService
 }
 
 /// <summary>
+/// 提案サービスの任意の能力: 録画を開いた直後に、基礎信号の抽出を先回りで始める（ウォームアップ）。
+/// </summary>
+/// <remarks>
+/// 収集中（モデルが無い最初の数本）は提案を求めないが、保存・削除に備えて抽出だけは済ませておきたい。
+/// 呼び出し側は <c>service is ILearningWarmUp</c> で確認して呼ぶ（実装が無ければ何もしない）。
+/// 実装は待たずにすぐ戻り、失敗しても例外を出さない（不変条件 I5）。
+/// </remarks>
+public interface ILearningWarmUp
+{
+    /// <summary>索引の完成した録画の基礎信号を、バックグラウンドで 1 回だけ抽出し始める。</summary>
+    void WarmUp(PacketIndex index);
+}
+
+/// <summary>
 /// 保存結果と保存前の提案を学習記録として残す（docs/auto-cut-learning-plan.md §3・§4.3）。
 /// </summary>
 public interface ILearningRecorder

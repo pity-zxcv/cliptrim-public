@@ -28,6 +28,10 @@
     <!-- 学習の 1 周（記録 → 再学習 → モデル → 提案）を試験する（learning-plan 5.4・5.5）。 -->
     <Compile Include="..\..\src\ClipTrim.Desktop\Services\LearningTrainer.cs" Link="DesktopServices\LearningTrainer.cs" />
     <Compile Include="..\..\src\ClipTrim.Desktop\Services\LearningSuggestionService.cs" Link="DesktopServices\LearningSuggestionService.cs" />
+    <!-- 合成の録画（学習の保存 → 読み戻し → 提案の経路試験で使う）。Core.Tests と同じ生成器を共有する。 -->
+    <Compile Include="..\ClipTrim.Core.Tests\SyntheticRecording.cs" Link="Shared\SyntheticRecording.cs" />
+    <!-- 提案と記録で共有する基礎信号の抽出キャッシュ（二重抽出の防止・保存前に消される事故の防止）。 -->
+    <Compile Include="..\..\src\ClipTrim.Desktop\Services\LearningSignalCache.cs" Link="DesktopServices\LearningSignalCache.cs" />
     <!-- 学習パネルの数値と文の組み立て（learning-plan 7.3）。表示は WinUI 側（M3b）が持つ。 -->
     <Compile Include="..\..\src\ClipTrim.Desktop\Services\LearningPanelSummary.cs" Link="DesktopServices\LearningPanelSummary.cs" />
     <!-- BaseSignalExtractor / FfmpegAudioFeatureExtractor は ClipTrim.Media を参照しているので

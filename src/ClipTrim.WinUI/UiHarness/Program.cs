@@ -15,6 +15,7 @@ using ClipTrim.WinUI.Timeline;
 using ClipTrim.WinUI.ViewModels;
 using ClipTrim.WinUI.ViewModels.Playback;
 using ClipTrim.WinUI.ViewModels.Session;
+using ClipTrim.WinUI.ViewModels.Suggestions;
 using ClipTrim.WinUI.ViewModels.Thumbnails;
 
 namespace ClipTrim.WinUI.UiHarness;
@@ -50,6 +51,7 @@ internal static class Program
         await Run("MainViewModel: 終了時の最終保存（デバウンス取りこぼしの防止）", TestSessionFlushOnClose);
         await Run("MainViewModel: 保存 → 強検証 → 削除確認 → 削除", TestExportAndDelete);
         await Run("MainViewModel: 未確認の提案クリップがある間は保存しない（承認で保存できる・境界変更で戻る）", TestSuggestionReviewGate);
+        await Run("SuggestionCoordinator: 時間切れは「計算できなかった」・収集中はウォームアップだけ・待ち時間は録画長に比例", TestSuggestionCoordinatorBudget);
         await Run("MainViewModel: 部分保存を再試行した後は元動画の削除を許可しない", TestRetryBlocksSourceDeletion);
         await Run("MainViewModel: 保存中は別の動画を開かない", TestOpenBlockedDuringExport);
         await Run("MainViewModel: 再保存後の古い強検証通知を破棄する", TestStaleStrongVerification);
@@ -639,6 +641,106 @@ internal static class Program
         ((System.Windows.Input.ICommand)vm.ConfirmDeleteCommand).Execute(null);
         await WaitUntil(() => vm.Screen == UiScreenState.SourceRemoved, TimeSpan.FromSeconds(5), "削除が終わる");
         Console.WriteLine($"      実測: 段階 {string.Join(" → ", stages)} / 結果 {vm.ResultsSummaryText}");
+    }
+
+    /// <summary>
+    /// 提案の時間切れは「提案なし」ではなく「計算できなかった」と表示する（learning-plan §6.5）。
+    /// 収集中は提案を求めないが、保存・削除に備えて特徴量の抽出だけは先回りで始める。
+    /// </summary>
+    private static async Task TestSuggestionCoordinatorBudget()
+    {
+        var index = await new FakePacketIndexer { BuildDelay = TimeSpan.Zero }.BuildAsync(FakeMediaProbe.SamplePath);
+
+        // 待ち時間は録画の長さに比例し、15〜60 秒に収まる（サンプルは約 179 秒 → 約 27 秒）。
+        var budget = SuggestionCoordinator.BudgetFor(index);
+        Check(budget >= SuggestionCoordinator.MinimumBudget && budget <= SuggestionCoordinator.MaximumBudget, "予算が範囲内: " + budget);
+        Check(budget > TimeSpan.FromSeconds(20) && budget < TimeSpan.FromSeconds(35), "179 秒の録画の予算は約 27 秒: " + budget);
+
+        // 時間切れ（サービスが返らない）→ Failed。None（提案なし）と区別する。
+        var slow = new FakeSuggestionService(blocks: true);
+        var target = new FakeSuggestionTarget(index, AutomationLevel.Suggest);
+        using (var coordinator = new SuggestionCoordinator(new ImmediateUiDispatcher(), target) { Timeout = TimeSpan.FromMilliseconds(80) })
+        {
+            await coordinator.RequestAsync(slow, CancellationToken.None);
+            CheckEqual(coordinator.Status, SuggestionStatus.Failed, "時間切れは計算できなかった");
+            Check(coordinator.StatusText.Contains("計算できませんでした"), "状態文: " + coordinator.StatusText);
+            CheckEqual(slow.WarmUps, 1, "ウォームアップも始める");
+        }
+
+        // 計算できたが提案が 0 件（null）→ None。
+        var empty = new FakeSuggestionService(blocks: false);
+        using (var coordinator = new SuggestionCoordinator(new ImmediateUiDispatcher(), target))
+        {
+            await coordinator.RequestAsync(empty, CancellationToken.None);
+            CheckEqual(coordinator.Status, SuggestionStatus.None, "提案なし");
+        }
+
+        // 収集中: 提案は求めず、ウォームアップだけ。
+        var collecting = new FakeSuggestionService(blocks: true);
+        using (var coordinator = new SuggestionCoordinator(new ImmediateUiDispatcher(), new FakeSuggestionTarget(index, AutomationLevel.Collecting)))
+        {
+            await coordinator.RequestAsync(collecting, CancellationToken.None);
+            CheckEqual(coordinator.Status, SuggestionStatus.Collecting, "収集中");
+            CheckEqual(collecting.WarmUps, 1, "収集中でも抽出を先回りで始める");
+            CheckEqual(collecting.Suggests, 0, "収集中は提案を求めない");
+        }
+    }
+
+    private sealed class FakeSuggestionService : IClipSuggestionService, ILearningWarmUp
+    {
+        private readonly bool _blocks;
+
+        public FakeSuggestionService(bool blocks) => _blocks = blocks;
+
+        public int WarmUps { get; private set; }
+
+        public int Suggests { get; private set; }
+
+        public void WarmUp(PacketIndex index) => WarmUps++;
+
+        public async Task<SuggestionSet?> SuggestAsync(string path, PacketIndex index, CancellationToken cancellationToken = default)
+        {
+            Suggests++;
+            if (_blocks) await Task.Delay(Timeout.Infinite, cancellationToken);
+            return null;
+        }
+    }
+
+    private sealed class FakeSuggestionTarget : ISuggestionTarget
+    {
+        public FakeSuggestionTarget(PacketIndex index, AutomationLevel level)
+        {
+            Index = index;
+            LearningLevel = level;
+        }
+
+        public string? SourcePath => FakeMediaProbe.SamplePath;
+
+        public bool IsDisposed => false;
+
+        public PacketIndex? Index { get; }
+
+        public IEditSession? EditSession => null;
+
+        public bool HasExistingClips => false;
+
+        public AutomationLevel LearningLevel { get; }
+
+        public void ApplySuggestedEdit(EditResult result)
+        {
+        }
+
+        public void NotifySuggestionStateChanged()
+        {
+        }
+
+        public void NotifyResult(string message)
+        {
+        }
+
+        public void UpdateCommandStates()
+        {
+        }
     }
 
     /// <summary>
