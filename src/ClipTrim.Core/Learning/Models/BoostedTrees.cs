@@ -190,6 +190,7 @@ public sealed class BoostedTrees : ISegmentScorer
         ArgumentNullException.ThrowIfNull(treeWeights);
 
         if (roots.Count == 0 || roots.Count != treeWeights.Count || nodes.Count == 0) return null;
+        if (roots.Any(root => root < 0 || root >= nodes.Count)) return null;
         if (mean.Count < columnCount || scale.Count < columnCount) return null;
 
         var feature = new int[nodes.Count];
@@ -200,7 +201,13 @@ public sealed class BoostedTrees : ISegmentScorer
         for (var i = 0; i < nodes.Count; i++)
         {
             var node = nodes[i];
-            if (node.Left < 0 || node.Left >= nodes.Count || node.Right < 0 || node.Right >= nodes.Count) return null;
+            // 葉（Feature < 0）の子は -1 なので検査しない。以前は葉も弾いていて、
+            // 保存したブースティング木を読み戻すと常に null（＝読めない）になっていた。
+            if (node.Feature >= 0
+                && (node.Left < 0 || node.Left >= nodes.Count || node.Right < 0 || node.Right >= nodes.Count))
+            {
+                return null;
+            }
             feature[i] = node.Feature;
             threshold[i] = node.Threshold;
             left[i] = node.Left;
@@ -385,13 +392,21 @@ public sealed class BoostedTrees : ISegmentScorer
             var root = tree.Build(maximumDepth);
             if (root < 0) break;
 
-            roots.Add(root);
+            // 木ごとのノード番号は 0 始まりなので、全体の配列へ足すときに先頭位置（offset）を加える。
+            // 加えないと、2 本目以降の木も 1 本目のノードを指してしまう。
+            var offset = treeFeature.Count;
+            roots.Add(offset + root);
             for (var node = 0; node < tree.Feature.Count; node++)
             {
                 treeFeature.Add(tree.Feature[node]);
-                treeThreshold.Add(tree.Threshold[node]);
-                leftChild.Add(tree.Left[node]);
-                rightChild.Add(tree.Right[node]);
+                // 学習中の木はビン番号で分割している。保存・予測は「標準化した値」で比べるので、
+                // ビン番号をそのビンの上端（の直前）の値へ換算して持つ。換算しないと、予測時に
+                // ビン番号（0〜31）と標準化値（おおむね -3〜3）を比べてしまい、木が別物になる。
+                treeThreshold.Add(tree.Feature[node] >= 0
+                    ? StandardizedThreshold(tree.Feature[node], (int)tree.Threshold[node], featureMin, featureWidth)
+                    : 0);
+                leftChild.Add(tree.Left[node] >= 0 ? offset + tree.Left[node] : -1);
+                rightChild.Add(tree.Right[node] >= 0 ? offset + tree.Right[node] : -1);
                 leafValue.Add(tree.Value[node]);
             }
 
@@ -404,11 +419,14 @@ public sealed class BoostedTrees : ISegmentScorer
                 var delta = tree.Evaluate(design[row], root) * learningRate;
                 predictions[row] += delta;
                 var probability = LogisticModel.Sigmoid(predictions[row]);
-                loss -= rowWeights[row] * LogLoss(targets[row], probability);
+                loss += rowWeights[row] * LogLoss(targets[row], probability);
             }
 
-            var required = bestLoss * MinimumRelativeImprovement;
-            if (loss < bestLoss - required)
+            // 最初の 1 本は必ず「改善」とする（bestLoss が無限大のとき inf - inf = NaN になり、
+            // 比較が常に偽になって 15 本で打ち切られていた）。
+            var improved = double.IsPositiveInfinity(bestLoss)
+                || loss < bestLoss - (bestLoss * MinimumRelativeImprovement);
+            if (improved)
             {
                 bestLoss = loss;
                 sinceImprovement = 0;
@@ -441,8 +459,15 @@ public sealed class BoostedTrees : ISegmentScorer
     private static double LogLoss(double target, double probability)
     {
         var p = Math.Clamp(probability, 1e-12, 1 - 1e-12);
-        return -(target * Math.Log(p)) + ((1 - target) * Math.Log(1 - p));
+        return -((target * Math.Log(p)) + ((1 - target) * Math.Log(1 - p)));
     }
+
+    /// <summary>
+    /// ビン番号の分割（ビン <paramref name="bin"/> 以下は左）を、標準化した値の閾値（以下は左）へ換算する。
+    /// ビンの上端ちょうどの値は次のビンに入るので、上端の 1 つ手前の値を使う。
+    /// </summary>
+    private static double StandardizedThreshold(int feature, int bin, double[] featureMin, double[] featureWidth) =>
+        Math.BitDecrement(featureMin[feature] + ((bin + 1) * featureWidth[feature]));
 
     /// <summary>1 本の木を組み立てる。ノードは配列で持ち、葉は feature = -1 で表す。</summary>
     private sealed class TreeBuilder
