@@ -270,6 +270,8 @@ public sealed partial class LearningPanel : UserControl
 
         levels.SetCap(cap);
         _ = levels.SaveAsync();
+        // 設定の保存口には変更通知が無いので、購読者へ明示的に知らせる（ほかの画面も上限を反映する）。
+        _provider?.NotifyChanged();
         Refresh();
     }
 
@@ -312,6 +314,7 @@ public sealed partial class LearningPanel : UserControl
         }
 
         ActionText.Text = changed ? doneText : noopText;
+        if (changed) _provider?.NotifyChanged();
         Refresh();
     }
 
@@ -327,6 +330,7 @@ public sealed partial class LearningPanel : UserControl
             ActionText.Text = "学習の状態を変えられませんでした";
         }
 
+        _provider?.NotifyChanged();
         Refresh();
     }
 
