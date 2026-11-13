@@ -21,7 +21,9 @@ public sealed record ClipCardState(
     bool IsOverlapping,
     bool IsSaved,
     bool ChangedAfterSave,
-    string StatusText);
+    string StatusText,
+    bool IsSuggested = false,
+    bool IsAwaitingReview = false);
 
 /// <summary>カードの操作を MainViewModel へ返すための境界。ClipItemViewModel が UI 型に依存しないようにする。</summary>
 public interface IClipActions
@@ -124,6 +126,15 @@ public sealed class ClipItemViewModel : ObservableObject
     public bool ChangedAfterSave => _state.ChangedAfterSave;
 
     public string StatusText => _state.StatusText;
+
+    /// <summary>提案から作られたクリップか（docs/auto-cut-learning-plan.md §7.2）。</summary>
+    public bool IsSuggested => _state.IsSuggested;
+
+    /// <summary>提案クリップで、まだプレビューで確認していないか。確認するまで保存できない（I2）。</summary>
+    public bool IsAwaitingReview => _state.IsAwaitingReview;
+
+    /// <summary>カードの状態バッジ。提案でなければ null。文字で示すので色だけに頼らない。</summary>
+    public string? SuggestionBadgeText => !_state.IsSuggested ? null : _state.IsAwaitingReview ? "提案・未確認" : "提案・確認済み";
 
     /// <summary>索引完成前に付けた印（斜線付きの「境界を計算中」）。</summary>
     public bool IsPending
@@ -244,6 +255,9 @@ public sealed class ClipItemViewModel : ObservableObject
             nameof(IsSaved),
             nameof(ChangedAfterSave),
             nameof(StatusText),
+            nameof(IsSuggested),
+            nameof(IsAwaitingReview),
+            nameof(SuggestionBadgeText),
             nameof(AccentColor));
     }
 

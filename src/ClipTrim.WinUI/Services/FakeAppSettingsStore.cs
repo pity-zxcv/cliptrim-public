@@ -12,6 +12,14 @@ public sealed class FakeAppSettingsStore : IAppSettingsStore
 
     public int SaveCount { get; private set; }
 
+    public int KeepLastSeconds { get; private set; } = 30;
+
+    public void SetKeepLastSeconds(int seconds) => KeepLastSeconds = seconds;
+
+    public bool LevelOneNoticeShown { get; private set; }
+
+    public void SetLevelOneNoticeShown(bool shown) => LevelOneNoticeShown = shown;
+
     /// <summary>SaveAsync を失敗させたいとき（永続化失敗の扱いを確認する）。</summary>
     public bool FailOnSave { get; set; }
 

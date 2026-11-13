@@ -159,9 +159,15 @@ public sealed class FakePlaybackController : IPlaybackController, IPlaybackTimeB
         return Task.CompletedTask;
     }
 
+    /// <summary>最後に設定された再生速度（シャトル操作の検証に使う）。</summary>
+    public double Speed
+    {
+        get { lock (_gate) return _speed; }
+    }
+
     public Task SetSpeedAsync(double speed, CancellationToken cancellationToken = default)
     {
-        lock (_gate) _speed = Math.Clamp(speed, 0.25, 4.0);
+        lock (_gate) _speed = Math.Clamp(speed, 0.25, 8.0);
         return Task.CompletedTask;
     }
 

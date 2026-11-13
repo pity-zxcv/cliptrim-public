@@ -196,6 +196,32 @@ public sealed class AppSettingsStoreTests : IDisposable
     }
 
     [Fact]
+    public async Task KeepLastSecondsAndNotice_DefaultWhenMissing_AndRoundTrip()
+    {
+        // 古い settings.json（新しいキーが無い）は既定で読める。
+        var paths = CreatePaths("keeplast");
+        await File.WriteAllTextAsync(SettingsPath(paths), "{ \"SchemaVersion\": 1, \"LastOutputDirectory\": \"D:\\\\out\" }");
+        var old = new AppSettingsStore(paths);
+        Assert.Equal(30, old.KeepLastSeconds);
+        Assert.False(old.LevelOneNoticeShown);
+        Assert.Equal("D:\\out", old.LastOutputDirectory);
+
+        old.SetKeepLastSeconds(90);
+        old.SetLevelOneNoticeShown(true);
+        await old.SaveAsync();
+        var reloaded = new AppSettingsStore(paths);
+        Assert.Equal(90, reloaded.KeepLastSeconds);
+        Assert.True(reloaded.LevelOneNoticeShown);
+        Assert.Equal("D:\\out", reloaded.LastOutputDirectory);
+
+        // 範囲外は丸める（壊れた値で固まらない）。
+        reloaded.SetKeepLastSeconds(-5);
+        Assert.Equal(1, reloaded.KeepLastSeconds);
+        await File.WriteAllTextAsync(SettingsPath(paths), "{ \"KeepLastSeconds\": 999999 }");
+        Assert.Equal(30, new AppSettingsStore(paths).KeepLastSeconds);
+    }
+
+    [Fact]
     public async Task Save_KeepsSchemaVersionAndJsonShape()
     {
         var paths = CreatePaths("shape");

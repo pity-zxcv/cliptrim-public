@@ -173,17 +173,6 @@ public sealed partial class MainView : UserControl, IAppShellView, IExternalNoti
         }
     }
 
-    /// <summary>
-    /// 一覧の行に出す提案の状態バッジ（「提案・未確認」/「提案・確認済み」）。
-    /// 提案でなければ null。編集セッション（Core）が正本なので、ここは読み取るだけ（不変条件 I2）。
-    /// </summary>
-    public string? SuggestionBadgeFor(Guid clipId)
-    {
-        var clip = ViewModel.ClipsState.Find(clipId);
-        if (clip is not { Origin: ClipOrigin.Suggested }) return null;
-        return clip.Review == ReviewState.Approved ? "提案・確認済み" : "提案・未確認";
-    }
-
     // ---- タイムラインの配色（面のランプ＋システムアクセント） ----
 
     private void OnActualThemeChanged(FrameworkElement sender, object args)
@@ -515,6 +504,10 @@ public sealed partial class MainView : UserControl, IAppShellView, IExternalNoti
         VirtualKey.F1 => UiKey.F1,
         VirtualKey.F2 => UiKey.F2,
         VirtualKey.I => UiKey.I,
+        VirtualKey.J => UiKey.J,
+        VirtualKey.K => UiKey.K,
+        VirtualKey.L => UiKey.L,
+        VirtualKey.T => UiKey.T,
         VirtualKey.O => UiKey.O,
         VirtualKey.S => UiKey.S,
         VirtualKey.Y => UiKey.Y,
@@ -1480,13 +1473,13 @@ public sealed partial class MainView : UserControl, IAppShellView, IExternalNoti
         {
             UpdatePreviewSurface();
         }
-        else if (e.PropertyName is nameof(MainViewModel.HasLearningStatus) or nameof(MainViewModel.LearningLevel))
+        else if (e.PropertyName is nameof(MainViewModel.HasLearningStatus) or nameof(MainViewModel.LearningLevel) or nameof(MainViewModel.LearningStatus))
         {
             RefreshLearningChip();
         }
-        else if (e.PropertyName is nameof(MainViewModel.SourcePath) or nameof(MainViewModel.HasSource))
+        else if (e.PropertyName is nameof(MainViewModel.SourcePath) or nameof(MainViewModel.SourceSha256))
         {
-            // 開いた録画が変わったら、学習パネルの「この録画を学習に使わない」の対象も更新する。
+            // 開いた録画が変わったら（索引が完成して SHA-256 が出たら）、学習パネルの「この録画を学習に使わない」の対象も更新する。
             AttachLearningServices();
         }
         else if (e.PropertyName is nameof(MainViewModel.SuggestionSegmentScores)
@@ -1541,7 +1534,7 @@ public sealed partial class MainView : UserControl, IAppShellView, IExternalNoti
         var provider = _services?.LearningPanel;
         var levels = _services?.AutomationLevels;
         var status = _services?.LearningStatus;
-        var sha = CurrentSourceSha();
+        var sha = ViewModel.SourceSha256;
 
         if (LearningPanelRight is not null)
         {
@@ -1559,13 +1552,6 @@ public sealed partial class MainView : UserControl, IAppShellView, IExternalNoti
             LearningPanelNarrow.SourceSha = sha;
         }
     }
-
-    /// <summary>
-    /// いま開いている録画の SHA-256（「この録画を学習に使わない」の対象特定に使う）。
-    /// セッション側の識別情報が正本。索引の完成前は null。
-    /// </summary>
-    private string? CurrentSourceSha() =>
-        ViewModel is ViewModels.Session.ISessionStateTarget target ? target.CurrentSourceIdentity?.Sha256 : null;
 
     /// <summary>全件の確認が終わった（§7.2）。保存ボタンへフォーカスを移す。</summary>
     private void OnSaveRequested(object? sender, EventArgs e) =>

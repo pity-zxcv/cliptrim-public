@@ -43,8 +43,14 @@ public sealed class MainViewModel
     private const int MaxRecentVideos = 10;
 
 
-    private static readonly double[] SpeedValues = { 0.25, 0.5, 1.0, 2.0 };
-    private static readonly string[] SpeedLabels = { "0.25×", "0.5×", "1×", "2×" };
+    private static readonly double[] SpeedValues = { 0.25, 0.5, 1.0, 2.0, 4.0, 8.0 };
+    private static readonly string[] SpeedLabels = { "0.25×", "0.5×", "1×", "2×", "4×", "8×" };
+
+    /// <summary>速度の一覧で 1× の位置。K での復帰・L の開始・J の下限に使う。</summary>
+    private const int NormalSpeedIndex = 2;
+
+    /// <summary>J で止まっているとき戻る秒数（mpv は逆再生できないので、短いシークの繰り返しで代用する）。</summary>
+    public const double ShuttleBackSeconds = 5;
 
     private readonly UiServices _services;
     private readonly IUiDispatcher _ui;
@@ -225,6 +231,8 @@ public sealed class MainViewModel
         UndoCommand = new RelayCommand(() => _ = ExecuteCommandAsync(UiCommand.Undo));
         RedoCommand = new RelayCommand(() => _ = ExecuteCommandAsync(UiCommand.Redo));
         SplitCommand = new RelayCommand(() => _ = ExecuteCommandAsync(UiCommand.Split));
+        KeepLastCommand = new RelayCommand(() => _ = ExecuteCommandAsync(UiCommand.KeepLastSeconds), () => CanKeepLast);
+        _keepLastIndex = NearestKeepLastIndex(_services.Settings?.KeepLastSeconds ?? 30);
         PlayTargetClipCommand = new RelayCommand(() => _ = ExecuteCommandAsync(UiCommand.PlayTargetClip));
         BoundaryCheckCommand = new RelayCommand(() => _ = ExecuteCommandAsync(UiCommand.PlayBoundaryCheck));
         BeginPositionInputCommand = new RelayCommand(BeginPositionInput);
@@ -514,7 +522,12 @@ public sealed class MainViewModel
     public void ConfigureLearning(IClipSuggestionService? suggestions, ILearningStatusProvider? status)
     {
         _suggestionService = suggestions;
-        _learningStatus = status;
+        if (!ReferenceEquals(_learningStatus, status))
+        {
+            if (_learningStatus is not null) _learningStatus.Changed -= OnLearningStatusChanged;
+            _learningStatus = status;
+            if (_learningStatus is not null) _learningStatus.Changed += OnLearningStatusChanged;
+        }
         HookLearningPanel();
         OnPropertiesChanged(
             nameof(LearningLevel),
@@ -530,6 +543,59 @@ public sealed class MainViewModel
             nameof(LearningCap),
             nameof(HasLearningPanel));
         UpdateCommandStates();
+        MaybeShowLevelOneNotice();
+    }
+
+    /// <summary>
+    /// 学習の状態が変わった（バックグラウンドの再学習・モデル採用・巻き戻し・消去）。
+    /// どのスレッドから来ても UI スレッドへ渡し、ヘッダーのチップを更新する。
+    /// </summary>
+    private void OnLearningStatusChanged(object? sender, LearningStatus status)
+    {
+        _ui.Post(() =>
+        {
+            if (_disposed) return;
+            OnPropertiesChanged(
+                nameof(LearningStatus),
+                nameof(LearningLevel),
+                nameof(SuggestionStatusText));
+            MaybeShowLevelOneNotice();
+        });
+    }
+
+    private bool _levelOneNoticeShownThisRun;
+
+    /// <summary>
+    /// 学習が「提案」（レベル 1）に初めて届いたとき、通知帯で 1 回だけ案内する。
+    /// 案内済みは settings.json に記憶し、以後は出さない（降格して再び届いても出さない）。
+    /// </summary>
+    private void MaybeShowLevelOneNotice()
+    {
+        if (_levelOneNoticeShownThisRun) return;
+        if (_learningStatus is not { } status || status.Current.Level < AutomationLevel.Suggest) return;
+        if (_services.Settings?.LevelOneNoticeShown == true)
+        {
+            _levelOneNoticeShownThisRun = true;
+            return;
+        }
+
+        _levelOneNoticeShownThisRun = true;
+        _notification.SetResult("学習が進み、切り方の提案が出せるようになりました。提案は、プレビューで確かめて承認するまで保存されません");
+        _ = PersistLevelOneNoticeAsync();
+    }
+
+    private async Task PersistLevelOneNoticeAsync()
+    {
+        if (_services.Settings is not { } settings) return;
+        try
+        {
+            settings.SetLevelOneNoticeShown(true);
+            await settings.SaveAsync().ConfigureAwait(false);
+        }
+        catch (Exception)
+        {
+            // 記憶できなくても、今回の起動では 1 回しか出さない。
+        }
     }
 
     /// <summary>
@@ -629,6 +695,12 @@ public sealed class MainViewModel
 
     /// <summary>学習の状態（任意。null なら学習の表示を出さない）。</summary>
     public LearningStatus? LearningStatus => _learningStatus?.Current;
+
+    /// <summary>
+    /// いま開いている録画の SHA-256（索引の完成前・取れないときは null）。
+    /// 「この録画を学習に使わない」の対象の特定に使う。
+    /// </summary>
+    public string? SourceSha256 => _index?.Source is { } source && !string.IsNullOrEmpty(source.Sha256) ? source.Sha256 : null;
 
     /// <summary>学習の状態を表示できるか（ILearningStatusProvider が接続されているか）。</summary>
     public bool HasLearningStatus => _learningStatus is not null;
@@ -1086,6 +1158,96 @@ public sealed class MainViewModel
 
     public ICommand SplitCommand { get; }
 
+    // ---- 末尾から N 秒を残す（docs/auto-cut-learning-plan.md §7.6-1。ui-spec §4.6） ----
+
+    private static readonly int[] KeepLastOptions = { 15, 30, 60, 90 };
+    private static readonly string[] KeepLastLabels = { "15 秒", "30 秒", "60 秒", "90 秒" };
+    private int _keepLastIndex = 1;
+
+    /// <summary>選べる秒数（15 / 30 / 60 / 90）。</summary>
+    public IReadOnlyList<string> KeepLastItems => KeepLastLabels;
+
+    /// <summary>選択中の秒数。変えると設定（settings.json）へ記憶する。</summary>
+    public int SelectedKeepLastIndex
+    {
+        get => _keepLastIndex;
+        set
+        {
+            if (value < 0 || value >= KeepLastOptions.Length) return;
+            if (!SetProperty(ref _keepLastIndex, value)) return;
+            OnPropertiesChanged(nameof(KeepLastSecondsValue), nameof(KeepLastButtonText));
+            _ = PersistKeepLastSecondsAsync(KeepLastOptions[value]);
+        }
+    }
+
+    /// <summary>「末尾から残す」の秒数。</summary>
+    public int KeepLastSecondsValue => KeepLastOptions[_keepLastIndex];
+
+    public string KeepLastButtonText => "末尾 " + KeepLastSecondsValue + " 秒を残す";
+
+    public ICommand KeepLastCommand { get; }
+
+    /// <summary>末尾を残すクリップを作れるか（索引完成後の編集中）。</summary>
+    public bool CanKeepLast => _session is not null && UiRules.IsEditingEnabled(_screen);
+
+    /// <summary>保存済みの秒数に最も近い選択肢を選ぶ（手で書き換えた値でも壊れない）。</summary>
+    private static int NearestKeepLastIndex(int seconds)
+    {
+        var best = 1;
+        for (var i = 0; i < KeepLastOptions.Length; i++)
+        {
+            if (Math.Abs(KeepLastOptions[i] - seconds) < Math.Abs(KeepLastOptions[best] - seconds)) best = i;
+        }
+        return best;
+    }
+
+    private async Task PersistKeepLastSecondsAsync(int seconds)
+    {
+        if (_services.Settings is not { } settings) return;
+        try
+        {
+            settings.SetKeepLastSeconds(seconds);
+            await settings.SaveAsync().ConfigureAwait(false);
+        }
+        catch (Exception)
+        {
+            // 記憶できなくても今回は選んだ秒数で使える。
+        }
+    }
+
+    /// <summary>
+    /// 末尾から N 秒以上を残すクリップを 1 操作で作る（T キー・ボタン）。
+    /// 開始は「終端 − N 秒」を床寄せで安全境界へ吸着する（N 秒より短くならない）。終了は動画の終端。
+    /// 編集は ClipListEditor.AddClip 経由なので、Undo・重複拒否・保存計画の規則はそのまま効く。
+    /// </summary>
+    private void KeepLastSeconds()
+    {
+        if (!UiRules.IsEditingEnabled(_screen)) return;
+        if (_session is null)
+        {
+            _notification.SetResult("境界の計算が終わってから使えます");
+            return;
+        }
+
+        var seconds = KeepLastSecondsValue;
+        var endPts = _session.Planner.VideoEndPts;
+        var requestedStart = endPts - _videoTimeBase.FromSeconds(seconds);
+        var result = _session.AddClip(requestedStart, endPts);
+        HandleEditResult(result, notify: !result.Changed);
+        if (!result.Changed) return;
+
+        if (_session.State.Target is { StartPts: { } start, EndPts: { } end })
+        {
+            var actual = _videoTimeBase.ToSeconds(end - start);
+            var text = actual < seconds - 0.001
+                ? "録画が " + seconds + " 秒より短いので、全体を残すクリップを作りました"
+                : "末尾 " + seconds + " 秒を残すクリップを作りました（実際は "
+                    + actual.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture)
+                    + " 秒。開始は安全な境界に合わせています）";
+            _notification.SetResult(text);
+        }
+    }
+
     public ICommand PlayTargetClipCommand { get; }
 
     public ICommand BoundaryCheckCommand { get; }
@@ -1333,6 +1495,7 @@ public sealed class MainViewModel
         _indexCts?.Dispose();
         _indexCts = null;
         _index = null;
+        OnPropertyChanged(nameof(SourceSha256));
         _planner = null;
         _session = null;
         _clips = ClipSet.Empty;
@@ -1496,6 +1659,7 @@ public sealed class MainViewModel
             }
             await EnsureUiThreadAsync().ConfigureAwait(false);
             _index = index;
+            OnPropertyChanged(nameof(SourceSha256));
             _planner = new CutPlanner(index);
             _videoTimeBase = index.Video.TimeBase;
             _videoEndPts = index.Video.EndPts;
@@ -1967,7 +2131,8 @@ public sealed class MainViewModel
     {
         _playingClipEndPts = null;
         // 提案のプレビュー中にシークしたら未完了に戻す（§6.2。境界確認再生の自動シークは除く）。
-        if (_review.Phase is ReviewPhase.Head or ReviewPhase.Tail or ReviewPhase.Middle) _review.NotifySeeked();
+        // 完了後のシークは「利用者が自分で操作し始めた」印として、承認後の自動プレビューを止めるために知らせる。
+        if (_review.Phase is ReviewPhase.Head or ReviewPhase.Tail or ReviewPhase.Middle or ReviewPhase.Completed) _review.NotifySeeked();
         var clamped = Math.Clamp(pts, 0, Math.Max(0, _videoEndPts - _frameDuration));
         _playheadPts = clamped;
         OnPropertiesChanged(nameof(PositionText), nameof(FrameText), nameof(PlayheadSeconds));
@@ -1996,6 +2161,100 @@ public sealed class MainViewModel
         {
             // 速度変更の失敗は通知しない（試聴だけの機能）。
         }
+    }
+
+    /// <summary>速度の選択を変えて再生側へ反映する（キー操作用。コンボボックス経由と同じ状態を指す）。</summary>
+    private async Task SetSpeedIndexAsync(int index)
+    {
+        index = Math.Clamp(index, 0, SpeedValues.Length - 1);
+        if (_speedIndex != index)
+        {
+            _speedIndex = index;
+            OnPropertyChanged(nameof(SelectedSpeedIndex));
+        }
+        await ApplySpeedAsync().ConfigureAwait(true);
+    }
+
+    /// <summary>提案のプレビュー再生（先頭 → 中間 → 末尾）が流れている最中か。</summary>
+    private bool IsReviewPreviewRunning => _review.Phase is ReviewPhase.Head or ReviewPhase.Middle or ReviewPhase.Tail;
+
+    /// <summary>
+    /// 提案のプレビュー中は J / L で速度を変えない。確認は「最後まで流れた」ことが承認の条件で、
+    /// 手順が持つ速度を利用者が変えると、見たことにならないため（docs/auto-cut-learning-plan.md §6.2）。
+    /// </summary>
+    private bool BlockShuttleDuringReview()
+    {
+        if (!IsReviewPreviewRunning) return false;
+        _notification.SetResult("提案のプレビュー中は速度を変えられません（K か Space で一時停止）");
+        return true;
+    }
+
+    /// <summary>
+    /// L: 順方向に再生する。止まっているなら 1× で再生を始め（遅い速度を選んでいても 1× に戻す）、
+    /// 再生中に押すたびに 1× → 2× → 4× → 8× と速くする（上限 8×）。
+    /// </summary>
+    private async Task ShuttleForwardAsync()
+    {
+        if (!CanPlay) return;
+        if (BlockShuttleDuringReview()) return;
+        var playing = _services.Playback.State == PlaybackState.Playing;
+        if (!playing)
+        {
+            await SetSpeedIndexAsync(Math.Max(_speedIndex, NormalSpeedIndex)).ConfigureAwait(true);
+            await _services.Playback.PlayAsync().ConfigureAwait(true);
+            return;
+        }
+
+        if (_speedIndex < NormalSpeedIndex)
+        {
+            await SetSpeedIndexAsync(NormalSpeedIndex).ConfigureAwait(true);
+        }
+        else if (_speedIndex >= SpeedValues.Length - 1)
+        {
+            _notification.SetResult("これ以上は速くできません（最大 " + SpeedLabels[^1] + "）");
+        }
+        else
+        {
+            await SetSpeedIndexAsync(_speedIndex + 1).ConfigureAwait(true);
+        }
+    }
+
+    /// <summary>K: 一時停止して速度を 1× に戻す。</summary>
+    private async Task ShuttlePauseAsync()
+    {
+        if (!CanPlay) return;
+        if (IsReviewPreviewRunning)
+        {
+            // 提案のプレビュー中は速度を変えない（プレビューの手順が速度を持っている）。止めるだけ。
+            await _services.Playback.PauseAsync().ConfigureAwait(true);
+            return;
+        }
+        await _services.Playback.PauseAsync().ConfigureAwait(true);
+        await SetSpeedIndexAsync(NormalSpeedIndex).ConfigureAwait(true);
+    }
+
+    /// <summary>
+    /// J: 再生中で 2× 以上なら一段遅くする。1× 以下で再生中なら一時停止する。
+    /// 止まっているときは <see cref="ShuttleBackSeconds"/> 秒戻る（逆再生はしない。押し続けると連続で戻る）。
+    /// </summary>
+    private async Task ShuttleReverseAsync()
+    {
+        if (!CanPlay) return;
+        if (BlockShuttleDuringReview()) return;
+        if (_services.Playback.State == PlaybackState.Playing)
+        {
+            if (_speedIndex > NormalSpeedIndex)
+            {
+                await SetSpeedIndexAsync(_speedIndex - 1).ConfigureAwait(true);
+            }
+            else
+            {
+                await _services.Playback.PauseAsync().ConfigureAwait(true);
+            }
+            return;
+        }
+
+        await SeekSecondsAsync(Math.Max(0, PlayheadSeconds - ShuttleBackSeconds)).ConfigureAwait(true);
     }
 
     private void ToggleLoop()
@@ -2170,6 +2429,25 @@ public sealed class MainViewModel
 
             case UiCommand.ToggleHelp:
                 IsHelpVisible = !IsHelpVisible;
+                break;
+
+            case UiCommand.ShuttleForward:
+                await ShuttleForwardAsync().ConfigureAwait(true);
+                await EnsureUiThreadAsync().ConfigureAwait(false);
+                break;
+
+            case UiCommand.ShuttlePause:
+                await ShuttlePauseAsync().ConfigureAwait(true);
+                await EnsureUiThreadAsync().ConfigureAwait(false);
+                break;
+
+            case UiCommand.ShuttleReverse:
+                await ShuttleReverseAsync().ConfigureAwait(true);
+                await EnsureUiThreadAsync().ConfigureAwait(false);
+                break;
+
+            case UiCommand.KeepLastSeconds:
+                KeepLastSeconds();
                 break;
 
             case UiCommand.CancelTextInput:
@@ -2540,7 +2818,9 @@ public sealed class MainViewModel
             overlapping,
             saved,
             changedAfterSave,
-            status);
+            status,
+            clip.Origin == ClipOrigin.Suggested,
+            clip.IsAwaitingReview);
     }
 
     private static string KeyOf(CutRange clip) => clip.Id + ":" + clip.StartPts + ":" + clip.EndPts;
@@ -3591,6 +3871,7 @@ public sealed class MainViewModel
         (ReviewNextSuggestionCommand as RelayCommand)?.RaiseCanExecuteChanged();
         (ApproveSuggestionCommand as RelayCommand)?.RaiseCanExecuteChanged();
         (RejectSuggestionCommand as RelayCommand)?.RaiseCanExecuteChanged();
+        (KeepLastCommand as RelayCommand)?.RaiseCanExecuteChanged();
     }
 
     /// <summary>通知帯の期限切れ処理と、保存中の経過時間の更新。タイマーからは必ず UI スレッド経由で呼ぶ。</summary>
@@ -3960,6 +4241,8 @@ public sealed class MainViewModel
         _services.Playback.PositionChanged -= OnPlaybackPosition;
         _services.Playback.StateChanged -= OnPlaybackStateChanged;
         _services.SourceDeletion.StateChanged -= OnStrongVerificationChanged;
+        if (_learningStatus is not null) _learningStatus.Changed -= OnLearningStatusChanged;
+        if (_learningPanel is not null) _learningPanel.Changed -= OnLearningPanelChanged;
 
         // 終了時の最終保存。自動保存のデバウンスが終わる前に状態を確実に残す（ui-spec §11）。
         FlushSessionNow();

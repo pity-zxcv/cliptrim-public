@@ -180,6 +180,23 @@ public interface IAppSettingsStore
 
     void SetLastOutputDirectory(string? directory);
 
+    /// <summary>
+    /// 「末尾から N 秒を残す」の N（秒）。未設定なら 30。
+    /// 後から足した設定なので、実装しない環境でも動くよう既定の実装を持たせている。
+    /// </summary>
+    int KeepLastSeconds => 30;
+
+    void SetKeepLastSeconds(int seconds)
+    {
+    }
+
+    /// <summary>学習が「提案」（レベル 1）に初めて届いたことを案内済みか（案内は 1 回だけ）。</summary>
+    bool LevelOneNoticeShown => false;
+
+    void SetLevelOneNoticeShown(bool shown)
+    {
+    }
+
     /// <summary>変更を永続化する。失敗しても例外にしない（次回起動時の既定に戻るだけ）。</summary>
     Task SaveAsync(CancellationToken cancellationToken = default);
 }

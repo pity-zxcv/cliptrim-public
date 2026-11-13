@@ -334,6 +334,34 @@ Core から直接受け取れるようになった。**しきい値の直書き�
 - `LearningRecorder.RefineOutcomeShifts` は全ての結果に対して「最初の提案」の端点ずれを使っており、
   複数提案の保存でずれの統計（レベル判定の境界ずれ）が不正確になり得る。2 回目以降の保存（特徴が既にある）では呼ばれない。未修正。
 
+## 0n. UX 改善（2026-11-13）
+
+[docs/auto-cut-learning-plan.md](auto-cut-learning-plan.md) §7.6 と 0l の「ViewModel に追加してほしいもの」を実装した（ブランチ wp/ux）。
+
+| 項目 | 内容 |
+| --- | --- |
+| J / K / L | L=順方向（重ねて 1→2→4→8×）、K=停止して 1×、J=再生中は一段遅く（1× なら停止）・停止中は 5 秒戻る。逆再生は mpv で滑らかにできないので 5 秒シークで代用（ui-spec §5）。速度の選択肢を 4×/8× まで拡張し、同じ選択ボックスに表示。提案のプレビュー中は J/L で速度を変えない |
+| T と［末尾 N 秒を残す］ | 終端から N 秒（15/30/60/90、既定 30、settings.json の `KeepLastSeconds` に記憶・キー無しは既定）以上を、開始を安全境界へ床寄せしてクリップ化。`ClipListEditor.AddClip` 経由で Undo・重複拒否が効く（ui-spec §4.6） |
+| カードのバッジ | `ClipCardState` / `ClipItemViewModel` に `IsSuggested`・`IsAwaitingReview`・`SuggestionBadgeText`。`MainView.SuggestionBadgeFor` と ClipCard のコードビハインドの探索を削除 |
+| 学習チップの更新 | `ILearningStatusProvider.Changed` を購読し、UI スレッドで `LearningStatus` ほかを通知。破棄・差し替えで購読解除 |
+| `SourceSha256` | VM に追加し、学習パネルの対象をこれに切り替え（`ISessionStateTarget` 経由の引きは廃止）。索引の識別情報の SHA が空のあいだは null（従来と同じ） |
+| レベル 1 の案内 | 「提案」に初めて届いたとき通知帯で 1 回だけ。`LevelOneNoticeShown` を settings.json に記憶（設定が無い環境でも同一起動では 1 回） |
+| 確認モード | 承認後に次の未確認の提案を対象にし、利用者が完了後に操作していなければプレビューを自動開始。却下後も次を対象にする。N → A → … → Ctrl+Enter がキーボードだけで通る |
+
+設定は `IAppSettingsStore` に既定実装つきで追加（実装しない環境・古い settings.json でも動く）。
+
+### 判断が要るもの
+
+- 提案のプレビュー中の J / L は無効にした（速度を上げると確認の意味が薄れるため）。K と Space は効く。
+- 「末尾 N 秒」のボタンは右パネルにだけ置いた（1120 DIP 未満の狭い幅では T キーのみ）。
+- 完了後の自動プレビューは、完了後にシーク（VM の `SeekAsync` 経由）か再生を始めたら止める。
+
+### 実測
+
+ビルド 0 警告 / 0 エラー。UiHarness **46 件**（41 → +5: シャトル・末尾 N 秒・確認モードのキーボード通し・完了後の操作・学習状態と案内。キー表とヘルプの試験も拡張）、
+Core 280 / Media 109 / Storage **156**（+1: 設定の既定値・往復・範囲外）/ Integration 70 すべて成功。lint 違反 0。
+**画面の目視確認はしていない**（新しいボタン・バッジの見た目は実機で要確認）。
+
 ## 1. 実装した構成
 
 | プロジェクト | 内容 | 実測 |

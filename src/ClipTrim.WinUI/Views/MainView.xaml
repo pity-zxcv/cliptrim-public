@@ -225,6 +225,16 @@
                             <TextBlock Text="{Binding SuggestionStatusText}" Style="{StaticResource CT.Muted}"
                                        TextWrapping="Wrap"
                                        Visibility="{Binding HasSuggestions, Converter={StaticResource BoolToVisible}}" />
+                            <!-- 末尾から N 秒を残す（T キーと同じ操作。OBS のリプレイバッファー録画向け。ui-spec §4.6） -->
+                            <StackPanel Orientation="Horizontal" Spacing="8" Margin="0,8,0,0">
+                                <Button Content="{Binding KeepLastButtonText}" Style="{StaticResource CT.ButtonSmall}"
+                                        Command="{Binding KeepLastCommand}"
+                                        ToolTipService.ToolTip="動画の最後から指定した秒数を残すクリップを作る (T)" />
+                                <ComboBox ItemsSource="{Binding KeepLastItems}"
+                                          SelectedIndex="{Binding SelectedKeepLastIndex, Mode=TwoWay}"
+                                          MinWidth="80" FontSize="13" CornerRadius="8"
+                                          ToolTipService.ToolTip="残す秒数（次回も記憶します）" />
+                            </StackPanel>
                         </StackPanel>
 
                         <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto"
