@@ -109,6 +109,16 @@ internal sealed class AppHost
         // 学習済みモデルから提案を出す（learning-plan §5.4）。モデルが無ければ null を返すので、
         // 学習が溜まるまでは画面に提案は出ない（収集のみ。I5）。
         var suggestionService = new LearningSuggestionService(learningExamples, learningFeatures, modelStore);
+        // 保存のたびに全データで学習をやり直す（learning-plan §5.5）。増分学習はしない。
+        // 学習はバックグラウンド 1 本で直列に走らせ、保存・編集は止めない（I5）。
+        var learningTrainer = new LearningTrainer(learningExamples, learningFeatures, modelStore, suggestionService)
+        {
+            Log = message => Log.Write(message),
+        };
+        learningRecorder.RetrainRequested += (_, _) =>
+        {
+            _ = learningTrainer.TrainOnceAsync(CancellationToken.None);
+        };
 
         var strongVerification = new ReceiptVerificationService(new StrongVerificationService(verifier), receipts);
         var removal = new VerifiedSourceRemovalService(

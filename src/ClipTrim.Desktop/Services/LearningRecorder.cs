@@ -67,6 +67,13 @@ public sealed class LearningRecorder : ILearningRecorder
     /// <summary>ログの出力先（失敗の理由を残す）。null なら何もしない。</summary>
     public Action<string>? Log { get; init; }
 
+    /// <summary>
+    /// 学習例が増えたので再学習してほしい、という通知（計画書 §5.5）。
+    /// 保存のスレッドで学習を走らせないため、購読側（<see cref="LearningTrainer"/>）が
+    /// バックグラウンドで処理する。購読者がいなければ何もしない（学習は fail-open）。
+    /// </summary>
+    public event EventHandler? RetrainRequested;
+
     public LearningExampleStore Examples => _examples;
 
     public FeatureStore Features => _features;
@@ -124,6 +131,10 @@ public sealed class LearningRecorder : ILearningRecorder
 
             // 特徴量はバックグラウンドで作る（保存の戻りを待たせない）。
             _ = ScheduleFeatureExtraction(plan.Source, ranges);
+
+            // 学習の再実行もバックグラウンド（計画書 §5.5）。保存のたびに全データで
+            // やり直すので、増分学習はしない。学習の失敗で保存は止めない（I5）。
+            RetrainRequested?.Invoke(this, EventArgs.Empty);
         }
         catch (OperationCanceledException)
         {
