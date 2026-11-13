@@ -275,22 +275,59 @@ public sealed partial class LearningPanel : UserControl
 
     private void OnRollbackClicked(object sender, RoutedEventArgs e)
     {
-        if (_provider is { } provider) _ = provider.RollbackModelAsync();
-        else if (_status is { } status) _ = status.RollbackModelAsync();
+        if (_provider is { } provider)
+        {
+            _ = RunAsync(() => provider.RollbackModelAsync(), "1 つ前のモデルへ戻しました");
+            return;
+        }
+
+        if (_status is { } status) _ = RunAsync(() => status.RollbackModelAsync(), "1 つ前のモデルへ戻しました");
     }
 
     private void OnExcludeClicked(object sender, RoutedEventArgs e)
     {
         if (_provider is not { } provider) return;
         if (string.IsNullOrEmpty(SourceSha)) return;
-        _ = provider.ExcludeFromTrainingAsync(SourceSha!);
+        _ = RunAsync(() => provider.ExcludeFromTrainingAsync(SourceSha!), "この録画を学習に使わなくしました", "この録画はもともと学習の対象外です");
     }
 
     private void OnIncludeClicked(object sender, RoutedEventArgs e)
     {
         if (_provider is not { } provider) return;
         if (string.IsNullOrEmpty(SourceSha)) return;
-        _ = provider.IncludeInTrainingAsync(SourceSha!);
+        _ = RunAsync(() => provider.IncludeInTrainingAsync(SourceSha!), "この録画を学習に戻しました", "この録画に学習例が無いため、戻すものはありません");
+    }
+
+    /// <summary>操作の結果を 1 行出してから表示を読み直す（I5: 失敗しても編集は止めない）。</summary>
+    private async Task RunAsync(Func<Task<bool>> action, string doneText, string noopText)
+    {
+        var changed = false;
+        try
+        {
+            changed = await action();
+        }
+        catch (Exception)
+        {
+            // 学習の失敗は編集・保存を止めない（fail-open）。
+        }
+
+        ActionText.Text = changed ? doneText : noopText;
+        Refresh();
+    }
+
+    private async Task RunAsync(Func<Task> action, string doneText)
+    {
+        try
+        {
+            await action();
+            ActionText.Text = doneText;
+        }
+        catch (Exception)
+        {
+            ActionText.Text = "学習の状態を変えられませんでした";
+        }
+
+        Refresh();
     }
 
     private void OnForgetClicked(object sender, RoutedEventArgs e)

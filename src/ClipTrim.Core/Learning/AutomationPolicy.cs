@@ -226,6 +226,12 @@ public interface ILearningPanelProvider
     event EventHandler<LearningPanelView>? Changed;
 
     /// <summary>
+    /// 表示を最新へ更新させる（上限レベルなどを設定で変えたときに UI から呼ぶ）。
+    ///  subscriber へ <see cref="Changed"/> を 1 回流す。
+    /// </summary>
+    void NotifyChanged();
+
+    /// <summary>
     /// この録画を学習から除外する（学習パネルの「この録画を学習から除外」。docs §6.5）。
     /// 記録は消さず <see cref="LearningExample.ExcludedFromTraining"/> を立てるだけ。
     /// </summary>

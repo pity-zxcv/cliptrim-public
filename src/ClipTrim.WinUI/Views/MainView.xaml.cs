@@ -1484,6 +1484,11 @@ public sealed partial class MainView : UserControl, IAppShellView, IExternalNoti
         {
             RefreshLearningChip();
         }
+        else if (e.PropertyName is nameof(MainViewModel.SourcePath) or nameof(MainViewModel.HasSource))
+        {
+            // 開いた録画が変わったら、学習パネルの「この録画を学習に使わない」の対象も更新する。
+            AttachLearningServices();
+        }
         else if (e.PropertyName is nameof(MainViewModel.SuggestionSegmentScores)
             or nameof(MainViewModel.PendingSuggestions)
             or nameof(MainViewModel.PendingSuggestionCount)
@@ -1536,12 +1541,14 @@ public sealed partial class MainView : UserControl, IAppShellView, IExternalNoti
         var provider = _services?.LearningPanel;
         var levels = _services?.AutomationLevels;
         var status = _services?.LearningStatus;
+        var sha = CurrentSourceSha();
 
         if (LearningPanelRight is not null)
         {
             LearningPanelRight.Provider = provider;
             LearningPanelRight.Levels = levels;
             LearningPanelRight.Status = status;
+            LearningPanelRight.SourceSha = sha;
         }
 
         if (LearningPanelNarrow is not null)
@@ -1549,8 +1556,16 @@ public sealed partial class MainView : UserControl, IAppShellView, IExternalNoti
             LearningPanelNarrow.Provider = provider;
             LearningPanelNarrow.Levels = levels;
             LearningPanelNarrow.Status = status;
+            LearningPanelNarrow.SourceSha = sha;
         }
     }
+
+    /// <summary>
+    /// いま開いている録画の SHA-256（「この録画を学習に使わない」の対象特定に使う）。
+    /// セッション側の識別情報が正本。索引の完成前は null。
+    /// </summary>
+    private string? CurrentSourceSha() =>
+        ViewModel is ViewModels.Session.ISessionStateTarget target ? target.CurrentSourceIdentity?.Sha256 : null;
 
     /// <summary>全件の確認が終わった（§7.2）。保存ボタンへフォーカスを移す。</summary>
     private void OnSaveRequested(object? sender, EventArgs e) =>

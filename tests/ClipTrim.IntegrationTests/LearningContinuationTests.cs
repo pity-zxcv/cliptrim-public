@@ -310,6 +310,43 @@ public sealed class LearningContinuationTests : IDisposable
         Assert.Equal(AutomationLevel.Collecting, panel.Current.Level);
     }
 
+[Fact]
+    public async Task 設定を変えたら通知で最新の材料が届く()
+    {
+        for (var i = 0; i < 30; i++)
+        {
+            var sha = HexSha(i);
+            _examples.Save(Example(sha, i, Commit(LearningOutcomeResult.Accepted)));
+            _features.Save(sha, Signals(i));
+        }
+
+        var store = new AppSettingsStore(_paths);
+        var service = new LearningSuggestionService(_examples, _features, _models, new AppSettingsAutomationLevels(store));
+        UseModel(service, "model-notify-1", recall: 0.95);
+        ILearningPanelProvider provider = service;
+
+        var received = new List<LearningPanelView>();
+        provider.Changed += (_, view) => received.Add(view);
+
+        provider.NotifyChanged();
+
+        var latest = Assert.Single(received);
+        Assert.Equal(provider.Current.Headline, latest.Headline);
+        Assert.Equal(AutomationLevel.Suggest, latest.Level);
+
+        // 上限を変えてから通知すれば、ほかの購読者（通知帯など）も新しい上限を受け取る。
+        IAutomationLevelStore levels = new AppSettingsAutomationLevels(store);
+        levels.SetCap(AutomationLevel.Collecting);
+        await levels.SaveAsync();
+        provider.NotifyChanged();
+
+        Assert.Equal(2, received.Count);
+        var afterCap = received[1];
+        Assert.Equal(AutomationLevel.Collecting, afterCap.Cap);
+        Assert.Equal(AutomationLevel.Collecting, afterCap.Level);
+        Assert.True(afterCap.LimitedByCap);
+    }
+
     [Fact]
     public async Task 学習が多重に走らない()
     {

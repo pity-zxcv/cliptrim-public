@@ -43,6 +43,8 @@
                         Click="OnForgetClicked" ToolTipService.ToolTip="学習データとモデルをすべて消します" />
             </StackPanel>
 
+            <TextBlock x:Name="ActionText" Style="{StaticResource CT.Meta}" TextWrapping="Wrap" />
+
             <!-- この録画を学習の対象から外す（§7.3。記録と特徴量は残る） -->
             <StackPanel x:Name="ExcludeRow" Orientation="Horizontal" Spacing="8">
                 <Button Content="この録画を学習に使わない" Style="{StaticResource CT.ButtonSmall}"
