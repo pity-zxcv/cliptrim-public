@@ -75,10 +75,12 @@ internal static class SyntheticRecording
         // ---- 見せ場（音の急増＋ビットレート上昇）----
         // 盛り上がりは「8 秒前〜4 秒後」で、それをそのまま正解の範囲にする。
         //
-        // 信号の窓は ±5.5 秒。正解の最初の 2.5 秒には信号が無いので、そこは原理的に
-        // 当てられない（この合成データでの再現率の上限は 0.8 前後）。
-        // 窓を ±8 秒に広げると正解が長くなり、境界誤差がむしろ悪化した（実測 0.49 → 0.37）。
-        var signalWindowSeconds = 5.5;
+        // **信号の窓も正解の範囲とそろえる**（8 秒前〜4 秒後。EventLeadSeconds / EventLagSeconds）。
+        // 以前は信号の窓を ±5.5 秒にしていたため、正解の最初の 2.5 秒には信号が
+        // まったく無く、そこは原理的に当てられなかった。境界誤差の中央値が
+        // ちょうど 2 セグメントだったのはそれが原因（実測で確認）。
+        // 信号と正解が食い違ったまま「学習の質」を測っても、実装のせいか
+        // 合成データのせいか分からなくなる。
         var eventCount = Math.Max(1, segmentCount / 25);
         var events = new List<int>(eventCount);
         for (var i = 0; i < eventCount; i++)
@@ -119,7 +121,7 @@ internal static class SyntheticRecording
 
         for (var segment = 0; segment < segmentCount; segment++)
         {
-            var boost = IsNearEvent(events, segment, signalWindowSeconds) ? 2.6 : 1.0;
+            var boost = IsNearEvent(events, segment, segmentSeconds) ? 2.6 : 1.0;
             var frames = (int)Math.Max(1, BoundaryInterval / FrameDuration);
             frameCount[segment] = frames;
             var bytesPerFrame = (int)(baseFrameBytes * boost);
@@ -143,7 +145,7 @@ internal static class SyntheticRecording
             var seconds = (double)frame * AudioFrameLengthPts / TicksPerSecond;
             frameStartPts[frame] = frame * AudioFrameLengthPts;
 
-            var boost = IsNearEventSeconds(events, seconds, segmentSeconds, signalWindowSeconds) ? 1.0 : 0.0;
+            var boost = IsNearEventSeconds(events, seconds, segmentSeconds) ? 1.0 : 0.0;
             var level = -42.0 + (boost * 22.0) + (random.NextDouble() * 3.0);
             rmsDb[frame] = (float)level;
             peak[frame] = (float)Math.Clamp((level + 46.0) / 46.0, 0.02, 1.0);
@@ -165,7 +167,7 @@ internal static class SyntheticRecording
         var packetBytes = new long[segmentCount];
         for (var segment = 0; segment < segmentCount; segment++)
         {
-            var boost = IsNearEvent(events, segment, signalWindowSeconds) ? 2.2 : 1.0;
+            var boost = IsNearEvent(events, segment, segmentSeconds) ? 2.2 : 1.0;
             packetBytes[segment] = (long)(420 * boost * (BoundaryInterval / (double)AudioFrameLengthPts));
         }
 
@@ -209,27 +211,36 @@ internal static class SyntheticRecording
         return new Sample(example, signals);
     }
 
-    /// <summary>見せ場の中心から <c>windowSeconds</c> 秒以内のセグメントか。</summary>
-    private static bool IsNearEvent(IReadOnlyList<int> events, int segment, double windowSeconds)
+    /// <summary>
+    /// 見せ場の中心から <see cref="EventLeadSeconds"/> 秒前〜<see cref="EventLagSeconds"/> 秒後の
+    /// セグメントか（正解の範囲と同じ非対称の窓）。
+    /// </summary>
+    private static bool IsNearEvent(IReadOnlyList<int> events, int segment, double segmentSeconds)
     {
-        var windowSegments = (int)Math.Ceiling(windowSeconds * TicksPerSecond / BoundaryInterval);
+        var seconds = segment * segmentSeconds;
+        return IsNearEventSeconds(events, seconds, segmentSeconds);
+    }
+
+    /// <summary>見せ場の中心から <paramref name="seconds"/> 秒の位置が窓に入っているか。</summary>
+    private static bool IsNearEventSeconds(IReadOnlyList<int> events, double seconds, double segmentSeconds)
+    {
         foreach (var center in events)
         {
-            if (Math.Abs(segment - center) <= windowSegments) return true;
+            var centerSeconds = center * segmentSeconds;
+            if (seconds >= centerSeconds - EventLeadSeconds && seconds <= centerSeconds + EventLagSeconds)
+            {
+                return true;
+            }
         }
 
         return false;
     }
 
-    private static bool IsNearEventSeconds(IReadOnlyList<int> events, double seconds, double segmentSeconds, double windowSeconds)
-    {
-        foreach (var center in events)
-        {
-            if (Math.Abs(seconds - (center * segmentSeconds)) <= windowSeconds) return true;
-        }
+    /// <summary>見せ場の何秒前から信号を上げるか（正解の開始と同じ）。</summary>
+    private const double EventLeadSeconds = 8.0;
 
-        return false;
-    }
+    /// <summary>見せ場の何秒後まで信号を上げるか（正解の終了と同じ）。</summary>
+    private const double EventLagSeconds = 4.0;
 
     private static long SnapFloor(SegmentGrid grid, double seconds)
     {

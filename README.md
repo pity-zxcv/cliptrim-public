@@ -111,7 +111,9 @@ cliptrim learn import  [--data-dir <dir>]   # 既存セッションと receipt �
 
 **現状**: 学習の 1 周（記録 → 再学習 → モデル採用 → 提案）は動作し、
 `tests/ClipTrim.IntegrationTests/LearningLoopTests.cs` で実証済み。
-ただし学習の質は計画書の目標（合成データで CV 再現率 0.9）に届いていない（実測 0.49）。
+学習の質は合成データで計画書の目標を満たしている
+（CV クリップ再現率 **0.915** / 適合率 0.962 / 境界誤差の中央値 0.00）。
+**実素材での評価はまだ**（`cliptrim learn eval`。学習例が 3 本以上必要）。
 詳細は [docs/auto-cut-learning-plan.md](docs/auto-cut-learning-plan.md) と
 [docs/implementation-notes.md](docs/implementation-notes.md) を参照。
 

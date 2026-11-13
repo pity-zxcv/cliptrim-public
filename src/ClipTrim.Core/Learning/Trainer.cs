@@ -252,7 +252,7 @@ public static class Trainer
                 .ToList();
             var parameters = DecoderParameters.Default with
             {
-                MinimumLengthSeconds = prior.Shape.MinimumClipLengthSeconds,
+                MinimumLengthSeconds = prior.Shape.MinimumLengthNoiseGuardSeconds,
                 MaximumClipCount = prior.Shape.MaximumClipCount > 0 ? prior.Shape.MaximumClipCount + 1 : 0,
             };
 
@@ -296,7 +296,7 @@ public static class Trainer
                 .ToList();
             var parameters = DecoderParameters.Default with
             {
-                MinimumLengthSeconds = prior.Shape.MinimumClipLengthSeconds,
+                MinimumLengthSeconds = prior.Shape.MinimumLengthNoiseGuardSeconds,
                 MaximumClipCount = prior.Shape.MaximumClipCount > 0 ? prior.Shape.MaximumClipCount + 1 : 0,
             };
 
@@ -308,13 +308,18 @@ public static class Trainer
     }
 
     /// <summary>復号パラメーターの既定の格子（過去クリップの形から作る）。</summary>
+    /// <remarks>
+    /// 最短長には 5 パーセンタイルではなく <see cref="ClipShapeStatistics.MinimumLengthNoiseGuardSeconds"/>
+    /// を使う。5 パーセンタイルをそのまま下限にすると、予測がわずかに短いだけで実クリップを
+    /// 丸ごと捨ててしまう（実測で再現率 0.915 → 0.366）。
+    /// </remarks>
     public static IReadOnlyList<DecoderParameters> DefaultDecoderGrid(ClipShapeStatistics shape)
     {
         ArgumentNullException.ThrowIfNull(shape);
 
-        var minimumLength = shape.IsEmpty ? 0 : Math.Max(shape.MinimumClipLengthSeconds, 0);
+        var minimumLength = shape.IsEmpty ? 0 : shape.MinimumLengthNoiseGuardSeconds;
         var maximumClips = shape.MaximumClipCount > 0 ? shape.MaximumClipCount + 1 : 0;
-        var mergeGap = shape.IsEmpty ? 0 : Math.Max(shape.MinimumClipLengthSeconds / 2, 0);
+        var mergeGap = shape.IsEmpty ? 0 : minimumLength / 2;
         return DecoderParameters.Grid(minimumLength, maximumClips, mergeGap);
     }
 

@@ -24,6 +24,36 @@ public sealed record ClipShapeStatistics(
     /// <summary>過去クリップ長の 5 パーセンタイル（秒）。記録が無ければ 0。</summary>
     public double MinimumClipLengthSeconds => Quantile(ClipLengthsSeconds, MinimumLengthQuantile);
 
+    /// <summary>
+    /// 復号の後処理で「短すぎる＝ノイズ」を捨てるための最短長（秒）。
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <see cref="MinimumClipLengthSeconds"/>（5 パーセンタイル）をそのまま下限に使うと、
+    /// <b>予測した範囲がわずかに短いだけで丸ごと捨てられる</b>。実測では、すべての正解が
+    /// 同じ長さの合成データで 5 パーセンタイル = 中央値 になり、再現率が 0.915 → 0.366 へ
+    /// 落ちた（フィルターが「クリップ 1 本ぶんの長さ」を要求していた）。
+    /// </para>
+    /// <para>
+    /// この値の目的は「1〜2 セグメントのノイズを落とす」ことなので、中央値の
+    /// <see cref="NoiseGuardMedianFraction"/> 倍を上限にする。長さの分布が狭い録画群でも
+    /// 実クリップを捨てない。
+    /// </para>
+    /// </remarks>
+    public double MinimumLengthNoiseGuardSeconds
+    {
+        get
+        {
+            if (IsEmpty) return 0;
+            var percentile = Math.Max(MinimumClipLengthSeconds, 0);
+            var capped = MedianClipLengthSeconds * NoiseGuardMedianFraction;
+            return capped > 0 ? Math.Min(percentile, capped) : percentile;
+        }
+    }
+
+    /// <summary>ノイズ除けの最短長を、クリップ長の中央値の何倍まで許すか。</summary>
+    public const double NoiseGuardMedianFraction = 0.25;
+
     /// <summary>1 録画あたりの最大クリップ数。記録が無ければ 0（上限なしとして扱う）。</summary>
     public int MaximumClipCount => ClipCountsPerRecording.Count == 0 ? 0 : ClipCountsPerRecording.Max();
 
