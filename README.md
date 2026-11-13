@@ -105,8 +105,10 @@ cliptrim verify "<plan.json>"
 学習の状態は CLI で確認できる:
 
 ```powershell
-cliptrim learn status [--data-dir <dir>]   # 学習例・特徴・使用量
-cliptrim learn import  [--data-dir <dir>]   # 既存セッションと receipt から取り込み
+cliptrim learn status [--data-dir <dir>]    # 学習例・特徴・使用量
+cliptrim learn import [--data-dir <dir>]    # 既存セッションと receipt から取り込み
+cliptrim learn eval   [--data-dir <dir>]    # 交差検証を回し、基準と候補モデルごとの指標を出す
+cliptrim learn suggest <動画> [--data-dir <dir>]  # 採用中モデルで提案を JSON で出す
 ```
 
 **現状**: 学習の 1 周（記録 → 再学習 → モデル採用 → 提案）は動作し、

@@ -22,7 +22,34 @@ public sealed record TrainerOptions(
 /// <param name="Accepted">現行モデルより悪くないので採用してよいか。</param>
 /// <param name="Reason">採用・不採用の理由（ログと学習パネル用）。</param>
 /// <param name="Baselines">素朴な基準（層 A のみ）の成績。</param>
-public sealed record TrainingResult(TrainedModel Model, bool Accepted, string Reason, EvaluationMetrics Baselines);
+/// <param name="Candidates">候補ごとの成績（層 A / 層 B-1 / 層 B-2）。採用した 1 本だけでなく全部返す。</param>
+public sealed record TrainingResult(
+    TrainedModel Model,
+    bool Accepted,
+    string Reason,
+    EvaluationMetrics Baselines,
+    IReadOnlyList<TrainerCandidate> Candidates);
+
+/// <summary>候補モデル 1 本の成績（docs/auto-cut-learning-plan.md §8 の比較表に出す）。</summary>
+/// <param name="Kind">モデルの種類。</param>
+/// <param name="Metrics">録画単位 CV の指標。</param>
+/// <param name="Decoder">CV で選ばれた復号パラメーター。</param>
+/// <param name="Selected">この候補が採用されたか。</param>
+public sealed record TrainerCandidate(
+    TrainedModelKind Kind,
+    EvaluationMetrics Metrics,
+    DecoderParameters Decoder,
+    bool Selected)
+{
+    /// <summary>表示用の名前（<see cref="TrainedModel.KindName"/> と同じ表記）。</summary>
+    public string KindName => Kind switch
+    {
+        TrainedModelKind.PositionPrior => "層A（位置の癖）",
+        TrainedModelKind.Logistic => "層B-1（ロジスティック回帰）",
+        TrainedModelKind.BoostedTrees => "層B-2（勾配ブースティング木）",
+        _ => "不明",
+    };
+}
 
 /// <summary>
 /// 学習一式（docs/auto-cut-learning-plan.md §5.5）。特徴量 → 層 A/B → 復号パラメーターの格子探索 → 評価。
@@ -62,6 +89,12 @@ public static class Trainer
 
     /// <summary>現行モデルを差し替えない余裕（計画書 §5.5 の 0.02）。</summary>
     public const double RejectionMargin = 0.02;
+
+    /// <summary>
+    /// 学習に必要な最低録画本数（層 B-1 の <see cref="LogisticModel.MinimumExamples"/> と同じ）。
+    /// これ未満では層 B を学習せず、層 A だけになる。CLI の「あと何本必要か」に使う。
+    /// </summary>
+    public const int MinimumRecordingsForTraining = LogisticModel.MinimumExamples;
 
     /// <summary>学習の入力（学習例と基礎信号の対）。</summary>
     /// <param name="Examples">学習例。</param>
@@ -193,7 +226,17 @@ public static class Trainer
             ? $"採用: {model.KindName}（CV クリップ再現率 {best.Evaluation.Metrics.ClipRecall:P0}）"
             : $"据え置き: 現行モデルより再現率が {RejectionMargin:P0} 以上低い";
 
-        return new TrainingResult(model, accepted, reason, baseline);
+        // 候補ごとの成績も返す（CLI の比較表と学習パネルの「なぜこのモデルか」に使う）。
+        // 復号パラメーターの格子も candidates という名前なので、こちらは別名にする。
+        var candidateResults = evaluated
+            .Select(candidate => new TrainerCandidate(
+                candidate.Kind,
+                candidate.Evaluation.Metrics,
+                candidate.Evaluation.Decoder,
+                Selected: candidate.Kind == model.Kind))
+            .ToList();
+
+        return new TrainingResult(model, accepted, reason, baseline, candidateResults);
     }
 
     /// <summary>新モデルの成績が現行を <see cref="RejectionMargin"/> 以上下回るか（同じ分割で比較する前提）。</summary>

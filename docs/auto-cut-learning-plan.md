@@ -10,7 +10,9 @@
 > 境界誤差の中央値 0.00**（録画 30 本・seed 777・120 秒）。録画 60 本では 0.920 / 0.974 / 0.00。
 > 到達までに「IRLS の発散」「合成データの信号窓が正解より狭い」「復号の最短長が実クリップを捨てる」
 > の 3 つを直した。回帰は `tests/ClipTrim.Core.Tests/DecoderMinimumLengthTests.cs` で固定。
-> **未着手の残り**: 実素材での評価（`cliptrim learn eval`。学習例が 3 本以上必要）、M5、M6。
+> **未着手の残り**: 実素材での評価（実素材で保存を 8 本以上繰り返して学習例を貯め、
+> `cliptrim learn eval` で測る。合成データのモデルを実素材に当てると提案 0 件になる）、M5、M6。
+> CLI は `learn status / import / eval / suggest` が揃った（§8 の CLI 行）。
 > 詳細と実測は [implementation-notes.md](implementation-notes.md) §0k。
 >
 > **進捗（2026-11-12）: M0 完了。M1 以降はこの行の下。**

@@ -96,6 +96,10 @@ internal static class Program
         Console.Error.WriteLine("      学習例・特徴量・使用量を表示します（人間向けの要約は stderr）。");
         Console.Error.WriteLine("  cliptrim learn import [--data-dir <dir>]");
         Console.Error.WriteLine("      既存のセッションと検証済み receipt から学習例を取り込みます（元動画が必要）。");
+        Console.Error.WriteLine("  cliptrim learn eval [--data-dir <dir>]");
+        Console.Error.WriteLine("      学習例で交差検証を回し、基準と候補モデルごとの指標を表示します。");
+        Console.Error.WriteLine("  cliptrim learn suggest <元動画> [--data-dir <dir>]");
+        Console.Error.WriteLine("      採用中のモデルで保存範囲の提案を JSON で表示します（モデルが無ければ提案しません）。");
         Console.Error.WriteLine();
         Console.Error.WriteLine("終了コード: 0=成功 / 2=検証失敗 / 1=実行エラー");
     }

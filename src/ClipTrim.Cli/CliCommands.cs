@@ -13,6 +13,7 @@ using ClipTrim.Media.Index;
 using ClipTrim.Media.Probe;
 using ClipTrim.Media.Tools;
 using ClipTrim.Core.Learning;
+using ClipTrim.Core.Learning.Models;
 using ClipTrim.Media.Analysis;
 using ClipTrim.Storage.Learning;
 using ClipTrim.Storage;
@@ -716,7 +717,9 @@ internal static class LearnCommand
         {
             "status" => Status(line),
             "import" => await ImportAsync(line).ConfigureAwait(false),
-            null => throw new CliUsageException("learn には status または import を指定してください。"),
+            "eval" => Eval(line),
+            "suggest" => await SuggestAsync(line).ConfigureAwait(false),
+            null => throw new CliUsageException("learn には status / import / eval / suggest のいずれかを指定してください。"),
             _ => throw new CliUsageException($"learn の未知の副コマンドです: {subcommand}"),
         };
     }
@@ -927,6 +930,299 @@ internal static class LearnCommand
         CliProgress.Info("  学習例: " + exampleCount.ToString(CultureInfo.InvariantCulture) + " 本");
         return failed > 0 && imported == 0 ? Program.ExitError : Program.ExitSuccess;
     }
+
+
+    /// <summary>
+    /// 学習の指標を出す（計画書 §8 の比較表）。学習例と特徴から CV を回し、
+    /// 素朴な基準と候補モデルごとの再現率・適合率・F2・境界誤差を並べる。
+    /// </summary>
+    /// <remarks>
+    /// 学習例が足りないのは異常ではない（まだデータが貯まっていないだけ）。
+    /// その場合は不足数を出して成功で終わる（I5）。
+    /// </remarks>
+    private static int Eval(CommandLine line)
+    {
+        var paths = new ClipTrimPaths(line.Value("data-dir"));
+        paths.EnsureDirectories();
+        var examples = new LearningExampleStore(paths);
+        var features = new FeatureStore(paths);
+        var models = new ModelStore(paths);
+
+        var all = examples.LoadAll();
+        var trainable = all.Where(example => example.IsTrainable).ToList();
+
+        // 特徴が揃っているものだけを学習に使う（M1 の記録が途中で落ちた分は飛ばす）。
+        var paired = new List<LearningExample>();
+        var signals = new List<BaseSignals>();
+        var missingFeatures = 0;
+        foreach (var example in trainable)
+        {
+            var signal = features.TryLoad(example.SourceSha256);
+            if (signal is null)
+            {
+                missingFeatures++;
+                continue;
+            }
+
+            paired.Add(example);
+            signals.Add(signal);
+        }
+
+        var currentModelId = models.CurrentModelId();
+        var currentModel = currentModelId is null ? null : models.TryLoad(currentModelId);
+
+        // 学習に必要な最低本数（層 B は録画単位 CV なので 3 本から）。
+        if (paired.Count < Trainer.MinimumRecordingsForTraining)
+        {
+            var shortfall = Trainer.MinimumRecordingsForTraining - paired.Count;
+            CliProgress.Info("評価できる学習例が足りません。");
+            CliProgress.Info("  学習例: " + all.Count.ToString(CultureInfo.InvariantCulture) + " 本（学習に使える "
+                + trainable.Count.ToString(CultureInfo.InvariantCulture) + " 本）");
+            CliProgress.Info("  特徴あり: " + paired.Count.ToString(CultureInfo.InvariantCulture) + " 本");
+            if (missingFeatures > 0)
+            {
+                CliProgress.Info("  特徴が無い: " + missingFeatures.ToString(CultureInfo.InvariantCulture) + " 本（learn import で作れます）");
+            }
+
+            CliProgress.Info("  あと " + shortfall.ToString(CultureInfo.InvariantCulture) + " 本必要です。");
+
+            CliJson.Write(new
+            {
+                command = "learn",
+                subcommand = "eval",
+                learningDirectory = paths.LearningDirectory,
+                ready = false,
+                examples = all.Count,
+                trainableExamples = trainable.Count,
+                examplesWithFeatures = paired.Count,
+                examplesMissingFeatures = missingFeatures,
+                requiredExamples = Trainer.MinimumRecordingsForTraining,
+                shortfall,
+                currentModel = currentModelId,
+            });
+            return Program.ExitSuccess;
+        }
+
+        var result = Trainer.Train(Trainer.TrainingInput.From(paired, signals), currentModel);
+        if (result is null)
+        {
+            CliProgress.Info("学習できませんでした（片方のクラスしか無い可能性があります）。");
+            CliJson.Write(new
+            {
+                command = "learn",
+                subcommand = "eval",
+                learningDirectory = paths.LearningDirectory,
+                ready = false,
+                examplesWithFeatures = paired.Count,
+                currentModel = currentModelId,
+                reason = "学習例のラベルが片方のクラスに偏っています。",
+            });
+            return Program.ExitSuccess;
+        }
+
+        var model = result.Model;
+        var metrics = model.Metrics;
+
+        CliJson.Write(new
+        {
+            command = "learn",
+            subcommand = "eval",
+            learningDirectory = paths.LearningDirectory,
+            ready = true,
+            examplesWithFeatures = paired.Count,
+            currentModel = currentModelId,
+            selected = new
+            {
+                kind = model.Kind.ToString(),
+                kindName = model.KindName,
+                modelId = model.ModelId,
+                accepted = result.Accepted,
+                reason = result.Reason,
+                metrics = MetricsJson(metrics),
+                decoder = DecoderJson(model.Decoder),
+            },
+            baseline = new
+            {
+                kind = "層A のみ（各折で学習し直す）",
+                metrics = MetricsJson(result.Baselines),
+            },
+            candidates = result.Candidates.Select(candidate => new
+            {
+                kind = candidate.Kind.ToString(),
+                kindName = candidate.KindName,
+                selected = candidate.Selected,
+                metrics = MetricsJson(candidate.Metrics),
+                decoder = DecoderJson(candidate.Decoder),
+            }).ToList(),
+        });
+
+        CliProgress.Info("学習の指標（録画単位の交差検証 " + paired.Count.ToString(CultureInfo.InvariantCulture) + " 本）");
+        CliProgress.Info("  素朴な基準（層A のみ）: " + MetricsLine(result.Baselines));
+        foreach (var candidate in result.Candidates)
+        {
+            CliProgress.Info("  " + (candidate.Selected ? "→ " : "  ") + candidate.KindName + ": " + MetricsLine(candidate.Metrics));
+        }
+
+        CliProgress.Info("  " + result.Reason);
+        if (currentModel is not null)
+        {
+            CliProgress.Info("  現行モデルの再現率: " + currentModel.Metrics.ClipRecall.ToString("P1", CultureInfo.InvariantCulture)
+                + " / 新モデル: " + metrics.ClipRecall.ToString("P1", CultureInfo.InvariantCulture));
+        }
+
+        return Program.ExitSuccess;
+    }
+
+    /// <summary>
+    /// 指定の動画に対する提案を出す（計画書 §8）。採用中のモデルが無ければ提案しない（I5）。
+    /// </summary>
+    private static async Task<int> SuggestAsync(CommandLine line)
+    {
+        var sourcePath = line.Positionals.Count > 1 ? line.Positionals[1] : null;
+        if (string.IsNullOrWhiteSpace(sourcePath))
+        {
+            throw new CliUsageException("learn suggest には元動画のパスを指定してください。");
+        }
+
+        if (!File.Exists(sourcePath))
+        {
+            throw new CliUsageException("元動画が見つかりません: " + sourcePath);
+        }
+
+        var paths = new ClipTrimPaths(line.Value("data-dir"));
+        paths.EnsureDirectories();
+        var examples = new LearningExampleStore(paths);
+        var features = new FeatureStore(paths);
+        var models = new ModelStore(paths);
+
+        var locator = MediaToolLocator.CreateDefault();
+        var probe = new FfprobeProbe(locator);
+        var indexer = new FfprobePacketIndexer(locator, probe);
+        var extractor = new BaseSignalExtractor(new FfmpegAudioFeatureExtractor(locator));
+
+        var index = await indexer.BuildAsync(sourcePath).ConfigureAwait(false);
+        var signals = await extractor.ExtractAsync(index).ConfigureAwait(false);
+        var grid = signals.Grid;
+
+        var modelId = models.CurrentModelId();
+        var model = modelId is null ? null : models.TryLoad(modelId);
+        var modelMissingReason = modelId is null ? "まだモデルがありません"
+            : "モデルを読み込めませんでした（" + modelId + "）";
+
+        // 層 A（位置の癖）はモデルに保存されていないので学習例から組み立てる。
+        var prior = PositionPrior.Empty;
+        var priorExamples = new List<LearningExample>();
+        var priorSignals = new List<BaseSignals>();
+        foreach (var example in examples.LoadAll())
+        {
+            if (!example.IsTrainable) continue;
+            var stored = features.TryLoad(example.SourceSha256);
+            if (stored is null) continue;
+            priorExamples.Add(example);
+            priorSignals.Add(stored);
+        }
+
+        if (priorExamples.Count >= PositionPrior.MinimumExamples)
+        {
+            prior = PositionPrior.Train(priorExamples, priorSignals);
+        }
+
+        var ranges = new List<object>();
+        if (model is not null && grid.Count > 0)
+        {
+            var recordingFeatures = FeatureBuilder.Build(signals);
+            var secondsPerTick = signals.Header.VideoTimeBaseDenominator > 0
+                ? (double)signals.Header.VideoTimeBaseNumerator / signals.Header.VideoTimeBaseDenominator
+                : 0;
+            var usedPrior = prior.IsInsufficient ? prior : prior.WithPreferredAnchor(model.Anchor);
+            var probabilities = model.Score(recordingFeatures, usedPrior, secondsPerTick);
+            foreach (var range in RangeDecoder.DecodeRanges(recordingFeatures, probabilities, model.Decoder))
+            {
+                var startSeconds = range.StartPts * secondsPerTick;
+                var endSeconds = range.EndPtsExclusive * secondsPerTick;
+                ranges.Add(new
+                {
+                    startPts = CliJson.S(range.StartPts),
+                    endPts = CliJson.S(range.EndPtsExclusive),
+                    startSeconds = Math.Round(startSeconds, 3),
+                    endSeconds = Math.Round(endSeconds, 3),
+                    seconds = Math.Round(endSeconds - startSeconds, 3),
+                    confidence = Math.Round(range.Confidence, 4),
+                });
+            }
+        }
+
+        CliJson.Write(new
+        {
+            command = "learn",
+            subcommand = "suggest",
+            source = sourcePath,
+            segments = grid.Count,
+            model = model is null
+                ? null
+                : new
+                {
+                    modelId = model.ModelId,
+                    kind = model.Kind.ToString(),
+                    kindName = model.KindName,
+                    clipRecall = Math.Round(model.Metrics.ClipRecall, 4),
+                    boundaryErrorMedianSegments = Math.Round(model.Metrics.BoundaryErrorMedianSegments, 2),
+                },
+            ranges,
+        });
+
+        CliProgress.Info("提案: " + Path.GetFileName(sourcePath)
+            + "（" + grid.Count.ToString(CultureInfo.InvariantCulture) + " セグメント）");
+        if (model is null)
+        {
+            CliProgress.Info("  " + modelMissingReason + "。提案は出しません（学習は fail-open。I5）。");
+        }
+        else
+        {
+            CliProgress.Info("  モデル: " + model.KindName + "（" + model.ModelId + "）");
+            CliProgress.Info("  提案: " + ranges.Count.ToString(CultureInfo.InvariantCulture) + " 件");
+            if (ranges.Count == 0)
+            {
+                // 0 件は異常ではない（この録画に残す価値がある区間が無い、という結論）。
+                // ただし学習例が少ない・別の種類の録画で学習した、という理由も多い。
+                CliProgress.Info("  この録画には残す区間が無い、と判定しました。");
+                CliProgress.Info("  学習例が少ない・別の種類の録画で学習した場合は、learn eval で指標を確認してください。");
+            }
+        }
+
+        return Program.ExitSuccess;
+    }
+
+    private static object MetricsJson(EvaluationMetrics metrics) => new
+    {
+        recordings = metrics.RecordingCount,
+        clipRecall = Math.Round(metrics.ClipRecall, 4),
+        clipPrecision = Math.Round(metrics.ClipPrecision, 4),
+        f2 = Math.Round(metrics.F2, 4),
+        boundaryErrorMedianSegments = Math.Round(metrics.BoundaryErrorMedianSegments, 2),
+        secondCoverage = Math.Round(metrics.SecondCoverage, 4),
+        unchangedRate = Math.Round(metrics.UnchangedRate, 4),
+        actualClips = metrics.ActualCount,
+        predictedClips = metrics.PredictedCount,
+    };
+
+    private static object DecoderJson(DecoderParameters decoder) => new
+    {
+        onPenalty = decoder.OnPenalty,
+        offPenalty = decoder.OffPenalty,
+        keepWeight = decoder.KeepWeight,
+        keepThreshold = decoder.KeepThreshold,
+        minimumLengthSeconds = Math.Round(decoder.MinimumLengthSeconds, 3),
+        maximumClipCount = decoder.MaximumClipCount,
+        mergeGapSeconds = Math.Round(decoder.MergeGapSeconds, 3),
+    };
+
+    private static string MetricsLine(EvaluationMetrics metrics) =>
+        "再現率 " + metrics.ClipRecall.ToString("P1", CultureInfo.InvariantCulture)
+        + " / 適合率 " + metrics.ClipPrecision.ToString("P1", CultureInfo.InvariantCulture)
+        + " / F2 " + metrics.F2.ToString("0.000", CultureInfo.InvariantCulture)
+        + " / 境界誤差の中央値 " + metrics.BoundaryErrorMedianSegments.ToString("0.##", CultureInfo.InvariantCulture)
+        + " セグメント";
 
     private static long DirectoryBytes(string directory)
     {
