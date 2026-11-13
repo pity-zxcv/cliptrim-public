@@ -136,6 +136,38 @@ public sealed class LearningContinuationTests : IDisposable
         Assert.Equal(AutomationLevel.Suggest, service.Current.Level);
     }
 
+[Fact]
+    public async Task 上限レベルは設定から変えられて判定に効く()
+    {
+        for (var i = 0; i < 30; i++)
+        {
+            var sha = HexSha(i);
+            _examples.Save(Example(sha, i, Commit(LearningOutcomeResult.Accepted)));
+            _features.Save(sha, Signals(i));
+        }
+
+        var store = new AppSettingsStore(_paths);
+        var service = new LearningSuggestionService(_examples, _features, _models, new AppSettingsAutomationLevels(store));
+        UseModel(service, "model-cap-1", recall: 0.95);
+
+        // 既定（上限なし）では 1 段ずつ上がる。
+        Assert.Equal(AutomationLevel.Queue, store.AutomationLevelCap);
+        Assert.Equal(AutomationLevel.Suggest, service.Panel.Level);
+
+        // 「収集中まで」に固定すると、目標が連続確認でも収集中で止まる（降格ではない）。
+        IAutomationLevelStore levels = new AppSettingsAutomationLevels(store);
+        levels.SetCap(AutomationLevel.Collecting);
+        await levels.SaveAsync();
+
+        var capped = service.Panel;
+        Assert.Equal(AutomationLevel.Collecting, capped.Cap);
+        Assert.Equal(AutomationLevel.Collecting, capped.Level);
+        Assert.True(capped.LimitedByCap);
+        Assert.False(capped.Demoted);
+        Assert.Null(capped.Notice);
+        Assert.Equal("学習 30 本・収集中", capped.Headline);
+    }
+
     [Fact]
     public async Task 学習パネルの直近10本の文が組み立てられる()
     {
@@ -245,6 +277,37 @@ public sealed class LearningContinuationTests : IDisposable
         Assert.Equal(3, _models.Generations().Count);
         Assert.Equal(adopted, _models.Generations()[^1]);
         Assert.NotNull(_models.TryLoad(adopted!));
+    }
+
+[Fact]
+    public async Task パネルの口からこの録画を除外して戻せる()
+    {
+        for (var i = 0; i < 12; i++)
+        {
+            var sha = HexSha(i);
+            _examples.Save(Example(sha, i, Commit(LearningOutcomeResult.Accepted)));
+            _features.Save(sha, Signals(i));
+        }
+
+        // WinUI から見える口（ILearningPanelProvider）だけで操作できること。
+        ILearningPanelProvider panel = new LearningSuggestionService(_examples, _features, _models);
+        var target = HexSha(3);
+
+        Assert.True(await panel.ExcludeFromTrainingAsync(target));
+        Assert.True(_examples.TryLoad(target)!.ExcludedFromTraining);
+        // 除外しても「直近 10 本の実績」は消さない（実績は実際の使用なので残す）。
+        Assert.Equal(10, panel.Current.Recent.RecordingCount);
+        // 学習例の数は「学習に使える本数」なので 1 本減る。
+        Assert.Equal(11, panel.Current.ExampleCount);
+
+        Assert.True(await panel.IncludeInTrainingAsync(target));
+        Assert.False(_examples.TryLoad(target)!.ExcludedFromTraining);
+        // 戻したので判定も 12 本に戻る（キャッシュが学習例の数で見分け直す）。
+        Assert.Equal(12, panel.Current.ExampleCount);
+
+        await panel.ForgetAllAsync();
+        Assert.Empty(_examples.LoadAll());
+        Assert.Equal(AutomationLevel.Collecting, panel.Current.Level);
     }
 
     [Fact]

@@ -166,6 +166,10 @@ internal sealed class AppHost
             LearningRecorder = learningRecorder,
             ClipSuggestion = suggestionService,
             LearningStatus = suggestionService,
+            // 学習パネルの材料（条件文・直近 10 本の実績・通知）は Core の LearningPanelView から出す。
+            // 上限レベルと CV のしきい値は settings.json に保存し、判定に効かせる（§5.7）。
+            LearningPanel = suggestionService,
+            AutomationLevels = settings,
         };
 
         _view = new MainView(Services);

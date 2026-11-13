@@ -42,10 +42,11 @@ public sealed class LearningSuggestionService : IClipSuggestionService, ILearnin
     /// </summary>
     private AutomationLevel _level;
 
-    /// <summary>学習パネルの材料のキャッシュ（モデル ID と学習例数で見分ける）。</summary>
+    /// <summary>学習パネルの材料のキャッシュ（モデル ID・学習例数・上限設定で見分ける）。</summary>
     private LearningPanelView? _snapshot;
     private string _snapshotModelId = string.Empty;
     private int _snapshotTrainable = -1;
+    private string _snapshotSettings = string.Empty;
 
     private TrainedModel? _cachedModel;
     private string? _cachedModelId;
@@ -409,12 +410,17 @@ public sealed class LearningSuggestionService : IClipSuggestionService, ILearnin
         var modelId = model?.ModelId ?? string.Empty;
         var examples = _examples.LoadAll();
         var trainable = examples.Count(example => example.IsTrainable);
+        var settings = _levelSettings?.Current ?? AutomationLevelSettings.Default;
 
-        // 同じモデル・同じ学習例なら、前回の判定をそのまま返す。
+        // 上限やしきい値を変えたら判定し直す（設定 → パネルへすぐ反映する）。
+        var settingsKey = SettingsKey(settings);
+
+        // 同じモデル・同じ学習例・同じ設定なら、前回の判定をそのまま返す。
         // これをしないと「1 段ずつ」の意味が無くなり、画面の再読み込みだけでレベルが進む。
         if (_snapshot is not null
             && string.Equals(_snapshotModelId, modelId, StringComparison.Ordinal)
-            && _snapshotTrainable == trainable)
+            && _snapshotTrainable == trainable
+            && string.Equals(_snapshotSettings, settingsKey, StringComparison.Ordinal))
         {
             return _snapshot;
         }
@@ -424,7 +430,6 @@ public sealed class LearningSuggestionService : IClipSuggestionService, ILearnin
             model?.Metrics.ClipRecall ?? 0,
             model?.Metrics.BoundaryErrorMedianSegments ?? 0);
 
-        var settings = _levelSettings?.Current ?? AutomationLevelSettings.Default;
         var decision = AutomationPolicy.Evaluate(assessment, settings.Cap, settings.Thresholds, _level);
         _level = decision.Level;
 
@@ -435,8 +440,18 @@ public sealed class LearningSuggestionService : IClipSuggestionService, ILearnin
         _snapshot = snapshot;
         _snapshotModelId = modelId;
         _snapshotTrainable = trainable;
+        _snapshotSettings = settingsKey;
         return snapshot;
     }
+
+    /// <summary>設定の違いで判定が変わるものだけを集めたキー。</summary>
+    private static string SettingsKey(AutomationLevelSettings settings) => string.Create(
+        System.Globalization.CultureInfo.InvariantCulture,
+        $"{(int)settings.Cap}|{settings.Thresholds.SuggestExamples}|{settings.Thresholds.SuggestRecall:0.###}"
+        + $"|{settings.Thresholds.DraftExamples}|{settings.Thresholds.DraftRecall:0.###}"
+        + $"|{settings.Thresholds.DraftMaximumBoundaryError:0.###}|{settings.Thresholds.DraftMaximumRejectionRate:0.###}"
+        + $"|{settings.Thresholds.QueueExamples}|{settings.Thresholds.QueueMinimumUnchangedRate:0.###}"
+        + $"|{settings.Thresholds.QueueMaximumManualAdded}");
 
     /// <summary>学習に使うデータが変わったので、層 A のキャッシュを作り直させる。</summary>
     private void InvalidateLearningCache()

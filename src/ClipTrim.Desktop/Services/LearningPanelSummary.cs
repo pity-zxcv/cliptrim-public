@@ -25,9 +25,15 @@ public interface IAutomationLevelSettings
 /// <see cref="IAutomationLevelStore"/>（<c>settings.json</c>）を自動化レベルの設定として読む。
 /// </summary>
 /// <remarks>
+/// <para>
 /// 設定の保存は <c>AppSettingsStore.SaveAsync</c> がまとめて行う（学習専用の保存は作らない）。
+/// </para>
+/// <para>
+/// 読み（<see cref="IAutomationLevelSettings"/>）だけでなく、上限の変更（<see cref="IAutomationLevelStore"/>）
+/// も同じ値を指すようにしてある。どちらの型で受け取っても同じ設定を読み書きできる。
+/// </para>
 /// </remarks>
-public sealed class AppSettingsAutomationLevels : IAutomationLevelSettings
+public sealed class AppSettingsAutomationLevels : IAutomationLevelSettings, IAutomationLevelStore
 {
     private readonly IAutomationLevelStore _settings;
 
@@ -37,6 +43,20 @@ public sealed class AppSettingsAutomationLevels : IAutomationLevelSettings
     }
 
     /// <inheritdoc />
-    public AutomationLevelSettings Current =>
-        new(_settings.Cap, _settings.Thresholds.Normalized());
+    public AutomationLevelSettings Current => new(_settings.Cap, _settings.Thresholds.Normalized());
+
+    /// <inheritdoc />
+    public AutomationLevel Cap => _settings.Cap;
+
+    /// <inheritdoc />
+    public AutomationThresholds Thresholds => _settings.Thresholds;
+
+    /// <inheritdoc />
+    public void SetCap(AutomationLevel cap) => _settings.SetCap(cap);
+
+    /// <inheritdoc />
+    public void SetThresholds(AutomationThresholds? thresholds) => _settings.SetThresholds(thresholds);
+
+    /// <inheritdoc />
+    public Task SaveAsync(CancellationToken cancellationToken = default) => _settings.SaveAsync(cancellationToken);
 }

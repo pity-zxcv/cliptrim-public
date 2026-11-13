@@ -208,7 +208,7 @@ UiHarness **41 件**成功（新規1件: 未確認1件で保存不可 → 承認
 | 確認モード（`Views/SuggestionReviewPanel.xaml`） | 「提案 2 / 3 を確認済み」、プレビューの進み具合、［承認］［もう一度再生］［却下］。全件承認で保存ボタンへフォーカス（`MainViewModel.SaveRequested`）。右パネルと狭い幅の両方に置く。 |
 | 一覧カード（`Views/ClipCard.xaml`） | 状態バッジ「提案・未確認」「提案・確認済み」。行の投影（`ClipCardState`）に提案の項目が無いため、編集セッションから `MainView.SuggestionBadgeFor` で引く。 |
 | 削除確認（`Views/DiscardReviewPanel.xaml`） | §6.4 の「捨てる部分の確認」。捨てる区間の帯（幅は長さに比例・サムネイルは既存の帯キャッシュ）、見逃し候補の［再生］［残さない］、未確認の理由。右パネルと狭い幅の両方に置く。 |
-| 学習（`Views/LearningPanel.xaml`・ヘッダーのチップ） | ヘッダーに `LearningStatus.Summary`（「学習 12 本・提案」）のチップ。学習ページはレベル・次のレベルまでの残り本数・いまのモデル。学習が無効（`ILearningStatusProvider` が null）ならチップもページも出さない。 |
+| 学習（`Views/LearningPanel.xaml`・ヘッダーのチップ） | ヘッダーに `LearningStatus.Summary`（「学習 12 本・提案」）のチップ。学習ページは Core の `ILearningPanelProvider`（`LearningPanelView`）から、レベル・次のレベルまでの条件文・直近 10 本の実績文・モデル・昇降格の 1 行をそのまま表示。上限レベルの選択（`IAutomationLevelStore`）、モデルを戻す・学習データを消去（`ILearningStatusProvider`）も同じパネルに置いた。口が来ていない環境では ViewModel の `LearningStatus` だけで最小表示し、無ければパネル自体を出さない。 |
 
 配色はテーマのニュートラルだけで、**提案に新しいアクセント色は足していない**（破線・斜線・「提案」ラベルで区別）。
 スコア帯も濃淡のみ。タイムラインの高さは 144 → **152 DIP**（8 DIP のスコア帯を追加）。
@@ -233,11 +233,17 @@ Core 271 / Media 109 / Storage 153 も成功（Integration は M4 が作業中�
 
 | 欲しいもの | 使う場所 | いまの回避 |
 | --- | --- | --- |
+| 残っているもの | 使う場所 | いまの回避 |
+| --- | --- | --- |
 | `ClipCardState`（または `ClipItemViewModel`）の `IsSuggested` / `IsAwaitingReview` | 一覧の提案バッジ | 画面側で `ClipsState` から引いている |
-| `ILearningStatusProvider.Changed` の購読と `nameof(LearningStatus)` の通知 | 学習チップ・学習ページの更新 | 更新契機が事実上「開いたとき」だけ |
-| 学習パネルの 1 画面分（文字列としての条件文・直近 10 本の実績文） | 学習ページ §7.3 | M4 の `LearningPanelSummary`（`ClipTrim.Desktop`）は WinUI から参照できないため、`LearningStatus` の数値だけを出している（**しきい値の直書きはしていない**） |
-| 上限レベルの選択 / モデルを戻す / 学習データを消去 / この録画を除外 | 学習ページの操作 | 口が無いのでボタンを置いていない |
-| レベル 1 到達時の「1 回だけ」の通知 | 通知帯 | 常設の状態文（`SuggestionStatusText`）で代用 |
+| `ILearningStatusProvider.Changed` の購読と `nameof(LearningStatus)` の通知 | ヘッダーのチップ（`LearningStatus.Summary`）の更新 | 更新契機が事実上「開いたとき」だけ（学習パネル側は `ILearningPanelProvider.Changed` で即更新する） |
+| AppHost の `LearningPanel` / `AutomationLevels` の配線（`UiServices` には口がある） | 学習パネルの全項目 | 未配線なので、今は ViewModel の `LearningStatus` による最小表示 |
+| 「この録画を学習から除外」 | 学習ページの操作 | 画面から呼べる口が無い（`ILearningRecorder` / `ILearningStatusProvider` に無い）。`LearningSuggestionService.ExcludeFromTrainingAsync` は Desktop 側 |
+| レベル 1 到達時の「1 回だけ」の通知（`LearningPanelView.Notice`） | 通知帯 | パネル内に 1 行だけ出す（通知帯の 1 回案内は VM 側の状態が要る） |
+
+**解決済み**: M4 が学習パネルの型を Core（`ClipTrim.Core.Learning`）へ移し、`UiServices.LearningPanel` /
+`UiServices.AutomationLevels` ができたので、パネルは `LearningPanelView`（条件文・直近 10 本の実績文つき）を
+Core から直接受け取れるようになった。**しきい値の直書きはしていない**（設定で変わるため）。
 
 ## 1. 実装した構成
 

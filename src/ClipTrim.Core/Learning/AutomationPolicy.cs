@@ -224,6 +224,23 @@ public interface ILearningPanelProvider
 
     /// <summary>学習の状態が変わった（モデルを採用した・巻き戻した・消去した）。</summary>
     event EventHandler<LearningPanelView>? Changed;
+
+    /// <summary>
+    /// この録画を学習から除外する（学習パネルの「この録画を学習から除外」。docs §6.5）。
+    /// 記録は消さず <see cref="LearningExample.ExcludedFromTraining"/> を立てるだけ。
+    /// </summary>
+    /// <returns>実際に切り替えたとき true（学習例が無い・すでに除外済みのときは false）。</returns>
+    Task<bool> ExcludeFromTrainingAsync(string sourceSha256, CancellationToken cancellationToken = default);
+
+    /// <summary>この録画の除外を取り消す（学習パネルの「学習に戻す」）。</summary>
+    /// <returns>実際に切り替えたとき true。</returns>
+    Task<bool> IncludeInTrainingAsync(string sourceSha256, CancellationToken cancellationToken = default);
+
+    /// <summary>直前のモデルへ戻す（学習パネルの「モデルを戻す」）。</summary>
+    Task RollbackModelAsync(CancellationToken cancellationToken = default);
+
+    /// <summary>学習データとモデルをすべて消す（学習パネルの「学習データを消去」）。</summary>
+    Task ForgetAllAsync(CancellationToken cancellationToken = default);
 }
 
 /// <summary>
