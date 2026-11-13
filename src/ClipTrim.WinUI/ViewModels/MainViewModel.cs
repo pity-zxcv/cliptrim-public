@@ -522,7 +522,12 @@ public sealed class MainViewModel
     public void ConfigureLearning(IClipSuggestionService? suggestions, ILearningStatusProvider? status)
     {
         _suggestionService = suggestions;
-        _learningStatus = status;
+        if (!ReferenceEquals(_learningStatus, status))
+        {
+            if (_learningStatus is not null) _learningStatus.Changed -= OnLearningStatusChanged;
+            _learningStatus = status;
+            if (_learningStatus is not null) _learningStatus.Changed += OnLearningStatusChanged;
+        }
         HookLearningPanel();
         OnPropertiesChanged(
             nameof(LearningLevel),
@@ -538,6 +543,59 @@ public sealed class MainViewModel
             nameof(LearningCap),
             nameof(HasLearningPanel));
         UpdateCommandStates();
+        MaybeShowLevelOneNotice();
+    }
+
+    /// <summary>
+    /// 学習の状態が変わった（バックグラウンドの再学習・モデル採用・巻き戻し・消去）。
+    /// どのスレッドから来ても UI スレッドへ渡し、ヘッダーのチップを更新する。
+    /// </summary>
+    private void OnLearningStatusChanged(object? sender, LearningStatus status)
+    {
+        _ui.Post(() =>
+        {
+            if (_disposed) return;
+            OnPropertiesChanged(
+                nameof(LearningStatus),
+                nameof(LearningLevel),
+                nameof(SuggestionStatusText));
+            MaybeShowLevelOneNotice();
+        });
+    }
+
+    private bool _levelOneNoticeShownThisRun;
+
+    /// <summary>
+    /// 学習が「提案」（レベル 1）に初めて届いたとき、通知帯で 1 回だけ案内する。
+    /// 案内済みは settings.json に記憶し、以後は出さない（降格して再び届いても出さない）。
+    /// </summary>
+    private void MaybeShowLevelOneNotice()
+    {
+        if (_levelOneNoticeShownThisRun) return;
+        if (_learningStatus is not { } status || status.Current.Level < AutomationLevel.Suggest) return;
+        if (_services.Settings?.LevelOneNoticeShown == true)
+        {
+            _levelOneNoticeShownThisRun = true;
+            return;
+        }
+
+        _levelOneNoticeShownThisRun = true;
+        _notification.SetResult("学習が進み、切り方の提案が出せるようになりました。提案は、プレビューで確かめて承認するまで保存されません");
+        _ = PersistLevelOneNoticeAsync();
+    }
+
+    private async Task PersistLevelOneNoticeAsync()
+    {
+        if (_services.Settings is not { } settings) return;
+        try
+        {
+            settings.SetLevelOneNoticeShown(true);
+            await settings.SaveAsync().ConfigureAwait(false);
+        }
+        catch (Exception)
+        {
+            // 記憶できなくても、今回の起動では 1 回しか出さない。
+        }
     }
 
     /// <summary>
@@ -637,6 +695,12 @@ public sealed class MainViewModel
 
     /// <summary>学習の状態（任意。null なら学習の表示を出さない）。</summary>
     public LearningStatus? LearningStatus => _learningStatus?.Current;
+
+    /// <summary>
+    /// いま開いている録画の SHA-256（索引の完成前・取れないときは null）。
+    /// 「この録画を学習に使わない」の対象の特定に使う。
+    /// </summary>
+    public string? SourceSha256 => _index?.Source is { } source && !string.IsNullOrEmpty(source.Sha256) ? source.Sha256 : null;
 
     /// <summary>学習の状態を表示できるか（ILearningStatusProvider が接続されているか）。</summary>
     public bool HasLearningStatus => _learningStatus is not null;
@@ -1431,6 +1495,7 @@ public sealed class MainViewModel
         _indexCts?.Dispose();
         _indexCts = null;
         _index = null;
+        OnPropertyChanged(nameof(SourceSha256));
         _planner = null;
         _session = null;
         _clips = ClipSet.Empty;
@@ -1594,6 +1659,7 @@ public sealed class MainViewModel
             }
             await EnsureUiThreadAsync().ConfigureAwait(false);
             _index = index;
+            OnPropertyChanged(nameof(SourceSha256));
             _planner = new CutPlanner(index);
             _videoTimeBase = index.Video.TimeBase;
             _videoEndPts = index.Video.EndPts;
@@ -2065,7 +2131,8 @@ public sealed class MainViewModel
     {
         _playingClipEndPts = null;
         // 提案のプレビュー中にシークしたら未完了に戻す（§6.2。境界確認再生の自動シークは除く）。
-        if (_review.Phase is ReviewPhase.Head or ReviewPhase.Tail or ReviewPhase.Middle) _review.NotifySeeked();
+        // 完了後のシークは「利用者が自分で操作し始めた」印として、承認後の自動プレビューを止めるために知らせる。
+        if (_review.Phase is ReviewPhase.Head or ReviewPhase.Tail or ReviewPhase.Middle or ReviewPhase.Completed) _review.NotifySeeked();
         var clamped = Math.Clamp(pts, 0, Math.Max(0, _videoEndPts - _frameDuration));
         _playheadPts = clamped;
         OnPropertiesChanged(nameof(PositionText), nameof(FrameText), nameof(PlayheadSeconds));
@@ -2108,6 +2175,20 @@ public sealed class MainViewModel
         await ApplySpeedAsync().ConfigureAwait(true);
     }
 
+    /// <summary>提案のプレビュー再生（先頭 → 中間 → 末尾）が流れている最中か。</summary>
+    private bool IsReviewPreviewRunning => _review.Phase is ReviewPhase.Head or ReviewPhase.Middle or ReviewPhase.Tail;
+
+    /// <summary>
+    /// 提案のプレビュー中は J / L で速度を変えない。確認は「最後まで流れた」ことが承認の条件で、
+    /// 手順が持つ速度を利用者が変えると、見たことにならないため（docs/auto-cut-learning-plan.md §6.2）。
+    /// </summary>
+    private bool BlockShuttleDuringReview()
+    {
+        if (!IsReviewPreviewRunning) return false;
+        _notification.SetResult("提案のプレビュー中は速度を変えられません（K か Space で一時停止）");
+        return true;
+    }
+
     /// <summary>
     /// L: 順方向に再生する。止まっているなら 1× で再生を始め（遅い速度を選んでいても 1× に戻す）、
     /// 再生中に押すたびに 1× → 2× → 4× → 8× と速くする（上限 8×）。
@@ -2115,6 +2196,7 @@ public sealed class MainViewModel
     private async Task ShuttleForwardAsync()
     {
         if (!CanPlay) return;
+        if (BlockShuttleDuringReview()) return;
         var playing = _services.Playback.State == PlaybackState.Playing;
         if (!playing)
         {
@@ -2141,6 +2223,12 @@ public sealed class MainViewModel
     private async Task ShuttlePauseAsync()
     {
         if (!CanPlay) return;
+        if (IsReviewPreviewRunning)
+        {
+            // 提案のプレビュー中は速度を変えない（プレビューの手順が速度を持っている）。止めるだけ。
+            await _services.Playback.PauseAsync().ConfigureAwait(true);
+            return;
+        }
         await _services.Playback.PauseAsync().ConfigureAwait(true);
         await SetSpeedIndexAsync(NormalSpeedIndex).ConfigureAwait(true);
     }
@@ -2152,6 +2240,7 @@ public sealed class MainViewModel
     private async Task ShuttleReverseAsync()
     {
         if (!CanPlay) return;
+        if (BlockShuttleDuringReview()) return;
         if (_services.Playback.State == PlaybackState.Playing)
         {
             if (_speedIndex > NormalSpeedIndex)
@@ -2729,7 +2818,9 @@ public sealed class MainViewModel
             overlapping,
             saved,
             changedAfterSave,
-            status);
+            status,
+            clip.Origin == ClipOrigin.Suggested,
+            clip.IsAwaitingReview);
     }
 
     private static string KeyOf(CutRange clip) => clip.Id + ":" + clip.StartPts + ":" + clip.EndPts;
@@ -4150,6 +4241,8 @@ public sealed class MainViewModel
         _services.Playback.PositionChanged -= OnPlaybackPosition;
         _services.Playback.StateChanged -= OnPlaybackStateChanged;
         _services.SourceDeletion.StateChanged -= OnStrongVerificationChanged;
+        if (_learningStatus is not null) _learningStatus.Changed -= OnLearningStatusChanged;
+        if (_learningPanel is not null) _learningPanel.Changed -= OnLearningPanelChanged;
 
         // 終了時の最終保存。自動保存のデバウンスが終わる前に状態を確実に残す（ui-spec §11）。
         FlushSessionNow();

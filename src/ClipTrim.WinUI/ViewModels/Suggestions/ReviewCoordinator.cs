@@ -102,6 +102,13 @@ public sealed class ReviewCoordinator : IDisposable
     private int _spanIndex;
     private long _lastPositionPts;
     private bool _pauseRequested;
+
+    /// <summary>
+    /// プレビューが最後まで流れた後に、利用者がシークや再生を始めた。
+    /// 承認後に次のプレビューを自動で始めるのは、利用者が手を出していないときだけ。
+    /// </summary>
+    private bool _userTookOverAfterCompletion;
+
     private double _previousSpeed = 1.0;
     private ReviewPhase _phase = ReviewPhase.None;
     private string _interruptReason = string.Empty;
@@ -241,6 +248,7 @@ public sealed class ReviewCoordinator : IDisposable
         _plan = BuildPlan(clip);
         _spanIndex = 0;
         _phase = ReviewPhase.Head;
+        _userTookOverAfterCompletion = false;
         _interruptReason = string.Empty;
         _pauseRequested = false;
         _previousSpeed = _target.PlaybackSpeed;
@@ -265,6 +273,7 @@ public sealed class ReviewCoordinator : IDisposable
         if (Session is not { } session) return false;
 
         var clipId = _plan!.ClipId;
+        var autoStartNext = !_userTookOverAfterCompletion;
         var result = session.SetReview(clipId, ReviewState.Approved);
         _plan = null;
         _phase = ReviewPhase.None;
@@ -281,8 +290,50 @@ public sealed class ReviewCoordinator : IDisposable
         _target.NotifyReviewStateChanged();
         _target.UpdateCommandStates();
         _target.NotifyResult("提案を承認しました");
-        if (session.PendingReviewCount == 0) _target.NotifyAllReviewed();
+        if (session.PendingReviewCount == 0)
+        {
+            _target.NotifyAllReviewed();
+            return true;
+        }
+
+        // 次の未確認の提案へ対象を移す。利用者が手を出していなければ、そのプレビューも自動で始める
+        // （N → 見る → A → 次が始まる → A …）。承認そのものは常に人の A 操作で、自動なのは再生の開始だけ（I2・I3）。
+        _ = MoveToNextAfterApprovalAsync(clipId, autoStartNext);
         return true;
+    }
+
+    /// <summary>承認した次の未確認クリップを対象にし、<paramref name="autoStart"/> ならプレビューも始める。</summary>
+    private async Task MoveToNextAfterApprovalAsync(Guid approvedId, bool autoStart)
+    {
+        try
+        {
+            if (_disposed || Session is not { } session) return;
+            if (FindNextPendingClip(session, approvedId) is not { } nextId) return;
+
+            if (session.State.TargetClipId != nextId)
+            {
+                var selected = session.SetTarget(nextId);
+                if (selected.Changed)
+                {
+                    _target.ApplyReviewEdit(selected);
+                    _target.NotifyReviewStateChanged();
+                }
+            }
+
+            if (autoStart)
+            {
+                _target.NotifyResult("提案を承認しました。次の提案のプレビューを始めます");
+                await StartPreviewAsync(nextId).ConfigureAwait(false);
+            }
+            else
+            {
+                _target.NotifyResult("提案を承認しました。次の提案を選びました（N キーでプレビュー）");
+            }
+        }
+        catch (Exception)
+        {
+            // 次の提案へ進めなくても、承認は済んでいる。N キーで続けられる。
+        }
     }
 
     /// <summary>却下する（提案クリップを一覧から削除する）。学習記録には rejected が残る（M1）。</summary>
@@ -305,6 +356,17 @@ public sealed class ReviewCoordinator : IDisposable
         _target.UpdateCommandStates();
         if (!result.Changed) return false;
         _target.NotifyResult("提案を却下しました");
+
+        // 続けて確認できるよう、次の未確認の提案を対象にする（プレビューは自動で始めない）。
+        if (FindNextPendingClip(session, id) is { } nextId && session.State.TargetClipId != nextId)
+        {
+            var selected = session.SetTarget(nextId);
+            if (selected.Changed)
+            {
+                _target.ApplyReviewEdit(selected);
+                _target.NotifyReviewStateChanged();
+            }
+        }
         return true;
     }
 
@@ -314,7 +376,13 @@ public sealed class ReviewCoordinator : IDisposable
     public void NotifySeeked()
     {
         if (_disposed) return;
-        if (_phase is ReviewPhase.None or ReviewPhase.Completed or ReviewPhase.Interrupted) return;
+        if (_phase == ReviewPhase.Completed)
+        {
+            // 完了後に自分でシークした。承認はできるが、次のプレビューは自動で始めない。
+            _userTookOverAfterCompletion = true;
+            return;
+        }
+        if (_phase is ReviewPhase.None or ReviewPhase.Interrupted) return;
         Interrupt("シークしたため確認が未完了になりました（もう一度プレビューしてください）");
     }
 
@@ -399,6 +467,12 @@ public sealed class ReviewCoordinator : IDisposable
     public void OnPlaybackStateChanged(PlaybackState state)
     {
         if (_disposed) return;
+        if (_phase == ReviewPhase.Completed && state is PlaybackState.Playing)
+        {
+            // 完了後に利用者が再生を始めた。次のプレビューは自動で始めない。
+            _userTookOverAfterCompletion = true;
+            return;
+        }
         if (_phase is ReviewPhase.None or ReviewPhase.Completed or ReviewPhase.Interrupted) return;
         if (state is PlaybackState.Playing) return;
 
@@ -441,6 +515,7 @@ public sealed class ReviewCoordinator : IDisposable
 
         if (_disposed) return;
         _pauseRequested = false;
+        _userTookOverAfterCompletion = false;
         _phase = ReviewPhase.Completed;
         _target.NotifyReviewStateChanged();
         _target.UpdateCommandStates();

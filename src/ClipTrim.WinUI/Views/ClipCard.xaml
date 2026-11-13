@@ -54,8 +54,8 @@
                                VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
                     <!-- 提案の状態バッジ（docs/auto-cut-learning-plan.md §7.2。文字で示すので色だけに頼らない） -->
                     <Border Grid.Column="2" Style="{StaticResource CT.Chip}" Margin="0,2,0,0"
-                            Visibility="{Binding BadgeText, ElementName=CardRoot, Converter={StaticResource TextToVisible}}">
-                        <TextBlock Text="{Binding BadgeText, ElementName=CardRoot}" Style="{StaticResource CT.KeyCapText}" />
+                            Visibility="{Binding SuggestionBadgeText, Converter={StaticResource TextToVisible}}">
+                        <TextBlock Text="{Binding SuggestionBadgeText}" Style="{StaticResource CT.KeyCapText}" />
                     </Border>
                     <TextBlock Grid.Column="3" Text="{Binding StatusText}" Style="{StaticResource CT.Meta}"
                                VerticalAlignment="Center" MinWidth="56" TextAlignment="Right" />

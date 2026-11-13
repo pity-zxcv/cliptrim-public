@@ -57,6 +57,9 @@ internal static class Program
         await Run("MainViewModel: Undo / Redo と S 分割", TestUndoAndSplit);
         await Run("再生: J / K / L のシャトルと速度の状態機械（Space は従来どおり）", TestShuttleKeys);
         await Run("MainViewModel: 末尾から N 秒を残す（吸着・Undo・秒数の記憶）", TestKeepLastSeconds);
+        await Run("確認モード: N → 見る → A → 次が自動で始まり、最後は Ctrl+Enter で保存（キーボードだけ）", TestReviewKeyboardFlow);
+        await Run("確認モード: 完了後に自分で操作したら次は自動で始めない・プレビュー中は速度を変えない", TestReviewTakeover);
+        await Run("学習の状態: Changed でチップを更新し破棄で購読を外す・レベル 1 の案内は 1 回だけ", TestLearningStatusAndNotice);
         await Run("MainViewModel: 保存結果の「再生」は出力ファイルを開き、終了で元動画へ戻る", TestOutputPlayback);
         await Run("MainViewModel: GPU再生の失敗 → CPUで再生 / 再試行の導線", TestPlaybackFailure);
         await Run("MainViewModel: 最近使った動画（最大10件・起動時に一覧）", TestRecentVideos);
@@ -2548,6 +2551,230 @@ internal static class Program
         using var oddVm = new MainViewModel(oddServices);
         CheckEqual(oddVm.KeepLastSecondsValue, 30, "40 秒は 30 秒へ丸める");
         Console.WriteLine($"      実測: 30 秒指定 → {seconds:0.00} 秒 / 90 秒指定 → {long90:0.00} 秒（開始は安全境界）");
+    }
+
+    // ---------------- 確認モードの流れ ----------------
+
+    private static async Task PressAsync(MainViewModel vm, UiKey key, bool control = false)
+    {
+        Check(ShortcutTable.TryRoute(new KeyChord(key, Control: control), FocusContext.AppSurface, out var command), key + " がキー表にある");
+        await vm.ExecuteCommandAsync(command);
+    }
+
+    /// <summary>プレビューを最後まで流したことにする（位置を 0.5 秒ずつ通知して終端まで）。</summary>
+    private static async Task WatchPreviewAsync(FakePlaybackController playback, MainViewModel vm, CutRange clip, double alreadyWatchedSeconds = 0)
+    {
+        var step = _tick(0.5);
+        for (var pts = clip.StartPts!.Value + _tick(alreadyWatchedSeconds) + step; pts < clip.EndPts!.Value; pts += step) playback.PublishPosition(pts, false);
+        playback.PublishPosition(clip.EndPts!.Value, false);
+        await WaitUntil(() => vm.CanApproveSuggestion, TimeSpan.FromSeconds(2), "プレビューが最後まで流れて承認できる");
+    }
+
+    /// <summary>提案クリップを 3 件（各 8 秒前後）置いた画面を作る。</summary>
+    private static async Task<(MainViewModel Vm, FakePlaybackController Playback, IEditSession Session, List<CutRange> Clips)> OpenWithSuggestionsAsync()
+    {
+        var (baseServices, _, _) = CreateServices();
+        IEditSession? session = null;
+        var services = baseServices with
+        {
+            EditSessionFactory = (index, planner, initial) =>
+            {
+                session = baseServices.CreateEditSession(index, planner, initial);
+                return session;
+            },
+        };
+        var playback = (FakePlaybackController)services.Playback;
+        playback.AutoAdvance = false;
+        var vm = new MainViewModel(services);
+        await vm.OpenAsync(FakeMediaProbe.SamplePath);
+        Check(session is not null, "編集セッションができている");
+
+        var boundaries = vm.Timeline.BoundaryPts;
+        foreach (var startSeconds in new[] { 10, 50, 90 })
+        {
+            var startPts = boundaries.First(b => b >= _tick(startSeconds));
+            var endPts = boundaries.First(b => b >= startPts + _tick(8));
+            Check(session!.AddSuggestedClip(startPts, endPts, Guid.NewGuid()).Changed, "提案クリップを置けた");
+        }
+        var clips = session!.State.OrderedClips.ToList();
+        CheckEqual(clips.Count, 3, "提案クリップ 3 件");
+        vm.RefreshExportGateForTests();
+        CheckEqual(vm.PendingReviewCount, 3, "未確認 3 件");
+        // 対象なし（Esc の状態）から始める。N は対象の次の未確認から数えるため、先頭の提案から確認できる。
+        await vm.ExecuteCommandAsync(UiCommand.ClearTarget);
+        CheckEqual(session.State.TargetClipId, (Guid?)null, "対象なし");
+        return (vm, playback, session, clips);
+    }
+
+    /// <summary>
+    /// キーボードだけで通せる: N（最初のプレビュー）→ 最後まで見る → A → 次の提案が自動でプレビューされる → … →
+    /// 全件承認で保存へフォーカス → Ctrl+Enter。承認は常に A の操作で、プレビューを見ないと承認できない（I2）。
+    /// </summary>
+    private static async Task TestReviewKeyboardFlow()
+    {
+        var (vm, playback, session, clips) = await OpenWithSuggestionsAsync();
+        using var _ = vm;
+        var saveRequested = 0;
+        vm.SaveRequested += (_, _) => saveRequested++;
+
+        // まだ何も見ていない: A は効かない。
+        await PressAsync(vm, UiKey.A);
+        CheckEqual(vm.PendingReviewCount, 3, "プレビュー前の A は承認しない");
+
+        await PressAsync(vm, UiKey.N);
+        CheckEqual(vm.ReviewClipId, (Guid?)clips[0].Id, "N で最初の未確認を対象にしてプレビュー");
+        CheckEqual(playback.State, PlaybackState.Playing, "プレビュー再生が始まる");
+        CheckEqual(playback.CurrentPts, clips[0].StartPts!.Value, "再生位置は 1 件目の開始");
+
+        // カード行の状態が VM から出る（画面側の探索は不要）。
+        var row0 = vm.Clips.Single(c => c.Id == clips[0].Id);
+        Check(row0.IsSuggested && row0.IsAwaitingReview, "未確認の提案行");
+        CheckEqual(row0.SuggestionBadgeText, "提案・未確認", "バッジ（未確認）");
+
+        // 途中まで見ただけでは承認できない。
+        for (var i = 1; i <= 4; i++) playback.PublishPosition(clips[0].StartPts!.Value + _tick(0.5 * i), false);
+        await PressAsync(vm, UiKey.A);
+        CheckEqual(vm.PendingReviewCount, 3, "最後まで見る前の A は承認しない");
+
+        for (var i = 0; i < 3; i++)
+        {
+            var clip = clips[i];
+            CheckEqual(vm.ReviewClipId, (Guid?)clip.Id, (i + 1) + " 件目をプレビュー中");
+            await WatchPreviewAsync(playback, vm, clip, alreadyWatchedSeconds: i == 0 ? 2.0 : 0.0);
+            await PressAsync(vm, UiKey.A);
+            CheckEqual(vm.PendingReviewCount, 2 - i, (i + 1) + " 件目の承認で未確認が減る");
+
+            if (i < 2)
+            {
+                var next = clips[i + 1];
+                await WaitUntil(() => vm.ReviewClipId == next.Id, TimeSpan.FromSeconds(2), "次の提案のプレビューが自動で始まる");
+                CheckEqual(session.State.TargetClipId, (Guid?)next.Id, "対象が次の提案へ移る");
+                CheckEqual(playback.State, PlaybackState.Playing, "次のプレビューは再生状態");
+                CheckEqual(playback.CurrentPts, next.StartPts!.Value, "次の提案の開始から再生");
+                var approvedRow = vm.Clips.Single(c => c.Id == clip.Id);
+                Check(approvedRow.IsSuggested && !approvedRow.IsAwaitingReview, "承認済みの行");
+                CheckEqual(approvedRow.SuggestionBadgeText, "提案・確認済み", "バッジ（確認済み）");
+                Check(!vm.CanApproveSuggestion, "次のプレビューを見るまで承認できない（自動で承認はしない）");
+                CheckEqual(saveRequested, 0, "まだ保存へは移さない");
+            }
+        }
+
+        CheckEqual(saveRequested, 1, "全件承認で保存へフォーカスを移す");
+        Check(vm.CanExport, "全件承認で保存できる");
+        await PressAsync(vm, UiKey.Enter, control: true);
+        await WaitUntil(() => vm.Screen != UiScreenState.Editing, TimeSpan.FromSeconds(3), "Ctrl+Enter で保存が始まる");
+        Console.WriteLine("      実測: N → 3 件を見て A ×3（2 件目・3 件目は自動でプレビュー開始）→ 保存フォーカス 1 回 → Ctrl+Enter で保存開始");
+    }
+
+    private static async Task TestReviewTakeover()
+    {
+        var (vm, playback, session, clips) = await OpenWithSuggestionsAsync();
+        using var _ = vm;
+
+        // プレビュー中は J / L で速度を変えない（手順が持つ速度を利用者が変えると、見たことにならない）。
+        await PressAsync(vm, UiKey.N);
+        var speedBefore = playback.Speed;
+        await PressAsync(vm, UiKey.L);
+        await PressAsync(vm, UiKey.J);
+        CheckEqual(playback.Speed, speedBefore, "プレビュー中の J / L は速度を変えない");
+        CheckEqual(vm.ReviewClipId, (Guid?)clips[0].Id, "プレビューは続いている");
+
+        // 最後まで見た後で、利用者が自分でシークした → 承認はできるが、次は自動で始めない。
+        await WatchPreviewAsync(playback, vm, clips[0]);
+        await vm.ScrubAsync(120.0, committed: true);
+        Check(vm.CanApproveSuggestion, "完了後のシークでも承認はできる");
+        await PressAsync(vm, UiKey.A);
+        CheckEqual(vm.PendingReviewCount, 2, "承認した");
+        await WaitUntil(() => session.State.TargetClipId == clips[1].Id, TimeSpan.FromSeconds(2), "対象は次の提案へ移る");
+        CheckEqual(vm.ReviewClipId, (Guid?)null, "自分で操作した後は次のプレビューを自動で始めない");
+        Check(!vm.CanApproveSuggestion, "次はプレビューするまで承認できない");
+
+        // N で改めて始められ、見ないと承認できない（却下も次の提案へ対象を移す）。
+        await PressAsync(vm, UiKey.N);
+        CheckEqual(vm.ReviewClipId, (Guid?)clips[1].Id, "N で次のプレビュー");
+        await vm.ScrubAsync(30.0, committed: true);
+        await PressAsync(vm, UiKey.A);
+        CheckEqual(vm.PendingReviewCount, 2, "途中でシークしたプレビューは承認できない");
+        Console.WriteLine("      実測: 完了後の自分のシーク → 承認後は対象だけ移動・自動再生なし / プレビュー中の速度固定");
+    }
+
+    // ---------------- 学習の状態 ----------------
+
+    private sealed class FakeLearningStatusProvider : ILearningStatusProvider
+    {
+        private EventHandler<LearningStatus>? _changed;
+
+        public LearningStatus Current { get; private set; } = Make(AutomationLevel.Collecting, 3, "学習 3 本・収集中");
+
+        public int SubscriberCount => _changed?.GetInvocationList().Length ?? 0;
+
+        public event EventHandler<LearningStatus>? Changed
+        {
+            add => _changed += value;
+            remove => _changed -= value;
+        }
+
+        public static LearningStatus Make(AutomationLevel level, int examples, string summary) =>
+            new(level, examples, 10, null, null, summary);
+
+        /// <summary>バックグラウンドの再学習が終わった状況を、別スレッドから通知して再現する。</summary>
+        public async Task ChangeFromBackgroundAsync(LearningStatus next)
+        {
+            Current = next;
+            await Task.Run(() => _changed?.Invoke(this, next));
+        }
+
+        public Task ForgetAllAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+
+        public Task RollbackModelAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+    }
+
+    private static async Task TestLearningStatusAndNotice()
+    {
+        var settings = new FakeAppSettingsStore();
+        var (services, _, _) = CreateServices(settings: settings);
+        var provider = new FakeLearningStatusProvider();
+        var vm = new MainViewModel(services);
+        var changed = new List<string?>();
+        vm.PropertyChanged += (_, e) => changed.Add(e.PropertyName);
+        vm.ConfigureLearning(null, provider);
+        CheckEqual(provider.SubscriberCount, 1, "購読した");
+        CheckEqual(vm.LearningStatus?.Summary, "学習 3 本・収集中", "最初の要約");
+        Check(!vm.NotificationVisible || !vm.NotificationText.Contains("提案"), "収集中は案内しない");
+
+        // 再訓練が終わった（別スレッドから通知）→ チップの値が変わり、PropertyChanged が出る。
+        changed.Clear();
+        await provider.ChangeFromBackgroundAsync(FakeLearningStatusProvider.Make(AutomationLevel.Collecting, 8, "学習 8 本・収集中"));
+        Check(changed.Contains(nameof(MainViewModel.LearningStatus)), "LearningStatus の変更を通知する");
+        CheckEqual(vm.LearningStatus?.Summary, "学習 8 本・収集中", "更新後の要約");
+        Check(!settings.LevelOneNoticeShown, "レベル 0 では案内済みにしない");
+
+        // レベル 1 に届いた → 通知帯で案内し、案内済みを記憶する。
+        await provider.ChangeFromBackgroundAsync(FakeLearningStatusProvider.Make(AutomationLevel.Suggest, 10, "学習 10 本・提案"));
+        CheckEqual(vm.LearningLevel, AutomationLevel.Suggest, "レベル 1");
+        Check(vm.NotificationText.Contains("提案"), "レベル 1 の案内: " + vm.NotificationText);
+        await WaitUntil(() => settings.LevelOneNoticeShown, TimeSpan.FromSeconds(2), "案内済みを記憶");
+        Check(settings.SaveCount >= 1, "設定へ保存した");
+
+        // 同じ起動で再び届いても、次の起動でも、案内しない。
+        vm.ShowExternalProblem("別の通知", "案内が再び出ると、これが上書きされる");
+        await provider.ChangeFromBackgroundAsync(FakeLearningStatusProvider.Make(AutomationLevel.Draft, 20, "学習 20 本・下書き"));
+        CheckEqual(vm.NotificationText, "別の通知", "案内は 1 回だけ（同じ起動で再び出さない）");
+
+        var (services2, _, _) = CreateServices(settings: settings);
+        using var second = new MainViewModel(services2);
+        var provider2 = new FakeLearningStatusProvider();
+        await provider2.ChangeFromBackgroundAsync(FakeLearningStatusProvider.Make(AutomationLevel.Suggest, 12, "学習 12 本・提案"));
+        second.ConfigureLearning(null, provider2);
+        Check(!second.NotificationText.Contains("提案が出せる"), "次の起動では案内しない: " + second.NotificationText);
+
+        // 破棄したら購読を外す。
+        vm.Dispose();
+        CheckEqual(provider.SubscriberCount, 0, "破棄で購読を外す");
+        changed.Clear();
+        await provider.ChangeFromBackgroundAsync(FakeLearningStatusProvider.Make(AutomationLevel.Queue, 30, "学習 30 本・連続確認"));
+        CheckEqual(changed.Count, 0, "破棄後は通知しない");
+        Console.WriteLine("      実測: Changed → LearningStatus 通知（別スレッド → UI）/ レベル 1 の案内 1 回 / 破棄で購読 0");
     }
 
     // ---------------- 補助 ----------------
