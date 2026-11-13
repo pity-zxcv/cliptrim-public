@@ -88,6 +88,33 @@ cliptrim export --source "<動画>" --out "<出力先>" --range 10.20-20.10
 cliptrim verify "<plan.json>"
 ```
 
+## 切り方の学習（M0〜M4）
+
+録画の切り方を学習して、次回以降に保存範囲を提案する。学習データは
+`%LOCALAPPDATA%\ClipTrim\learning\` に置く（`cache\` には置かない。容量上限で消えないように）。
+
+- **記録**: 保存が全成功したときだけ、保存した範囲を正解ラベルとして記録する（ラベル付けの作業は要らない）。
+  元動画を削除する前に特徴量を確定させるので、削除後も学習に使える。
+- **学習**: 保存のたびに全データで学習をやり直す（増分学習はしない）。採否は
+  CV のクリップ再現率で判定し、現行より 0.02 以上悪ければ据え置く。
+- **提案**: 学習済みモデルがあれば、開いたときに保存範囲を提案する。提案は
+  **プレビューを最後まで再生して承認するまで保存対象にならない**（`ExportableClipSelector` が止める）。
+- **学習の失敗で編集・保存を止めない**（学習は fail-open）。モデルが無い時期は
+  単純な規則で代用し、その旨を画面に出す。
+
+学習の状態は CLI で確認できる:
+
+```powershell
+cliptrim learn status [--data-dir <dir>]   # 学習例・特徴・使用量
+cliptrim learn import  [--data-dir <dir>]   # 既存セッションと receipt から取り込み
+```
+
+**現状**: 学習の 1 周（記録 → 再学習 → モデル採用 → 提案）は動作し、
+`tests/ClipTrim.IntegrationTests/LearningLoopTests.cs` で実証済み。
+ただし学習の質は計画書の目標（合成データで CV 再現率 0.9）に届いていない（実測 0.49）。
+詳細は [docs/auto-cut-learning-plan.md](docs/auto-cut-learning-plan.md) と
+[docs/implementation-notes.md](docs/implementation-notes.md) を参照。
+
 ## 性能（実測値）
 
 実素材 `D:\obs\Replay 2026-11-07 15-13-25.mp4`（2.38 GB / HEVC 2560x1440 240fps / AAC）での実測:
