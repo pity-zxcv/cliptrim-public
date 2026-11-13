@@ -47,6 +47,13 @@ public sealed partial class LearningPanel : UserControl
         typeof(LearningPanel),
         new PropertyMetadata(null, OnStatusChanged));
 
+    /// <summary>いま開いている録画の SHA-256（任意）。除外・復帰の対象を特定するのに使う。</summary>
+    public static readonly DependencyProperty SourceShaProperty = DependencyProperty.Register(
+        nameof(SourceSha),
+        typeof(string),
+        typeof(LearningPanel),
+        new PropertyMetadata(null, OnSourceShaChanged));
+
     public LearningPanel()
     {
         InitializeComponent();
@@ -78,6 +85,12 @@ public sealed partial class LearningPanel : UserControl
         set => SetValue(StatusProperty, value);
     }
 
+    public string? SourceSha
+    {
+        get => (string?)GetValue(SourceShaProperty);
+        set => SetValue(SourceShaProperty, value);
+    }
+
     private static void OnProviderChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
     {
         if (d is not LearningPanel panel) return;
@@ -98,6 +111,12 @@ public sealed partial class LearningPanel : UserControl
     {
         if (d is not LearningPanel panel) return;
         panel._status = (ILearningStatusProvider?)e.NewValue;
+        panel.Refresh();
+    }
+
+    private static void OnSourceShaChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
+    {
+        if (d is not LearningPanel panel) return;
         panel.Refresh();
     }
 
@@ -208,7 +227,10 @@ public sealed partial class LearningPanel : UserControl
 
         var canLevels = _levels is not null;
         CapRow.Visibility = canLevels ? Visibility.Visible : Visibility.Collapsed;
-        ActionRow.Visibility = _status is not null ? Visibility.Visible : Visibility.Collapsed;
+        ActionRow.Visibility = _provider is not null || _status is not null ? Visibility.Visible : Visibility.Collapsed;
+        ExcludeRow.Visibility = _provider is not null && !string.IsNullOrEmpty(SourceSha)
+            ? Visibility.Visible
+            : Visibility.Collapsed;
 
         if (!canLevels || _levels is not { } levels)
         {
@@ -253,14 +275,44 @@ public sealed partial class LearningPanel : UserControl
 
     private void OnRollbackClicked(object sender, RoutedEventArgs e)
     {
-        if (_status is not { } status) return;
-        _ = status.RollbackModelAsync();
+        if (_provider is { } provider) _ = provider.RollbackModelAsync();
+        else if (_status is { } status) _ = status.RollbackModelAsync();
+    }
+
+    private void OnExcludeClicked(object sender, RoutedEventArgs e)
+    {
+        if (_provider is not { } provider) return;
+        if (string.IsNullOrEmpty(SourceSha)) return;
+        _ = provider.ExcludeFromTrainingAsync(SourceSha!);
+    }
+
+    private void OnIncludeClicked(object sender, RoutedEventArgs e)
+    {
+        if (_provider is not { } provider) return;
+        if (string.IsNullOrEmpty(SourceSha)) return;
+        _ = provider.IncludeInTrainingAsync(SourceSha!);
     }
 
     private void OnForgetClicked(object sender, RoutedEventArgs e)
     {
-        if (_status is not { } status) return;
+        if (sender is not FrameworkElement anchor) return;
 
+        if (_provider is not null)
+        {
+            ShowForgetConfirm(anchor, provider: _provider);
+            return;
+        }
+
+        if (_status is not { } status) return;
+        ShowForgetConfirm(anchor, status: status);
+    }
+
+    /// <summary>消去の確認（2 段）。1 回目の押下では消さない（I3: 人の明示操作）。</summary>
+    private void ShowForgetConfirm(
+        FrameworkElement anchor,
+        ILearningPanelProvider? provider = null,
+        ILearningStatusProvider? status = null)
+    {
         var body = new StackPanel { Spacing = 8 };
         body.Children.Add(new TextBlock
         {
@@ -278,7 +330,8 @@ public sealed partial class LearningPanel : UserControl
         confirm.Click += async (_, _) =>
         {
             flyout.Hide();
-            await status.ForgetAllAsync();
+            if (provider is not null) await provider.ForgetAllAsync();
+            else if (status is not null) await status.ForgetAllAsync();
             Refresh();
         };
         var cancel = new Button
@@ -294,7 +347,7 @@ public sealed partial class LearningPanel : UserControl
         body.Children.Add(buttons);
 
         flyout.Content = body;
-        flyout.ShowAt((FrameworkElement)sender);
+        flyout.ShowAt(anchor);
     }
 
     private static string LevelName(AutomationLevel level) => level switch
