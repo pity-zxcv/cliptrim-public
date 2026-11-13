@@ -156,7 +156,21 @@ public sealed class LearningTrainer : IDisposable
     private static string ShortSha(string sha256) =>
         string.IsNullOrEmpty(sha256) || sha256.Length <= 8 ? sha256 : sha256[..8];
 
-    private void Write(string message) => Log?.Invoke(message);
+    /// <summary>
+    /// ログを 1 行出す。ログの失敗で学習自体を止めない（<b>学習は fail-open</b>。不変条件 I5）。
+    /// 失敗を伝える先が壊れていても、保存・編集は続けられる。
+    /// </summary>
+    private void Write(string message)
+    {
+        try
+        {
+            Log?.Invoke(message);
+        }
+        catch (Exception)
+        {
+            // 記録できなかっただけ。学習の結果には影響させない。
+        }
+    }
 
     public void Dispose()
     {

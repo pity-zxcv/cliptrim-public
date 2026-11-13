@@ -407,8 +407,30 @@ public sealed class LearningRecorder : ILearningRecorder
         }
     }
 
-    private void Write(string message) => Log?.Invoke("learning: " + message);
+    /// <summary>
+    /// ログを 1 行出す。ログの失敗で記録・保存を止めない（<b>学習は fail-open</b>。不変条件 I5）。
+    /// </summary>
+    private void Write(string message)
+    {
+        try
+        {
+            Log?.Invoke("learning: " + message);
+        }
+        catch (Exception)
+        {
+            // 記録できなかっただけ。保存の結果には影響させない。
+        }
+    }
 
-    private void WriteException(string message, Exception exception) =>
-        Log?.Invoke($"learning: {message}: {exception.GetType().Name}: {exception.Message}");
+    private void WriteException(string message, Exception exception)
+    {
+        try
+        {
+            Log?.Invoke($"learning: {message}: {exception.GetType().Name}: {exception.Message}");
+        }
+        catch (Exception)
+        {
+            // 記録できなかっただけ（この経路は保存の成功後に呼ばれる）。
+        }
+    }
 }

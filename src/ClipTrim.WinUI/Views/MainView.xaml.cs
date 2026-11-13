@@ -40,10 +40,19 @@ public sealed partial class MainView : UserControl, IAppShellView, IExternalNoti
     private const double ClipBandHeight = TimelineLayout.ClipBandHeight;
     private const double WaveformBandTop = TimelineLayout.WaveformBandTop;
     private const double WaveformBandHeight = TimelineLayout.WaveformBandHeight;
+    private const double ScoreBandTop = TimelineLayout.ScoreBandTop;
+    private const double ScoreBandHeight = TimelineLayout.ScoreBandHeight;
     private const double HandleHitWidth = TimelineLayout.HandleHitWidth;
+
+    // 未確認の提案クリップの斜線（本数固定。幅が変わっても要素は増やさない）。
+    private const int HatchLineCount = 12;
+    private const double HatchSpacingDip = 8;
 
     private readonly PreviewRectTracker _previewTracker = new();
     private readonly WindowCaptionController _caption = new();
+
+    /// <summary>Desktop から受け取ったサービス一式（学習パネルの口を渡すためだけに保持する）。</summary>
+    private readonly UiServices? _services;
     private TimelineSceneColors _sceneColors = TimelineSceneColors.Dark;
     private IPreviewSurfaceHost? _previewHost;
     private bool _disposed;
@@ -104,6 +113,9 @@ public sealed partial class MainView : UserControl, IAppShellView, IExternalNoti
     public MainView(UiServices services)
         : this(new MainViewModel(services ?? throw new ArgumentNullException(nameof(services))))
     {
+        // 学習パネルの口（Core の LearningPanelView）は ViewModel を経由せず UiServices から渡す。
+        // 学習の判定は Core が持ち、画面は表示だけを担当する（§7.3）。
+        _services = services;
     }
 
     public MainView(MainViewModel viewModel)
@@ -121,6 +133,7 @@ public sealed partial class MainView : UserControl, IAppShellView, IExternalNoti
         LayoutUpdated += OnLayoutUpdated;
         Drop += OnDrop;
         DragOver += OnDragOver;
+        ViewModel.SaveRequested += OnSaveRequested;
     }
 
     public MainViewModel ViewModel { get; }
@@ -158,6 +171,17 @@ public sealed partial class MainView : UserControl, IAppShellView, IExternalNoti
         {
             HeaderCard.CornerRadius = maximized ? new CornerRadius(0, 0, 16, 16) : new CornerRadius(16);
         }
+    }
+
+    /// <summary>
+    /// 一覧の行に出す提案の状態バッジ（「提案・未確認」/「提案・確認済み」）。
+    /// 提案でなければ null。編集セッション（Core）が正本なので、ここは読み取るだけ（不変条件 I2）。
+    /// </summary>
+    public string? SuggestionBadgeFor(Guid clipId)
+    {
+        var clip = ViewModel.ClipsState.Find(clipId);
+        if (clip is not { Origin: ClipOrigin.Suggested }) return null;
+        return clip.Review == ReviewState.Approved ? "提案・確認済み" : "提案・未確認";
     }
 
     // ---- タイムラインの配色（面のランプ＋システムアクセント） ----
@@ -281,6 +305,8 @@ public sealed partial class MainView : UserControl, IAppShellView, IExternalNoti
         _ = ViewModel.InitializeAsync();
         _ = Focus(FocusState.Programmatic);
         UpdatePreviewSurface();
+        RefreshLearningChip();
+        AttachLearningServices();
         RebuildTimeline();
     }
 
@@ -335,6 +361,7 @@ public sealed partial class MainView : UserControl, IAppShellView, IExternalNoti
         ViewModel.PropertyChanged -= OnViewModelPropertyChanged;
         ViewModel.HoverThumbnailChanged -= OnHoverThumbnailChanged;
         ViewModel.BandThumbnailReady -= OnBandThumbnailReady;
+        ViewModel.SaveRequested -= OnSaveRequested;
         _caption.Changed -= OnCaptionChanged;
         _caption.Detach();
         ActualThemeChanged -= OnActualThemeChanged;
@@ -568,7 +595,15 @@ public sealed partial class MainView : UserControl, IAppShellView, IExternalNoti
         {
             TimelineCanvas.Clip = new RectangleGeometry { Rect = new Rect(0, 0, width, height) };
 
-            var snapshot = ViewModel.Timeline.BuildSnapshot(width, height, ViewModel.ClipsState, ViewModel.ClipsState.TargetClipId, ViewModel.PlayheadPts);
+            // 提案の表示（スコア帯・採用前の提案）も同じ経路で描く（docs/auto-cut-learning-plan.md §7.1）。
+            var snapshot = ViewModel.Timeline.BuildSnapshot(
+                width,
+                height,
+                ViewModel.ClipsState,
+                ViewModel.ClipsState.TargetClipId,
+                ViewModel.PlayheadPts,
+                ViewModel.PendingSuggestions,
+                ViewModel.SuggestionSegmentScores);
             var scene = TimelineSceneBuilder.Build(snapshot, ViewModel.ClipsState.Clips.Count == 0, ResolveSceneColors());
             ApplyScene(scene);
             RefreshBandImages();
@@ -617,6 +652,36 @@ public sealed partial class MainView : UserControl, IAppShellView, IExternalNoti
         _sceneItems = items;
     }
 
+    /// <summary>
+    /// 未確認の提案クリップの見た目（面＋斜線＋破線の枠＋「提案 ?」）。
+    /// 子の数と順序は変えない: [0]=面、[1..HatchLineCount]=斜線、次=破線の枠、最後=文字。
+    /// </summary>
+    private static Grid BuildPendingBarVisual()
+    {
+        var grid = new Grid();
+        grid.Children.Add(new Border());
+        for (var i = 0; i < HatchLineCount; i++)
+        {
+            grid.Children.Add(new Line { StrokeThickness = 1, IsHitTestVisible = false });
+        }
+        grid.Children.Add(new Rectangle
+        {
+            Fill = new SolidColorBrush(Colors.Transparent),
+            RadiusX = 3,
+            RadiusY = 3,
+            StrokeDashArray = new DoubleCollection { 3, 3 },
+            IsHitTestVisible = false,
+        });
+        grid.Children.Add(new TextBlock
+        {
+            FontSize = 12,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+            IsHitTestVisible = false,
+        });
+        return grid;
+    }
+
     private FrameworkElement? CreateSceneElement(TimelineSceneItem item)
     {
         var brush = Brush(item.ColorHex);
@@ -642,6 +707,25 @@ public sealed partial class MainView : UserControl, IAppShellView, IExternalNoti
             TimelineSceneKind.ClipBar => new Border { CornerRadius = new CornerRadius(3) },
             TimelineSceneKind.ClipHandle => new Border { CornerRadius = new CornerRadius(3) },
             TimelineSceneKind.Waveform => new Polyline { Stroke = brush, StrokeThickness = item.Thickness },
+            // スコア帯: 濃淡だけの面（新しいアクセント色は使わない）。
+            TimelineSceneKind.ScoreCell => new Border(),
+            // 採用前の提案: 破線の輪郭だけ。
+            TimelineSceneKind.SuggestionBar => new Rectangle
+            {
+                Fill = new SolidColorBrush(Colors.Transparent),
+                RadiusX = 3,
+                RadiusY = 3,
+                StrokeDashArray = new DoubleCollection { 4, 3 },
+            },
+            // 未確認の提案クリップ: 面＋斜線＋破線＋「提案 ?」。子要素は固定数（差分更新を壊さない）。
+            TimelineSceneKind.SuggestionPending => BuildPendingBarVisual(),
+            // 確認済みの提案: 小さな「提案」印。
+            TimelineSceneKind.SuggestionMark => new Border
+            {
+                CornerRadius = new CornerRadius(4),
+                Padding = new Thickness(4, 0, 4, 0),
+                Child = new TextBlock { FontSize = 12, Text = item.Text ?? "提案" },
+            },
             _ => null!,
         };
         if (element is null) return null;
@@ -772,6 +856,86 @@ public sealed partial class MainView : UserControl, IAppShellView, IExternalNoti
                 handle.BorderThickness = new Thickness(1);
                 Canvas.SetLeft(handle, item.X);
                 Canvas.SetTop(handle, item.Y);
+                return;
+            }
+            case TimelineSceneKind.ScoreCell:
+            {
+                var cell = (Border)element;
+                cell.Width = Math.Max(1, item.Width);
+                cell.Height = item.Height;
+                cell.Background = brush;
+                cell.Opacity = item.Opacity;
+                Canvas.SetLeft(cell, item.X);
+                Canvas.SetTop(cell, item.Y);
+                return;
+            }
+            case TimelineSceneKind.SuggestionBar:
+            {
+                // 採用前の提案: 破線の輪郭だけ（面は塗らない）。
+                var outline = (Rectangle)element;
+                outline.Width = Math.Max(2, item.Width);
+                outline.Height = item.Height;
+                outline.Stroke = brush;
+                outline.StrokeThickness = item.Thickness;
+                outline.Opacity = item.Opacity;
+                Canvas.SetLeft(outline, item.X);
+                Canvas.SetTop(outline, item.Y);
+                return;
+            }
+            case TimelineSceneKind.SuggestionPending:
+            {
+                // 未確認の提案: 斜線の面＋破線の枠＋「提案 ?」。子は作り直さない。
+                var bar = (Grid)element;
+                var width = Math.Max(1, item.Width);
+                var height = Math.Max(1, item.Height);
+                bar.Width = width;
+                bar.Height = height;
+                bar.Clip = new RectangleGeometry { Rect = new Rect(0, 0, width, height) };
+                Canvas.SetLeft(bar, item.X);
+                Canvas.SetTop(bar, item.Y);
+
+                var fill = (Border)bar.Children[0];
+                fill.Background = brush;
+                fill.Opacity = 0.12;
+
+                for (var i = 0; i < HatchLineCount; i++)
+                {
+                    var line = (Line)bar.Children[1 + i];
+                    var offset = i * HatchSpacingDip;
+                    line.Stroke = brush;
+                    line.Opacity = 0.45;
+                    line.X1 = offset;
+                    line.Y1 = height;
+                    line.X2 = offset + height;
+                    line.Y2 = 0;
+                }
+
+                var frame = (Rectangle)bar.Children[1 + HatchLineCount];
+                frame.Stroke = Brush(item.SecondaryColorHex);
+                frame.StrokeThickness = item.Thickness;
+
+                var label = (TextBlock)bar.Children[2 + HatchLineCount];
+                label.Foreground = brush;
+                var text = item.Text ?? string.Empty;
+                if (label.Text != text) label.Text = text;
+                return;
+            }
+            case TimelineSceneKind.SuggestionMark:
+            {
+                var mark = (Border)element;
+                mark.Width = item.Width;
+                mark.Height = item.Height;
+                mark.Background = Brush(item.SecondaryColorHex);
+                mark.BorderThickness = new Thickness(1);
+                mark.BorderBrush = brush;
+                if (mark.Child is TextBlock label)
+                {
+                    label.Foreground = brush;
+                    var text = item.Text ?? string.Empty;
+                    if (label.Text != text) label.Text = text;
+                }
+                Canvas.SetLeft(mark, item.X);
+                Canvas.SetTop(mark, item.Y);
                 return;
             }
             case TimelineSceneKind.Waveform:
@@ -1316,10 +1480,43 @@ public sealed partial class MainView : UserControl, IAppShellView, IExternalNoti
         {
             UpdatePreviewSurface();
         }
+        else if (e.PropertyName is nameof(MainViewModel.HasLearningStatus) or nameof(MainViewModel.LearningLevel))
+        {
+            RefreshLearningChip();
+        }
+        else if (e.PropertyName is nameof(MainViewModel.SuggestionSegmentScores)
+            or nameof(MainViewModel.PendingSuggestions)
+            or nameof(MainViewModel.PendingSuggestionCount)
+            or nameof(MainViewModel.IsReviewMode))
+        {
+            // 提案の描画（スコア帯・提案バー）を作り直す。要素は差分で使い回す。
+            RebuildTimeline();
+        }
+    }
+
+    /// <summary>
+    /// ヘッダーの学習チップ（docs/auto-cut-learning-plan.md §7.3）。
+    /// 文言は <see cref="ClipTrim.Core.Abstractions.LearningStatus.Summary"/> をそのまま使う（「学習 12 本・提案」など）。
+    /// </summary>
+    private void RefreshLearningChip()
+    {
+        if (LearningChipText is null) return;
+        var text = ViewModel.LearningStatus?.Summary ?? string.Empty;
+        if (!string.Equals(LearningChipText.Text, text, StringComparison.Ordinal)) LearningChipText.Text = text;
     }
 
     private static Color ParseColor(string hex)
     {
+        // 配色は 7 桁（RGB）と 8 桁（AARRGGBB）の両方を取れるようにする。
+        // TimelineSceneColors の既定値は AARRGGBB、UiPalette は RGB。
+        if (hex.Length == 9 && hex[0] == '#')
+        {
+            return Color.FromArgb(
+                Convert.ToByte(hex.Substring(1, 2), 16),
+                Convert.ToByte(hex.Substring(3, 2), 16),
+                Convert.ToByte(hex.Substring(5, 2), 16),
+                Convert.ToByte(hex.Substring(7, 2), 16));
+        }
         if (hex.Length == 7 && hex[0] == '#')
         {
             var r = Convert.ToByte(hex.Substring(1, 2), 16);
@@ -1329,4 +1526,33 @@ public sealed partial class MainView : UserControl, IAppShellView, IExternalNoti
         }
         return Color.FromArgb(0xFF, 0x40, 0x80, 0xC0);
     }
+
+    /// <summary>
+    /// 学習パネルへ Core の口を渡す（§7.3）。口が無い環境ではパネルは ViewModel の
+    /// <see cref="MainViewModel.LearningStatus"/> だけを使う。
+    /// </summary>
+    private void AttachLearningServices()
+    {
+        var provider = _services?.LearningPanel;
+        var levels = _services?.AutomationLevels;
+        var status = _services?.LearningStatus;
+
+        if (LearningPanelRight is not null)
+        {
+            LearningPanelRight.Provider = provider;
+            LearningPanelRight.Levels = levels;
+            LearningPanelRight.Status = status;
+        }
+
+        if (LearningPanelNarrow is not null)
+        {
+            LearningPanelNarrow.Provider = provider;
+            LearningPanelNarrow.Levels = levels;
+            LearningPanelNarrow.Status = status;
+        }
+    }
+
+    /// <summary>全件の確認が終わった（§7.2）。保存ボタンへフォーカスを移す。</summary>
+    private void OnSaveRequested(object? sender, EventArgs e) =>
+        RunOnUiThread(() => SaveButton?.Focus(FocusState.Programmatic));
 }

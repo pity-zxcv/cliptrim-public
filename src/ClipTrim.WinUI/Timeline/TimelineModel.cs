@@ -16,7 +16,9 @@ public sealed record ClipBar(
     bool IsTarget,
     bool IsComplete,
     bool IsOverlapping,
-    bool IsSaved)
+    bool IsSaved,
+    bool IsSuggested = false,
+    bool IsAwaitingReview = false)
 {
     /// <summary>名前を出せる幅か（狭いときは番号だけ）。</summary>
     public bool ShowLabel => Width >= 56;
@@ -24,6 +26,18 @@ public sealed record ClipBar(
 
 /// <summary>サムネイル帯の1セル。境界ごとに1枚を置く（technical-spec §3）。</summary>
 public sealed record ThumbnailCell(double X, double Width, long BoundaryPts, string ColorHex);
+
+/// <summary>
+/// スコア帯の1区間（docs/auto-cut-learning-plan.md §7.1）。セグメントごとの「残す」確率を濃淡で示す。
+/// </summary>
+/// <param name="SegmentIndex">安全境界の並びでのセグメント番号（要素のキーを安定させる）。</param>
+/// <param name="X">左端（DIP）。</param>
+/// <param name="Width">幅（DIP）。</param>
+/// <param name="Score">残す確率（0〜1）。濃淡だけに使い、色はテーマのニュートラル。</param>
+public sealed record ScoreCell(int SegmentIndex, double X, double Width, float Score);
+
+/// <summary>採用前の提案（クリップレーンに重ねる破線の輪郭。docs/auto-cut-learning-plan.md §7.1）。</summary>
+public sealed record SuggestedBar(Guid SuggestionId, double X, double Width);
 
 /// <summary>タイムラインの描画に必要な数値一式。View はこれを見て子要素を作るだけにする。</summary>
 public sealed record TimelineSnapshot(
@@ -35,7 +49,9 @@ public sealed record TimelineSnapshot(
     IReadOnlyList<ClipBar> ClipBars,
     IReadOnlyList<(double X, double YTop, double YBottom)> WaveformPoints,
     double PlayheadX,
-    bool HasContent);
+    bool HasContent,
+    IReadOnlyList<ScoreCell>? ScoreCells = null,
+    IReadOnlyList<SuggestedBar>? SuggestedBars = null);
 
 /// <summary>ポインター位置の吹き出し（ui-spec §5）。再生位置は動かさない。</summary>
 public sealed record TimelineHover(
@@ -191,7 +207,20 @@ public sealed class TimelineModel
         return result;
     }
 
-    public TimelineSnapshot BuildSnapshot(double widthDip, double heightDip, ClipSet clips, Guid? targetId, long playheadPts)
+    /// <summary>
+    /// 描画データを作る。提案の表示（docs/auto-cut-learning-plan.md §7.1）は任意で、
+    /// 提案サービスが無い録画では <paramref name="pendingSuggestions"/> / <paramref name="segmentScores"/> を渡さない。
+    /// </summary>
+    /// <param name="pendingSuggestions">採用前の提案（レベル 1 の破線の輪郭）。</param>
+    /// <param name="segmentScores">セグメントごとの「残す」確率（スコア帯）。</param>
+    public TimelineSnapshot BuildSnapshot(
+        double widthDip,
+        double heightDip,
+        ClipSet clips,
+        Guid? targetId,
+        long playheadPts,
+        IReadOnlyList<SuggestedRange>? pendingSuggestions = null,
+        IReadOnlyList<float>? segmentScores = null)
     {
         var ticks = TimelineMetrics.BuildTicks(_window, widthDip);
         var boundaries = TimelineMetrics.BuildBoundaryMarks(_boundarySeconds, _window, widthDip);
@@ -227,7 +256,9 @@ public sealed class TimelineModel
                 clip.Id == targetId,
                 clip.IsComplete,
                 IsOverlapping(clips, clip),
-                false));
+                false,
+                clip.Origin == ClipOrigin.Suggested,
+                clip.IsAwaitingReview));
         }
 
         var waveform = TimelineMetrics.BuildWaveformPoints(_peaks, TotalSeconds, _window, widthDip, 36);
@@ -241,7 +272,54 @@ public sealed class TimelineModel
             bars,
             waveform,
             _window.ToX(VideoTimeBase.ToSeconds(playheadPts), widthDip),
-            HasSource);
+            HasSource,
+            BuildScoreCells(segmentScores, widthDip),
+            BuildSuggestedBars(pendingSuggestions, widthDip));
+    }
+
+    /// <summary>
+    /// スコア帯の区間（セグメントごと）。セグメント番号をキーにするので、スクロールしても
+    /// 同じセグメントの要素は作り直さない（差分更新を壊さない）。
+    /// </summary>
+    private List<ScoreCell> BuildScoreCells(IReadOnlyList<float>? scores, double widthDip)
+    {
+        var cells = new List<ScoreCell>();
+        if (scores is not { Count: > 0 } || widthDip <= 0 || !HasSource) return cells;
+
+        var last = Math.Min(scores.Count, _boundaryPts.Count - 1);
+        for (var i = 0; i < last; i++)
+        {
+            var startSeconds = _boundarySeconds[i];
+            var endSeconds = _boundarySeconds[i + 1];
+            if (endSeconds <= _window.StartSeconds || startSeconds >= _window.EndSeconds) continue;
+
+            var x = _window.ToX(startSeconds, widthDip);
+            var x2 = _window.ToX(endSeconds, widthDip);
+            var width = x2 - x;
+            if (width < 0.5) continue;   // 間引く（1 DIP 未満の区間は濃淡が見えない）
+            cells.Add(new ScoreCell(i, x, width, Math.Clamp(scores[i], 0f, 1f)));
+        }
+        return cells;
+    }
+
+    /// <summary>採用前の提案を、クリップレーンに重ねる帯として作る（破線の輪郭）。</summary>
+    private List<SuggestedBar> BuildSuggestedBars(IReadOnlyList<SuggestedRange>? suggestions, double widthDip)
+    {
+        var bars = new List<SuggestedBar>();
+        if (suggestions is null || suggestions.Count == 0 || widthDip <= 0 || !HasSource) return bars;
+
+        foreach (var range in suggestions)
+        {
+            if (range.EndPts <= range.StartPts) continue;
+            var startSeconds = VideoTimeBase.ToSeconds(range.StartPts);
+            var endSeconds = VideoTimeBase.ToSeconds(range.EndPts);
+            if (endSeconds <= _window.StartSeconds || startSeconds >= _window.EndSeconds) continue;
+
+            var x = _window.ToX(startSeconds, widthDip);
+            var x2 = _window.ToX(endSeconds, widthDip);
+            bars.Add(new SuggestedBar(range.SuggestionId, Math.Max(x, -4), Math.Max(x2 - x, 2)));
+        }
+        return bars;
     }
 
     /// <summary>ポインター位置の時刻と最寄りの安全境界（ui-spec §5）。</summary>

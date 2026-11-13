@@ -1,0 +1,55 @@
+<UserControl
+    x:Class="ClipTrim.WinUI.Views.DiscardReviewPanel"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:conv="using:ClipTrim.WinUI.Converters">
+
+    <UserControl.Resources>
+        <conv:BoolToVisibilityConverter x:Key="BoolToVisible" />
+        <conv:TextToVisibilityConverter x:Key="TextToVisible" />
+    </UserControl.Resources>
+
+    <!--
+        捨てる部分の確認（docs/auto-cut-learning-plan.md §6.4）。削除確認の中に置き、
+        提案由来かどうかに関係なく常に出す（手動でも同じ危険があるため）。
+        候補の判定は DiscardReviewCoordinator、削除の可否は MainViewModel が決める。ここは表示と転送だけ。
+    -->
+    <StackPanel x:Name="DiscardReviewRoot" Spacing="8"
+                Visibility="{Binding IsConfirmDeleteScreen, Converter={StaticResource BoolToVisible}}">
+        <TextBlock Text="{Binding DiscardReviewTitle}" Style="{StaticResource CT.SectionTitle}" />
+        <TextBlock Text="{Binding DiscardReviewSummaryText}" Style="{StaticResource CT.Meta}"
+                   TextWrapping="Wrap" />
+
+        <!-- 捨てる区間の一覧（時刻順・幅は長さに比例）。子は code-behind で作る -->
+        <Grid x:Name="BandHost" Height="40" />
+        <TextBlock Text="帯の区間を選ぶと、その位置へ移動します。" Style="{StaticResource CT.Muted}" />
+
+        <TextBlock Text="保存範囲の外にある、残す確率の高い区間です。1 件ずつ「再生」か「残さない」を押してください。"
+                   Style="{StaticResource CT.Muted}" TextWrapping="Wrap" />
+        <ItemsControl ItemsSource="{Binding DiscardCandidates}">
+            <ItemsControl.ItemTemplate>
+                <DataTemplate>
+                    <Border Style="{StaticResource CT.InnerPanel}" Margin="0,0,0,8">
+                        <StackPanel Spacing="4">
+                            <TextBlock Text="{Binding DisplayText}" Style="{StaticResource CT.Meta}" TextWrapping="Wrap" />
+                            <StackPanel Orientation="Horizontal" Spacing="8">
+                                <Button Content="再生" Style="{StaticResource CT.ButtonSmall}"
+                                        Command="{Binding DataContext.PlayDiscardCandidateCommand, ElementName=DiscardReviewRoot}"
+                                        CommandParameter="{Binding Index}"
+                                        ToolTipService.ToolTip="元動画のその位置を再生して確かめます" />
+                                <Button Content="残さない" Style="{StaticResource CT.ButtonSmall}"
+                                        Command="{Binding DataContext.KeepDiscardCandidateCommand, ElementName=DiscardReviewRoot}"
+                                        CommandParameter="{Binding Index}"
+                                        ToolTipService.ToolTip="この場面は残さないことを確定します" />
+                            </StackPanel>
+                        </StackPanel>
+                    </Border>
+                </DataTemplate>
+            </ItemsControl.ItemTemplate>
+        </ItemsControl>
+
+        <TextBlock Text="{Binding DiscardReviewBlockingReason}" Style="{StaticResource CT.Meta}"
+                   Foreground="{ThemeResource SystemFillColorCautionBrush}" TextWrapping="Wrap"
+                   Visibility="{Binding DiscardReviewBlockingReason, Converter={StaticResource TextToVisible}}" />
+    </StackPanel>
+</UserControl>

@@ -8,10 +8,18 @@ public static class TimelineLayout
     public const double TickBandHeight = 20;
     public const double ThumbnailBandTop = 20;
     public const double ThumbnailBandHeight = 44;
-    public const double ClipBandTop = 64;
+
+    /// <summary>スコア帯（サムネイル帯とクリップレーンの間。docs/auto-cut-learning-plan.md §7.1）。</summary>
+    public const double ScoreBandTop = 64;
+    public const double ScoreBandHeight = 8;
+
+    public const double ClipBandTop = 72;
     public const double ClipBandHeight = 44;
-    public const double WaveformBandTop = 108;
+    public const double WaveformBandTop = 116;
     public const double WaveformBandHeight = 36;
+
+    /// <summary>スコア帯からクリップレーンまでの区切り。</summary>
+    public const double TotalBandHeight = WaveformBandTop + WaveformBandHeight;
 
     /// <summary>境界ハンドルの当たり判定の幅（見た目より広い。ui-spec §4.2）。</summary>
     public const double HandleHitWidth = 14;
@@ -24,12 +32,22 @@ public enum TimelineSceneKind
     TickLabel,
     BoundaryMark,
     ThumbnailCell,
+    ScoreCell,
     BandSeparator,
     ClipBar,
     ClipHandle,
     Waveform,
     Playhead,
     EmptyHint,
+
+    /// <summary>採用前の提案（破線の輪郭だけ。docs/auto-cut-learning-plan.md §7.1）。</summary>
+    SuggestionBar,
+
+    /// <summary>未確認の提案クリップ（斜線＋「提案 ?」）。</summary>
+    SuggestionPending,
+
+    /// <summary>確認済みの提案クリップに付ける小さな「提案」印。</summary>
+    SuggestionMark,
 }
 
 /// <summary>
@@ -110,6 +128,12 @@ public static class TimelineSceneBuilder
 {
     private const string HandleFillColor = "#F0FFFFFF";
     private const string EmptyHintText = "ここをドラッグ、または I / O で開始・終了";
+
+    /// <summary>
+    /// スコア 0〜1 を濃淡（不透明度）へ写す。帯として読める範囲（0.12〜0.72）に収める。
+    /// 色は使わず濃淡だけで表す（docs/auto-cut-learning-plan.md §7.1）。
+    /// </summary>
+    private static double ScoreOpacity(float score) => 0.12 + (Math.Clamp(score, 0f, 1f) * 0.6);
 
     public static TimelineScene Build(TimelineSnapshot snapshot, bool showEmptyClipLaneHint, TimelineSceneColors? colors = null)
     {
@@ -193,22 +217,87 @@ public static class TimelineSceneBuilder
             snapshot.WidthDip,
             ColorHex: colors.BarBorderHex));
 
+        // 3.5) スコア帯（提案の根拠。濃淡だけで表し、新しいアクセント色は足さない）
+        if (snapshot.ScoreCells is { Count: > 0 } scoreCells)
+        {
+            for (var i = 0; i < scoreCells.Count; i++)
+            {
+                var score = scoreCells[i];
+                items.Add(new TimelineSceneItem(
+                    "score:" + score.SegmentIndex.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                    TimelineSceneKind.ScoreCell,
+                    score.X,
+                    TimelineLayout.ScoreBandTop,
+                    Math.Max(1, score.Width - 1),
+                    TimelineLayout.ScoreBandHeight,
+                    ColorHex: colors.MutedHex,
+                    Opacity: ScoreOpacity(score.Score)));
+            }
+        }
+        items.Add(new TimelineSceneItem(
+            "band-separator:score",
+            TimelineSceneKind.BandSeparator,
+            0,
+            TimelineLayout.ScoreBandTop + TimelineLayout.ScoreBandHeight,
+            snapshot.WidthDip,
+            ColorHex: colors.BarBorderHex));
+
         // 4) クリップレーン（帯 + 境界ハンドル）
         foreach (var bar in snapshot.ClipBars)
         {
             var barWidth = Math.Max(2, bar.Width);
-            items.Add(new TimelineSceneItem(
-                "clip:" + bar.ClipId.ToString("N"),
-                TimelineSceneKind.ClipBar,
-                bar.X,
-                TimelineLayout.ClipBandTop + 4,
-                barWidth,
-                TimelineLayout.ClipBandHeight - 8,
-                ColorHex: colors.BarFillHex,
-                SecondaryColorHex: bar.IsTarget ? colors.AccentHex : colors.BarBorderHex,
-                Opacity: bar.IsComplete ? 1 : 0.6,
-                Thickness: bar.IsTarget ? 1 : 1,
-                Text: bar.ShowLabel ? (bar.IsComplete ? bar.Label : bar.Label + "（未完成）") : null));
+            var barTop = TimelineLayout.ClipBandTop + 4;
+            var barHeight = TimelineLayout.ClipBandHeight - 8;
+
+            if (bar.IsSuggested && bar.IsAwaitingReview)
+            {
+                // 未確認の提案: 斜線＋「提案 ?」（docs/auto-cut-learning-plan.md §7.1）。
+                // キーは種類ごとに分ける。確認済みへ移ると要素の型が変わるため、
+                // 同じキーで使い回すと ApplySceneItem のキャストで落ちる。
+                items.Add(new TimelineSceneItem(
+                    "pending:" + bar.ClipId.ToString("N"),
+                    TimelineSceneKind.SuggestionPending,
+                    bar.X,
+                    barTop,
+                    barWidth,
+                    barHeight,
+                    ColorHex: colors.TextHex,
+                    SecondaryColorHex: bar.IsTarget ? colors.AccentHex : colors.BarBorderHex,
+                    Opacity: 1,
+                    Thickness: 1,
+                    Text: bar.ShowLabel ? "提案 ?" : null));
+            }
+            else
+            {
+                items.Add(new TimelineSceneItem(
+                    "clip:" + bar.ClipId.ToString("N"),
+                    TimelineSceneKind.ClipBar,
+                    bar.X,
+                    barTop,
+                    barWidth,
+                    barHeight,
+                    ColorHex: colors.BarFillHex,
+                    SecondaryColorHex: bar.IsTarget ? colors.AccentHex : colors.BarBorderHex,
+                    Opacity: bar.IsComplete ? 1 : 0.6,
+                    Thickness: bar.IsTarget ? 1 : 1,
+                    Text: bar.ShowLabel ? (bar.IsComplete ? bar.Label : bar.Label + "（未完成）") : null));
+
+                if (bar.IsSuggested && bar.IsComplete)
+                {
+                    // 確認済みの提案: 通常のクリップ表示＋小さな「提案」印。
+                    items.Add(new TimelineSceneItem(
+                        "suggestion-mark:" + bar.ClipId.ToString("N"),
+                        TimelineSceneKind.SuggestionMark,
+                        bar.X + Math.Max(2, bar.Width) - 40,
+                        barTop + 2,
+                        36,
+                        16,
+                        ColorHex: colors.TextHex,
+                        SecondaryColorHex: colors.BarFillHex,
+                        Text: "提案",
+                        ZIndex: 8));
+                }
+            }
 
             if (!bar.IsComplete) continue;
             var handleTop = TimelineLayout.ClipBandTop + 4;
@@ -243,6 +332,25 @@ public static class TimelineSceneBuilder
                 ColorHex: colors.MutedHex,
                 Text: EmptyHintText,
                 ZIndex: 5));
+        }
+
+        // 4.5) 採用前の提案（クリップレーンに重ねる破線の輪郭だけ）
+        if (snapshot.SuggestedBars is { Count: > 0 } proposals)
+        {
+            foreach (var proposal in proposals)
+            {
+                items.Add(new TimelineSceneItem(
+                    "suggestion:" + proposal.SuggestionId.ToString("N"),
+                    TimelineSceneKind.SuggestionBar,
+                    proposal.X,
+                    TimelineLayout.ClipBandTop + 4,
+                    Math.Max(2, proposal.Width),
+                    TimelineLayout.ClipBandHeight - 8,
+                    ColorHex: colors.TextHex,
+                    Opacity: 0.75,
+                    Thickness: 1,
+                    ZIndex: 6));
+            }
         }
 
         // 5) 波形（1本の折れ線にまとめる）

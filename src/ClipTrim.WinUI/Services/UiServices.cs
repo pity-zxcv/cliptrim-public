@@ -1,6 +1,7 @@
 using ClipTrim.Core;
 using ClipTrim.Core.Abstractions;
 using ClipTrim.Core.Editing;
+using ClipTrim.Core.Learning;
 using ClipTrim.Core.Planning;
 using ClipTrim.WinUI.Editing;
 using ClipTrim.WinUI.Hosting;
@@ -75,6 +76,19 @@ public sealed record UiServices(
     /// null のときは記録しない（学習データを作らない）。
     /// </summary>
     public ILearningRecorder? LearningRecorder { get; init; }
+
+    /// <summary>
+    /// 学習パネルに出す材料（任意）。docs/auto-cut-learning-plan.md §7.3。
+    /// null のときは学習パネルを出さない。数値と文の組み立ては
+    /// <c>LearningPanelSummary</c>（Core）が行うので、画面は表示だけを担当する。
+    /// </summary>
+    public ILearningPanelProvider? LearningPanel { get; init; }
+
+    /// <summary>
+    /// 自動化レベルの上限と CV のしきい値（任意）。
+    /// null のときは設定を変更できない（判定は既定値で行う）。
+    /// </summary>
+    public IAutomationLevelStore? AutomationLevels { get; init; }
 
     /// <summary>
     /// 再生側の最後の失敗理由（任意）。IPC の再接続上限に達したときなどに、

@@ -85,8 +85,15 @@
                     <StackPanel Grid.Column="1" Spacing="4" VerticalAlignment="Center">
                         <TextBlock Text="{Binding SourceFileName}" Style="{StaticResource CT.Heading}"
                                    TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
-                        <TextBlock Text="{Binding SourceInfoText}" Style="{StaticResource CT.Secondary}"
-                                   TextTrimming="CharacterEllipsis" />
+                        <StackPanel Orientation="Horizontal" Spacing="8">
+                            <TextBlock Text="{Binding SourceInfoText}" Style="{StaticResource CT.Secondary}"
+                                       TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                            <!-- 学習の状態チップ（§7.3。学習が無効なら出さない。文言は code-behind で入れる） -->
+                            <Border Style="{StaticResource CT.Chip}"
+                                    Visibility="{Binding HasLearningStatus, Converter={StaticResource BoolToVisible}}">
+                                <TextBlock x:Name="LearningChipText" Style="{StaticResource CT.KeyCapText}" />
+                            </Border>
+                        </StackPanel>
                     </StackPanel>
 
                     <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
@@ -214,11 +221,18 @@
                                 <TextBlock Text="{Binding TotalText}" Style="{StaticResource CT.NumericMeta}"
                                            VerticalAlignment="Center" />
                             </StackPanel>
+                            <!-- 提案の状態（§6.5。「提案なし」と「計算できなかった」を区別する） -->
+                            <TextBlock Text="{Binding SuggestionStatusText}" Style="{StaticResource CT.Muted}"
+                                       TextWrapping="Wrap"
+                                       Visibility="{Binding HasSuggestions, Converter={StaticResource BoolToVisible}}" />
                         </StackPanel>
 
                         <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto"
                                       Visibility="{Binding IsConfirmDeleteScreen, Converter={StaticResource InverseBoolToVisible}}">
                             <StackPanel Spacing="12">
+                                <!-- 提案の確認モード（§7.2）。未確認の提案クリップがある間だけ出る -->
+                                <views:SuggestionReviewPanel />
+
                                 <ItemsControl ItemsSource="{Binding Clips}"
                                               Visibility="{Binding IsResultScreen, Converter={StaticResource InverseBoolToVisible}}">
                                     <ItemsControl.ItemTemplate>
@@ -316,6 +330,9 @@
                                     </StackPanel>
                                 </StackPanel>
 
+                                <!-- 学習の状態（§7.3） -->
+                                <views:LearningPanel x:Name="LearningPanelRight" />
+
                                 <StackPanel Spacing="12"
                                             Visibility="{Binding IsSourceRemovedScreen, Converter={StaticResource BoolToVisible}}">
                                     <TextBlock Text="元動画を削除しました" Style="{StaticResource CT.SectionTitle}" />
@@ -352,6 +369,8 @@
                                 <ProgressBar Value="{Binding StrongVerificationPercent}" Maximum="100"
                                              Style="{StaticResource CT.ProgressThin}"
                                              Visibility="{Binding IsConfirmProgressVisible, Converter={StaticResource BoolToVisible}}" />
+                                <!-- 捨てる部分の確認（§6.4）。削除ボタンはこの確認の後にだけ有効になる -->
+                                <views:DiscardReviewPanel />
                                 <Button Content="{Binding ConfirmDeleteButtonText}" HorizontalAlignment="Stretch"
                                         Style="{StaticResource CT.ButtonPrimary}" Command="{Binding ConfirmDeleteCommand}"
                                         IsEnabled="{Binding CanConfirmDelete}" />
@@ -525,7 +544,7 @@
                                 Background="{ThemeResource CT.HairlineBrush}" />
                     </Grid>
 
-                    <Grid Grid.Row="2" x:Name="TimelineClipHost" Height="144">
+                    <Grid Grid.Row="2" x:Name="TimelineClipHost" Height="152">
                         <Canvas x:Name="TimelineCanvas" Background="Transparent" SizeChanged="OnTimelineSizeChanged"
                                 PointerMoved="OnTimelinePointerMoved"
                                 PointerPressed="OnTimelinePointerPressed"
@@ -548,6 +567,9 @@
                                Padding="12" Visibility="Collapsed">
                 <ScrollViewer HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Auto">
                     <StackPanel Spacing="12">
+                        <!-- 狭い幅でも提案の確認は同じ場所でできるようにする（§7.2） -->
+                        <views:SuggestionReviewPanel />
+
                         <ItemsControl ItemsSource="{Binding Clips}"
                                       Visibility="{Binding IsResultScreen, Converter={StaticResource InverseBoolToVisible}}">
                             <ItemsControl.ItemsPanel>
@@ -624,6 +646,8 @@
                             </StackPanel>
                         </StackPanel>
 
+                        <views:LearningPanel x:Name="LearningPanelNarrow" />
+
                         <Border Style="{StaticResource CT.InnerPanel}" MaxWidth="560" HorizontalAlignment="Left"
                                 Visibility="{Binding IsConfirmDeleteScreen, Converter={StaticResource BoolToVisible}}">
                             <StackPanel Spacing="12">
@@ -637,6 +661,8 @@
                                 <ProgressBar Value="{Binding StrongVerificationPercent}" Maximum="100"
                                              Style="{StaticResource CT.ProgressThin}"
                                              Visibility="{Binding IsConfirmProgressVisible, Converter={StaticResource BoolToVisible}}" />
+                                <!-- 捨てる部分の確認（§6.4）。狭い幅でも同じ内容を出す -->
+                                <views:DiscardReviewPanel />
                                 <StackPanel Orientation="Horizontal" Spacing="8">
                                     <Button Content="{Binding ConfirmDeleteButtonText}" Style="{StaticResource CT.ButtonPrimary}"
                                             Command="{Binding ConfirmDeleteCommand}" IsEnabled="{Binding CanConfirmDelete}" />
@@ -691,7 +717,7 @@
                         <Button Content="元動画を削除" Command="{Binding RequestDeleteCommand}"
                                 Style="{StaticResource CT.ButtonSmall}" IsEnabled="{Binding CanRequestDelete}"
                                 ToolTipService.ToolTip="{Binding DeleteSourceButtonText}" />
-                        <Button Content="{Binding SaveButtonText}" Command="{Binding ExportCommand}"
+                        <Button x:Name="SaveButton" Content="{Binding SaveButtonText}" Command="{Binding ExportCommand}"
                                 Style="{StaticResource CT.ButtonPrimary}" IsEnabled="{Binding CanExport}"
                                 ToolTipService.ToolTip="保存 (Ctrl+Enter)" />
                     </StackPanel>

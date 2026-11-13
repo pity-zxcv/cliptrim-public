@@ -25,7 +25,7 @@ namespace ClipTrim.Desktop.Services;
 /// 持っているので追加の保存は要らない。
 /// </para>
 /// </remarks>
-public sealed class LearningSuggestionService : IClipSuggestionService, ILearningStatusProvider
+public sealed class LearningSuggestionService : IClipSuggestionService, ILearningStatusProvider, ILearningPanelProvider
 {
     private readonly LearningExampleStore _examples;
     private readonly FeatureStore _features;
@@ -34,24 +34,56 @@ public sealed class LearningSuggestionService : IClipSuggestionService, ILearnin
     private readonly List<string> _log = new();
 
     private readonly BaseSignalExtractor _extractor = new(extractAudio: false);
+    private readonly IAutomationLevelSettings? _levelSettings;
+
+    /// <summary>
+    /// レベルを 1 段ずつ動かすための前回の判定。<see cref="_snapshot"/> を作り直すときだけ更新する
+    /// （画面の再読み込みや通知のたびに進級させないため）。
+    /// </summary>
+    private AutomationLevel _level;
+
+    /// <summary>学習パネルの材料のキャッシュ（モデル ID と学習例数で見分ける）。</summary>
+    private LearningPanelView? _snapshot;
+    private string _snapshotModelId = string.Empty;
+    private int _snapshotTrainable = -1;
+
     private TrainedModel? _cachedModel;
     private string? _cachedModelId;
 
     /// <summary>層 A の組み立てに使う学習例と信号（モデルと同じもの）。</summary>
     private PositionPrior? _cachedPrior;
 
+    /// <param name="examples">学習例。</param>
+    /// <param name="features">基礎信号。</param>
+    /// <param name="models">学習済みモデル。</param>
+    /// <param name="levelSettings">
+    /// 自動化レベルの上限・しきい値（設定）。null なら計画書 §5.7 の既定値・上限なし。
+    /// 画面の学習パネルから上限を変えられるように、ホストが <see cref="AppSettingsAutomationLevels"/> を渡す。
+    /// </param>
     public LearningSuggestionService(
         LearningExampleStore examples,
         FeatureStore features,
-        ModelStore models)
+        ModelStore models,
+        IAutomationLevelSettings? levelSettings = null)
     {
         _examples = examples ?? throw new ArgumentNullException(nameof(examples));
         _features = features ?? throw new ArgumentNullException(nameof(features));
         _models = models ?? throw new ArgumentNullException(nameof(models));
+        _levelSettings = levelSettings;
     }
 
     /// <inheritdoc />
     public event EventHandler<LearningStatus>? Changed;
+
+    /// <summary>学習パネルの購読者（<see cref="ILearningPanelProvider.Changed"/>）。</summary>
+    private EventHandler<LearningPanelView>? _panelChanged;
+
+    /// <inheritdoc />
+    event EventHandler<LearningPanelView>? ILearningPanelProvider.Changed
+    {
+        add => _panelChanged += value;
+        remove => _panelChanged -= value;
+    }
 
     /// <summary>
     /// 学習の状態が変わったことを購読者へ知らせる（モデルを採用した・巻き戻した・消去したとき）。
@@ -59,10 +91,16 @@ public sealed class LearningSuggestionService : IClipSuggestionService, ILearnin
     public void NotifyChanged()
     {
         var status = Current;
+        var panel = Panel;
         Changed?.Invoke(this, status);
+        _panelChanged?.Invoke(this, panel);
     }
 
     /// <summary>学習の状態（ヘッダーのチップと学習パネルに出す）。</summary>
+    /// <remarks>
+    /// 読み取るたびに評価し直すが、<b>同じモデルの間は同じレベルを返す</b>。
+    /// 画面の再描画で行がひとりでに進まないようにするため（昇格は 1 段ずつ）。
+    /// </remarks>
     public LearningStatus Current
     {
         get
@@ -70,16 +108,102 @@ public sealed class LearningSuggestionService : IClipSuggestionService, ILearnin
             lock (_gate)
             {
                 var model = CurrentModel();
-                var exampleCount = _examples.LoadAll().Count(example => example.IsTrainable);
-                var level = LevelOf(model, exampleCount);
+                var snapshot = BuildSnapshot(model);
                 return new LearningStatus(
-                    level,
-                    exampleCount,
-                    RequiredExamplesFor(level),
+                    snapshot.Level,
+                    snapshot.ExampleCount,
+                    snapshot.RequiredExampleCount,
                     model?.ModelId,
                     model?.CreatedAt,
-                    Summary(level, exampleCount, model));
+                    snapshot.Headline);
             }
+        }
+    }
+
+    /// <inheritdoc />
+    LearningPanelView ILearningPanelProvider.Current => Panel;
+
+    /// <summary>
+    /// 学習パネルの 1 画面分（docs/auto-cut-learning-plan.md §7.3）。
+    /// 数値と文はここで組み立て済み。表示（XAML）は M3b の担当。
+    /// </summary>
+    public LearningPanelView Panel
+    {
+        get
+        {
+            lock (_gate) return BuildSnapshot(CurrentModel());
+        }
+    }
+
+    /// <summary>現在の自動化レベル。</summary>
+    public AutomationLevel Level
+    {
+        get
+        {
+            lock (_gate) return BuildSnapshot(CurrentModel()).Level;
+        }
+    }
+
+    /// <summary>上限レベル（設定）。</summary>
+    public AutomationLevel Cap => _levelSettings?.Current.Cap ?? AutomationLevelSettings.Default.Cap;
+
+    /// <summary>
+    /// この録画を学習から除外する（学習パネルの「この録画を学習から除外」。docs §6.5）。
+    /// </summary>
+    /// <remarks>
+    /// 記録は消さずに <see cref="LearningExample.ExcludedFromTraining"/> を立てるだけ
+    /// （後から戻せるようにするため）。特徴量も残す（I5・I7）。
+    /// </remarks>
+    /// <returns>実際に切り替えたとき true（学習例が無い・すでに除外済みのときは false）。</returns>
+    public Task<bool> ExcludeFromTrainingAsync(string sourceSha256, CancellationToken cancellationToken = default)
+    {
+        if (!LearningExampleStore.IsUsableKey(sourceSha256)) return Task.FromResult(false);
+
+        try
+        {
+            var changed = false;
+            _examples.Update(sourceSha256, current =>
+            {
+                if (current is null || current.ExcludedFromTraining) return current;
+                changed = true;
+                return current with { ExcludedFromTraining = true };
+            });
+
+            if (changed) InvalidateLearningCache();
+            Write($"learning: 学習から除外: {ShortSha(sourceSha256)} -> {changed}");
+            return Task.FromResult(changed);
+        }
+        catch (Exception exception)
+        {
+            // 学習は fail-open。除外の失敗で編集を止めない（I5）。
+            WriteException("exclude from training failed", exception);
+            return Task.FromResult(false);
+        }
+    }
+
+    /// <summary>この録画の除外を取り消す（学習パネルの「学習に戻す」）。</summary>
+    public Task<bool> IncludeInTrainingAsync(string sourceSha256, CancellationToken cancellationToken = default)
+    {
+        if (!LearningExampleStore.IsUsableKey(sourceSha256)) return Task.FromResult(false);
+
+        try
+        {
+            var changed = false;
+            _examples.Update(sourceSha256, current =>
+            {
+                if (current is null || !current.ExcludedFromTraining) return current;
+                changed = true;
+                return current with { ExcludedFromTraining = false };
+            });
+
+            if (changed) InvalidateLearningCache();
+            Write($"learning: 学習に戻す: {ShortSha(sourceSha256)} -> {changed}");
+            return Task.FromResult(changed);
+        }
+        catch (Exception exception)
+        {
+            WriteException("include in training failed", exception);
+            return Task.FromResult(false);
         }
     }
 
@@ -160,6 +284,9 @@ public sealed class LearningSuggestionService : IClipSuggestionService, ILearnin
                 _cachedModel = null;
                 _cachedModelId = null;
                 _cachedPrior = null;
+                _snapshot = null;
+                // 学習データが無くなったので、レベルも収集へ戻す（しきい値の判定をやり直す）。
+                _level = AutomationLevel.Collecting;
             }
             Write("learning: 学習データを消去しました");
             NotifyChanged();
@@ -188,6 +315,7 @@ public sealed class LearningSuggestionService : IClipSuggestionService, ILearnin
                 _cachedModel = null;
                 _cachedModelId = null;
                 _cachedPrior = null;
+                _snapshot = null;
             }
             Write($"learning: モデルを戻しました: {modelId}");
             NotifyChanged();
@@ -211,6 +339,7 @@ public sealed class LearningSuggestionService : IClipSuggestionService, ILearnin
             _cachedModel = null;
             _cachedModelId = null;
             _cachedPrior = null;
+            _snapshot = null;
         }
 
         NotifyChanged();
@@ -266,41 +395,70 @@ public sealed class LearningSuggestionService : IClipSuggestionService, ILearnin
         return prior;
     }
 
-    private static AutomationLevel LevelOf(TrainedModel? model, int exampleCount)
+    /// <summary>
+    /// 現在の学習例とモデルの成績から、レベル判定と学習パネルの材料を作る。
+    /// 呼び出し側で <see cref="_gate"/> を取っていること。
+    /// </summary>
+    /// <remarks>
+    /// 交差検証の成績（<see cref="TrainedModel.Metrics"/>）は CV の値そのものを使う。
+    /// 直近 10 本の実績（無修正率・却下率・境界のずれ・見逃し）は保存記録から数える。
+    /// レベルの上げ下げは <see cref="AutomationPolicy"/> に任せる（1 段ずつ）。
+    /// </remarks>
+    private LearningPanelView BuildSnapshot(TrainedModel? model)
     {
-        // モデルが無ければ収集のみ（計画書 §5.7）。あるときは CV の再現率で決める。
-        if (model is null) return AutomationLevel.Collecting;
-        if (model.Metrics.ClipRecall >= 0.9) return AutomationLevel.Queue;
-        if (model.Metrics.ClipRecall >= 0.75) return AutomationLevel.Draft;
-        if (model.Metrics.ClipRecall >= 0.6) return AutomationLevel.Suggest;
-        return AutomationLevel.Collecting;
+        var modelId = model?.ModelId ?? string.Empty;
+        var examples = _examples.LoadAll();
+        var trainable = examples.Count(example => example.IsTrainable);
+
+        // 同じモデル・同じ学習例なら、前回の判定をそのまま返す。
+        // これをしないと「1 段ずつ」の意味が無くなり、画面の再読み込みだけでレベルが進む。
+        if (_snapshot is not null
+            && string.Equals(_snapshotModelId, modelId, StringComparison.Ordinal)
+            && _snapshotTrainable == trainable)
+        {
+            return _snapshot;
+        }
+
+        var assessment = LevelAssessment.Create(
+            examples,
+            model?.Metrics.ClipRecall ?? 0,
+            model?.Metrics.BoundaryErrorMedianSegments ?? 0);
+
+        var settings = _levelSettings?.Current ?? AutomationLevelSettings.Default;
+        var decision = AutomationPolicy.Evaluate(assessment, settings.Cap, settings.Thresholds, _level);
+        _level = decision.Level;
+
+        var recent = AutomationPolicy.SummarizeRecentOutcomes(examples);
+        var required = LearningPanelSummary.RequiredExamplesFor(decision.Level, settings.Thresholds);
+        var snapshot = LearningPanelSummary.Create(decision, assessment, recent, model?.ModelId, required);
+
+        _snapshot = snapshot;
+        _snapshotModelId = modelId;
+        _snapshotTrainable = trainable;
+        return snapshot;
     }
 
-    private static int RequiredExamplesFor(AutomationLevel level) => level switch
+    /// <summary>学習に使うデータが変わったので、層 A のキャッシュを作り直させる。</summary>
+    private void InvalidateLearningCache()
     {
-        AutomationLevel.Collecting => 5,
-        AutomationLevel.Suggest => 15,
-        AutomationLevel.Draft => 30,
-        _ => 0,
-    };
+        lock (_gate)
+        {
+            _cachedModel = null;
+            _cachedModelId = null;
+            _cachedPrior = null;
+            _snapshot = null;
+        }
 
-    private static string Summary(AutomationLevel level, int exampleCount, TrainedModel? model)
-    {
-        if (model is null) return $"学習 {exampleCount} 本・モデルなし";
-        var recall = model.Metrics.ClipRecall.ToString("P0", System.Globalization.CultureInfo.InvariantCulture);
-        return $"学習 {exampleCount} 本・{LevelName(level)}（再現率 {recall}）";
+        NotifyChanged();
     }
-
-    private static string LevelName(AutomationLevel level) => level switch
-    {
-        AutomationLevel.Collecting => "収集中",
-        AutomationLevel.Suggest => "提案",
-        AutomationLevel.Draft => "下書き",
-        AutomationLevel.Queue => "連続確認",
-        _ => "不明",
-    };
 
     private void Write(string message) => _log.Add(message);
+
+    private void WriteException(string message, Exception exception) =>
+        _log.Add($"learning: {message}: {exception.GetType().Name}: {exception.Message}");
+
+    private static string ShortSha(string? sha256) =>
+        string.IsNullOrEmpty(sha256) ? string.Empty : (sha256.Length <= 8 ? sha256 : sha256[..8]);
 
     /// <summary>内部のログ（診断用）。</summary>
     public IReadOnlyList<string> Log

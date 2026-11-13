@@ -5,6 +5,7 @@ using ClipTrim.Core;
 using ClipTrim.Core.Abstractions;
 using ClipTrim.Core.Capacity;
 using ClipTrim.Core.Editing;
+using ClipTrim.Core.Learning;
 using ClipTrim.Core.Naming;
 using ClipTrim.Core.Planning;
 using ClipTrim.Core.Time;
@@ -70,6 +71,10 @@ public sealed class MainViewModel
     // 提案・確認（M3）。サービスは任意（null なら機能ごと無効。編集と保存はそのままできる）。
     private IClipSuggestionService? _suggestionService;
     private ILearningStatusProvider? _learningStatus;
+    /// <summary>学習パネルの材料（Core の口）。null なら学習パネルを出さない。</summary>
+    private ILearningPanelProvider? _learningPanel;
+    /// <summary>自動化レベルの上限と CV のしきい値（設定）。null なら上限を変えられない。</summary>
+    private IAutomationLevelStore? _automationLevels;
     private CancellationTokenSource? _suggestionCts;
     private bool _disposed;
 
@@ -510,8 +515,116 @@ public sealed class MainViewModel
     {
         _suggestionService = suggestions;
         _learningStatus = status;
-        OnPropertiesChanged(nameof(LearningLevel), nameof(SuggestionStatusText), nameof(HasLearningStatus));
+        HookLearningPanel();
+        OnPropertiesChanged(
+            nameof(LearningLevel),
+            nameof(SuggestionStatusText),
+            nameof(HasLearningStatus),
+            nameof(LearningHeadline),
+            nameof(LearningNextRequirement),
+            nameof(LearningRecentSentence),
+            nameof(LearningNotice),
+            nameof(LearningDemoted),
+            nameof(LearningLimitedByCap),
+            nameof(LearningReasons),
+            nameof(LearningCap),
+            nameof(HasLearningPanel));
         UpdateCommandStates();
+    }
+
+    /// <summary>
+    /// 学習パネルの材料（Core の <see cref="ILearningPanelProvider"/>）を購読する。
+    /// 未接続のときは学習パネルを出さない（§7.3）。
+    /// </summary>
+    public void ConfigureLearningPanel(ILearningPanelProvider? panel, IAutomationLevelStore? levels)
+    {
+        _learningPanel = panel;
+        _automationLevels = levels;
+        HookLearningPanel();
+        OnPropertiesChanged(
+            nameof(HasLearningPanel),
+            nameof(LearningHeadline),
+            nameof(LearningLevelLabel),
+            nameof(LearningNextRequirement),
+            nameof(LearningRecentSentence),
+            nameof(LearningNotice),
+            nameof(LearningDemoted),
+            nameof(LearningLimitedByCap),
+            nameof(LearningReasons),
+            nameof(LearningCap),
+            nameof(CanChangeAutomationCap));
+    }
+
+    private void HookLearningPanel()
+    {
+        if (_learningPanel is null) return;
+        _learningPanel.Changed -= OnLearningPanelChanged;
+        _learningPanel.Changed += OnLearningPanelChanged;
+    }
+
+    private void OnLearningPanelChanged(object? sender, LearningPanelView view)
+    {
+        _ui.Post(() =>
+        {
+            if (_disposed) return;
+            OnPropertiesChanged(
+                nameof(HasLearningPanel),
+                nameof(LearningHeadline),
+                nameof(LearningLevelLabel),
+                nameof(LearningNextRequirement),
+                nameof(LearningRecentSentence),
+                nameof(LearningNotice),
+                nameof(LearningDemoted),
+                nameof(LearningLimitedByCap),
+                nameof(LearningReasons),
+                nameof(LearningCap),
+                nameof(CanChangeAutomationCap));
+        });
+    }
+
+    /// <summary>学習パネルを出せるか（ILearningPanelProvider が接続されているか）。</summary>
+    public bool HasLearningPanel => _learningPanel is not null;
+
+    private LearningPanelView? Panel =>
+        _learningPanel is null ? null : _learningPanel.Current;
+
+    /// <summary>ヘッダーのチップに出す 1 行（「学習 12 本・提案」）。</summary>
+    public string LearningHeadline => Panel?.Headline ?? string.Empty;
+
+    /// <summary>レベルの表示名（「提案」など）。</summary>
+    public string LearningLevelLabel => Panel?.LevelLabel ?? string.Empty;
+
+    /// <summary>次のレベルまでの条件（平易な文）。</summary>
+    public string LearningNextRequirement => Panel?.NextRequirement ?? string.Empty;
+
+    /// <summary>直近 10 本の実績（「そのまま使えた 6 本／…」）。</summary>
+    public string LearningRecentSentence => Panel?.RecentSentence ?? string.Empty;
+
+    /// <summary>昇降格の通知（1 行）。</summary>
+    public string LearningNotice => Panel?.Notice ?? string.Empty;
+
+    /// <summary>直近の実績で 1 段下がったか。</summary>
+    public bool LearningDemoted => Panel?.Demoted ?? false;
+
+    /// <summary>上限の設定で頭打ちになっているか。</summary>
+    public bool LearningLimitedByCap => Panel?.LimitedByCap ?? false;
+
+    /// <summary>判定の理由（パネルの補足）。</summary>
+    public IReadOnlyList<string> LearningReasons => Panel?.Reasons ?? (IReadOnlyList<string>)Array.Empty<string>();
+
+    /// <summary>自動化レベルの上限。</summary>
+    public AutomationLevel LearningCap => Panel?.Cap ?? AutomationLevel.Queue;
+
+    /// <summary>上限レベルを変えられるか（設定の口が接続されているか）。</summary>
+    public bool CanChangeAutomationCap => _automationLevels is not null;
+
+    /// <summary>自動化レベルの上限を変える（設定は AppSettingsStore が永続化する）。</summary>
+    public void SetAutomationCap(AutomationLevel cap)
+    {
+        if (_automationLevels is null) return;
+        _automationLevels.SetCap(cap);
+        _ = _automationLevels.SaveAsync();
+        OnPropertiesChanged(nameof(LearningCap), nameof(LearningLevel), nameof(CanChangeAutomationCap));
     }
 
     /// <summary>学習の状態（任意。null なら学習の表示を出さない）。</summary>

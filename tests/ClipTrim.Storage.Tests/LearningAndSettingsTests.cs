@@ -1,6 +1,7 @@
 using ClipTrim.Core;
 using ClipTrim.Core.Abstractions;
 using ClipTrim.Core.Editing;
+using ClipTrim.Core.Learning;
 using ClipTrim.Storage;
 using Xunit;
 
@@ -521,5 +522,160 @@ public sealed class SessionStoreBackgroundSaveTests : IDisposable
     public async Task SaveAsync_RejectsNullState()
     {
         await Assert.ThrowsAsync<ArgumentNullException>(() => _store.SaveAsync(null!));
+    }
+}
+/// <summary>
+/// 設定に入れた自動化レベルの上限と、しきい値の設定（docs/auto-cut-learning-plan.md §5.7・§7.3）。
+/// </summary>
+/// <remarks>
+/// 新しいキーを足しても、既存の <c>settings.json</c>（<c>SchemaVersion</c> 1・保存先だけ）は
+/// そのまま読めることを固定する。ここで壊すと、利用者の保存先設定が消える。
+/// </remarks>
+public sealed class AppSettingsAutomationTests : IDisposable
+{
+    private readonly string _root;
+    private readonly ClipTrimPaths _paths;
+
+    public AppSettingsAutomationTests()
+    {
+        _root = Path.Combine(Path.GetTempPath(), "cliptrim-settings-automation-" + Guid.NewGuid().ToString("N"));
+        _paths = new ClipTrimPaths(Path.Combine(_root, "appdata"));
+        _paths.EnsureDirectories();
+    }
+
+    public void Dispose()
+    {
+        try
+        {
+            if (Directory.Exists(_root)) Directory.Delete(_root, recursive: true);
+        }
+        catch (IOException)
+        {
+        }
+        catch (UnauthorizedAccessException)
+        {
+        }
+    }
+
+    private static string SettingsPath(ClipTrimPaths paths) => Path.Combine(paths.BaseDirectory, "settings.json");
+
+    [Fact]
+    public async Task Cap_DefaultsToQueueAndRoundTrips()
+    {
+        var store = new AppSettingsStore(_paths);
+        Assert.Equal(AutomationLevel.Queue, store.AutomationLevelCap);
+
+        store.SetAutomationLevelCap(AutomationLevel.Suggest);
+        await store.SaveAsync();
+
+        var reloaded = new AppSettingsStore(_paths);
+        Assert.Equal(AutomationLevel.Suggest, reloaded.AutomationLevelCap);
+    }
+
+    [Fact]
+    public async Task Thresholds_DefaultWhenUnsetAndRoundTripWhenSet()
+    {
+        var store = new AppSettingsStore(_paths);
+        Assert.Equal(AutomationThresholds.Default, store.AutomationThresholds);
+
+        var changed = AutomationThresholds.Default with { DraftRecall = 0.75, SuggestExamples = 8 };
+        store.SetAutomationThresholds(changed);
+        await store.SaveAsync();
+
+        var reloaded = new AppSettingsStore(_paths);
+        Assert.Equal(changed, reloaded.AutomationThresholds);
+    }
+
+    [Fact]
+    public async Task Thresholds_NullRestoresDefaults()
+    {
+        var store = new AppSettingsStore(_paths);
+        store.SetAutomationThresholds(AutomationThresholds.Default with { DraftRecall = 0.75 });
+        await store.SaveAsync();
+
+        store.SetAutomationThresholds(null);
+        await store.SaveAsync();
+
+        Assert.Equal(AutomationThresholds.Default, new AppSettingsStore(_paths).AutomationThresholds);
+    }
+
+    [Fact]
+    public async Task OldSettingsFile_WithoutNewKeys_LoadsDefaults()
+    {
+        // M0 までに書かれた設定（保存先だけ）。新しいキーが無いだけで壊れてはいない。
+        await File.WriteAllTextAsync(
+            SettingsPath(_paths),
+            "{\n  \"SchemaVersion\": 1,\n  \"LastOutputDirectory\": \"D:\\\\out\"\n}");
+
+        var store = new AppSettingsStore(_paths);
+
+        Assert.Equal(@"D:\out", store.LastOutputDirectory);
+        Assert.Equal(AutomationLevel.Queue, store.AutomationLevelCap);
+        Assert.Equal(AutomationThresholds.Default, store.AutomationThresholds);
+    }
+
+    [Fact]
+    public async Task NewKeys_DoNotChangeSchemaVersionOrExistingKeys()
+    {
+        var store = new AppSettingsStore(_paths);
+        store.SetLastOutputDirectory(Path.Combine(_root, "出力 先"));
+        store.SetAutomationLevelCap(AutomationLevel.Draft);
+        store.SetAutomationThresholds(AutomationThresholds.Default with { QueueExamples = 40 });
+        await store.SaveAsync();
+
+        var json = await File.ReadAllTextAsync(SettingsPath(_paths));
+
+        Assert.Contains("\"SchemaVersion\": 1", json, StringComparison.Ordinal);
+        Assert.Contains("\"LastOutputDirectory\"", json, StringComparison.Ordinal);
+        Assert.Contains("\"AutomationLevelCap\"", json, StringComparison.Ordinal);
+        Assert.Contains("\"AutomationThresholds\"", json, StringComparison.Ordinal);
+        Assert.Contains("出力 先", json, StringComparison.Ordinal);
+        // 設定ファイルは 1 つだけ（一時ファイルを残さない）。
+        Assert.Equal(new[] { "settings.json" }, Directory.GetFiles(_paths.BaseDirectory).Select(Path.GetFileName));
+    }
+
+[Fact]
+    public async Task Store_AsAutomationLevelStore_RoundTripsCapAndThresholds()
+    {
+        IAutomationLevelStore store = new AppSettingsStore(_paths);
+        Assert.Equal(AutomationLevel.Queue, store.Cap);
+        Assert.Equal(AutomationThresholds.Default, store.Thresholds);
+
+        store.SetCap(AutomationLevel.Draft);
+        store.SetThresholds(AutomationThresholds.Default with { QueueExamples = 40 });
+        await store.SaveAsync();
+
+        var reloaded = new AppSettingsStore(_paths);
+        Assert.Equal(AutomationLevel.Draft, reloaded.Cap);
+        Assert.Equal(40, reloaded.Thresholds.QueueExamples);
+        // 変えていない項目は既定のまま。
+        Assert.Equal(AutomationThresholds.Default.SuggestExamples, reloaded.Thresholds.SuggestExamples);
+    }
+
+    [Fact]
+    public async Task Store_SetThresholdsNull_RestoresDefaults()
+    {
+        IAutomationLevelStore store = new AppSettingsStore(_paths);
+        store.SetThresholds(AutomationThresholds.Default with { SuggestRecall = 0.9 });
+        await store.SaveAsync();
+
+        store.SetThresholds(null);
+        await store.SaveAsync();
+
+        Assert.Equal(AutomationThresholds.Default, new AppSettingsStore(_paths).Thresholds);
+    }
+
+    [Theory]
+    [InlineData("{\"SchemaVersion\":1,\"AutomationLevelCap\":99}")]
+    [InlineData("{\"SchemaVersion\":1,\"AutomationLevelCap\":-1}")]
+    [InlineData("{\"SchemaVersion\":1,\"AutomationLevelCap\":\"abc\"}")]
+    [InlineData("{\"SchemaVersion\":1,\"AutomationLevelCap\":null}")]
+    public async Task Cap_OutOfRangeValue_FallsBackToDefault(string json)
+    {
+        await File.WriteAllTextAsync(SettingsPath(_paths), json);
+
+        var store = new AppSettingsStore(_paths);
+
+        Assert.Equal(AutomationLevel.Queue, store.AutomationLevelCap);
     }
 }

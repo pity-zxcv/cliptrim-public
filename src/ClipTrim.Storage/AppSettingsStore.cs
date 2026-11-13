@@ -1,5 +1,6 @@
 using System.Text.Json;
 using ClipTrim.Core.Abstractions;
+using ClipTrim.Core.Learning;
 
 namespace ClipTrim.Storage;
 
@@ -19,7 +20,7 @@ namespace ClipTrim.Storage;
 /// 失敗は例外にせず <see cref="Log"/> へ流す。既定の保存先に戻るだけで、アプリの動作は続く。
 /// </para>
 /// </remarks>
-public sealed class AppSettingsStore : IAppSettingsStore
+public sealed class AppSettingsStore : IAppSettingsStore, IAutomationLevelStore
 {
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -55,6 +56,64 @@ public sealed class AppSettingsStore : IAppSettingsStore
     {
         lock (_gate) _file = _file with { LastOutputDirectory = string.IsNullOrWhiteSpace(directory) ? null : directory };
     }
+
+    /// <summary>
+    /// 自動化レベルの上限（「提案まで」などに固定する。docs/auto-cut-learning-plan.md §5.7）。
+    /// 既定は <see cref="AutomationLevel.Queue"/>（連続確認まで自動で上げる）。
+    /// </summary>
+    /// <remarks>
+    /// 壊れた値（範囲外の数値）が書かれていた場合は既定へ戻す。設定が原因で
+    /// 「提案も出ない」状態に固まるのを避けるため。
+    /// </remarks>
+    public AutomationLevel AutomationLevelCap
+    {
+        get
+        {
+            lock (_gate) return NormalizeCap(_file.AutomationLevelCap);
+        }
+    }
+
+    /// <summary><see cref="IAutomationLevelStore.Cap"/> と同じ値。</summary>
+    public AutomationLevel Cap => AutomationLevelCap;
+
+    public void SetAutomationLevelCap(AutomationLevel cap) => SetCap(cap);
+
+    /// <inheritdoc />
+    public void SetCap(AutomationLevel cap)
+    {
+        lock (_gate) _file = _file with { AutomationLevelCap = (int)NormalizeCap((int)cap) };
+    }
+
+    /// <summary>
+    /// 自動化レベルのしきい値の設定（null なら計画書 §5.7 の表の既定値）。
+    /// 1 つだけ変えたい場合も、変えたい項目だけ立てて他は既定を使う。
+    /// </summary>
+    public AutomationThresholds AutomationThresholds
+    {
+        get
+        {
+            lock (_gate) return _file.AutomationThresholds?.ToThresholds() ?? AutomationThresholds.Default;
+        }
+    }
+
+    /// <summary><see cref="IAutomationLevelStore.Thresholds"/> と同じ値。</summary>
+    public AutomationThresholds Thresholds => AutomationThresholds;
+
+    /// <summary>しきい値を設定する。null で既定に戻す。</summary>
+    public void SetAutomationThresholds(AutomationThresholds? thresholds) => SetThresholds(thresholds);
+
+    /// <inheritdoc />
+    public void SetThresholds(AutomationThresholds? thresholds)
+    {
+        AutomationThresholdsFile? file = thresholds is null ? null : AutomationThresholdsFile.From(thresholds);
+        lock (_gate) _file = _file with { AutomationThresholds = file };
+    }
+
+    private static AutomationLevel NormalizeCap(int? value) => value switch
+    {
+        >= (int)AutomationLevel.Collecting and <= (int)AutomationLevel.Queue => (AutomationLevel)value.Value,
+        _ => AutomationLevel.Queue,
+    };
 
     public Task SaveAsync(CancellationToken cancellationToken = default)
     {
@@ -100,5 +159,66 @@ public sealed class AppSettingsStore : IAppSettingsStore
         public int SchemaVersion { get; init; } = 1;
 
         public string? LastOutputDirectory { get; init; }
+
+        /// <summary>自動化レベルの上限（0 収集中 〜 3 連続確認）。null は既定（3）。</summary>
+        public int? AutomationLevelCap { get; init; }
+
+        /// <summary>しきい値の設定。null は計画書 §5.7 の表の既定値。</summary>
+        public AutomationThresholdsFile? AutomationThresholds { get; init; }
+    }
+
+    /// <summary>
+    /// しきい値の保存形式。未設定の項目は null（既定値を使う）。
+    /// 位置引数レコードの <see cref="AutomationThresholds"/> をそのまま JSON にすると、
+    /// 変えていない項目まで既定値で上書きされてしまうため、nullable の DTO を挟む。
+    /// </summary>
+    private sealed record AutomationThresholdsFile
+    {
+        public int? SuggestExamples { get; init; }
+
+        public double? SuggestRecall { get; init; }
+
+        public int? DraftExamples { get; init; }
+
+        public double? DraftRecall { get; init; }
+
+        public double? DraftMaximumBoundaryError { get; init; }
+
+        public double? DraftMaximumRejectionRate { get; init; }
+
+        public int? QueueExamples { get; init; }
+
+        public double? QueueMinimumUnchangedRate { get; init; }
+
+        public int? QueueMaximumManualAdded { get; init; }
+
+        public static AutomationThresholdsFile From(AutomationThresholds thresholds) => new()
+        {
+            SuggestExamples = thresholds.SuggestExamples,
+            SuggestRecall = thresholds.SuggestRecall,
+            DraftExamples = thresholds.DraftExamples,
+            DraftRecall = thresholds.DraftRecall,
+            DraftMaximumBoundaryError = thresholds.DraftMaximumBoundaryError,
+            DraftMaximumRejectionRate = thresholds.DraftMaximumRejectionRate,
+            QueueExamples = thresholds.QueueExamples,
+            QueueMinimumUnchangedRate = thresholds.QueueMinimumUnchangedRate,
+            QueueMaximumManualAdded = thresholds.QueueMaximumManualAdded,
+        };
+
+        /// <summary>未設定の項目を既定値で埋めてしきい値にする。</summary>
+        public AutomationThresholds ToThresholds()
+        {
+            var defaults = AutomationThresholds.Default;
+            return new AutomationThresholds(
+                SuggestExamples ?? defaults.SuggestExamples,
+                SuggestRecall ?? defaults.SuggestRecall,
+                DraftExamples ?? defaults.DraftExamples,
+                DraftRecall ?? defaults.DraftRecall,
+                DraftMaximumBoundaryError ?? defaults.DraftMaximumBoundaryError,
+                DraftMaximumRejectionRate ?? defaults.DraftMaximumRejectionRate,
+                QueueExamples ?? defaults.QueueExamples,
+                QueueMinimumUnchangedRate ?? defaults.QueueMinimumUnchangedRate,
+                QueueMaximumManualAdded ?? defaults.QueueMaximumManualAdded);
+        }
     }
 }
