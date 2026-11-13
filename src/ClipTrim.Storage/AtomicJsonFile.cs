@@ -56,6 +56,32 @@ internal static class AtomicJsonFile
         }
     }
 
+    /// <summary>
+    /// シリアライズ設定を指定して読む。<see cref="Write{T}(string,T,JsonSerializerOptions)"/> と
+    /// 対になる（設定を片方だけ変えると、書いた形式が読めなくなる）。
+    /// </summary>
+    public static T? Read<T>(string path, JsonSerializerOptions options)
+        where T : class
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        if (!File.Exists(path)) return null;
+        lock (GateFor(path))
+        {
+            if (!File.Exists(path)) return null;
+            using var stream = new FileStream(
+                path,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete,
+                bufferSize: 4096,
+                FileOptions.SequentialScan);
+            using var reader = new StreamReader(stream, Encoding.UTF8);
+            var text = reader.ReadToEnd();
+            if (string.IsNullOrWhiteSpace(text)) return null;
+            return JsonSerializer.Deserialize<T>(text, options);
+        }
+    }
+
     public static void Write<T>(string path, T value) => Write(path, value, Options);
 
     /// <summary>

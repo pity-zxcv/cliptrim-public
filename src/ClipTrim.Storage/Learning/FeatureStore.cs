@@ -123,6 +123,28 @@ public sealed class FeatureStore
         }
     }
 
+    /// <summary>
+    /// 特徴をすべて消す（学習パネルの「学習データを消去」）。
+    /// 学習専用のディレクトリだけを対象にする（I7）。
+    /// </summary>
+    public void ForgetAll()
+    {
+        lock (_gate)
+        {
+            if (!Directory.Exists(_paths.FeaturesDirectory)) return;
+            foreach (var path in Directory.EnumerateFiles(_paths.FeaturesDirectory))
+            {
+                try
+                {
+                    File.Delete(path);
+                }
+                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+                {
+                }
+            }
+        }
+    }
+
     /// <summary>特徴の総量（バイト）。学習パネルのディスク使用量に出す。</summary>
     public long GetTotalBytes()
     {

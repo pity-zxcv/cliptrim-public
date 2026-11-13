@@ -3,6 +3,7 @@ using ClipTrim.Core.Abstractions;
 using ClipTrim.Desktop.Interop;
 using ClipTrim.Desktop.Diagnostics;
 using ClipTrim.Desktop.Services;
+using ClipTrim.Storage.Learning;
 using ClipTrim.Media.Analysis;
 using ClipTrim.Media.Export;
 using ClipTrim.Media.Imaging;
@@ -79,8 +80,11 @@ internal sealed class AppHost
         // --- 保存と検証（Media/Export） ---
         var verifier = new OutputVerifier(Tools);
 
-        // --- 学習の記録（learning-plan §3・§4）。学習データは learning/ の下にだけ書く（I7） ---
+        // --- 学習の記録と提案（learning-plan §3・§4・§5.4）。学習データは learning/ の下にだけ書く（I7） ---
         // 学習の失敗で保存・削除を止めない（I5）。記録は保存が全成功したときだけ行う。
+        var learningExamples = new LearningExampleStore(_paths);
+        var learningFeatures = new FeatureStore(_paths);
+        var modelStore = new ModelStore(_paths);
         var learningRecorder = new LearningRecorder(
             _paths,
             new BaseSignalExtractor(new FfmpegAudioFeatureExtractor(Tools)),
@@ -102,6 +106,10 @@ internal sealed class AppHost
         {
             Log = message => Log.Write(message),
         };
+        // 学習済みモデルから提案を出す（learning-plan §5.4）。モデルが無ければ null を返すので、
+        // 学習が溜まるまでは画面に提案は出ない（収集のみ。I5）。
+        var suggestionService = new LearningSuggestionService(learningExamples, learningFeatures, modelStore);
+
         var strongVerification = new ReceiptVerificationService(new StrongVerificationService(verifier), receipts);
         var removal = new VerifiedSourceRemovalService(
             new SourceRemovalService(_paths),
@@ -138,8 +146,11 @@ internal sealed class AppHost
             PlaybackFailureMessage = () => playback.LastFailureMessage,
             Settings = settings,
             Shell = new ExplorerShellService(),
-            // 学習の記録役と状態（状態は M4 で実装。今は記録だけを配線する）。
+            // 学習の記録役と状態。提案サービスが無いと画面は提案を出さない（M2 未学習の間は
+            // モデルが無いので null を返し、「収集のみ」になる。I5）。
             LearningRecorder = learningRecorder,
+            ClipSuggestion = suggestionService,
+            LearningStatus = suggestionService,
         };
 
         _view = new MainView(Services);

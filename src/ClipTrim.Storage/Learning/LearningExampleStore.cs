@@ -103,6 +103,29 @@ public sealed class LearningExampleStore
         }
     }
 
+    /// <summary>
+    /// 学習例をすべて消す（学習パネルの「学習データを消去」）。
+    /// この録画の編集状態や保存結果には触らない（I7: 学習専用ディレクトリだけを対象にする）。
+    /// </summary>
+    public void ForgetAll()
+    {
+        lock (_gate)
+        {
+            if (!Directory.Exists(_paths.ExamplesDirectory)) return;
+            foreach (var path in Directory.EnumerateFiles(_paths.ExamplesDirectory, "*.json"))
+            {
+                try
+                {
+                    File.Delete(path);
+                }
+                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+                {
+                    // 消せなくても致命ではない（次回の全消去に回る）。
+                }
+            }
+        }
+    }
+
     /// <summary>学習例を消す（学習パネルの「この録画を学習から除外」で使う）。無ければ何もしない。</summary>
     public bool Delete(string sourceSha256)
     {
