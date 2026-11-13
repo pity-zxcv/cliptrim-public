@@ -85,10 +85,14 @@ internal sealed class AppHost
         var learningExamples = new LearningExampleStore(_paths);
         var learningFeatures = new FeatureStore(_paths);
         var modelStore = new ModelStore(_paths);
+        // 基礎信号の抽出は提案と記録で 1 本だけ共有する（開いた直後のウォームアップを保存時に再利用。二重デコードなし）。
+        // 提案側も学習時と同じ特徴（音声フレーム特徴を含む）で採点するため、同じ抽出器を使う。
+        var learningSignals = new LearningSignalCache(new BaseSignalExtractor(new FfmpegAudioFeatureExtractor(Tools)));
         var learningRecorder = new LearningRecorder(
             _paths,
-            new BaseSignalExtractor(new FfmpegAudioFeatureExtractor(Tools)),
-            (path, cancellationToken) => BuildIndexForLearningAsync(indexer, path, cancellationToken))
+            signals: null,
+            (path, cancellationToken) => BuildIndexForLearningAsync(indexer, path, cancellationToken),
+            learningSignals)
         {
             Log = message => Log.Write(message),
         };
@@ -113,7 +117,8 @@ internal sealed class AppHost
             learningExamples,
             learningFeatures,
             modelStore,
-            new AppSettingsAutomationLevels(settings));
+            new AppSettingsAutomationLevels(settings),
+            learningSignals);
         // 保存のたびに全データで学習をやり直す（learning-plan §5.5）。増分学習はしない。
         // 学習はバックグラウンド 1 本で直列に走らせ、保存・編集は止めない（I5）。
         var learningTrainer = new LearningTrainer(learningExamples, learningFeatures, modelStore, suggestionService)

@@ -97,8 +97,44 @@ public sealed class SuggestionCoordinator : IDisposable
         _target = target ?? throw new ArgumentNullException(nameof(target));
     }
 
-    /// <summary>提案の計算を待つ上限。超えたら「計算できなかった」として扱い、編集は止めない（I5）。</summary>
-    public TimeSpan Timeout { get; set; } = TimeSpan.FromSeconds(10);
+    /// <summary>
+    /// 提案の計算を待つ上限を固定したいとき（試験など）に指定する。null なら録画の長さに応じた
+    /// <see cref="BudgetFor"/> を使う。TimeSpan.Zero 以下なら上限なし。
+    /// </summary>
+    public TimeSpan? Timeout { get; set; }
+
+    /// <summary>待ち時間の下限。短い録画でもモデルの読み込みと採点には余裕が要る。</summary>
+    public static readonly TimeSpan MinimumBudget = TimeSpan.FromSeconds(15);
+
+    /// <summary>待ち時間の上限。これ以上は待たず「計算できなかった」にする（抽出自体は裏で続く）。</summary>
+    public static readonly TimeSpan MaximumBudget = TimeSpan.FromSeconds(60);
+
+    /// <summary>
+    /// 提案を待つ時間の予算。録画の長さ × 0.15 を 15〜60 秒に収める。
+    /// </summary>
+    /// <remarks>
+    /// 提案の大半は音声を丸ごとデコードする時間（ffmpeg）で、録画が長いほど比例して延びる。
+    /// 固定 10 秒だと数十分の録画では毎回「計算できなかった」になる。実測が無い間は、
+    /// 音声デコードが実時間の約 7 倍速以上で進む前提（0.15 倍）で見積もり、無限には待たない。
+    /// 時間切れでも抽出は共有キャッシュ上で続くので、次に開いたときや保存時には再利用される。
+    /// </remarks>
+    public static TimeSpan BudgetFor(PacketIndex index)
+    {
+        ArgumentNullException.ThrowIfNull(index);
+        double seconds;
+        try
+        {
+            seconds = index.Video.TimeBase.ToSeconds(index.Video.EndPts - index.Video.StartPts);
+        }
+        catch (Exception)
+        {
+            seconds = 0;
+        }
+
+        var scaled = TimeSpan.FromSeconds(Math.Max(0, seconds) * 0.15);
+        if (scaled < MinimumBudget) return MinimumBudget;
+        return scaled > MaximumBudget ? MaximumBudget : scaled;
+    }
 
     /// <summary>いまの状態（§6.5）。</summary>
     public SuggestionStatus Status { get; private set; } = SuggestionStatus.Idle;
@@ -179,6 +215,19 @@ public sealed class SuggestionCoordinator : IDisposable
             return;
         }
 
+        // 提案を求めるかに関わらず、特徴量の抽出は先回りで始める（保存・削除に間に合わせる。I5: 待たない）。
+        if (service is ILearningWarmUp warmUp)
+        {
+            try
+            {
+                warmUp.WarmUp(index);
+            }
+            catch (Exception)
+            {
+                // ウォームアップの失敗で開く・編集を止めない。
+            }
+        }
+
         if (_target.LearningLevel == AutomationLevel.Collecting)
         {
             SetStatus(SuggestionStatus.Collecting);
@@ -189,7 +238,8 @@ public sealed class SuggestionCoordinator : IDisposable
 
         SuggestionSet? set;
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        if (Timeout > TimeSpan.Zero) timeoutCts.CancelAfter(Timeout);
+        var budget = Timeout ?? BudgetFor(index);
+        if (budget > TimeSpan.Zero) timeoutCts.CancelAfter(budget);
         try
         {
             set = await service.SuggestAsync(path, index, timeoutCts.Token).ConfigureAwait(true);

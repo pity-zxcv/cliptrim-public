@@ -38,7 +38,8 @@ public sealed class LearningRecorder : ILearningRecorder
     private readonly ClipTrimPaths _paths;
     private readonly LearningExampleStore _examples;
     private readonly FeatureStore _features;
-    private readonly BaseSignalExtractor _signals;
+    /// <summary>基礎信号の抽出（提案サービスと共有。開いた直後のウォームアップ結果をここで再利用する）。</summary>
+    private readonly LearningSignalCache _signalCache;
 
     /// <summary>索引の作り方。null なら特徴量の抽出をしない（ラベルの記録だけ行う）。</summary>
     private readonly Func<string, CancellationToken, Task<PacketIndex?>>? _indexFactory;
@@ -52,15 +53,20 @@ public sealed class LearningRecorder : ILearningRecorder
     /// <param name="paths">保存領域。</param>
     /// <param name="signals">基礎信号の抽出。null なら既定。</param>
     /// <param name="indexFactory">索引の作り方（保存済みのディスクキャッシュを使う実装を渡す）。</param>
+    /// <param name="signalCache">
+    /// 基礎信号の抽出キャッシュ。提案サービスと同じものを渡すと、開いた直後に始めた抽出を保存時に再利用する
+    /// （二重抽出の防止）。指定時は <paramref name="signals"/> は使わない。
+    /// </param>
     public LearningRecorder(
         ClipTrimPaths paths,
         BaseSignalExtractor? signals = null,
-        Func<string, CancellationToken, Task<PacketIndex?>>? indexFactory = null)
+        Func<string, CancellationToken, Task<PacketIndex?>>? indexFactory = null,
+        LearningSignalCache? signalCache = null)
     {
         _paths = paths ?? throw new ArgumentNullException(nameof(paths));
         _examples = new LearningExampleStore(_paths);
         _features = new FeatureStore(_paths);
-        _signals = signals ?? new BaseSignalExtractor();
+        _signalCache = signalCache ?? new LearningSignalCache(signals ?? new BaseSignalExtractor());
         _indexFactory = indexFactory;
     }
 
@@ -300,21 +306,43 @@ public sealed class LearningRecorder : ILearningRecorder
     /// <summary>バックグラウンドで基礎信号を作って features へ書く。同じ録画で二重に走らせない。</summary>
     private Task? ScheduleFeatureExtraction(SourceIdentity source, IReadOnlyList<LearningRange> ranges)
     {
-        if (_indexFactory is null) return null;
+        // 索引を作れなくても、開いた直後のウォームアップが済んでいればそれを書ける。
+        if (_indexFactory is null && _signalCache.TryGet(source) is null) return null;
         if (_features.Exists(source.Sha256)) return null;
 
         return _pending.GetOrAdd(source.Sha256, key => Task.Run(async () =>
         {
             try
             {
-                var index = await _indexFactory(source.CanonicalPath, CancellationToken.None).ConfigureAwait(false);
-                if (index is null)
+                BaseSignals? signals = null;
+
+                // 開いた直後に始めた抽出があれば、それを待って使う（音声の再デコードをしない）。
+                if (_signalCache.TryGet(source) is { } warmed)
                 {
-                    Write("features: 索引を作れなかったため抽出しません: " + Path.GetFileName(source.CanonicalPath));
-                    return;
+                    try
+                    {
+                        signals = await warmed.ConfigureAwait(false);
+                    }
+                    catch (Exception exception)
+                    {
+                        WriteException("warm-up の結果を使えないため抽出し直します", exception);
+                    }
                 }
 
-                var signals = await _signals.ExtractAsync(index, null, CancellationToken.None).ConfigureAwait(false);
+                if (signals is null)
+                {
+                    var index = _indexFactory is null
+                        ? null
+                        : await _indexFactory(source.CanonicalPath, CancellationToken.None).ConfigureAwait(false);
+                    if (index is null)
+                    {
+                        Write("features: 索引を作れなかったため抽出しません: " + Path.GetFileName(source.CanonicalPath));
+                        return;
+                    }
+
+                    signals = await _signalCache.GetOrStart(index).ConfigureAwait(false);
+                }
+
                 _features.Save(source.Sha256, signals);
                 Write($"features saved: {source.Sha256[..16]}… segments={signals.SegmentCount} audio={signals.Audio.Count} bytes={_features.GetTotalBytes()}");
 
