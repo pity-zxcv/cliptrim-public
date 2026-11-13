@@ -328,6 +328,8 @@ Core から直接受け取れるようになった。**しきい値の直書き�
   LearningServingPathTests 1 件。
 - UiHarness: 時間切れは Failed／提案 0 件は None／収集中はウォームアップのみ／待ち時間が録画長に比例。
 
+最終検証（`ci.sh all` 実測・exit 0）: ビルド 0 警告、Core **284** / Media **109** / Storage **155** / Integration **78** 成功・失敗 0、UiHarness 全 PASS、lint 違反 0。
+
 ### 残した課題
 - `LearningRecorder.RefineOutcomeShifts` は全ての結果に対して「最初の提案」の端点ずれを使っており、
   複数提案の保存でずれの統計（レベル判定の境界ずれ）が不正確になり得る。2 回目以降の保存（特徴が既にある）では呼ばれない。未修正。
