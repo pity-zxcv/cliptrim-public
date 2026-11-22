@@ -27,15 +27,15 @@ public static class FeatureBuilder
     /// <summary>文脈の窓の境界（秒、セグメントの中央からの相対）。</summary>
     public static readonly IReadOnlyList<double> ContextEdges = new[] { -10.0, -5.0, 0.0, 5.0, 10.0 };
 
-    /// <summary>窓の平均・最大に使う信号の並び（文脈特徴の順序）。</summary>
+    /// <summary>窓の平均・最大に使う信号の並び（文脈特徴の順序）。すべて録画内順位。</summary>
     private static readonly string[] ContextSignalNames =
     {
-        "video_rate",
-        "video_max",
-        "audio0_rms",
-        "audio0_peak",
-        "audio0_flux",
-        "audio0_band_low",
+        "video_rate_rank",
+        "video_max_rank",
+        "audio0_rms_rank",
+        "audio0_peak_rank",
+        "audio0_flux_rank",
+        "audio0_band_low_rank",
     };
 
     /// <summary>特徴量定義の版。<see cref="BaseSignals.FeatureSchemaVersion"/> と一致させる。</summary>
@@ -124,30 +124,55 @@ public static class FeatureBuilder
         }
 
         // ---- 録画内正規化（信号系は録画ごとの水準差を吸収する）----
+        // 比やレートも含めて信号はすべて正規化する。生の比（キーフレーム比など）は
+        // 録画ごとのコーデック設定で桁が変わり、モデルの標準化では桁違いの外れ値になる
+        // （実測: 実素材で z=274 → 確率が全域で 0 に潰れ提案 0 件）。
         var videoRateZ = RobustScale.Normalize(videoRate);
         var videoRateRank = RobustScale.Ranks(videoRate);
+        var videoKeyZ = RobustScale.Normalize(videoKeyRatio);
+        var videoMaxZ = RobustScale.Normalize(videoMaxRatio);
+        var videoMaxRank = RobustScale.Ranks(videoMaxRatio);
 
         var audioRmsZ = new double[TrackCount][];
         var audioRmsRank = new double[TrackCount][];
         var audioPeakZ = new double[TrackCount][];
         var audioFluxZ = new double[TrackCount][];
+        var audioSilenceZ = new double[TrackCount][];
+        var audioBandLowZ = new double[TrackCount][];
+        var audioBandHighZ = new double[TrackCount][];
+        var audioPacketZ = new double[TrackCount][];
         for (var track = 0; track < TrackCount; track++)
         {
             audioRmsZ[track] = RobustScale.Normalize(audio[track].RmsDb);
             audioRmsRank[track] = RobustScale.Ranks(audio[track].RmsDb);
             audioPeakZ[track] = RobustScale.Normalize(audio[track].Peak);
             audioFluxZ[track] = RobustScale.Normalize(audio[track].Flux);
+            audioSilenceZ[track] = RobustScale.Normalize(audio[track].SilenceRate);
+            audioBandLowZ[track] = RobustScale.Normalize(audio[track].BandLowRatio);
+            audioBandHighZ[track] = RobustScale.Normalize(audio[track].BandHighRatio);
+            var packetLog = new double[segmentCount];
+            for (var i = 0; i < segmentCount; i++)
+            {
+                packetLog[i] = Log1Plus(Math.Max(audio[track].PacketBytesPerSecond[i], 0));
+            }
+
+            audioPacketZ[track] = RobustScale.Normalize(packetLog);
         }
 
         // ---- 文脈の窓 ----
+        // 窓へ入れる信号は録画内順位にする。比率やピーク値は録画ごとに分布の裾が大きく違い、
+        // 頑健 z 値で正規化しても「録画内でどのくらい突出しているか」の分布が素材間で
+        // ずれる（実測: 合成データ学習モデルを実素材に当てると文脈列のモデル側 z が -20 に
+        // 飛んで確率が全域 0 になった）。順位は分布の形に依らず「上位何%か」を表すので、
+        // 素材をまたいだ比較が安定する。
         var contextValues = new[]
         {
-            videoRateZ,
-            videoMaxRatio,
-            audio[0].RmsDb,
-            audio[0].Peak,
-            audio[0].Flux,
-            audio[0].BandLowRatio,
+            videoRateRank,
+            videoMaxRank,
+            audioRmsRank[0],
+            RobustScale.Ranks(audio[0].Peak),
+            RobustScale.Ranks(audio[0].Flux),
+            RobustScale.Ranks(audio[0].BandLowRatio),
         };
 
         var normalizedContext = new double[ContextSignalCount][];
@@ -180,8 +205,8 @@ public static class FeatureBuilder
             // 映像
             row[column++] = Safe(videoRateZ[i]);
             row[column++] = Safe(videoRateRank[i]);
-            row[column++] = Safe(videoKeyRatio[i]);
-            row[column++] = Safe(videoMaxRatio[i]);
+            row[column++] = Safe(videoKeyZ[i]);
+            row[column++] = Safe(videoMaxZ[i]);
 
             // 音声（トラックごと。無いトラックは全ゼロ）
             for (var track = 0; track < TrackCount; track++)
@@ -190,10 +215,10 @@ public static class FeatureBuilder
                 row[column++] = Safe(audioRmsRank[track][i]);
                 row[column++] = Safe(audioPeakZ[track][i]);
                 row[column++] = Safe(audioFluxZ[track][i]);
-                row[column++] = Safe(audio[track].SilenceRate[i]);
-                row[column++] = Safe(audio[track].BandLowRatio[i]);
-                row[column++] = Safe(audio[track].BandHighRatio[i]);
-                row[column++] = Safe(Log1Plus(Math.Max(audio[track].PacketBytesPerSecond[i], 0)));
+                row[column++] = Safe(audioSilenceZ[track][i]);
+                row[column++] = Safe(audioBandLowZ[track][i]);
+                row[column++] = Safe(audioBandHighZ[track][i]);
+                row[column++] = Safe(audioPacketZ[track][i]);
             }
 
             // 文脈
@@ -452,8 +477,8 @@ public static class FeatureBuilder
 
         names.Add("video_rate_z");
         names.Add("video_rate_rank");
-        names.Add("video_key_ratio");
-        names.Add("video_max_ratio");
+        names.Add("video_key_z");
+        names.Add("video_max_z");
 
         for (var track = 0; track < TrackCount; track++)
         {
@@ -461,10 +486,10 @@ public static class FeatureBuilder
             names.Add($"audio{track}_rms_rank");
             names.Add($"audio{track}_peak_z");
             names.Add($"audio{track}_flux_z");
-            names.Add($"audio{track}_silence_rate");
-            names.Add($"audio{track}_band_low");
-            names.Add($"audio{track}_band_high");
-            names.Add($"audio{track}_packet_log");
+            names.Add($"audio{track}_silence_z");
+            names.Add($"audio{track}_band_low_z");
+            names.Add($"audio{track}_band_high_z");
+            names.Add($"audio{track}_packet_z");
         }
 
         for (var signal = 0; signal < ContextSignalCount; signal++)

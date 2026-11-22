@@ -110,8 +110,10 @@ public static class RangeDecoder
         for (var segment = 0; segment < count; segment++)
         {
             var p = Math.Clamp(probabilities[segment], Epsilon, 1 - Epsilon);
-            var emissionDiscard = -Math.Log(1 - p);
-            var emissionKeep = -Math.Log(p) * parameters.KeepWeight;
+            // w_keep は「捨てる」側のコストに掛ける（計画書 §5.4「取りこぼしより取り過ぎに倒す」）。
+            // 「残す」側に掛けると確率の低い区間を余計に捨てる＝意図と逆方向になる。
+            var emissionDiscard = -Math.Log(1 - p) * parameters.KeepWeight;
+            var emissionKeep = -Math.Log(p);
 
             for (var state = 0; state < 2; state++)
             {
