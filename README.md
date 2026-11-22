@@ -44,6 +44,16 @@ tests/
 
 通常はEXEと依存ファイルをまとめたフォルダー形式で保存する。移動する場合はフォルダー全体を移動する。
 
+別のPCへ配る zip を作る場合（固定バージョンの FFmpeg/mpv・.NET・Windows App SDK をすべて同梱）:
+
+```powershell
+.\tools\fetch-media-tools.ps1   # 固定版ツールの取得（初回のみ・SHA-256 検証済み）
+.\tools\publish-app.ps1 -InstallDirectory out\dist\ClipTrim -NoShortcuts `
+    -ZipPath out\dist\ClipTrim-win-x64.zip
+```
+
+zip を展開したフォルダーの `ClipTrim.Desktop.exe` で起動できる。利用者のPCに.NETや他のツールを入れる必要はない。
+
 ## ビルド
 
 このリポジトリは .NET 10 SDK を `.dotnet/` にローカル導入して動かす（システムには入れない）。
@@ -76,8 +86,9 @@ $env:PATH = "$env:DOTNET_ROOT;$env:PATH"
 
 必要なツール（同梱物を優先、無ければ PATH / 既知のインストール先を探索する）:
 
-- ffmpeg / ffprobe 8.1.1 以上（保存と解析）
-- mpv 0.42 以上（D3D11VA での再生。`C:\Program Files\MPV Player` も探索する）
+- ffmpeg / ffprobe 8.1.1 以上（保存と解析。配布物には 8.1.1 essentials_build を固定同梱）
+- mpv 0.42 以上（D3D11VA での再生。配布物には 0.42.0 公式ビルドを固定同梱。
+  `C:\Program Files\MPV Player` も探索する）
 
 ## ヘッドレス CLI
 
