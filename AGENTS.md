@@ -1,0 +1,54 @@
+# ClipTrim — 開発メモ（エージェント向け）
+
+OBS 録画から無劣化カットを保存するローカル専用アプリ。C# / .NET 10 / WinUI 3（Win32 ホスト + XAML Island）、x64 のみ。
+
+## ビルドと検証
+
+```powershell
+# ソリューション全体（ローカル SDK を使う）
+.\.dotnet\dotnet.exe build ClipTrim.slnx -v quiet -nologo
+
+# テスト
+.\.dotnet\dotnet.exe test tests/ClipTrim.Core.Tests
+.\.dotnet\dotnet.exe test tests/ClipTrim.Media.Tests
+.\.dotnet\dotnet.exe test tests/ClipTrim.Storage.Tests
+.\.dotnet\dotnet.exe test tests/ClipTrim.IntegrationTests
+
+# UI ハーネス（WinUI を起動せずに VM・描画・性能を機械検査）
+.\.dotnet\dotnet.exe run --project src/ClipTrim.WinUI/UiHarness
+
+# XAML のグリッド・角丸・文字サイズ lint（unslop 合格条件）
+powershell -File tools/lint-grid.ps1
+```
+
+合格条件: **0 警告 0 エラー**、全テスト成功、lint 違反 0。並列実行でまれにタイミング系が落ちる（Media の mpv タイムアウト・Integration の強検証削除・性能測定）→ 単独再実行で確認する。
+
+## 不変条件（壊すな）
+
+- **元動画・クリップを勝手に消さない**。削除は強検証の成功 + ユーザー確認の両方が必要
+- **提案・自動化は必ずプレビュー経由**。全件確認が終わるまで保存ボタンは開かない
+- **学習は fail-open**。特徴抽出・学習・提案・除外メタの失敗で編集・保存を止めない
+- 録画の実体キー = パス + サイズ + 更新時刻（`LearningSignalCache.KeyOf`）。SHA-256 は保存時点で未確定のことがあるため、保存前に効く仕組み（学習の記録対象外など）に SHA は使わない
+
+## UI 変更時の合格条件（unslop 手法）
+
+正本は `docs/unslop-audit.md`（9 パス適用済みの記録）と `src/ClipTrim.WinUI/Themes/ClipTrimTheme.xaml`。UI を足す・変えるとき:
+
+1. **余白・角丸・高さは 4 の倍数**（小さなコントロール内の微調整のみ 2 可）。`tools/lint-grid.ps1` で機械検査
+2. **CT.* トークンだけを使う** — 生の色・FontSize・FontWeight を XAML に書かない。文字は 12/13/14/16、ウェイト 400/500
+3. **アクセントは 3 箇所だけ**（主ボタン / 再生位置 / 選択中クリップ）。状態は色ではなく文字チップで示す
+4. **ダークは影を使わない**（面の段差 + 1px ハーフライン）。装飾を足さない — 映像だけが色を持つ
+5. **コピー**: 短く・感嘆符なし・内部事情（HWND/XAML/仕様書番号）を出さない・句点なし・同じものは同じ文言
+6. **同じ操作を 2 箇所に置かない** — 見た目が似て挙動が違う口を増やさない
+7. モーションは色/面の変化のみ 120–180ms・CubicEase 統一・ホバーで拡大しない（押下 0.98 は可）
+
+## 構成
+
+- `src/ClipTrim.Core` — 範囲計算・保存計画・学習アルゴリズム・自動化ポリシー
+- `src/ClipTrim.Media` — ffprobe・索引・mpv IPC・サムネイル・波形・エクスポート・検証
+- `src/ClipTrim.Storage` — セッション・レシート・学習データ（`learning/`）・原子的永続化
+- `src/ClipTrim.Cli` — `probe` `index` `export` `verify` `learn` コマンド
+- `src/ClipTrim.WinUI` — XAML・ViewModel・タイムライン・確認フロー・録画キュー
+- `src/ClipTrim.Desktop` — Win32 ホスト・サービス組み立て
+
+ドキュメント: `docs/ui-spec.md`（画面・操作）、`docs/auto-cut-learning-plan.md`（学習の設計）、`docs/implementation-notes.md`（実装の記録。節ごとに追記する運用）、`docs/unslop-audit.md`（UI 監査）。

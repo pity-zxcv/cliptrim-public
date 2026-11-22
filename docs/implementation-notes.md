@@ -331,8 +331,36 @@ Core から直接受け取れるようになった。**しきい値の直書き�
 最終検証（`ci.sh all` 実測・exit 0）: ビルド 0 警告、Core **284** / Media **109** / Storage **155** / Integration **78** 成功・失敗 0、UiHarness 全 PASS、lint 違反 0。
 
 ### 残した課題
-- `LearningRecorder.RefineOutcomeShifts` は全ての結果に対して「最初の提案」の端点ずれを使っており、
-  複数提案の保存でずれの統計（レベル判定の境界ずれ）が不正確になり得る。2 回目以降の保存（特徴が既にある）では呼ばれない。未修正。
+- ~~`LearningRecorder.RefineOutcomeShifts` は全ての結果に対して「最初の提案」の端点ずれを使っており、
+  複数の保存でずれの統計が不正確になり得る。2 回目以降の保存（特徴が既にある）では呼ばれない。~~
+  → 0o で修正（提案ごとの対応付け＋全コミットへ埋め直し）。
+
+## 0o. 提案〜継続学習の配線監査（2026-11-13・続）
+
+試験済み経路は通るが、本番配線に「静かに壊れる」系の穴が残っていた。原因つきで直した。
+
+1. **提案との差分が本番で一切記録されていない（致命的）**: `LearningRecorder.NoteSuggestion`
+   は実装済みだったが `ILearningRecorder` に宣言がなく、`MainViewModel` も呼んでいなかった。
+   結果として accepted/edited/rejected・見逃し数が記録されず `RecentOutcomeSummary` が常に空 →
+   **自動化レベル 3（連続確認）へは永遠に昇格できない**。`ILearningRecorder.NoteSuggestion` を追加し、
+   提案の到着後に ViewModel が控える（`NoteLatestSuggestion`。失敗しても止めない＝I5）。
+   なお、控えのキーは SHA-256 ではなく実体キー（パス・サイズ・更新時刻）— 提案時点では SHA が
+   未確定のことが多く、SHA 鍵では控え自体が捨てられていた（挿入と照合の鍵不一致という既存の潜れ）。
+2. **複数提案でずれ統計が壊れる**: `RefineOutcomeShifts` が全 outcome に「先頭の提案」のずれを記録。
+   `Ranges[i] ↔ Outcomes[i]` の対応（BuildCommit の不変条件）に合わせて各自の提案 range を使う。
+   また、ずれの埋め直しを「最初の抽出時」だけでなく特徴が分かる時点の**全コミット**へ拡張
+   （2 回目以降の保存でもずれが記録される）。
+3. **編集済みが「無修正」に誤計上**: `AutomationPolicy.SummarizeRecentOutcomes` の edited 判定が
+   ずれ量依存で、ずれ未記録（上記 2 由来）の編集を unchanged に数えていた。`Result == Edited` で判定。
+4. **再生飛躍判定の誤判定**: `ReviewCoordinator` の飛び越し検出が `15360` 直打ち（素材固有 time_base）。
+   time_base=1/15360 以外の素材で「飛ばした」の誤中断が起きた。`VideoTimeBase.FromSeconds(1.0)` で動的に。
+5. **捨て部分のグリッドずれ**: `DiscardReviewCoordinator` が `DurationSeconds` 由来の端点で
+   `SegmentGrid` を構築し、提案の `SegmentScores`（索引の Video 範囲基準）と添字がずれて
+   見逃し候補の位置が誤った。`IDiscardReviewTarget.VideoStartPts/VideoEndPts` を追加し索引基準に統一。
+   併せて「残す範囲」から未確認提案を外していた点（コメントと矛盾）を、コメントどおり残す側へ含めるよう修正。
+
+試験: Integration 新規 3 件（SHA 未確定の控え・複数提案のずれ対応・2 回目保存のずれ埋め直し）。
+旧コードでは 3 件とも失敗。最終: ビルド 0 警告・Integration 81/81 成功。
 
 ## 0n. UX 改善（2026-11-13）
 
@@ -705,3 +733,80 @@ Media・Integration は `CLIPTRIM_MEDIA_TESTS=1` で実素材・実 mpv 経路�
 Media・Integration は CLIPTRIM_MEDIA_TESTS=1 で実素材・実 mpv 経路も実行）。
 実アプリ: 開く→最初のフレーム 383 ms、索引 514 ms。--autotest で保存 → Standard 13 項目合格
 （priming=used・153,920,865 bytes）→ 強検証 8.5 秒 → 出力の再生 → 編集に戻る、まで成功。
+
+## 0p. M5: 録画キュー・直列保存・先回り計算（2026-11-14）
+
+docs/auto-cut-learning-plan.md §10 M5 を実装した（録画キュー・保存の直列バックグラウンド実行・先回り計算）。
+
+### 入ったもの
+
+| 場所 | 内容 |
+| --- | --- |
+| `Services/ExportCoordinator.cs` | 保存を 1 本ずつ直列に実行する係。ジョブは録画（パス）ごとに計画・実行結果・強検証の実行 ID を控える。全成功した保存の強検証はジョブの一部としてここで開始する（画面が別の録画へ移っていても削除ゲートの材料が揃う）。再試行の保存は `deletionBlocked` で安全側に倒す。`Cancel` は録画を開き直したあとも効く |
+| `Services/PrefetchCoordinator.cs` | 自動化レベル 3（連続確認）で、開いていない録画の索引 → 基礎信号のウォームアップ（`ILearningWarmUp`）→ 提案を 1 本ずつ直列に先回り計算。対応可否の判定は開く側と同じ `IValidatedPacketIndexer.BuildValidatedAsync` に揃え、未対応の理由も控える。対象がアクティブになった・レベルが下がったらその本を取りやめる。失敗しても開く・編集・保存を止めない（I5） |
+| `ViewModels/RecordingQueue.cs` | 録画キューの ViewModel。同じフォルダーの録画一覧をファイル名・補足・状態（未処理/録画中/計算中/提案あり/編集中/保存中/保存済み/削除済み/要確認）つきで出す |
+| `MainViewModel` | 保存中でも別の録画へ移れる（`UiRules.CanSwitchRecording`・`CanOpenVideo`・`OpenAsync` の閉塞を解除）。移っても保存は coordinator が続け、戻った録画では `RestoreExportJobIfAny` が保存済み画面・検証追跡を復元する。先回り済みの索引は `TryTake` で 1 回だけ引き渡して索引を作り直さない。先回り済みの提案は `SuggestionCoordinator.ApplyPrefetched` で通常の採用・自動配置の流れへ乗せる。進捗は `planId` 照合で古い計画の分を捨てる。元動画の削除でキュー・先回りの控えも消す |
+| `Views/MainView.xaml` | 左に録画キューの列を追加（トグル開閉、1120 DIP 未満では右パネルと同じく畳む）。ヘッダーにキューの開閉ボタン |
+
+### 作業中に見つけて直したもの
+
+- **直列チェーンの停止（致命的に近い）**: `RunAfter` の `await previous` が try の外にあり、前のジョブが
+  失敗・キャンセルすると以後の保存が全部起きなくなっていた。前の成否に関わらず次を実行するよう修正。
+- **契約の変化に追従**: M5 で保存ジョブが録画をまたいで残るため、戻った録画では同じ計画・同じ実行 ID の
+  強検証完了は「古い通知」ではなく正規の通知として扱う（別計画・別実行 ID は引き続き破棄）。
+  UiHarness の `TestStaleStrongVerification`・`TestOpenBlockedDuringExport` を新契約へ更新
+  （後者は「保存中に別の動画を開ける・裏で完了する・戻ると結果を復元する」検証へ）。
+
+### 試験
+
+- ビルド 0 警告 / 0 エラー。
+- UiHarness **47 件**（46 → +1: M5 のキュー同期・直列保存・先回り引き渡し・レベル未満は対象外）。
+- 単体試験は Core 284 / Media 109 / Storage 156 / Integration 81 を確認
+  （Media の mpv タイムアウト試験と Integration の強検証削除試験は並列実行時に 1 回ずつ落ちたが、
+  単独再実行では両方とも成功 — タイミング依存のフレークで今回の変更とは無関係）。
+- UiHarness の性能測定「再生位置の間引き」は Windows のタイマー量子（約 15.6ms）が 16.67ms の
+  間引き境界にまたがるため上限を 80 → 100 回へ根拠つきで緩和（本番の mpv 4.17ms 間隔では 60Hz に収まる。
+  間引き自体は <50% の構造検証で担保）。
+- **実機の目視確認**: `D:\obs\Replay 2026-06-22 22-33-07.mp4`（245 件の録画がある実フォルダー）で起動確認。
+  キュー列が左に描画され「245 件（残り 245 件）」の要約と各行の状態チップが出る。
+  開いた録画は「編集中」、他は「未処理」。プレビュー・波形・帯サムネイル・学習チップ
+  （収集中・「あと 5 本で提案を始めます」）も正常。狭い幅での畳みは未確認（要 1120 DIP 未満の検証）。
+
+### 残っているもの（M5 続き・次の作業）
+
+- **実素材での評価**（0j と同じ。学習例が実素材で 0 件のため `learn eval` の指標を出せない）。
+- 狭い幅（1120 DIP 未満）でのキューの畳み・保存中に次の録画を「開く」動線の実機検証
+  （UiHarness では Fake 経路で確認済み）。
+
+## 0q 学習の記録対象外ボタン（2026-03-22）
+
+### 0q.1 要求と判断
+
+- 無関係な録画（練習用・別用途のクリップ）の編集が学習に混ざるのを防ぐボタンを追加。
+- 学習パネルに「この録画を学習に使わない」は既にあったが、保存済みの学習例の
+  `ExcludedFromTraining` を立てるだけで、**保存前（学習例がまだ無い段階）には効かなかった**。
+  要求は「これから保存する編集を記録させない」ことなので、記録自体を止める口を別に設けた。
+
+### 0q.2 変更
+
+- `LearningExampleStore.IsSourceExcluded/SetSourceExcluded` — 除外の記憶を
+  `learning/exclusions.json` に残す。キーは録画の実体キー（パス・サイズ・更新時刻。
+  `LearningSignalCache.KeyOf` と同じ。SHA-256 は保存時点で未確定なので使えない）。`ForgetAll` でも消す。
+- `ILearningRecorder.SetTrainingExcluded/IsTrainingExcluded`（LearningRecorder 実装）—
+  除外の記憶を立てる・戻す。既存の学習例があれば `ExcludedFromTraining` も合わせる
+  （学習パネルの除外/戻すと同じ扱いになる）。
+- `LearningRecorder.RecordCommitAsync` — 対象外の録画は学習例を作らない
+  （`EnsureFeaturesPersistedAsync` も抜ける）。失敗しても保存は止めない（I5）。
+- `MainViewModel.ToggleLearningExcludedCommand` + `IsLearningExcluded` — 右パネル
+  （録画名・末尾N秒の下）にボタン「この録画は学習に使わない / 学習に使う」と
+  「学習の対象外です」表示。開き直すたびに記憶から復元する。
+- LearningPanel の旧「この録画を学習に使わない」行（ExcludeRow）は**除去**。
+  新ボタンの完全な下位互換（既存例のフラグしか立てられず保存前には効かない）で、
+  似た文言で挙動が違う口が 2 つある状態は copy/UX の重複と判断。`SourceSha` DP と
+  `MainViewModel.SourceSha256` も併せて撤去。`ILearningPanelProvider` の
+  Exclude/Include API は残す（テスト・将来の口から使える）。
+
+### 0q.3 回帰試験
+
+- `LearningRecorderTests`: 対象外は保存しても学習例を作らない・記録係を作り直しても残る・
+  戻すと記録する・既存の例にもフラグが付く・全消去で消える（5 件追加。Integration 86 全成功）。
