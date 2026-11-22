@@ -147,6 +147,14 @@ public sealed class MainViewModel
     private IReadOnlyList<RecordingListItem> _recordings = Array.Empty<RecordingListItem>();
     private int _recordingIndex = -1;
 
+    // 録画キュー・先回り計算・直列保存（learning-plan M5）
+    private readonly RecordingQueueCoordinator _queue = new();
+    private readonly ExportCoordinator _exportCoordinator;
+    private readonly PrefetchCoordinator _prefetch;
+    private readonly HashSet<string> _deletedSources = new(StringComparer.OrdinalIgnoreCase);
+    private SuggestionSet? _prefetchedSuggestion;
+    private bool _isQueueVisible = true;
+
     // 保存先・容量
     private string _outputDirectory = string.Empty;
     private StorageStatus? _storage;
@@ -257,6 +265,11 @@ public sealed class MainViewModel
         RejectSuggestionCommand = new RelayCommand(RejectSuggestion, () => CanRejectSuggestion);
         PlayDiscardCandidateCommand = new RelayCommand<int>(index => PlayDiscardCandidate(index));
         KeepDiscardCandidateCommand = new RelayCommand<int>(index => KeepDiscardCandidateDiscarded(index));
+        ToggleQueueCommand = new RelayCommand(() => IsQueueVisible = !IsQueueVisible);
+        OpenQueueItemCommand = new RelayCommand<string>(path =>
+        {
+            if (!string.IsNullOrEmpty(path)) _ = OpenRecordingAtAsync(IndexOfRecording(path));
+        });
 
         // タイマーはスレッドプール上で発火する。XAML へ通知する処理は必ず UI スレッドへ渡す
         // （渡さないと PropertyChanged が RPC_E_WRONG_THREAD で落ちる）。
@@ -271,6 +284,11 @@ public sealed class MainViewModel
         _suggestions = new SuggestionCoordinator(_ui, this);
         _review = new ReviewCoordinator(_services.Playback, _ui, this);
         _discardReview = new DiscardReviewCoordinator(_ui, this);
+        // 保存の直列実行と、未処理録画の先回り計算も切り出した担当へ委譲する（learning-plan M5）。
+        _exportCoordinator = new ExportCoordinator(_services.Export, _services.SourceDeletion, _ui);
+        _exportCoordinator.StateChanged += (_, _) => SyncQueueStates();
+        _prefetch = new PrefetchCoordinator(_services.Indexer, _services.ClipSuggestion, _ui);
+        _prefetch.ItemReady += (_, _) => SyncQueueStates();
 
         UpdateDerived();
     }
@@ -403,6 +421,44 @@ public sealed class MainViewModel
 
     public bool CanGoNextRecording => _recordingIndex >= 0 && _recordingIndex + 1 < _recordings.Count && UiRules.CanSwitchRecording(_screen);
 
+    // ---- 録画キュー（learning-plan M5）----
+
+    /// <summary>キューに出す録画（録画一覧の順序のまま。各行は <see cref="RecordingQueueItem"/>）。</summary>
+    public ObservableCollection<RecordingQueueItem> QueueItems => _queue.Items;
+
+    /// <summary>キューに出せる録画があるか。</summary>
+    public bool HasQueueItems => _queue.Items.Count > 0;
+
+    /// <summary>キューを開閉するか（1120 DIP 未満では XAML の幅判定で常に畳む）。</summary>
+    public bool IsQueueVisible
+    {
+        get => _isQueueVisible;
+        set
+        {
+            if (!SetProperty(ref _isQueueVisible, value)) return;
+            OnPropertiesChanged(nameof(IsQueuePanelVisible), nameof(ToggleQueueButtonText));
+        }
+    }
+
+    /// <summary>キューのパネルを出すか（開閉 + 中身の有無。1120 DIP 未満は XAML 側で畳む）。</summary>
+    public bool IsQueuePanelVisible => _isQueueVisible && HasQueueItems;
+
+    /// <summary>キューの開閉ボタンの文言。</summary>
+    public string ToggleQueueButtonText => _isQueueVisible ? "録画 −" : "録画 ＋";
+
+    /// <summary>キューの件数と進捗の要約。</summary>
+    public string QueueSummaryText
+    {
+        get
+        {
+            var total = _queue.Items.Count;
+            if (total == 0) return string.Empty;
+            var done = _queue.Items.Count(item => item.State is QueueItemState.Saved or QueueItemState.Deleted);
+            var remaining = total - done;
+            return total + " 件（残り " + remaining + " 件）";
+        }
+    }
+
     public ObservableCollection<ClipItemViewModel> Clips { get; } = new();
 
     public bool HasClips => Clips.Count > 0;
@@ -432,7 +488,8 @@ public sealed class MainViewModel
 
     public bool CanDeleteTargetClip => CanEditRangeByMouse && _clips.Target is not null;
 
-    public bool CanOpenVideo => !_isOpening && _screen != UiScreenState.Exporting;
+    // 保存中でも開ける。保存は ExportCoordinator が裏で直列に続け、戻ったときに結果を復元する（learning-plan M5）。
+    public bool CanOpenVideo => !_isOpening;
 
     public bool IsPlaying => _isPlaying;
 
@@ -555,6 +612,9 @@ public sealed class MainViewModel
         _ui.Post(() =>
         {
             if (_disposed) return;
+            // 自動化レベルが変わったら先回り計算の対象を取り直す（learning-plan M5）。
+            _prefetch.Update(_recordings, _sourcePath, LearningLevel);
+            SyncQueueStates();
             OnPropertiesChanged(
                 nameof(LearningStatus),
                 nameof(LearningLevel),
@@ -1120,6 +1180,12 @@ public sealed class MainViewModel
 
     public ICommand NextRecordingCommand { get; }
 
+    /// <summary>録画キューの開閉（learning-plan M5）。</summary>
+    public ICommand ToggleQueueCommand { get; }
+
+    /// <summary>キューの 1 件を開く（パスを引数に取る。learning-plan M5）。</summary>
+    public ICommand OpenQueueItemCommand { get; }
+
     public ICommand PlayPauseCommand { get; }
 
     public ICommand MarkInCommand { get; }
@@ -1430,11 +1496,8 @@ public sealed class MainViewModel
     public async Task OpenAsync(string path, CancellationToken cancellationToken = default)
     {
         if (string.IsNullOrWhiteSpace(path)) return;
-        if (_screen == UiScreenState.Exporting)
-        {
-            _notification.SetResult("保存が終わってから別の動画を開いてください");
-            return;
-        }
+        // 保存中でも開ける。保存は ExportCoordinator が裏で直列に続け、
+        // 戻ったときに結果を復元する（learning-plan M5）。
 
         await _openGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         await EnsureUiThreadAsync().ConfigureAwait(false);
@@ -1442,11 +1505,6 @@ public sealed class MainViewModel
         UpdateCommandStates();
         try
         {
-            if (_screen == UiScreenState.Exporting)
-            {
-                _notification.SetResult("保存が終わってから別の動画を開いてください");
-                return;
-            }
             await OpenCoreAsync(path, cancellationToken).ConfigureAwait(false);
             await EnsureUiThreadAsync().ConfigureAwait(false);
         }
@@ -1510,6 +1568,7 @@ public sealed class MainViewModel
         _savedClipKeys.Clear();
         _sourceDeletionBlocked = false;
         _exportResults.Clear();
+        _prefetchedSuggestion = null;
         Timeline.Clear();
         Clips.Clear();
 
@@ -1636,7 +1695,27 @@ public sealed class MainViewModel
         try
         {
             PacketIndex index;
-            if (_services.Indexer is IValidatedPacketIndexer validated)
+            // 先回り計算済みの索引があればそれを使う（開くのを待たせない。learning-plan M5）。
+            var prefetched = _prefetch.TryTake(_sourcePath);
+            if (prefetched?.BlockingDetail is { } blocking)
+            {
+                await EnsureUiThreadAsync().ConfigureAwait(false);
+                _isIndexing = false;
+                _loadingStageText = string.Empty;
+                _screen = UiScreenState.Editing;
+                _notification.SetProblem("この動画は安全に無劣化保存できません", blocking);
+                OnPropertiesChanged(nameof(IsIndexing), nameof(LoadingStageText), nameof(CanExport), nameof(ExportDisabledReasonText));
+                return;
+            }
+            if (prefetched is not null)
+            {
+                _prefetchedSuggestion = prefetched.Suggestion;
+            }
+            if (prefetched?.Index is { } prefetchedIndex)
+            {
+                index = prefetchedIndex;
+            }
+            else if (_services.Indexer is IValidatedPacketIndexer validated)
             {
                 var outcome = await validated.BuildValidatedAsync(_sourcePath, progress, _indexCts.Token).ConfigureAwait(true);
                 if (!outcome.Eligibility.IsSupported)
@@ -1682,6 +1761,8 @@ public sealed class MainViewModel
             await EnsureUiThreadAsync().ConfigureAwait(false);
             await RestoreSessionAsync().ConfigureAwait(true);
             await EnsureUiThreadAsync().ConfigureAwait(false);
+            // 裏で進んでいた・終わっていた保存があれば、その画面状態を復元する（learning-plan M5）。
+            RestoreExportJobIfAny();
             UpdateDerived();
 
             // 切り方の提案を求める（§6.3）。結果は後から反映し、編集は止めない（I5）。
@@ -1860,19 +1941,30 @@ public sealed class MainViewModel
             _recordingIndex = -1;
         }
         OnPropertiesChanged(nameof(RecordingPositionText), nameof(CanGoPreviousRecording), nameof(CanGoNextRecording));
+
+        // 録画キューと先回り計算の対象を一覧に合わせる（learning-plan M5）。
+        _queue.Sync(_recordings);
+        _prefetch.Update(_recordings, _sourcePath, LearningLevel);
+        SyncQueueStates();
     }
 
     private async Task SwitchRecordingAsync(int direction)
     {
+        if (_recordingIndex < 0) return;
+        await OpenRecordingAtAsync(_recordingIndex + direction).ConfigureAwait(true);
+    }
+
+    /// <summary>録画一覧の <paramref name="index"/> 番目を開く（キューの選択と前後移動の共通経路）。</summary>
+    private async Task OpenRecordingAtAsync(int index)
+    {
         if (!UiRules.CanSwitchRecording(_screen)) return;
-        var next = _recordingIndex + direction;
-        if (_recordingIndex < 0 || next < 0 || next >= _recordings.Count) return;
+        if (index < 0 || index >= _recordings.Count) return;
 
         // 切替時は「キャンセル → 現状態を 1 回 flush → 新しい録画へ」の順。
         CancelPendingSessionWork();
         await FlushSessionAsync().ConfigureAwait(true);
         await EnsureUiThreadAsync().ConfigureAwait(false);
-        var target = _recordings[next];
+        var target = _recordings[index];
         if (target.IsWriting)
         {
             _notification.SetProblem("録画の保存が完了してから開いてください", target.FileName);
@@ -1880,6 +1972,39 @@ public sealed class MainViewModel
         }
         await OpenAsync(target.Path).ConfigureAwait(true);
         await EnsureUiThreadAsync().ConfigureAwait(false);
+    }
+
+    private int IndexOfRecording(string path)
+    {
+        for (var i = 0; i < _recordings.Count; i++)
+        {
+            if (string.Equals(_recordings[i].Path, path, StringComparison.OrdinalIgnoreCase)) return i;
+        }
+        return -1;
+    }
+
+    /// <summary>録画キューの各行の状態を、保存ジョブ・先回り・現在の録画から決め直す。</summary>
+    private void SyncQueueStates()
+    {
+        foreach (var item in _queue.Items)
+        {
+            var job = _exportCoordinator.JobFor(item.Path);
+            var prefetched = _prefetch.TryPeek(item.Path);
+            QueueItemState state;
+            if (_deletedSources.Contains(item.Path)) state = QueueItemState.Deleted;
+            else if (job is { IsFinished: true, Run: { AllSucceeded: true } }) state = QueueItemState.Saved;
+            else if (job is { IsFinished: false }) state = QueueItemState.Exporting;
+            else if (job is { IsFinished: true }) state = QueueItemState.Failed;
+            else if (item.IsWriting) state = QueueItemState.Recording;
+            else if (string.Equals(item.Path, _sourcePath, StringComparison.OrdinalIgnoreCase)) state = QueueItemState.Editing;
+            else if (_prefetch.IsInFlight(item.Path)) state = QueueItemState.Preparing;
+            else if (prefetched is { Suggestion.Ranges.Count: > 0 }) state = QueueItemState.Suggested;
+            else if (prefetched is { Index: not null }) state = QueueItemState.Preparing;
+            else state = QueueItemState.Unprocessed;
+
+            item.Update(state, string.Equals(item.Path, _sourcePath, StringComparison.OrdinalIgnoreCase));
+        }
+        OnPropertiesChanged(nameof(HasQueueItems), nameof(QueueSummaryText), nameof(IsQueuePanelVisible));
     }
 
     /// <summary>
@@ -3005,41 +3130,81 @@ public sealed class MainViewModel
         Screen = UiScreenState.Exporting;
         RebuildClips();
         UpdateDerived();
+        SyncQueueStates();
 
+        var plan = _currentPlan;
+        var sourcePath = _sourcePath!;
+        var exportCts = _exportCts;
         try
         {
-            await _services.Storage.EnsureDirectoryAsync(_outputDirectory, _exportCts.Token).ConfigureAwait(true);
+            await _services.Storage.EnsureDirectoryAsync(_outputDirectory, exportCts.Token).ConfigureAwait(true);
             await EnsureUiThreadAsync().ConfigureAwait(false);
-            var progress = new UiProgress<ExportProgress>(_ui, OnExportProgress);
-            var run = await _services.Export.RunAsync(_currentPlan, progress, _exportCts.Token).ConfigureAwait(true);
+            // 保存は ExportCoordinator が直列に実行する。画面が別の録画へ移っても続き、
+            // 戻ったときに結果を復元する（learning-plan M5）。
+            var progress = new UiProgress<ExportProgress>(_ui, item => OnExportProgress(plan.PlanId, item));
+            var run = await _exportCoordinator
+                .EnqueueAsync(plan, sourcePath, startVerification: true, deletionBlocked: false, progress, exportCts.Token)
+                .ConfigureAwait(true);
             await EnsureUiThreadAsync().ConfigureAwait(false);
-            await CompleteExportAsync(run).ConfigureAwait(true);
+            await CompleteExportAsync(plan, run, sourcePath).ConfigureAwait(true);
             await EnsureUiThreadAsync().ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
             await EnsureUiThreadAsync().ConfigureAwait(false);
-            _notification.SetResult("保存をキャンセルしました");
-            _exportRun = new ExportRunResult(_currentPlan.PlanId, Array.Empty<ExportClipResult>(), true, _time.GetUtcNow());
-            Screen = UiScreenState.PartialSuccess;
+            if (string.Equals(_sourcePath, sourcePath, StringComparison.OrdinalIgnoreCase))
+            {
+                _notification.SetResult("保存をキャンセルしました");
+                _exportRun = new ExportRunResult(plan.PlanId, Array.Empty<ExportClipResult>(), true, _time.GetUtcNow());
+                Screen = UiScreenState.PartialSuccess;
+            }
         }
         catch (Exception ex)
         {
             await EnsureUiThreadAsync().ConfigureAwait(false);
-            _notification.SetProblem("保存に失敗しました。元動画は保持しています", ex.Message);
-            _exportRun = new ExportRunResult(_currentPlan.PlanId, Array.Empty<ExportClipResult>(), false, _time.GetUtcNow());
-            Screen = UiScreenState.PartialSuccess;
+            if (string.Equals(_sourcePath, sourcePath, StringComparison.OrdinalIgnoreCase))
+            {
+                _notification.SetProblem("保存に失敗しました。元動画は保持しています", ex.Message);
+                _exportRun = new ExportRunResult(plan.PlanId, Array.Empty<ExportClipResult>(), false, _time.GetUtcNow());
+                Screen = UiScreenState.PartialSuccess;
+            }
         }
         finally
         {
-            _exportCts?.Dispose();
-            _exportCts = null;
+            // 別の録画の保存が _exportCts を差し替えていても、それを触らない。
+            if (ReferenceEquals(_exportCts, exportCts))
+            {
+                _exportCts.Dispose();
+                _exportCts = null;
+            }
+            else
+            {
+                exportCts.Dispose();
+            }
             UpdateDerived();
         }
     }
 
-    private async Task CompleteExportAsync(ExportRunResult run)
+    /// <summary>
+    /// 保存の実行結果を画面へ反映する。完了時にいま開いている録画のものでなければ、
+    /// キューの状態更新と知らせだけを行い、結果は録画へ戻ったときに復元する（learning-plan M5）。
+    /// </summary>
+    private async Task CompleteExportAsync(ExportPlan plan, ExportRunResult run, string sourcePath)
     {
+        if (!string.Equals(_sourcePath, sourcePath, StringComparison.OrdinalIgnoreCase))
+        {
+            if (run.AllSucceeded)
+            {
+                _notification.SetResult(Path.GetFileName(sourcePath) + " の保存が完了しました（元動画は保持しています）");
+            }
+            else if (!run.Cancelled)
+            {
+                _notification.SetProblem(Path.GetFileName(sourcePath) + " の保存を完了できませんでした", "元動画は保持しています");
+            }
+            SyncQueueStates();
+            return;
+        }
+
         _exportRun = run;
         _exportStageText = run.AllSucceeded ? "完了" : run.Cancelled ? "キャンセル" : "完了（一部未完了）";
         ExportProgressValue = 100;
@@ -3055,14 +3220,16 @@ public sealed class MainViewModel
             if (cut is not null) _savedClipKeys.Add(KeyOf(cut));
         }
 
-        BuildExportResults(run, _currentPlan);
+        BuildExportResults(run, plan);
         Screen = run.AllSucceeded ? UiScreenState.Saved : UiScreenState.PartialSuccess;
         RebuildClips();
 
         if (run.AllSucceeded)
         {
             _notification.SetResult("保存しました。元動画は保持しています。");
-            if (_currentPlan is not null) StartStrongVerification(_currentPlan, run);
+            // 強検証そのものは ExportCoordinator が保存ジョブの一部として開始済み。
+            // ここでは追跡用の状態だけ整える（learning-plan M5）。
+            TrackStrongVerification(plan);
         }
         else if (run.Cancelled)
         {
@@ -3077,11 +3244,17 @@ public sealed class MainViewModel
         await EnsureUiThreadAsync().ConfigureAwait(false);
         await RefreshStorageAsync().ConfigureAwait(true);
         await EnsureUiThreadAsync().ConfigureAwait(false);
+        SyncQueueStates();
         UpdateDerived();
     }
 
-    private void OnExportProgress(ExportProgress progress)
+    /// <summary>
+    /// 保存の進捗。別の録画へ移ったあと・新しい計画へ差し替わったあとの古い計画の進捗は捨てる
+    /// （learning-plan M5: 裏で続く保存の進捗が今の録画の表示を上書きしないようにする）。
+    /// </summary>
+    private void OnExportProgress(string planId, ExportProgress progress)
     {
+        if (_currentPlan?.PlanId != planId) return;
         _exportStageText = StageText(progress.Stage);
         if (progress.Clip is { } clip)
         {
@@ -3129,7 +3302,8 @@ public sealed class MainViewModel
 
     private void CancelExport()
     {
-        if (_exportCts is { IsCancellationRequested: false } cts) cts.Cancel();
+        // 保存ジョブの取り消しは ExportCoordinator が持つ（録画を開き直したあとも効く。M5）。
+        _exportCoordinator.Cancel(_sourcePath);
     }
 
     private async Task RetryFailedAsync()
@@ -3150,15 +3324,21 @@ public sealed class MainViewModel
         _exportCts = new CancellationTokenSource();
         Screen = UiScreenState.Exporting;
         UpdateDerived();
+        SyncQueueStates();
 
+        var retrySource = _sourcePath!;
+        var retryCts = _exportCts;
         try
         {
-            var progress = new UiProgress<ExportProgress>(_ui, OnExportProgress);
-            var run = await _services.Export.RunAsync(plan, progress, _exportCts.Token).ConfigureAwait(true);
+            var progress = new UiProgress<ExportProgress>(_ui, item => OnExportProgress(plan.PlanId, item));
+            // 再試行分だけの計画なので強検証は開始しない（一括強検証を持たない。削除は無効のまま）。
+            var run = await _exportCoordinator
+                .EnqueueAsync(plan, retrySource, startVerification: false, deletionBlocked: true, progress, retryCts.Token)
+                .ConfigureAwait(true);
             await EnsureUiThreadAsync().ConfigureAwait(false);
-            await CompleteExportAsync(run).ConfigureAwait(true);
+            await CompleteExportAsync(plan, run, retrySource).ConfigureAwait(true);
             await EnsureUiThreadAsync().ConfigureAwait(false);
-            if (run.AllSucceeded)
+            if (run.AllSucceeded && string.Equals(_sourcePath, retrySource, StringComparison.OrdinalIgnoreCase))
             {
                 _notification.SetResult("再試行分を保存しました。元動画の削除は無効です");
             }
@@ -3166,13 +3346,23 @@ public sealed class MainViewModel
         catch (OperationCanceledException)
         {
             await EnsureUiThreadAsync().ConfigureAwait(false);
-            _notification.SetResult("再試行をキャンセルしました");
-            Screen = UiScreenState.PartialSuccess;
+            if (string.Equals(_sourcePath, retrySource, StringComparison.OrdinalIgnoreCase))
+            {
+                _notification.SetResult("再試行をキャンセルしました");
+                Screen = UiScreenState.PartialSuccess;
+            }
         }
         finally
         {
-            _exportCts?.Dispose();
-            _exportCts = null;
+            if (ReferenceEquals(_exportCts, retryCts))
+            {
+                _exportCts.Dispose();
+                _exportCts = null;
+            }
+            else
+            {
+                retryCts.Dispose();
+            }
             UpdateDerived();
         }
     }
@@ -3255,12 +3445,23 @@ public sealed class MainViewModel
 
     // ---- 強検証と元動画の削除 ----
 
-    private void StartStrongVerification(ExportPlan plan, ExportRunResult run)
+    /// <summary>
+    /// 保存ジョブが開始した強検証を画面が追い始める（learning-plan M5）。
+    /// 検証そのものの開始は ExportCoordinator が行う。ここでは実行 ID と表示状態だけを整え、
+    /// 既に届いている最終状態があればそれを採用する（別の録画へ移っていた間に終わった場合に備える）。
+    /// </summary>
+    private void TrackStrongVerification(ExportPlan plan)
     {
-        var runId = Guid.NewGuid();
+        var job = _exportCoordinator.JobFor(plan.Source.CanonicalPath);
+        var runId = job?.VerificationRunId ?? Guid.NewGuid();
         _strongVerificationRunId = runId;
-        _strongVerification = new StrongVerificationState(true, false, 0, "出力を最後まで復号しています")
-            { PlanId = plan.PlanId, VerificationRunId = runId };
+        var current = _services.SourceDeletion.CurrentState;
+        _strongVerification = current is { } state
+            && state.VerificationRunId == runId
+            && string.Equals(state.PlanId, plan.PlanId, StringComparison.Ordinal)
+            ? state
+            : new StrongVerificationState(true, false, 0, "出力を最後まで復号しています")
+                { PlanId = plan.PlanId, VerificationRunId = runId };
         OnPropertiesChanged(
             nameof(DeleteSourceButtonText),
             nameof(IsStrongVerificationVisible),
@@ -3270,22 +3471,51 @@ public sealed class MainViewModel
             nameof(ConfirmProgressText));
         // 検証中は再生を止める（ui-spec §7）。確認そのものは裏で続ける。
         if (_isPlaying) _ = _services.Playback.PauseAsync();
+    }
 
-        // 開始はUIからの順序を維持する。重い検証自体はサービスが裏で実行する。
-        _ = BeginVerificationAsync();
-        async Task BeginVerificationAsync()
+    /// <summary>
+    /// 録画を開き直したとき、裏で進んでいた・終わっていた保存ジョブの画面状態を復元する
+    /// （learning-plan M5「保存開始後に次の録画へ移れる」）。
+    /// </summary>
+    private void RestoreExportJobIfAny()
+    {
+        if (_sourcePath is null) return;
+        var job = _exportCoordinator.JobFor(_sourcePath);
+        if (job is null || job.Plan is null) return;
+
+        _currentPlan = job.Plan;
+        _sourceDeletionBlocked = job.DeletionBlocked;
+
+        if (job.IsFinished && job.Run is { } run)
         {
-            try
+            _exportRun = run;
+            foreach (var clip in run.Clips)
             {
-                await _services.SourceDeletion.StartStrongVerificationAsync(run, plan, verificationRunId: runId).ConfigureAwait(false);
+                _clipStatus[clip.RangeId] = clip.Succeeded ? "保存済み" : clip.ErrorCode == "cancelled" ? "キャンセル" : "失敗";
             }
-            catch (Exception)
+            foreach (var succeeded in run.Succeeded)
             {
-                OnStrongVerificationChanged(this,
-                    new StrongVerificationState(false, false, null, "強検証を開始できませんでした")
-                        { PlanId = plan.PlanId, VerificationRunId = runId });
+                var cut = _clips.Find(succeeded.RangeId);
+                if (cut is not null) _savedClipKeys.Add(KeyOf(cut));
+            }
+            BuildExportResults(run, _currentPlan);
+            _exportStageText = run.AllSucceeded ? "完了" : run.Cancelled ? "キャンセル" : "完了（一部未完了）";
+            Screen = run.AllSucceeded ? UiScreenState.Saved : UiScreenState.PartialSuccess;
+            if (job.VerificationStarted && run.AllSucceeded && !job.DeletionBlocked)
+            {
+                TrackStrongVerification(_currentPlan);
             }
         }
+        else if (!job.IsFinished)
+        {
+            // まだ保存中。進捗はこの保存を始めたときの IProgress が planId 照合つきで届け続ける。
+            _exportStageText = "保存中";
+            _exportClipProgressText = string.Empty;
+            ExportProgressValue = 0;
+            Screen = UiScreenState.Exporting;
+        }
+
+        RebuildClips();
     }
 
     private void OnStrongVerificationChanged(object? sender, StrongVerificationState state) =>
@@ -3363,6 +3593,8 @@ public sealed class MainViewModel
                 _notification.SetResult("元動画を削除しました（" + UiText.Bytes(result.FreedBytes) + " を解放）");
                 if (_sourcePath is not null)
                 {
+                    _deletedSources.Add(_sourcePath);
+                    _prefetch.Forget(_sourcePath);
                     await _services.Session.ForgetAsync(_sourcePath).ConfigureAwait(true);
                     await EnsureUiThreadAsync().ConfigureAwait(false);
                 }
@@ -4061,8 +4293,22 @@ public sealed class MainViewModel
     {
         try
         {
+            // 先回り計算済みの提案があれば、計算をやり直さずそのまま反映する（learning-plan M5）。
+            var prefetched = _prefetchedSuggestion;
+            _prefetchedSuggestion = null;
+            if (prefetched is not null)
+            {
+                _suggestions.ApplyPrefetched(prefetched);
+                NoteLatestSuggestion();
+                SyncQueueStates();
+                await EnsureUiThreadAsync().ConfigureAwait(false);
+                UpdateDerived();
+                return;
+            }
+
             await _suggestions.RequestAsync(service, cancellationToken).ConfigureAwait(true);
             NoteLatestSuggestion();
+            SyncQueueStates();
             await EnsureUiThreadAsync().ConfigureAwait(false);
             UpdateDerived();
         }
@@ -4108,7 +4354,9 @@ public sealed class MainViewModel
         _notification.SetResult("提案を採用しました（プレビューで最後まで確かめてから承認してください）");
     }
 
-    void ISuggestionTarget.NotifySuggestionStateChanged() =>
+    void ISuggestionTarget.NotifySuggestionStateChanged()
+    {
+        SyncQueueStates();
         OnPropertiesChanged(
             nameof(SuggestionStatus),
             nameof(SuggestionStatusText),
@@ -4122,6 +4370,7 @@ public sealed class MainViewModel
             nameof(CanExport),
             nameof(ExportDisabledReasonText),
             nameof(ExportDisabledReasonVisible));
+    }
 
     void ISuggestionTarget.NotifyResult(string message) => _notification.SetResult(message);
 
@@ -4286,6 +4535,9 @@ public sealed class MainViewModel
         _exportCts?.Cancel();
         _exportCts?.Dispose();
         _exportCts = null;
+        _prefetch.Dispose();
+        _exportCoordinator.CancelAll();
+        _exportCoordinator.Dispose();
     }
 
     /// <summary>進捗を UI スレッドへ渡す IProgress。</summary>

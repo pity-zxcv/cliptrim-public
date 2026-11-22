@@ -271,6 +271,33 @@ public sealed class SuggestionCoordinator : IDisposable
             return;
         }
 
+        ApplySet(set);
+    }
+
+    /// <summary>
+    /// 先回り計算済みの提案を受け取って反映する（learning-plan M5）。
+    /// 計算をやり直さず、通常の要求と同じ採用・自動配置の流れに乗せる。
+    /// </summary>
+    public void ApplyPrefetched(SuggestionSet? set)
+    {
+        if (_disposed) return;
+        Interlocked.Increment(ref _generation);
+        Latest = null;
+        _pending.Clear();
+        _adopted.Clear();
+
+        ApplySet(set);
+    }
+
+    /// <summary>提案一式を保留中へ登録し、レベルに応じた自動配置と状態表示を行う（UI スレッド）。</summary>
+    private void ApplySet(SuggestionSet? set)
+    {
+        if (set is null)
+        {
+            SetStatus(SuggestionStatus.None);
+            return;
+        }
+
         Latest = set;
         foreach (var range in set.Ranges)
         {

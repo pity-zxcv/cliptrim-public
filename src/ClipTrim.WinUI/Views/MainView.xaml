@@ -35,6 +35,7 @@
                     </VisualState.StateTriggers>
                     <VisualState.Setters>
                         <Setter Target="RightPanel.Visibility" Value="Collapsed" />
+                        <Setter Target="QueuePanel.Visibility" Value="Collapsed" />
                         <Setter Target="NarrowClipPanel.Visibility" Value="Visible" />
                     </VisualState.Setters>
                 </VisualState>
@@ -113,6 +114,10 @@
                                 <FontIcon Glyph="&#xE76C;" FontSize="16" Foreground="{ThemeResource CT.TextSecondaryBrush}" />
                             </StackPanel>
                         </Button>
+                        <Button Style="{StaticResource CT.ButtonIcon}" Command="{Binding ToggleQueueCommand}"
+                                ToolTipService.ToolTip="録画キューの表示/非表示">
+                            <FontIcon Glyph="&#xE8FD;" FontSize="16" />
+                        </Button>
                         <Button Style="{StaticResource CT.ButtonIcon}" Command="{Binding ToggleHelpCommand}"
                                 ToolTipService.ToolTip="ショートカット一覧 (?)">
                             <FontIcon Glyph="&#xE897;" FontSize="16" />
@@ -137,14 +142,59 @@
                 </Grid>
             </views:CardSurface>
 
-            <!-- 1: プレビュー + 右パネル -->
+            <!-- 1: 録画キュー + プレビュー + 右パネル -->
             <Grid Grid.Row="1" Margin="0,0,0,12" ColumnSpacing="12">
                 <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" />
                     <ColumnDefinition Width="*" />
                     <ColumnDefinition Width="Auto" />
                 </Grid.ColumnDefinitions>
 
-                <views:CardSurface Grid.Column="0" Padding="16">
+                <!-- 録画キュー（learning-plan M5。トグルで開閉、無いときは畳む） -->
+                <views:CardSurface x:Name="QueuePanel" Grid.Column="0" Width="232" Padding="12"
+                                   Visibility="{Binding IsQueuePanelVisible, Converter={StaticResource BoolToVisible}}">
+                    <Grid>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="*" />
+                        </Grid.RowDefinitions>
+                        <StackPanel Grid.Row="0" Spacing="4" Margin="0,0,0,8">
+                            <TextBlock Text="録画キュー" Style="{StaticResource CT.SectionTitle}" />
+                            <TextBlock Text="{Binding QueueSummaryText}" Style="{StaticResource CT.NumericMeta}" />
+                        </StackPanel>
+                        <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto">
+                            <ItemsControl ItemsSource="{Binding QueueItems}">
+                                <ItemsControl.ItemTemplate>
+                                    <DataTemplate>
+                                        <Button Style="{StaticResource CT.ButtonGhost}"
+                                                HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch"
+                                                Margin="0,0,0,4"
+                                                ToolTipService.ToolTip="{Binding Path}"
+                                                Command="{Binding DataContext.OpenQueueItemCommand, ElementName=RootLayer}"
+                                                CommandParameter="{Binding Path}">
+                                            <Grid ColumnSpacing="8">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="*" />
+                                                    <ColumnDefinition Width="Auto" />
+                                                </Grid.ColumnDefinitions>
+                                                <StackPanel Grid.Column="0" Spacing="2">
+                                                    <TextBlock Text="{Binding FileName}" Style="{StaticResource CT.Meta}"
+                                                               TextTrimming="CharacterEllipsis" />
+                                                    <TextBlock Text="{Binding DetailText}" Style="{StaticResource CT.Muted}" />
+                                                </StackPanel>
+                                                <Border Grid.Column="1" Style="{StaticResource CT.Chip}" VerticalAlignment="Center">
+                                                    <TextBlock Text="{Binding StateText}" Style="{StaticResource CT.Muted}" />
+                                                </Border>
+                                            </Grid>
+                                        </Button>
+                                    </DataTemplate>
+                                </ItemsControl.ItemTemplate>
+                            </ItemsControl>
+                        </ScrollViewer>
+                    </Grid>
+                </views:CardSurface>
+
+                <views:CardSurface Grid.Column="1" Padding="16">
                     <Border CornerRadius="8" Background="{ThemeResource CT.PreviewWellBrush}" Padding="8">
                         <Grid x:Name="PreviewArea" MinHeight="0" SizeChanged="OnPreviewAreaSizeChanged">
                             <Border x:Name="PreviewSurface" Background="Transparent"
@@ -207,7 +257,7 @@
                 </views:CardSurface>
 
                 <!-- 右パネル（1120 DIP 未満では畳む） -->
-                <views:CardSurface x:Name="RightPanel" Grid.Column="1" Width="320" Padding="16,12,16,12">
+                <views:CardSurface x:Name="RightPanel" Grid.Column="2" Width="320" Padding="16,12,16,12">
                     <Grid>
                         <Grid.RowDefinitions>
                             <RowDefinition Height="Auto" />

@@ -92,7 +92,9 @@ public static class UiRules
         bool discardReviewDone) =>
         state == UiScreenState.ConfirmDelete && canRequestDelete && discardReviewDone;
 
-    /// <summary>録画の切り替え可否。一括保存中は無効（ui-spec §3）。</summary>
-    public static bool CanSwitchRecording(UiScreenState state) =>
-        state is not UiScreenState.Exporting;
+    /// <summary>
+    /// 録画の切り替え可否。保存は <c>ExportCoordinator</c> が裏で直列に続けるので、
+    /// 保存中の画面からでも別の録画へ移れる（learning-plan M5「承認後・保存開始後に次の録画へ」）。
+    /// </summary>
+    public static bool CanSwitchRecording(UiScreenState state) => true;
 }
