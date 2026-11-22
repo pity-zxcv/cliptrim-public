@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Text;
 
 namespace ClipTrim.Media.Internal;
 
@@ -27,6 +28,13 @@ internal static class ProcessRunner
             RedirectStandardInput = false,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
+            // ffmpeg / ffprobe / mpv はパイプへ UTF-8 で書き出す。規定のシステムコードページ
+            // （日本語 Windows では CP932）で読むと、マルチバイト文字の末尾バイトが先行バイトとして
+            // 次のバックスラッシュを飲み込み、JSON では \. のような不正なエスケープになる
+            // （例: 全角・絵文字を含むディレクトリ名の直後の区切り）。BaseStream を使う
+            // バイナリ出力（サムネイル等）には影響しない。
+            StandardOutputEncoding = Encoding.UTF8,
+            StandardErrorEncoding = Encoding.UTF8,
         };
 
         // 色制御シーケンスが混ざると stderr の解析が壊れるため、ツール側の色付けを無効にする。

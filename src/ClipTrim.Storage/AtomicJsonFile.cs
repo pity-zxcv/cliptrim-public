@@ -82,6 +82,30 @@ internal static class AtomicJsonFile
         }
     }
 
+    /// <summary>
+    /// 一時ファイルの書き込みストリームを作る差し込み口。null（既定）なら実ファイルシステムを使う。
+    /// 書き込み途中の障害（容量不足・接続断）を擬似的に起こす試験のための最小限の注入点で、
+    /// 本番の呼び出しは必ず <see cref="FileStream"/> 経路になる。
+    /// </summary>
+    internal static Func<string, Stream>? TempFileStreamFactory { get; set; }
+
+    internal static Stream OpenTempFileForWrite(string tempPath) =>
+        TempFileStreamFactory?.Invoke(tempPath)
+        ?? new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+
+    /// <summary>書き込みをディスクまで押し出す。注入されたストリームでも同じ保証を試す。</summary>
+    internal static void FlushToDisk(Stream stream)
+    {
+        if (stream is FileStream fileStream)
+        {
+            fileStream.Flush(flushToDisk: true);
+        }
+        else
+        {
+            stream.Flush();
+        }
+    }
+
     public static void Write<T>(string path, T value) => Write(path, value, Options);
 
     /// <summary>
@@ -99,11 +123,11 @@ internal static class AtomicJsonFile
         try
         {
             var json = JsonSerializer.Serialize(value, options);
-            using (var stream = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            using (var stream = OpenTempFileForWrite(tempPath))
             {
                 var bytes = Encoding.UTF8.GetBytes(json);
                 stream.Write(bytes, 0, bytes.Length);
-                stream.Flush(flushToDisk: true);
+                FlushToDisk(stream);
             }
 
             lock (GateFor(path))

@@ -49,8 +49,17 @@ public sealed class OutputReceiptStore : IOutputReceiptSink
         cancellationToken.ThrowIfCancellationRequested();
         lock (_gate)
         {
-            var record = AtomicJsonFile.Read<OutputReceiptFile>(GetPath(planId, rangeId));
-            return Task.FromResult(record is null ? null : ToReceipt(record));
+            try
+            {
+                var record = AtomicJsonFile.Read<OutputReceiptFile>(GetPath(planId, rangeId));
+                return Task.FromResult(record is null ? null : ToReceipt(record));
+            }
+            catch (Exception exception) when (exception is IOException or System.Text.Json.JsonException or UnauthorizedAccessException)
+            {
+                // 読めない記録は「無いもの」として扱う（LoadAllAsync と同じ方針）。
+                // ファイルは消さないので、削除判定側は記録不足として拒否する（fail-closed）。
+                return Task.FromResult<OutputReceipt?>(null);
+            }
         }
     }
 
