@@ -656,14 +656,25 @@ $env:PATH = "$env:DOTNET_ROOT;$env:PATH"
 # CLI
 .\.dotnet\dotnet.exe run --project src\ClipTrim.Cli -- probe "<動画パス>" --no-sha256
 .\.dotnet\dotnet.exe run --project src\ClipTrim.Cli -- export --source "<動画パス>" --out "<出力先>" --range 10.20-20.10
+
+# 配布物（固定バージョンの FFmpeg/mpv・.NET・Windows App SDK を同梱した x64 zip）
+.\tools\fetch-media-tools.ps1   # 固定版を third_party\media-tools へ取得（SHA-256 検証済み）
+.\tools\publish-app.ps1 -InstallDirectory out\dist\ClipTrim -NoShortcuts `
+    -ZipPath out\dist\ClipTrim-win-x64.zip
+
+# 配布物の最小環境検証（PATH を絞り DOTNET_ROOT を外して実行する例）
+$env:PATH = 'C:\Windows\System32;C:\Windows;C:\Windows\System32\WindowsPowerShell\v1.0'
+Remove-Item Env:\DOTNET_ROOT, Env:\CLIPTRIM_TOOLS_DIR -ErrorAction SilentlyContinue
+.\out\dist\ClipTrim\cliptrim.exe probe "<動画パス>" --no-sha256
+.\out\dist\ClipTrim\ClipTrim.Desktop.exe --selftest "<動画パス>"
 ```
 
 ## 12. 次の段階
 
 - P3: 障害試験の拡充（容量不足、長い日本語パス、強制終了、外付け切断）と、削除操作の実機確認、
   AAC 切れ目の聴感確認。
-- P4: 固定バージョンの FFmpeg/mpv を同梱した x64 配布物（.NET / Windows App SDK を同梱）、
-  クリーン環境での起動確認。
+- P4: ~~固定バージョンの FFmpeg/mpv を同梱した x64 配布物~~ 実施済み（0t）。
+  残: 真のクリーン環境（別 PC・VM）での起動確認。
 - UI: DPI 実機での目視調整、提案の表示（スコア帯・提案バー・確認モード・捨てる部分の確認）の目視確認。
 
 ## 6b. コードレビュー（2026-11-11）の対応
@@ -810,3 +821,59 @@ docs/auto-cut-learning-plan.md §10 M5 を実装した（録画キュー・保�
 
 - `LearningRecorderTests`: 対象外は保存しても学習例を作らない・記録係を作り直しても残る・
   戻すと記録する・既存の例にもフラグが付く・全消去で消える（5 件追加。Integration 86 全成功）。
+
+## 0t. 固定バージョン同梱の x64 配布物（P4、2026-11-22）
+
+§12 P4。固定バージョンの FFmpeg/mpv を同梱した自己完結 x64 配布物を作る仕組みを整えた。
+
+### 0t.1 固定バージョンと取得
+
+| ツール | バージョン | アーカイブ | SHA-256 |
+| --- | --- | --- | --- |
+| FFmpeg（ffmpeg/ffprobe） | 8.1.1-essentials_build（gyan.dev 64bit static） | `https://github.com/GyanD/codexffmpeg/releases/download/8.1.1/ffmpeg-8.1.1-essentials_build.zip`（109,282,242 B） | `6f58ce889f59c311410f7d2b18895b33c03456463486f3b1ebc93d97a0f54541` |
+| mpv | 0.42.0（公式 CI x86_64-w64-mingw32-full） | `https://github.com/mpv-player/mpv/releases/download/v0.42.0/mpv-v0.42.0-x86_64-w64-mingw32-full.zip`（65,699,428 B） | `c7d4ff6a67dd33659f71d81efa56335fea2213c7522fd67235f3abf0d9ea1dbd` |
+
+- ハッシュは各リリースの資産情報に記載されたもの。`tools/fetch-media-tools.ps1` が
+  `third_party\media-tools\downloads\`（毎回空にする専用ディレクトリ）へ取り込み、
+  SHA-256 を検証してから `extracted\` へ展開する。未一致は失敗。
+  ダウンロード領域・展開領域からは何も実行しない（実行は配置先のコピーのみ）。
+  展開済みでハッシュが一致する場合は再ダウンロードしない（`-Force` で取り直し）。
+- FFmpeg は essentials 版を選んだ。本アプリが使うのは `-c copy` の mux・HEVC/AAC 復号・
+  `scale/showinfo/hwdownload` フィルタ・PCM 抽出だけで、full_build（ffmpeg.exe 217 MB）
+  より essentials（同 97 MB）で十分かつ配布物が約 200 MB 小さくなる。
+- mpv 公式ビルドは mpv.exe だけの自己完結（d3dcompiler_43.dll 不要。
+  D3D11 シェーダーは Windows 10 以降が持つ d3dcompiler_47.dll を使う。selftest で実測確認）。
+  コンソール出力用の mpv.com も同梱する。
+
+### 0t.2 publish-app.ps1 の変更
+
+- 既定で固定版を同梱する（`third_party\media-tools\extracted` が無ければ fetch を自動実行）。
+  `-FfmpegPath` 等の明示指定は従来どおりの避難口として残す。
+- `src\ClipTrim.Cli` も自己完結で同じフォルダーへ publish し `cliptrim.exe` を同梱
+  （配布物だけで probe/index/export が検証できる）。
+- `licenses\` に FFmpeg LICENSE（GPL v3）・README・mpv LICENSE.GPL と
+  `THIRD-PARTY-NOTICES.txt`（同梱物・バージョン・ライセンス・配布元）を置く。
+- `-ZipPath` 指定で `Compress-Archive` による zip を出力する。
+- `build-info.json` に同梱ツールのバージョン（配置先の exe から取得）と PinnedTools を記録。
+
+### 0t.3 配布物の実測（2026-11-22）
+
+- `out\dist\ClipTrim\`: **527 ファイル・561.8 MB**
+  （ClipTrim.Desktop.exe・cliptrim.exe・tools\ffmpeg\bin\ffmpeg.exe 96.8 MB /
+  ffprobe.exe 96.6 MB・tools\mpv\mpv.exe 152.2 MB・licenses\・はじめに.txt）
+- `out\dist\ClipTrim-win-x64.zip`: **215.5 MB**
+- 最小環境検証（PATH=System32 のみ・DOTNET_ROOT/CLIPTRIM_TOOLS_DIR 無し・
+  CLIPTRIM_DATA_DIR を隔離）で `out\dist\ClipTrim` から実行:
+  - `cliptrim.exe probe <実素材>` → ffmpeg/ffprobe **8.1.1-essentials_build** を解決、
+    eligible=true で JSON 出力、exit 0（開発機の PATH 上 full_build と別物であることを
+    バージョン文字列で確認）。
+  - `ClipTrim.Desktop.exe --selftest <実素材>` → probe 17 ms / index 12 ms /
+    playback mpv **v0.42.0**・hwdec=d3d11va・vo=gpu・位置更新 863 件・state=Paused、exit 0。
+- **残課題**: 真のクリーン環境（別 PC・VM）での確認は未実施。代わりに PATH を最小化・
+  DOTNET_ROOT を外した環境で、同梱バイナリが解決・実行されることを上記のとおり確認した。
+
+### 0t.4 検証
+
+- ビルド 0 警告 / 0 エラー。
+- テスト全成功（Core 284 / Media 109 / Storage 156 / Integration 86）。
+- UiHarness 全 PASS、lint-grid 違反 0。
