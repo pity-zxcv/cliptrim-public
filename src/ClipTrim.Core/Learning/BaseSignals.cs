@@ -23,7 +23,11 @@ public sealed class BaseSignals
     public const int SchemaVersion = 1;
 
     /// <summary>特徴量の定義の版。<see cref="FeatureBuilder"/> が作り方を変えたら上げる。</summary>
-    public const int FeatureSchemaVersion = 1;
+    /// <remarks>
+    /// 2: キーフレーム比・最大フレーム比・無音率・帯域比・音声レートも録画内正規化へ
+    /// （生の比は録画ごとの水準が違いすぎて、別素材で確率が全域 0 に潰れた）。
+    /// </remarks>
+    public const int FeatureSchemaVersion = 2;
 
     /// <summary>音声トラックの上限（計画書 §4.2 の「最大 4」）。</summary>
     public const int MaximumAudioTracks = 4;
