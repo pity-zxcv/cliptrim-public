@@ -47,8 +47,12 @@ public sealed class LearningRecorder : ILearningRecorder
     /// <summary>録画の SHA-256 → 走っている抽出処理。削除前の待ち合わせに使う。</summary>
     private readonly ConcurrentDictionary<string, Task> _pending = new(StringComparer.OrdinalIgnoreCase);
 
-    /// <summary>録画の SHA-256 → 直近に画面へ出した提案一式（提案との差分の計算に使う）。</summary>
-    private readonly ConcurrentDictionary<string, SuggestionSet> _suggestions = new(StringComparer.OrdinalIgnoreCase);
+    /// <summary>
+    /// 録画の実体キー（パス・サイズ・更新時刻）→ 直近に画面へ出した提案一式（提案との差分の計算に使う）。
+    /// 提案の時点では SHA-256 が未確定のことがあるため、SHA-256 は鍵に使わない
+    /// （<see cref="LearningSignalCache.KeyOf"/> と同じ基準）。
+    /// </summary>
+    private readonly ConcurrentDictionary<string, SuggestionSet> _suggestions = new(StringComparer.Ordinal);
 
     /// <param name="paths">保存領域。</param>
     /// <param name="signals">基礎信号の抽出。null なら既定。</param>
@@ -90,18 +94,20 @@ public sealed class LearningRecorder : ILearningRecorder
     /// </summary>
     public void NoteSuggestion(SourceIdentity source, SuggestionSet? suggestion)
     {
-        if (source is null || !LearningExampleStore.IsUsableKey(source.Sha256)) return;
+        if (source is null) return;
+        var key = LearningSignalCache.KeyOf(source);
         if (suggestion is null)
         {
-            _suggestions.TryRemove(source.Sha256, out _);
+            _suggestions.TryRemove(key, out _);
             return;
         }
 
-        _suggestions[source.Sha256] = suggestion;
+        _suggestions[key] = suggestion;
     }
 
     /// <summary>この録画の提案を控えているか（テスト・診断用）。</summary>
-    public bool HasPendingSuggestion(string sourceSha256) => _suggestions.ContainsKey(sourceSha256);
+    public bool HasPendingSuggestion(SourceIdentity source) =>
+        source is not null && _suggestions.ContainsKey(LearningSignalCache.KeyOf(source));
 
     /// <summary>
     /// 保存が全成功したときに呼ぶ。保存範囲を学習例へ足し、提案との差分を残す。
@@ -130,13 +136,13 @@ public sealed class LearningRecorder : ILearningRecorder
             var ranges = KeptRangesOf(plan);
             if (ranges.Count == 0) return;
 
-            _suggestions.TryRemove(plan.Source.Sha256, out var suggestion);
+            _suggestions.TryRemove(LearningSignalCache.KeyOf(plan.Source), out var suggestion);
             var commit = BuildCommit(plan, ranges, suggestion);
             RecordExample(plan, ranges, commit);
             Write($"record commit: plan={plan.PlanId} ranges={ranges.Count} suggestion={suggestion is not null}");
 
-            // 特徴量はバックグラウンドで作る（保存の戻りを待たせない）。
-            _ = ScheduleFeatureExtraction(plan.Source, ranges);
+            // 特徴量と端点ずれの埋め直しはバックグラウンドで作る（保存の戻りを待たせない）。
+            _ = ScheduleFeatureExtraction(plan.Source);
 
             // 学習の再実行もバックグラウンド（計画書 §5.5）。保存のたびに全データで
             // やり直すので、増分学習はしない。学習の失敗で保存は止めない（I5）。
@@ -165,7 +171,7 @@ public sealed class LearningRecorder : ILearningRecorder
         if (!_pending.TryGetValue(source.Sha256, out var pending))
         {
             // まだ抽出を始めていない（保存前の削除など）。この場で 1 回だけ作る。
-            pending = ScheduleFeatureExtraction(source, Array.Empty<LearningRange>());
+            pending = ScheduleFeatureExtraction(source);
             if (pending is null) return;
         }
 
@@ -303,21 +309,27 @@ public sealed class LearningRecorder : ILearningRecorder
             });
     }
 
-    /// <summary>バックグラウンドで基礎信号を作って features へ書く。同じ録画で二重に走らせない。</summary>
-    private Task? ScheduleFeatureExtraction(SourceIdentity source, IReadOnlyList<LearningRange> ranges)
+    /// <summary>
+    /// バックグラウンドで基礎信号を作って features へ書き、端点ずれを全コミットへ埋め直す。
+    /// 同じ録画で二重に走らせない。特徴が既にあれば読み直してずれの埋め直しだけを行う
+    /// （2 回目以降の保存にもずれを記録する）。
+    /// </summary>
+    private Task? ScheduleFeatureExtraction(SourceIdentity source)
     {
-        // 索引を作れなくても、開いた直後のウォームアップが済んでいればそれを書ける。
-        if (_indexFactory is null && _signalCache.TryGet(source) is null) return null;
-        if (_features.Exists(source.Sha256)) return null;
+        // 索引・ウォームアップ・保存済みの特徴のどれも無いなら何もできない。
+        if (_indexFactory is null
+            && _signalCache.TryGet(source) is null
+            && !_features.Exists(source.Sha256)) return null;
 
         return _pending.GetOrAdd(source.Sha256, key => Task.Run(async () =>
         {
             try
             {
-                BaseSignals? signals = null;
+                // 保存済みの特徴があれば抽出をやり直さない（元動画が消えていてもずれを埋め直せる）。
+                BaseSignals? signals = _features.TryLoad(source.Sha256);
 
                 // 開いた直後に始めた抽出があれば、それを待って使う（音声の再デコードをしない）。
-                if (_signalCache.TryGet(source) is { } warmed)
+                if (signals is null && _signalCache.TryGet(source) is { } warmed)
                 {
                     try
                     {
@@ -343,10 +355,15 @@ public sealed class LearningRecorder : ILearningRecorder
                     signals = await _signalCache.GetOrStart(index).ConfigureAwait(false);
                 }
 
-                _features.Save(source.Sha256, signals);
-                Write($"features saved: {source.Sha256[..16]}… segments={signals.SegmentCount} audio={signals.Audio.Count} bytes={_features.GetTotalBytes()}");
+                if (!_features.Exists(source.Sha256))
+                {
+                    _features.Save(source.Sha256, signals);
+                    Write($"features saved: {source.Sha256[..16]}… segments={signals.SegmentCount} audio={signals.Audio.Count} bytes={_features.GetTotalBytes()}");
+                }
 
-                if (ranges.Count > 0) RefineOutcomeShifts(source.Sha256, signals.Grid);
+                // ずれ（セグメント数）はグリッドが分かった時点で、まだずれを持たない全コミットへ
+                // 埋め直す。最初の保存だけでなく 2 回目以降の保存にも効く。
+                RefineOutcomeShifts(source.Sha256, signals.Grid);
             }
             catch (Exception exception)
             {
@@ -383,24 +400,29 @@ public sealed class LearningRecorder : ILearningRecorder
                         }
 
                         // 保存された範囲（keptRanges）のうち、提案に対応したものの端点のずれを数える。
-                        // 提案 range と最終 range は IoU ≥ 0.5 で対応済みなので、近い端点を選ぶ。
+                        // Suggestion.Ranges と Outcomes は BuildCommit で同じ順に並ぶので、
+                        // 各 outcome には「自分の提案 range」を使う（以前は常に先頭の提案を見ていた）。
                         var outcomes = new List<LearningOutcome>(commit.Outcomes.Count);
-                        foreach (var outcome in commit.Outcomes)
+                        for (var i = 0; i < commit.Outcomes.Count; i++)
                         {
-                            if (outcome.Result == LearningOutcomeResult.Rejected)
+                            var outcome = commit.Outcomes[i];
+                            if (outcome.Result == LearningOutcomeResult.Rejected
+                                || i >= commit.Suggestion.Ranges.Count)
                             {
                                 outcomes.Add(outcome);
                                 continue;
                             }
 
-                            var proposed = commit.Suggestion.Ranges
-                                .Select(range => (Range: range, Start: grid.PointIndex(range.StartPts), End: grid.PointIndex(range.EndPts)))
-                                .FirstOrDefault(entry => entry.Start >= 0 && entry.End >= 0);
-                            if (proposed.Range is null)
+                            var proposedRange = commit.Suggestion.Ranges[i];
+                            var proposedStart = grid.PointIndex(proposedRange.StartPts);
+                            var proposedEnd = grid.PointIndex(proposedRange.EndPts);
+                            if (proposedStart < 0 || proposedEnd < 0)
                             {
                                 outcomes.Add(outcome);
                                 continue;
                             }
+
+                            var proposed = (Range: proposedRange, Start: proposedStart, End: proposedEnd);
 
                             var finalRange = current.KeptRanges
                                 .Select(range => (Range: range, IoU: LearningRange.IoU(range, proposed.Range)))

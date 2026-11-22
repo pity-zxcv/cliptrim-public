@@ -162,7 +162,7 @@ public sealed class LearningRecorderTests : IDisposable
             SegmentScores: Array.Empty<float>(),
             CreatedAt: new DateTimeOffset(2026, 11, 12, 11, 0, 0, TimeSpan.FromHours(9)));
         recorder.NoteSuggestion(source, proposal);
-        Assert.True(recorder.HasPendingSuggestion(source.Sha256));
+        Assert.True(recorder.HasPendingSuggestion(source));
 
         var plan = Plan(source, Clip(144_000, 320_000));
         await recorder.RecordCommitAsync(plan, Run(plan));
@@ -177,7 +177,7 @@ public sealed class LearningRecorderTests : IDisposable
         Assert.Equal(0, commit.ManualAdded);
 
         // 記録に使った提案は控えから消える（次の保存で再利用しない）。
-        Assert.False(recorder.HasPendingSuggestion(source.Sha256));
+        Assert.False(recorder.HasPendingSuggestion(source));
     }
 
     [Fact]
@@ -229,6 +229,118 @@ public sealed class LearningRecorderTests : IDisposable
         Assert.Equal(LearningOutcomeResult.Rejected, outcome.Result);
         // 保存した範囲は提案と対応していないので手動追加として数える。
         Assert.Equal(1, commit.ManualAdded);
+    }
+
+    [Fact]
+    public async Task SHAが未確定でも控えた提案は保存で使われる()
+    {
+        // 提案が届く時点では SHA-256 の指紋がまだ取れていないことがある。
+        // 控えは実体キー（パス・サイズ・更新時刻）で行うので、SHA が無くても記録される。
+        var source = Source(new string('4', 64));
+        var unhashed = source with { Sha256 = string.Empty };
+        var recorder = new LearningRecorder(_paths);
+
+        var proposal = new SuggestionSet(
+            Source: unhashed,
+            ModelId: "model-1",
+            Level: AutomationLevel.Suggest,
+            Ranges: new[] { new SuggestedRange(Guid.NewGuid(), 144_000, 320_000, 0.8, Array.Empty<string>()) },
+            SegmentScores: Array.Empty<float>(),
+            CreatedAt: new DateTimeOffset(2026, 11, 12, 11, 0, 0, TimeSpan.FromHours(9)));
+        recorder.NoteSuggestion(unhashed, proposal);
+        Assert.True(recorder.HasPendingSuggestion(unhashed));
+
+        var plan = Plan(source, Clip(144_000, 320_000));
+        await recorder.RecordCommitAsync(plan, Run(plan));
+
+        var commit = Assert.Single(recorder.Examples.TryLoad(source.Sha256)!.Commits);
+        Assert.NotNull(commit.Suggestion);
+        Assert.Equal(LearningOutcomeResult.Accepted, Assert.Single(commit.Outcomes).Result);
+    }
+
+    [Fact]
+    public async Task 複数の提案はそれぞれ自分の提案とのずれを記録する()
+    {
+        // 以前は全 outcome に「先頭の提案」とのずれを記録していた。提案ごとに
+        // 自分の提案 range と対応付けることを固定する。
+        var source = Source(new string('5', 64));
+        var recorder = new LearningRecorder(_paths, signals: null, indexFactory: null);
+        recorder.Features.Save(source.Sha256, Signals20k());
+
+        // 提案 A=[20k,80k]→区切り(1,4)、提案 B=[120k,180k]→区切り(6,9)。
+        var proposal = new SuggestionSet(
+            Source: source,
+            ModelId: "model-1",
+            Level: AutomationLevel.Suggest,
+            Ranges: new[]
+            {
+                new SuggestedRange(Guid.NewGuid(), 20_000, 80_000, 0.8, Array.Empty<string>()),
+                new SuggestedRange(Guid.NewGuid(), 120_000, 180_000, 0.7, Array.Empty<string>()),
+            },
+            SegmentScores: Array.Empty<float>(),
+            CreatedAt: new DateTimeOffset(2026, 11, 12, 11, 0, 0, TimeSpan.FromHours(9)));
+        recorder.NoteSuggestion(source, proposal);
+
+        // A は 1 セグメントずらして保存（edited）、B はそのまま（accepted）。
+        var plan = Plan(source, Clip(40_000, 100_000, "clip01.mp4"), Clip(120_000, 180_000, "clip02.mp4"));
+        await recorder.RecordCommitAsync(plan, Run(plan));
+        await recorder.EnsureFeaturesPersistedAsync(source);
+
+        var commit = Assert.Single(recorder.Examples.TryLoad(source.Sha256)!.Commits);
+        Assert.Equal(2, commit.Outcomes.Count);
+        Assert.Equal(LearningOutcomeResult.Edited, commit.Outcomes[0].Result);
+        Assert.Equal(1, commit.Outcomes[0].StartShiftSegments);
+        Assert.Equal(1, commit.Outcomes[0].EndShiftSegments);
+        Assert.Equal(LearningOutcomeResult.Accepted, commit.Outcomes[1].Result);
+        Assert.Equal(0, commit.Outcomes[1].StartShiftSegments);
+        Assert.Equal(0, commit.Outcomes[1].EndShiftSegments);
+    }
+
+    [Fact]
+    public async Task 特徴が済んだ後の保存にもずれを記録する()
+    {
+        // 以前は最初の抽出のときだけずれを埋め直していた。特徴が既にある録画の
+        // 2 回目以降の保存でもずれが記録されることを固定する。
+        var source = Source(new string('6', 64));
+        var recorder = new LearningRecorder(_paths, signals: null, indexFactory: null);
+        recorder.Features.Save(source.Sha256, Signals20k());
+
+        var proposal = new SuggestionSet(
+            Source: source,
+            ModelId: "model-1",
+            Level: AutomationLevel.Suggest,
+            Ranges: new[] { new SuggestedRange(Guid.NewGuid(), 20_000, 80_000, 0.8, Array.Empty<string>()) },
+            SegmentScores: Array.Empty<float>(),
+            CreatedAt: new DateTimeOffset(2026, 11, 12, 11, 0, 0, TimeSpan.FromHours(9)));
+
+        for (var i = 0; i < 2; i++)
+        {
+            recorder.NoteSuggestion(source, proposal);
+            var plan = Plan(source, Clip(40_000, 100_000));
+            await recorder.RecordCommitAsync(plan, Run(plan));
+            await recorder.EnsureFeaturesPersistedAsync(source);
+        }
+
+        var example = recorder.Examples.TryLoad(source.Sha256)!;
+        Assert.Equal(2, example.Commits.Count);
+        // 1 回目だけでなく 2 回目のコミットにもずれが入る（以前は 0 のまま残った）。
+        var outcome = Assert.Single(example.Commits[1].Outcomes);
+        Assert.Equal(LearningOutcomeResult.Edited, outcome.Result);
+        Assert.Equal(1, outcome.StartShiftSegments);
+        Assert.Equal(1, outcome.EndShiftSegments);
+    }
+
+    /// <summary>20,000 ticks 刻み・全 10 セグメントの基礎信号（音声なし）。</summary>
+    private static BaseSignals Signals20k()
+    {
+        var points = new long[11];
+        for (var i = 0; i < points.Length; i++) points[i] = i * 20_000L;
+        var grid = new SegmentGrid(points.Skip(1).Take(points.Length - 2).ToList(), points[0], points[^1]);
+        return new BaseSignals(
+            grid,
+            new BaseSignalHeader(1, 15360, 200_000, "rec.mp4", @"D:\obs", 0, 0, 0, 0, DateTimeOffset.MinValue),
+            new BaseSignalVideo(10, new long[10], new long[10], new int[10], new int[10]),
+            Array.Empty<BaseSignalAudio>());
     }
 
     [Fact]

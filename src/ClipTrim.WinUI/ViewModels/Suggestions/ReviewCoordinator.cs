@@ -442,8 +442,11 @@ public sealed class ReviewCoordinator : IDisposable
 
         // 直前の位置から大きく飛んだ（区間を飛ばした）→ 未完了。取りこぼしより誤検知を避け、
         // 1 秒（倍速中はその速度ぶん）までを正常な前進として扱う。
+        // 素材の time_base は一定ではないので、刻みの上限は 1 秒分 × 倍速で動的に取る
+        // （以前の 15360 直打ちは time_base=1/15360 以外の素材で誤判定した）。
         var step = pts - _lastPositionPts;
-        var maxStep = (long)Math.Round(15360.0 * Math.Max(1.0, span.Speed));
+        var maxStep = (long)Math.Round(
+            Math.Max(1, _target.VideoTimeBase.FromSeconds(1.0)) * Math.Max(1.0, span.Speed));
         if (step > maxStep)
         {
             Interrupt("再生位置を飛ばしたため確認が未完了になりました");

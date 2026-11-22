@@ -4062,12 +4062,29 @@ public sealed class MainViewModel
         try
         {
             await _suggestions.RequestAsync(service, cancellationToken).ConfigureAwait(true);
+            NoteLatestSuggestion();
             await EnsureUiThreadAsync().ConfigureAwait(false);
             UpdateDerived();
         }
         catch (Exception)
         {
             // 提案が出なくても開く・編集・保存は続けられる。
+        }
+    }
+
+    /// <summary>
+    /// 画面へ出した提案一式を学習記録側へ控えさせる（保存時の差分計算に使う）。
+    /// 控えられなくても編集・保存は続けられる（I5: 学習は fail-open）。
+    /// </summary>
+    private void NoteLatestSuggestion()
+    {
+        if (_services.LearningRecorder is null || _index is null) return;
+        try
+        {
+            _services.LearningRecorder.NoteSuggestion(_index.Source, _suggestions.Latest);
+        }
+        catch (Exception)
+        {
         }
     }
 
@@ -4168,6 +4185,10 @@ public sealed class MainViewModel
     IEditSession? IDiscardReviewTarget.EditSession => _session is null ? null : _session;
 
     TimeBase IDiscardReviewTarget.VideoTimeBase => _videoTimeBase;
+
+    long IDiscardReviewTarget.VideoStartPts => _index?.Video.StartPts ?? 0;
+
+    long IDiscardReviewTarget.VideoEndPts => _index?.Video.EndPts ?? _videoEndPts;
 
     double IDiscardReviewTarget.DurationSeconds => _durationSeconds;
 

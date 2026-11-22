@@ -65,6 +65,12 @@ public interface IDiscardReviewTarget
     /// <summary>映像の長さ（秒）。捨てる区間の一覧の幅計算に使う。</summary>
     double DurationSeconds { get; }
 
+    /// <summary>索引上の動画の開始 pts。<see cref="SegmentScores"/> と同じ範囲の基準。</summary>
+    long VideoStartPts { get; }
+
+    /// <summary>索引上の動画の終了 pts（排他）。索引が無いときは 0。</summary>
+    long VideoEndPts { get; }
+
     /// <summary>セグメントごとの「残す」確率（無ければ null）。モデルが無い時期の代用に使う。</summary>
     IReadOnlyList<float>? SegmentScores { get; }
 
@@ -180,16 +186,23 @@ public sealed class DiscardReviewCoordinator : IDisposable
 
         var timeBase = _target.VideoTimeBase;
         var boundaries = _target.BoundaryPts;
-        var videoEnd = session.State.Clips
-            .Where(clip => clip.IsComplete)
-            .Select(clip => clip.EndPts!.Value)
-            .DefaultIfEmpty(0)
-            .Max();
-        var endPts = _target.DurationSeconds > 0 ? timeBase.FromSeconds(_target.DurationSeconds) : videoEnd;
-        if (endPts <= 0) return;
 
-        var startPts = boundaries.Count > 0 ? boundaries[0] : 0;
-        if (startPts > 0) startPts = 0;
+        // グリッドは索引の動画範囲（VideoStartPts〜VideoEndPts）で作る。
+        // 提案の SegmentScores と同じ範囲にしないと、スコアの添字がずれて
+        // 見逃し候補の位置が壊れる（以前は DurationSeconds 由来の端点で作っていた）。
+        var startPts = _target.VideoStartPts;
+        var endPts = _target.VideoEndPts;
+        if (endPts <= startPts)
+        {
+            var videoEnd = session.State.Clips
+                .Where(clip => clip.IsComplete)
+                .Select(clip => clip.EndPts!.Value)
+                .DefaultIfEmpty(0)
+                .Max();
+            startPts = 0;
+            endPts = _target.DurationSeconds > 0 ? timeBase.FromSeconds(_target.DurationSeconds) : videoEnd;
+        }
+        if (endPts <= startPts) return;
 
         SegmentGrid grid;
         try
@@ -204,7 +217,7 @@ public sealed class DiscardReviewCoordinator : IDisposable
 
         // 保存に成功した範囲（＝残す範囲）のマスク。提案の未確認も「残すつもり」として扱う。
         var keptRanges = session.State.Clips
-            .Where(clip => clip is { IsComplete: true, Review: not ReviewState.Pending })
+            .Where(clip => clip.IsComplete)
             .Select(clip => (clip.StartPts!.Value, clip.EndPts!.Value))
             .ToList();
         var keepMask = grid.BuildKeepMask(keptRanges);
@@ -227,13 +240,13 @@ public sealed class DiscardReviewCoordinator : IDisposable
             discardRuns.Add((first, index - 1));
         }
 
-        var totalSeconds = Math.Max(timeBase.ToSeconds(endPts), 0.001);
+        var totalSeconds = Math.Max(timeBase.ToSeconds(endPts - startPts), 0.001);
         foreach (var (first, last) in discardRuns)
         {
             var segmentStart = grid.StartPts(first);
             var segmentEnd = grid.EndPtsExclusive(last);
-            var x = timeBase.ToSeconds(segmentStart) / totalSeconds * 100.0;
-            var width = Math.Max(0.2, (timeBase.ToSeconds(segmentEnd) - timeBase.ToSeconds(segmentStart)) / totalSeconds * 100.0);
+            var x = timeBase.ToSeconds(segmentStart - startPts) / totalSeconds * 100.0;
+            var width = Math.Max(0.2, timeBase.ToSeconds(segmentEnd - segmentStart) / totalSeconds * 100.0);
             _segments.Add(new DiscardSegment(
                 x,
                 width,

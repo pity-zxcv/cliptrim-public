@@ -556,7 +556,9 @@ public static class AutomationPolicy
 
                 var shift = RecentOutcomeSummary.Shift(outcome);
                 shifts.Add(shift);
-                if (shift > 0) anyEdited = true;
+                // 「動かした」はずれ量ではなく結果の種類で判定する。ずれは特徴量の抽出が
+                // 済んだ時点で埋め直されるので、抽出前のコミットでは 0 のまま残りうるため。
+                if (outcome.Result == LearningOutcomeResult.Edited || shift > 0) anyEdited = true;
             }
 
             if (anyRejected) rejectedRecordings++;

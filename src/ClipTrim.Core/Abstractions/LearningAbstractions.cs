@@ -84,6 +84,13 @@ public interface ILearningWarmUp
 public interface ILearningRecorder
 {
     /// <summary>
+    /// 画面へ出した提案一式を控える（保存時に提案との差分を計算するため）。
+    /// 提案が無い・取り下げたときは null を渡す。録画の識別は SHA-256 ではなく
+    /// ファイルの実体（パス・サイズ・更新時刻）で行う — 提案の時点では SHA-256 が未確定のことがある。
+    /// </summary>
+    void NoteSuggestion(SourceIdentity source, SuggestionSet? suggestion);
+
+    /// <summary>
     /// 保存が全成功したときに呼ぶ。提案との差分（採用・修正・却下）もここで計算して残す。
     /// 失敗しても保存は止めない（I5）。
     /// </summary>
