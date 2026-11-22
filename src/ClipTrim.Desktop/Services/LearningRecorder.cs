@@ -110,6 +110,48 @@ public sealed class LearningRecorder : ILearningRecorder
         source is not null && _suggestions.ContainsKey(LearningSignalCache.KeyOf(source));
 
     /// <summary>
+    /// この録画を学習の記録対象から外す・戻す（ui-spec の学習除外ボタン）。
+    /// 実体キーで learning/exclusions.json へ残し、<see cref="RecordCommitAsync"/> がそれを見て記録を止める。
+    /// 既存の学習例があれば対象フラグも合わせる（学習パネルの「学習から除外/戻す」と同じ扱い）。
+    /// 失敗しても編集・保存を止めない（I5）。
+    /// </summary>
+    public void SetTrainingExcluded(SourceIdentity source, bool excluded)
+    {
+        if (source is null) return;
+        try
+        {
+            _examples.SetSourceExcluded(LearningSignalCache.KeyOf(source), excluded);
+            if (LearningExampleStore.IsUsableKey(source.Sha256))
+            {
+                _examples.Update(source.Sha256, current =>
+                    current is null || current.ExcludedFromTraining == excluded
+                        ? current
+                        : current with { ExcludedFromTraining = excluded });
+            }
+            Write($"learning: 記録対象{(excluded ? "外" : "内")}: {source.CanonicalPath}");
+        }
+        catch (Exception exception)
+        {
+            WriteException("set training excluded failed", exception);
+        }
+    }
+
+    /// <summary>この録画が学習の記録対象外か。</summary>
+    public bool IsTrainingExcluded(SourceIdentity source)
+    {
+        if (source is null) return false;
+        try
+        {
+            return _examples.IsSourceExcluded(LearningSignalCache.KeyOf(source));
+        }
+        catch (Exception)
+        {
+            // 読めなくても「対象内」に倒す（除外の失敗で編集を止めない。I5）。
+            return false;
+        }
+    }
+
+    /// <summary>
     /// 保存が全成功したときに呼ぶ。保存範囲を学習例へ足し、提案との差分を残す。
     /// 失敗しても例外を投げない（I5）。
     /// </summary>
@@ -127,6 +169,12 @@ public sealed class LearningRecorder : ILearningRecorder
         if (!LearningExampleStore.IsUsableKey(plan.Source.Sha256))
         {
             Write("record commit: 元動画の SHA-256 が未確定のため学習例を作りません");
+            return;
+        }
+
+        if (IsTrainingExcluded(plan.Source))
+        {
+            Write("record commit: 学習の記録対象外のため学習例を作りません");
             return;
         }
 
@@ -167,6 +215,8 @@ public sealed class LearningRecorder : ILearningRecorder
     public async Task EnsureFeaturesPersistedAsync(SourceIdentity source, CancellationToken cancellationToken = default)
     {
         if (source is null || !LearningExampleStore.IsUsableKey(source.Sha256)) return;
+        // 記録対象外の録画には特徴を残す必要がない（削除の前に待たせない）。
+        if (IsTrainingExcluded(source)) return;
 
         if (!_pending.TryGetValue(source.Sha256, out var pending))
         {

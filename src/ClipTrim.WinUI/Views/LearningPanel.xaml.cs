@@ -47,13 +47,6 @@ public sealed partial class LearningPanel : UserControl
         typeof(LearningPanel),
         new PropertyMetadata(null, OnStatusChanged));
 
-    /// <summary>いま開いている録画の SHA-256（任意）。除外・復帰の対象を特定するのに使う。</summary>
-    public static readonly DependencyProperty SourceShaProperty = DependencyProperty.Register(
-        nameof(SourceSha),
-        typeof(string),
-        typeof(LearningPanel),
-        new PropertyMetadata(null, OnSourceShaChanged));
-
     public LearningPanel()
     {
         InitializeComponent();
@@ -85,12 +78,6 @@ public sealed partial class LearningPanel : UserControl
         set => SetValue(StatusProperty, value);
     }
 
-    public string? SourceSha
-    {
-        get => (string?)GetValue(SourceShaProperty);
-        set => SetValue(SourceShaProperty, value);
-    }
-
     private static void OnProviderChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
     {
         if (d is not LearningPanel panel) return;
@@ -111,12 +98,6 @@ public sealed partial class LearningPanel : UserControl
     {
         if (d is not LearningPanel panel) return;
         panel._status = (ILearningStatusProvider?)e.NewValue;
-        panel.Refresh();
-    }
-
-    private static void OnSourceShaChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
-    {
-        if (d is not LearningPanel panel) return;
         panel.Refresh();
     }
 
@@ -228,9 +209,6 @@ public sealed partial class LearningPanel : UserControl
         var canLevels = _levels is not null;
         CapRow.Visibility = canLevels ? Visibility.Visible : Visibility.Collapsed;
         ActionRow.Visibility = _provider is not null || _status is not null ? Visibility.Visible : Visibility.Collapsed;
-        ExcludeRow.Visibility = _provider is not null && !string.IsNullOrEmpty(SourceSha)
-            ? Visibility.Visible
-            : Visibility.Collapsed;
 
         if (!canLevels || _levels is not { } levels)
         {
@@ -284,20 +262,6 @@ public sealed partial class LearningPanel : UserControl
         }
 
         if (_status is { } status) _ = RunAsync(() => status.RollbackModelAsync(), "1 つ前のモデルへ戻しました");
-    }
-
-    private void OnExcludeClicked(object sender, RoutedEventArgs e)
-    {
-        if (_provider is not { } provider) return;
-        if (string.IsNullOrEmpty(SourceSha)) return;
-        _ = RunAsync(() => provider.ExcludeFromTrainingAsync(SourceSha!), "この録画を学習に使わなくしました", "この録画はもともと学習の対象外です");
-    }
-
-    private void OnIncludeClicked(object sender, RoutedEventArgs e)
-    {
-        if (_provider is not { } provider) return;
-        if (string.IsNullOrEmpty(SourceSha)) return;
-        _ = RunAsync(() => provider.IncludeInTrainingAsync(SourceSha!), "この録画を学習に戻しました", "この録画に学習例が無いため、戻すものはありません");
     }
 
     /// <summary>操作の結果を 1 行出してから表示を読み直す（I5: 失敗しても編集は止めない）。</summary>

@@ -91,8 +91,18 @@ public interface ILearningRecorder
     void NoteSuggestion(SourceIdentity source, SuggestionSet? suggestion);
 
     /// <summary>
+    /// この録画を学習の記録対象から外す・戻す。対象外の間は保存しても学習例にしない
+    /// （無関係な編集が学習に混ざるのを防ぐ）。録画の実体（パス・サイズ・更新時刻）で記憶し、
+    /// 再起動しても残る。既存の学習例があれば対象フラグ（<c>ExcludedFromTraining</c>）も合わせる。
+    /// </summary>
+    void SetTrainingExcluded(SourceIdentity source, bool excluded);
+
+    /// <summary>この録画が学習の記録対象外か。</summary>
+    bool IsTrainingExcluded(SourceIdentity source);
+
+    /// <summary>
     /// 保存が全成功したときに呼ぶ。提案との差分（採用・修正・却下）もここで計算して残す。
-    /// 失敗しても保存は止めない（I5）。
+    /// 失敗しても保存は止めない（I5）。<see cref="SetTrainingExcluded"/> で対象外の録画は記録しない。
     /// </summary>
     Task RecordCommitAsync(ExportPlan plan, ExportRunResult run, CancellationToken cancellationToken = default);
 

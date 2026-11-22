@@ -285,6 +285,16 @@
                                           MinWidth="80" FontSize="13" CornerRadius="8"
                                           ToolTipService.ToolTip="残す秒数（次回も記憶します）" />
                             </StackPanel>
+
+                            <!-- この録画を学習の記録対象から外す（無関係な編集が学習に混ざるのを防ぐ） -->
+                            <StackPanel Orientation="Horizontal" Spacing="8">
+                                <Button Content="{Binding LearningExcludeButtonText}" Style="{StaticResource CT.ButtonSmall}"
+                                        Command="{Binding ToggleLearningExcludedCommand}"
+                                        Visibility="{Binding CanToggleLearningExclude, Converter={StaticResource BoolToVisible}}"
+                                        ToolTipService.ToolTip="この録画の保存を学習例にしません（無関係な編集が学習に混ざるのを防ぎます）" />
+                                <TextBlock Text="学習の対象外です" Style="{StaticResource CT.Muted}" VerticalAlignment="Center"
+                                           Visibility="{Binding IsLearningExcluded, Converter={StaticResource BoolToVisible}}" />
+                            </StackPanel>
                         </StackPanel>
 
                         <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto"

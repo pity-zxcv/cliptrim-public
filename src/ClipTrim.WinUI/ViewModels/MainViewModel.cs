@@ -149,6 +149,7 @@ public sealed class MainViewModel
 
     // 録画キュー・先回り計算・直列保存（learning-plan M5）
     private readonly RecordingQueueCoordinator _queue = new();
+    private bool _learningExcluded;
     private readonly ExportCoordinator _exportCoordinator;
     private readonly PrefetchCoordinator _prefetch;
     private readonly HashSet<string> _deletedSources = new(StringComparer.OrdinalIgnoreCase);
@@ -266,6 +267,7 @@ public sealed class MainViewModel
         PlayDiscardCandidateCommand = new RelayCommand<int>(index => PlayDiscardCandidate(index));
         KeepDiscardCandidateCommand = new RelayCommand<int>(index => KeepDiscardCandidateDiscarded(index));
         ToggleQueueCommand = new RelayCommand(() => IsQueueVisible = !IsQueueVisible);
+        ToggleLearningExcludedCommand = new RelayCommand(ToggleLearningExcluded);
         OpenQueueItemCommand = new RelayCommand<string>(path =>
         {
             if (!string.IsNullOrEmpty(path)) _ = OpenRecordingAtAsync(IndexOfRecording(path));
@@ -445,6 +447,27 @@ public sealed class MainViewModel
 
     /// <summary>キューの開閉ボタンの文言。</summary>
     public string ToggleQueueButtonText => _isQueueVisible ? "録画 −" : "録画 ＋";
+
+    /// <summary>この録画が学習の記録対象外か（対象外の間は保存しても学習例にしない）。</summary>
+    public bool IsLearningExcluded => _learningExcluded;
+
+    /// <summary>除外ボタンの文言。</summary>
+    public string LearningExcludeButtonText => _learningExcluded ? "学習に使う" : "この録画は学習に使わない";
+
+    /// <summary>除外ボタンを使えるか（録画を開いていて学習が有効なとき）。</summary>
+    public bool CanToggleLearningExclude => HasSource && _services.LearningRecorder is not null;
+
+    /// <summary>学習の記録対象外を切り替える。保存した学習例の有無にかかわらず先に効く（実体キーで記憶）。</summary>
+    private void ToggleLearningExcluded()
+    {
+        if (_index?.Source is not { } source || _services.LearningRecorder is null) return;
+        _learningExcluded = !_learningExcluded;
+        _services.LearningRecorder.SetTrainingExcluded(source, _learningExcluded);
+        _notification.SetResult(_learningExcluded
+            ? "この録画の保存は学習例にしません"
+            : "この録画を学習の対象に戻しました");
+        OnPropertiesChanged(nameof(IsLearningExcluded), nameof(LearningExcludeButtonText));
+    }
 
     /// <summary>キューの件数と進捗の要約。</summary>
     public string QueueSummaryText
@@ -755,12 +778,6 @@ public sealed class MainViewModel
 
     /// <summary>学習の状態（任意。null なら学習の表示を出さない）。</summary>
     public LearningStatus? LearningStatus => _learningStatus?.Current;
-
-    /// <summary>
-    /// いま開いている録画の SHA-256（索引の完成前・取れないときは null）。
-    /// 「この録画を学習に使わない」の対象の特定に使う。
-    /// </summary>
-    public string? SourceSha256 => _index?.Source is { } source && !string.IsNullOrEmpty(source.Sha256) ? source.Sha256 : null;
 
     /// <summary>学習の状態を表示できるか（ILearningStatusProvider が接続されているか）。</summary>
     public bool HasLearningStatus => _learningStatus is not null;
@@ -1183,6 +1200,9 @@ public sealed class MainViewModel
     /// <summary>録画キューの開閉（learning-plan M5）。</summary>
     public ICommand ToggleQueueCommand { get; }
 
+    /// <summary>この録画を学習の記録対象から外す・戻す（無関係な編集が学習に混ざらないようにする）。</summary>
+    public ICommand ToggleLearningExcludedCommand { get; }
+
     /// <summary>キューの 1 件を開く（パスを引数に取る。learning-plan M5）。</summary>
     public ICommand OpenQueueItemCommand { get; }
 
@@ -1553,7 +1573,6 @@ public sealed class MainViewModel
         _indexCts?.Dispose();
         _indexCts = null;
         _index = null;
-        OnPropertyChanged(nameof(SourceSha256));
         _planner = null;
         _session = null;
         _clips = ClipSet.Empty;
@@ -1567,6 +1586,7 @@ public sealed class MainViewModel
         _clipStatus.Clear();
         _savedClipKeys.Clear();
         _sourceDeletionBlocked = false;
+        _learningExcluded = false;
         _exportResults.Clear();
         _prefetchedSuggestion = null;
         Timeline.Clear();
@@ -1738,7 +1758,7 @@ public sealed class MainViewModel
             }
             await EnsureUiThreadAsync().ConfigureAwait(false);
             _index = index;
-            OnPropertyChanged(nameof(SourceSha256));
+            _learningExcluded = _services.LearningRecorder?.IsTrainingExcluded(index.Source) == true;
             _planner = new CutPlanner(index);
             _videoTimeBase = index.Video.TimeBase;
             _videoEndPts = index.Video.EndPts;
@@ -4018,6 +4038,9 @@ public sealed class MainViewModel
             nameof(HasFailedClips),
             nameof(RetryFailedText),
             nameof(DeleteSourceButtonText),
+            nameof(IsLearningExcluded),
+            nameof(LearningExcludeButtonText),
+            nameof(CanToggleLearningExclude),
             nameof(CanRequestDelete),
             nameof(IsStrongVerificationVisible),
             nameof(StrongVerificationMessage),

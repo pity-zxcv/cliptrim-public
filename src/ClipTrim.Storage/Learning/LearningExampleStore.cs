@@ -106,25 +106,88 @@ public sealed class LearningExampleStore
     /// <summary>
     /// 学習例をすべて消す（学習パネルの「学習データを消去」）。
     /// この録画の編集状態や保存結果には触らない（I7: 学習専用ディレクトリだけを対象にする）。
+    /// 記録対象外の指定も学習データなのでいっしょに消す。
     /// </summary>
     public void ForgetAll()
     {
         lock (_gate)
         {
-            if (!Directory.Exists(_paths.ExamplesDirectory)) return;
-            foreach (var path in Directory.EnumerateFiles(_paths.ExamplesDirectory, "*.json"))
+            if (Directory.Exists(_paths.ExamplesDirectory))
             {
-                try
+                foreach (var path in Directory.EnumerateFiles(_paths.ExamplesDirectory, "*.json"))
                 {
-                    File.Delete(path);
+                    try
+                    {
+                        File.Delete(path);
+                    }
+                    catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+                    {
+                        // 消せなくても致命ではない（次回の全消去に回る）。
+                    }
                 }
-                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
-                {
-                    // 消せなくても致命ではない（次回の全消去に回る）。
-                }
+            }
+            SaveExclusions(new HashSet<string>(StringComparer.OrdinalIgnoreCase));
+        }
+    }
+
+    /// <summary>
+    /// 学習の記録対象外にした録画（<c>learning/exclusions.json</c>）。
+    /// キーは録画の実体キー（パス・サイズ・更新時刻。SHA-256 は保存時点で未確定のことがあるため使わない）。
+    /// 対象外の間は <c>LearningRecorder.RecordCommitAsync</c> が学習例を作らない。
+    /// </summary>
+    /// <param name="sourceKey"><c>LearningSignalCache.KeyOf</c> と同じ基準のキー。</param>
+    public bool IsSourceExcluded(string sourceKey)
+    {
+        if (string.IsNullOrEmpty(sourceKey)) return false;
+        lock (_gate)
+        {
+            return LoadExclusions().Contains(sourceKey);
+        }
+    }
+
+    /// <summary>録画の記録対象外フラグを立てる・戻す（無ければ何もしない）。</summary>
+    public void SetSourceExcluded(string sourceKey, bool excluded)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(sourceKey);
+        lock (_gate)
+        {
+            var set = LoadExclusions();
+            if (excluded ? set.Add(sourceKey) : set.Remove(sourceKey))
+            {
+                SaveExclusions(set);
             }
         }
     }
+
+    private string ExclusionsPath => Path.Combine(_paths.LearningDirectory, "exclusions.json");
+
+    private HashSet<string> LoadExclusions()
+    {
+        var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (!File.Exists(ExclusionsPath)) return set;
+        try
+        {
+            var file = AtomicJsonFile.Read<ExclusionsFile>(ExclusionsPath);
+            foreach (var key in file?.Sources ?? new List<string>())
+            {
+                if (!string.IsNullOrWhiteSpace(key)) set.Add(key);
+            }
+        }
+        catch (Exception exception) when (exception is IOException or JsonException or UnauthorizedAccessException or FormatException)
+        {
+            // 読めなくても空として扱う（1 ファイルの破損で除外の記憶を失わないよう次回書き込みで作り直す）。
+        }
+        return set;
+    }
+
+    private void SaveExclusions(HashSet<string> set)
+    {
+        Directory.CreateDirectory(_paths.LearningDirectory);
+        AtomicJsonFile.Write(ExclusionsPath, new ExclusionsFile(1, set.OrderBy(key => key, StringComparer.OrdinalIgnoreCase).ToList()));
+    }
+
+    /// <summary>exclusions.json の保存形式。</summary>
+    private sealed record ExclusionsFile(int SchemaVersion, List<string>? Sources);
 
     /// <summary>学習例を消す（学習パネルの「この録画を学習から除外」で使う）。無ければ何もしない。</summary>
     public bool Delete(string sourceSha256)

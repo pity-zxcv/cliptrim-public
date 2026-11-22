@@ -330,6 +330,83 @@ public sealed class LearningRecorderTests : IDisposable
         Assert.Equal(1, outcome.EndShiftSegments);
     }
 
+    [Fact]
+    public async Task 記録対象外にした録画は保存しても学習例を作らない()
+    {
+        // 無関係な録画の編集が学習に混ざるのを防ぐ除外ボタン。
+        // 保存前（学習例がまだ無い段階）でも実体キーで効くことを固定する。
+        var source = Source(new string('e', 64));
+        var recorder = new LearningRecorder(_paths);
+
+        recorder.SetTrainingExcluded(source, excluded: true);
+        Assert.True(recorder.IsTrainingExcluded(source));
+
+        await recorder.RecordCommitAsync(Plan(source, Clip(144_000, 320_000)), Run(Plan(source, Clip(144_000, 320_000))));
+
+        Assert.Null(recorder.Examples.TryLoad(source.Sha256));
+        Assert.Empty(recorder.Examples.LoadAll());
+    }
+
+    [Fact]
+    public async Task 記録対象外は作り直した記録係にも残る()
+    {
+        // 除外の記憶は learning/exclusions.json（実体キー）。記録係を作り直しても残ることを固定する。
+        var source = Source(new string('f', 64));
+        var recorder = new LearningRecorder(_paths);
+        recorder.SetTrainingExcluded(source, excluded: true);
+
+        var reopened = new LearningRecorder(_paths);
+        Assert.True(reopened.IsTrainingExcluded(source));
+
+        await reopened.RecordCommitAsync(Plan(source, Clip(144_000, 320_000)), Run(Plan(source, Clip(144_000, 320_000))));
+        Assert.Null(reopened.Examples.TryLoad(source.Sha256));
+    }
+
+    [Fact]
+    public async Task 記録対象に戻すとふたたび記録する()
+    {
+        var source = Source(new string('0', 64));
+        var recorder = new LearningRecorder(_paths);
+        recorder.SetTrainingExcluded(source, excluded: true);
+        recorder.SetTrainingExcluded(source, excluded: false);
+
+        Assert.False(recorder.IsTrainingExcluded(source));
+        await recorder.RecordCommitAsync(Plan(source, Clip(144_000, 320_000)), Run(Plan(source, Clip(144_000, 320_000))));
+
+        var example = recorder.Examples.TryLoad(source.Sha256);
+        Assert.NotNull(example);
+        Assert.False(example!.ExcludedFromTraining);
+    }
+
+    [Fact]
+    public async Task 記録対象外にすると既存の学習例にも対象外フラグが付く()
+    {
+        // 保存済みの学習例がある録画を後から対象外にした場合、
+        // 既存の例も学習に使われないことを固定する（IsTrainable が落ちる）。
+        var source = Source(new string('1', 64));
+        var recorder = new LearningRecorder(_paths);
+        await recorder.RecordCommitAsync(Plan(source, Clip(144_000, 320_000)), Run(Plan(source, Clip(144_000, 320_000))));
+
+        recorder.SetTrainingExcluded(source, excluded: true);
+
+        var example = recorder.Examples.TryLoad(source.Sha256);
+        Assert.NotNull(example);
+        Assert.True(example!.ExcludedFromTraining);
+        Assert.False(example.IsTrainable);
+    }
+
+    [Fact]
+    public async Task 学習データを消すと記録対象外も消える()
+    {
+        var source = Source(new string('2', 64));
+        var recorder = new LearningRecorder(_paths);
+        recorder.SetTrainingExcluded(source, excluded: true);
+
+        new LearningExampleStore(_paths).ForgetAll();
+
+        Assert.False(recorder.IsTrainingExcluded(source));
+    }
+
     /// <summary>20,000 ticks 刻み・全 10 セグメントの基礎信号（音声なし）。</summary>
     private static BaseSignals Signals20k()
     {

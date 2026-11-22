@@ -1477,11 +1477,6 @@ public sealed partial class MainView : UserControl, IAppShellView, IExternalNoti
         {
             RefreshLearningChip();
         }
-        else if (e.PropertyName is nameof(MainViewModel.SourcePath) or nameof(MainViewModel.SourceSha256))
-        {
-            // 開いた録画が変わったら（索引が完成して SHA-256 が出たら）、学習パネルの「この録画を学習に使わない」の対象も更新する。
-            AttachLearningServices();
-        }
         else if (e.PropertyName is nameof(MainViewModel.SuggestionSegmentScores)
             or nameof(MainViewModel.PendingSuggestions)
             or nameof(MainViewModel.PendingSuggestionCount)
@@ -1534,14 +1529,12 @@ public sealed partial class MainView : UserControl, IAppShellView, IExternalNoti
         var provider = _services?.LearningPanel;
         var levels = _services?.AutomationLevels;
         var status = _services?.LearningStatus;
-        var sha = ViewModel.SourceSha256;
 
         if (LearningPanelRight is not null)
         {
             LearningPanelRight.Provider = provider;
             LearningPanelRight.Levels = levels;
             LearningPanelRight.Status = status;
-            LearningPanelRight.SourceSha = sha;
         }
 
         if (LearningPanelNarrow is not null)
@@ -1549,7 +1542,6 @@ public sealed partial class MainView : UserControl, IAppShellView, IExternalNoti
             LearningPanelNarrow.Provider = provider;
             LearningPanelNarrow.Levels = levels;
             LearningPanelNarrow.Status = status;
-            LearningPanelNarrow.SourceSha = sha;
         }
     }
 
