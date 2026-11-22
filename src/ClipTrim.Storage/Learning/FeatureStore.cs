@@ -201,7 +201,7 @@ public sealed class FeatureStore
         var tempPath = path + ".tmp-" + Guid.NewGuid().ToString("N");
         try
         {
-            using (var stream = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            using (var stream = AtomicJsonFile.OpenTempFileForWrite(tempPath))
             {
                 var buffer = new byte[4];
                 foreach (var row in rows)
@@ -213,7 +213,7 @@ public sealed class FeatureStore
                     }
                 }
 
-                stream.Flush(flushToDisk: true);
+                AtomicJsonFile.FlushToDisk(stream);
             }
 
             File.Move(tempPath, path, overwrite: true);

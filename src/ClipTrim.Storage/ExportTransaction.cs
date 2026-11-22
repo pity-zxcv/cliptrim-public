@@ -54,9 +54,9 @@ public sealed class ExportTransactionFactory : IExportTransactionFactory
             RemoveStalePartials(outputDirectory, rangeId, activeLeasePath);
 
             // 排他的作成: 既存ファイルがあれば失敗する（上書きしない）。
-            using (var stream = new FileStream(partialPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            using (var stream = AtomicJsonFile.OpenTempFileForWrite(partialPath))
             {
-                stream.Flush(flushToDisk: true);
+                AtomicJsonFile.FlushToDisk(stream);
             }
 
             var identity = Win32FileIdentityReader.Read(partialPath);
