@@ -54,8 +54,13 @@ public sealed class TrainerAdoptionTests
         Assert.NotNull(first);
         Assert.True(first!.Accepted, "現行モデルが無いので最初のモデルは採用する");
 
-        // 現行が 0.99（実データではまず出ない値）なら、どんなチャレンジャーも据え置き。
-        var strongChampion = first.Model with { Metrics = first.Model.Metrics with { ClipRecall = 0.99 } };
+        // 現行がチャレンジャーより 0.5 も良ければ据え置き。合成データでは層 B-1 が再現率 1.0 に
+        // 届くので「0.99」のような実測っぽい値では差が付かない。比較は保存された数値同士でしか
+        // ないので、チャレンジャーの成績を必ず上回る値を置く。
+        var strongChampion = first.Model with
+        {
+            Metrics = first.Model.Metrics with { ClipRecall = first.Model.Metrics.ClipRecall + 0.5 },
+        };
         var rejected = Trainer.Train(input, strongChampion, Now, options);
 
         Assert.NotNull(rejected);

@@ -98,6 +98,8 @@ internal static class Program
         Console.Error.WriteLine("      既存のセッションと検証済み receipt から学習例を取り込みます（元動画が必要）。");
         Console.Error.WriteLine("  cliptrim learn eval [--data-dir <dir>]");
         Console.Error.WriteLine("      学習例で交差検証を回し、基準と候補モデルごとの指標を表示します。");
+        Console.Error.WriteLine("  cliptrim learn train [--data-dir <dir>] [--force]");
+        Console.Error.WriteLine("      学習を実行し、採用されたモデルを保存します（--force で採否を飛ばして保存）。");
         Console.Error.WriteLine("  cliptrim learn suggest <元動画> [--data-dir <dir>]");
         Console.Error.WriteLine("      採用中のモデルで保存範囲の提案を JSON で表示します（モデルが無ければ提案しません）。");
         Console.Error.WriteLine();

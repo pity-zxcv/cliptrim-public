@@ -123,13 +123,27 @@ public sealed class LogisticModel : ISegmentScorer
         IReadOnlyList<SegmentMatrix> matrices,
         IReadOnlyList<bool[]> labels,
         IReadOnlyList<double[]> weights,
-        double l2 = DefaultL2)
+        double l2 = DefaultL2) =>
+        Train(matrices, labels, weights, l2, MinimumExamples);
+
+    /// <summary>
+    /// 下限を変えて学習する。録画単位の交差検証では全体が <see cref="MinimumExamples"/> 本あっても
+    /// 各折は 1 本少ないため、折の学習だけは下限を緩めて全折を評価できるようにする
+    /// （<see cref="Trainer"/> の LOO-CV からだけ呼ぶ。公開の <see cref="Train"/> は
+    /// <see cref="MinimumExamples"/> 固定のまま）。
+    /// </summary>
+    internal static LogisticModel? Train(
+        IReadOnlyList<SegmentMatrix> matrices,
+        IReadOnlyList<bool[]> labels,
+        IReadOnlyList<double[]> weights,
+        double l2,
+        int minimumExamples)
     {
         ArgumentNullException.ThrowIfNull(matrices);
         ArgumentNullException.ThrowIfNull(labels);
         ArgumentNullException.ThrowIfNull(weights);
 
-        if (matrices.Count < MinimumExamples) return null;
+        if (matrices.Count < minimumExamples) return null;
         if (matrices.Count != labels.Count || matrices.Count != weights.Count) return null;
 
         var dimension = FeatureBuilder.FeatureCount + 1;

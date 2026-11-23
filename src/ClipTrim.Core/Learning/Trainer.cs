@@ -96,6 +96,9 @@ public static class Trainer
     /// </summary>
     public const int MinimumRecordingsForTraining = LogisticModel.MinimumExamples;
 
+    /// <summary>交差検証の折を並列に回す下限の録画本数。これ未満では直列のまま。</summary>
+    private const int ParallelFoldThreshold = 4;
+
     /// <summary>学習の入力（学習例と基礎信号の対）。</summary>
     /// <param name="Examples">学習例。</param>
     /// <param name="Signals">同じ並びの基礎信号。</param>
@@ -174,9 +177,12 @@ public static class Trainer
             logistic = LogisticModel.Train(matrices, labels, weights);
             if (logistic is not null)
             {
-                evaluated.Add((
-                    TrainedModelKind.Logistic,
-                    EvaluateKind(TrainedModelKind.Logistic, prepared, features, anchor, candidates)));
+                var evaluation = EvaluateKind(TrainedModelKind.Logistic, prepared, features, anchor, candidates);
+                // 有効な折が 0 件の空評価は採用候補に混ぜない。
+                if (evaluation.Metrics.RecordingCount > 0)
+                {
+                    evaluated.Add((TrainedModelKind.Logistic, evaluation));
+                }
             }
         }
 
@@ -190,9 +196,11 @@ public static class Trainer
                 settings.MaximumTrees);
             if (trees is not null)
             {
-                evaluated.Add((
-                    TrainedModelKind.BoostedTrees,
-                    EvaluateKind(TrainedModelKind.BoostedTrees, prepared, features, anchor, candidates)));
+                var evaluation = EvaluateKind(TrainedModelKind.BoostedTrees, prepared, features, anchor, candidates);
+                if (evaluation.Metrics.RecordingCount > 0)
+                {
+                    evaluated.Add((TrainedModelKind.BoostedTrees, evaluation));
+                }
             }
         }
 
@@ -221,7 +229,14 @@ public static class Trainer
             Decoder = best.Evaluation.Decoder,
         };
 
-        var accepted = currentModel is null || !IsWorse(best.Evaluation.Metrics, currentModel.Metrics);
+        // 現行モデルが無効・旧スキーマなら推論に使えない（ToScorer が null を返す）ので、
+        // チャンピオンとして比較しない。無いものとして扱い、新しい有効モデルを必ず採用する。
+        var champion = currentModel is not null
+            && currentModel.FeatureSchemaVersion == FeatureBuilder.FeatureSetVersion
+            && currentModel.IsValid()
+            ? currentModel
+            : null;
+        var accepted = champion is null || !IsWorse(best.Evaluation.Metrics, champion.Metrics);
         var reason = accepted
             ? $"採用: {model.KindName}（CV クリップ再現率 {best.Evaluation.Metrics.ClipRecall:P0}）"
             : $"据え置き: 現行モデルより再現率が {RejectionMargin:P0} 以上低い";
@@ -261,7 +276,9 @@ public static class Trainer
             var signals = input.Signals[i];
             if (!example.IsTrainable) continue;
             if (signals.Grid.IsEmpty) continue;
-            if (example.FeatureSchemaVersion != FeatureBuilder.FeatureSetVersion) continue;
+            // 特徴は基礎信号から常に現在の FeatureSetVersion で作り直せるので、
+            // 記録時のスキーマ版が現行以下（1 以上）なら学習に使う。未来の不明な版は除外する。
+            if (example.FeatureSchemaVersion is < 1 or > FeatureBuilder.FeatureSetVersion) continue;
             result.Add(new PreparedRecording(example, signals, input.RecordingTimes[i]));
         }
 
@@ -384,11 +401,27 @@ public static class Trainer
     {
         var count = Math.Min(prepared.Count, features.Count);
         var outOfFold = new double[]?[count];
-        for (var fold = 0; fold < count; fold++)
+
+        // 各折は完全に独立しており、outOfFold[fold] にだけ書き込むので並列にできる。
+        // 後段の格子探索・集計は従来どおり fold = 0..count-1 の順なので、結果は直列時と同じ
+        // （完全決定性）。
+        if (count >= ParallelFoldThreshold)
         {
-            var training = TrainingIndices(count, fold);
-            if (training.Count == 0) continue;
-            outOfFold[fold] = FitAndScore(kind, training, prepared, features, fold, anchor);
+            Parallel.For(0, count, fold =>
+            {
+                var training = TrainingIndices(count, fold);
+                if (training.Count == 0) return;
+                outOfFold[fold] = FitAndScore(kind, training, prepared, features, fold, anchor);
+            });
+        }
+        else
+        {
+            for (var fold = 0; fold < count; fold++)
+            {
+                var training = TrainingIndices(count, fold);
+                if (training.Count == 0) continue;
+                outOfFold[fold] = FitAndScore(kind, training, prepared, features, fold, anchor);
+            }
         }
 
         var best = EvaluationMetrics.Empty;
@@ -462,10 +495,25 @@ public static class Trainer
         }
 
         var weights = BuildWeights(prepared, trainingIndices);
+        // LOO-CV の各折は全体より 1 本少ない。この EvaluateKind は全体が MinimumExamples 以上の
+        // ときだけ走るので、折側の下限を 1 本緩めて全折を評価する（ちょうど下限の本数でも
+        // 空評価にならないようにする）。
         ISegmentScorer? scorer = kind switch
         {
-            TrainedModelKind.Logistic => LogisticModel.Train(matrices, labels, weights),
-            TrainedModelKind.BoostedTrees => BoostedTrees.Train(matrices, labels, weights),
+            TrainedModelKind.Logistic => LogisticModel.Train(
+                matrices,
+                labels,
+                weights,
+                LogisticModel.DefaultL2,
+                LogisticModel.MinimumExamples - 1),
+            TrainedModelKind.BoostedTrees => BoostedTrees.Train(
+                matrices,
+                labels,
+                weights,
+                BoostedTrees.DefaultLearningRate,
+                BoostedTrees.MaximumTrees,
+                BoostedTrees.MaximumDepth,
+                BoostedTrees.MinimumExamples - 1),
             _ => null,
         };
 

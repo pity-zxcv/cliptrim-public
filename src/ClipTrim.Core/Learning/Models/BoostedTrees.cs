@@ -251,13 +251,29 @@ public sealed class BoostedTrees : ISegmentScorer
         IReadOnlyList<double[]> weights,
         double learningRate = DefaultLearningRate,
         int maximumTrees = MaximumTrees,
-        int maximumDepth = MaximumDepth)
+        int maximumDepth = MaximumDepth) =>
+        Train(matrices, labels, weights, learningRate, maximumTrees, maximumDepth, MinimumExamples);
+
+    /// <summary>
+    /// 下限を変えて学習する。録画単位の交差検証では全体が <see cref="MinimumExamples"/> 本あっても
+    /// 各折は 1 本少ないため、折の学習だけは下限を緩めて全折を評価できるようにする
+    /// （<see cref="Trainer"/> の LOO-CV からだけ呼ぶ。公開の <see cref="Train"/> は
+    /// <see cref="MinimumExamples"/> 固定のまま）。
+    /// </summary>
+    internal static BoostedTrees? Train(
+        IReadOnlyList<SegmentMatrix> matrices,
+        IReadOnlyList<bool[]> labels,
+        IReadOnlyList<double[]> weights,
+        double learningRate,
+        int maximumTrees,
+        int maximumDepth,
+        int minimumExamples)
     {
         ArgumentNullException.ThrowIfNull(matrices);
         ArgumentNullException.ThrowIfNull(labels);
         ArgumentNullException.ThrowIfNull(weights);
 
-        if (matrices.Count < MinimumExamples) return null;
+        if (matrices.Count < minimumExamples) return null;
         if (matrices.Count != labels.Count || matrices.Count != weights.Count) return null;
 
         var dimension = FeatureBuilder.FeatureCount + 1;
