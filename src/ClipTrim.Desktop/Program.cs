@@ -47,7 +47,7 @@ internal static class Program
             var previewTestPath = GetArgument(args, "--preview-test");
             var diagnosticExitCode = 0;
             var folderTest = args.Any(a => string.Equals(a, "--pick-folder-test", StringComparison.OrdinalIgnoreCase));
-            var openPath = GetArgument(args, "--open");
+            var openPath = GetArgument(args, "--open") ?? GetPositionalPath(args);
             var autoTest = args.Any(a => string.Equals(a, "--autotest", StringComparison.OrdinalIgnoreCase));
 
             var appHost = new AppHost();
@@ -129,11 +129,10 @@ internal static class Program
             {
                 dispatcherQueue.TryEnqueue(async () =>
                 {
-                    var code = 0;
                     try
                     {
                         var view = appHost.View!;
-                        code = await Diagnostics.AutomationDriver.RunAsync(
+                        diagnosticExitCode = await Diagnostics.AutomationDriver.RunAsync(
                             view.ViewModel,
                             message => Log.Write("[auto] " + message),
                             CancellationToken.None);
@@ -141,29 +140,28 @@ internal static class Program
                     catch (Exception ex)
                     {
                         Log.WriteException("autotest failed", ex);
-                        code = 1;
+                        diagnosticExitCode = 1;
                     }
                     finally
                     {
-                        Log.Write("[auto] exit=" + code);
+                        Log.Write("[auto] exit=" + diagnosticExitCode);
                         NativeMethods.PostQuitMessage(0);
                     }
                 });
             }
             else if (selfTestPath is not null)
             {
-                var exitCode = 0;
                 dispatcherQueue.TryEnqueue(async () =>
                 {
                     try
                     {
                         var writer = TextWriter.Synchronized(Console.Out);
-                        exitCode = await Diagnostics.SelfTest.RunAsync(selfTestPath, window.VideoHostHandle, writer, CancellationToken.None);
+                        diagnosticExitCode = await Diagnostics.SelfTest.RunAsync(selfTestPath, window.VideoHostHandle, writer, CancellationToken.None);
                     }
                     catch (Exception ex)
                     {
                         Log.WriteException("selftest failed", ex);
-                        exitCode = 1;
+                        diagnosticExitCode = 1;
                     }
                     finally
                     {
@@ -187,6 +185,11 @@ internal static class Program
             Log.WriteException("fatal", ex);
             return 1;
         }
+        finally
+        {
+            // 非同期ログの残りを必ず吐き切ってからプロセスを終える（正常・fatal 共通）。
+            Log.Shutdown();
+        }
     }
 
     private static void RunMessageLoop()
@@ -207,6 +210,36 @@ internal static class Program
             NativeMethods.TranslateMessage(ref msg);
             NativeMethods.DispatchMessage(ref msg);
         }
+    }
+
+    /// <summary>
+    /// エクスプローラーの「送る」・ドラッグ起動で渡される位置引数（-- で始まらない既存ファイル 1 つ）を拾う。
+    /// オプションの値や、位置引数が複数ある場合は開かない（曖昧さを残さない）。
+    /// </summary>
+    private static string? GetPositionalPath(string[] args)
+    {
+        string? found = null;
+        for (var i = 0; i < args.Length; i++)
+        {
+            var arg = args[i];
+            if (IsValueOption(arg))
+            {
+                i++; // --name の直後はその値なので位置引数にしない
+                continue;
+            }
+
+            if (arg.StartsWith("--", StringComparison.Ordinal)) continue;
+            if (!File.Exists(arg)) continue;
+            if (found is not null) return null;
+            found = arg;
+        }
+
+        return found;
+
+        static bool IsValueOption(string arg) =>
+            string.Equals(arg, "--open", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(arg, "--selftest", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(arg, "--preview-test", StringComparison.OrdinalIgnoreCase);
     }
 
     private static string? GetArgument(string[] args, string name)

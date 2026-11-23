@@ -19,6 +19,8 @@ namespace ClipTrim.Desktop.Services;
 /// 抽出は録画を開いた直後（索引の完成時）に<b>ウォームアップ</b>として始め、保存時は完成済みの結果を
 /// そのままディスクへ書く。<b>保存されない録画のためにディスクへは何も書かない</b>：
 /// 保持先はメモリだけで、件数にも上限がある（<see cref="MaximumEntries"/>）。
+/// 追い出しは LRU（最後に使ったものを残す）。いま編集中の録画が、順番待ちの古いものに
+/// 先回りして追い出されないため。
 /// </para>
 /// <para>
 /// 抽出の Task は呼び出し側のキャンセルと切り離す。提案がタイムアウトで取り消されても抽出は続き、
@@ -30,7 +32,7 @@ namespace ClipTrim.Desktop.Services;
 /// SHA-256 は使わない。
 /// </para>
 /// </remarks>
-public sealed class LearningSignalCache
+public sealed class LearningSignalCache : IDisposable
 {
     /// <summary>メモリに残す録画の数。音声特徴は 1 時間で数 MB なので少数に絞る。</summary>
     public const int MaximumEntries = 3;
@@ -38,7 +40,11 @@ public sealed class LearningSignalCache
     private readonly Func<PacketIndex, CancellationToken, Task<BaseSignals>> _extract;
     private readonly SemaphoreSlim _slot = new(1, 1);
     private readonly object _gate = new();
+    // 先頭が最も古く使われたもの（LRU）、末尾が直近（MRU）。追い出しは先頭から。
     private readonly List<(string Key, Task<BaseSignals> Task)> _entries = new();
+    private int _inFlight;
+    private bool _slotDisposed;
+    private bool _disposed;
 
     /// <param name="extractor">基礎信号の抽出。</param>
     public LearningSignalCache(BaseSignalExtractor extractor)
@@ -83,10 +89,10 @@ public sealed class LearningSignalCache
 
         lock (_gate)
         {
-            foreach (var entry in _entries)
-            {
-                if (entry.Key == key) return entry.Task;
-            }
+            if (_disposed) return Task.FromCanceled<BaseSignals>(new CancellationToken(canceled: true));
+
+            var existing = Find(key, markRecent: true);
+            if (existing is not null) return existing;
 
             var task = Task.Run(() => RunAsync(index));
             _entries.Add((key, task));
@@ -108,13 +114,9 @@ public sealed class LearningSignalCache
         var key = KeyOf(source);
         lock (_gate)
         {
-            foreach (var entry in _entries)
-            {
-                if (entry.Key == key) return entry.Task;
-            }
+            if (_disposed) return null;
+            return Find(key, markRecent: true);
         }
-
-        return null;
     }
 
     /// <summary>学習データの全消去などで、保持しているものをすべて捨てる。</summary>
@@ -123,16 +125,93 @@ public sealed class LearningSignalCache
         lock (_gate) _entries.Clear();
     }
 
+    /// <summary>
+    /// 保持しているものを捨て、抽出の直列化に使う資源を後始末する。
+    /// 実行中の抽出がある間はセマフォを破棄しない（破棄すると実行中タスクの
+    /// WaitAsync/Release が <see cref="ObjectDisposedException"/> になる）。
+    /// 走り残った抽出の完了自体は待たない（終了処理を長引かせない）。
+    /// </summary>
+    public void Dispose()
+    {
+        lock (_gate)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            _entries.Clear();
+        }
+
+        DisposeSlotIfIdle();
+    }
+
+    /// <summary>キーで探す。見つかれば末尾（MRU）へ移してから返す。無ければ null。</summary>
+    private Task<BaseSignals>? Find(string key, bool markRecent)
+    {
+        for (var i = 0; i < _entries.Count; i++)
+        {
+            if (_entries[i].Key != key) continue;
+            var entry = _entries[i];
+            if (markRecent && i != _entries.Count - 1)
+            {
+                _entries.RemoveAt(i);
+                _entries.Add(entry);
+            }
+
+            return entry.Task;
+        }
+
+        return null;
+    }
+
     private async Task<BaseSignals> RunAsync(PacketIndex index)
     {
-        await _slot.WaitAsync().ConfigureAwait(false);
+        lock (_gate)
+        {
+            if (_disposed) throw new OperationCanceledException("signal cache disposed");
+            _inFlight++;
+        }
+
+        var acquired = false;
         try
         {
+            await _slot.WaitAsync().ConfigureAwait(false);
+            acquired = true;
             return await _extract(index, CancellationToken.None).ConfigureAwait(false);
         }
         finally
         {
-            _slot.Release();
+            if (acquired) _slot.Release();
+            lock (_gate)
+            {
+                _inFlight--;
+            }
+
+            // 自分が最後の 1 本なら、Dispose 済みのときセマフォを畳む番。
+            DisposeSlotIfIdle();
+        }
+    }
+
+    /// <summary>Dispose 済みで実行中の抽出も残っていなければセマフォを破棄する（1 回だけ）。</summary>
+    private void DisposeSlotIfIdle()
+    {
+        var shouldDispose = false;
+        lock (_gate)
+        {
+            if (_disposed && _inFlight == 0 && !_slotDisposed)
+            {
+                _slotDisposed = true;
+                shouldDispose = true;
+            }
+        }
+
+        if (shouldDispose)
+        {
+            try
+            {
+                _slot.Dispose();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
         }
     }
 

@@ -33,6 +33,8 @@ internal sealed class AppHost
     private IFileDialogService? _fileDialogs;
     private readonly SourceFingerprintCache _fingerprints = new();
     private readonly SourceFileLeaseManager _sourceLease = new();
+    private LearningTrainer? _learningTrainer;
+    private LearningSignalCache? _learningSignals;
     private Stopwatch? _openWatch;
     private bool _firstFrameLogged;
     private bool _indexLogged;
@@ -88,6 +90,7 @@ internal sealed class AppHost
         // 基礎信号の抽出は提案と記録で 1 本だけ共有する（開いた直後のウォームアップを保存時に再利用。二重デコードなし）。
         // 提案側も学習時と同じ特徴（音声フレーム特徴を含む）で採点するため、同じ抽出器を使う。
         var learningSignals = new LearningSignalCache(new BaseSignalExtractor(new FfmpegAudioFeatureExtractor(Tools)));
+        _learningSignals = learningSignals;
         var learningRecorder = new LearningRecorder(
             _paths,
             signals: null,
@@ -125,6 +128,7 @@ internal sealed class AppHost
         {
             Log = message => Log.Write(message),
         };
+        _learningTrainer = learningTrainer;
         learningRecorder.RetrainRequested += (_, _) =>
         {
             _ = learningTrainer.TrainOnceAsync(CancellationToken.None);
@@ -272,8 +276,6 @@ internal sealed class AppHost
         var watch = _openWatch;
         try
         {
-            // 開いた直後に元動画の完全指紋を低優先度で先読みする（保存時の待ち時間を消す）。
-            _fingerprints.Prefetch(path);
             await _view.ViewModel.OpenAsync(path).ConfigureAwait(true);
             Log.Write($"opened: {path} ({watch.ElapsedMilliseconds} ms)");
         }
@@ -330,6 +332,11 @@ internal sealed class AppHost
             return;
         }
 
+        // 開いた直後に元動画の完全指紋を低優先度で先読みする（保存時の待ち時間を消す）。
+        // どの経路（「開く」・ドラッグ&ドロップ・前後の録画・録画キュー・最近使った動画・--open）で
+        // 開いても SourcePath の変化がここを通るので、ここで必ず 1 回だけ走らせる。
+        _fingerprints.Prefetch(path);
+
         var result = _sourceLease.Acquire(path);
         if (result.Succeeded)
         {
@@ -344,8 +351,26 @@ internal sealed class AppHost
     public async Task ShutdownAsync()
     {
         // 終了時の最終保存。自動保存のデバウンスで取りこぼした編集を残す（ui-spec §11）。
-        _view?.ViewModel.FlushSessionNow();
+        // ViewModel 自体も破棄して、タイマー・提案・索引・保存の非同期を畳む
+        // （--autotest の PostQuitMessage 経路もここを通る）。
+        var viewModel = _view?.ViewModel;
+        try
+        {
+            viewModel?.FlushSessionNow();
+            viewModel?.Dispose();
+        }
+        catch (Exception ex)
+        {
+            // 破棄の失敗で残りの後片付け（再生・リース）を飛ばさない。
+            Log.WriteException("view dispose failed", ex);
+        }
+
         _sourceLease.Release();
+        // 実行中の学習はキャンセルして有限時間だけ待ってから破棄する（内部で最大 2 秒）。
+        _learningTrainer?.Dispose();
+        _learningTrainer = null;
+        _learningSignals?.Dispose();
+        _learningSignals = null;
         if (_playback is not null)
         {
             await _playback.DisposeAsync().ConfigureAwait(false);
