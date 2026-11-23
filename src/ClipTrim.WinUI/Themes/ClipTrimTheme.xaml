@@ -336,6 +336,23 @@
         <Setter Property="CornerRadius" Value="6" />
     </Style>
 
+    <!-- ===== 選択・チェック（文字・角丸はトークンに揃える） ===== -->
+    <Style x:Key="CT.ComboBox" TargetType="ComboBox">
+        <Setter Property="FontSize" Value="{StaticResource CT.FontSecondary}" />
+        <Setter Property="Foreground" Value="{ThemeResource CT.TextPrimaryBrush}" />
+        <Setter Property="Background" Value="{ThemeResource CT.RaisedBrush}" />
+        <Setter Property="CornerRadius" Value="8" />
+        <Setter Property="MinHeight" Value="32" />
+        <Setter Property="UseSystemFocusVisuals" Value="True" />
+    </Style>
+
+    <Style x:Key="CT.CheckBox" TargetType="CheckBox">
+        <Setter Property="FontSize" Value="{StaticResource CT.FontSecondary}" />
+        <Setter Property="Foreground" Value="{ThemeResource CT.TextPrimaryBrush}" />
+        <Setter Property="MinHeight" Value="32" />
+        <Setter Property="UseSystemFocusVisuals" Value="True" />
+    </Style>
+
     <!-- ===== 自前キャプション（OS 標準の窓操作。グリフだけ 10px の例外） ===== -->
     <ControlTemplate x:Key="CT.CaptionButtonTemplate" TargetType="Button">
         <Grid x:Name="CaptionRoot" Background="Transparent">

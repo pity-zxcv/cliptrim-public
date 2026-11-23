@@ -32,8 +32,8 @@
             <!-- 上限レベルの選択（設定は settings.json。§5.7） -->
             <StackPanel x:Name="CapRow" Orientation="Horizontal" Spacing="8">
                 <TextBlock Text="上限" Style="{StaticResource CT.Meta}" VerticalAlignment="Center" />
-                <ComboBox x:Name="CapBox" MinWidth="96" FontSize="13" VerticalAlignment="Center"
-                          SelectionChanged="OnCapSelectionChanged" />
+                <ComboBox x:Name="CapBox" MinWidth="96" Style="{StaticResource CT.ComboBox}"
+                          VerticalAlignment="Center" SelectionChanged="OnCapSelectionChanged" />
             </StackPanel>
 
             <StackPanel x:Name="ActionRow" Orientation="Horizontal" Spacing="8">

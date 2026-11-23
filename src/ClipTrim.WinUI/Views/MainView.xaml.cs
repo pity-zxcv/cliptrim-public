@@ -297,6 +297,7 @@ public sealed partial class MainView : UserControl, IAppShellView, IExternalNoti
         RefreshLearningChip();
         AttachLearningServices();
         RebuildTimeline();
+        ScrollQueueToCurrent();
     }
 
     /// <summary>
@@ -389,7 +390,60 @@ public sealed partial class MainView : UserControl, IAppShellView, IExternalNoti
 
     private void OnXamlRootChanged(XamlRoot sender, XamlRootChangedEventArgs args) => UpdatePreviewSurface();
 
-    private void OnLayoutUpdated(object? sender, object e) => UpdatePreviewSurface();
+    private void OnLayoutUpdated(object? sender, object e)
+    {
+        UpdatePreviewSurface();
+        UpdateNarrowPanelMaxHeight();
+    }
+
+    // ---- 狭い幅の一覧の高さ（960×640 でも下のカードを押し出さない） ----
+
+    // レイアウトの数値は LayoutMetrics.NarrowClipPanelHeightDip（最小ウィンドウでの取り分）に合わせる。
+    private const double NarrowPanelMinHeightDip = 140;
+    private const double NarrowPanelMaxHeightDip = 240;
+    private const double NarrowPreviewReserveDip = 60;
+
+    /// <summary>
+    /// 狭い幅の一覧が取れる高さを、プレビュー行との取り分から逆算して上限へ反映する。
+    /// プレビューへ常に <see cref="NarrowPreviewReserveDip"/> 残すので、最小ウィンドウ（960×640）では
+    /// 上限が 140 に戻り、タイムラインと保存バーを押し出さない。高さに余裕があるときだけ
+    /// 240 まで広げて、削除確認・保存結果・ヘルプを見やすくする。
+    /// </summary>
+    private void UpdateNarrowPanelMaxHeight()
+    {
+        if (_disposed || NarrowClipPanel is null || CenterRow is null) return;
+        if (NarrowClipPanel.Visibility != Visibility.Visible) return;
+
+        var room = NarrowClipPanel.ActualHeight + CenterRow.ActualHeight - NarrowPreviewReserveDip;
+        var cap = Math.Clamp(room, NarrowPanelMinHeightDip, NarrowPanelMaxHeightDip);
+        if (NarrowClipPanel.MaxHeight != cap) NarrowClipPanel.MaxHeight = cap;
+    }
+
+    /// <summary>録画を切り替えたとき、キューが開いていれば現在の行が見える位置へスクロールする（補助）。</summary>
+    private void ScrollQueueToCurrent()
+    {
+        _dispatcherQueue?.TryEnqueue(() =>
+        {
+            try
+            {
+                if (_disposed || QueueItemsControl is null || !ViewModel.IsQueuePanelVisible) return;
+                var items = ViewModel.QueueItems;
+                for (var i = 0; i < items.Count; i++)
+                {
+                    if (!items[i].IsCurrent) continue;
+                    if (QueueItemsControl.ContainerFromIndex(i) is FrameworkElement container)
+                    {
+                        container.StartBringIntoView();
+                    }
+                    return;
+                }
+            }
+            catch (Exception)
+            {
+                // 表示位置の補助なので、失敗しても操作を止めない。
+            }
+        });
+    }
 
     // ---- プレビュー矩形の通知（technical-spec §2） ----
 
@@ -1484,6 +1538,12 @@ public sealed partial class MainView : UserControl, IAppShellView, IExternalNoti
         {
             // 提案の描画（スコア帯・提案バー）を作り直す。要素は差分で使い回す。
             RebuildTimeline();
+        }
+        else if (e.PropertyName is nameof(MainViewModel.RecordingPositionText)
+            or nameof(MainViewModel.IsQueuePanelVisible))
+        {
+            // 開く録画が変わった・キューを開いたとき、現在の行が見える位置へ寄せる。
+            ScrollQueueToCurrent();
         }
     }
 
