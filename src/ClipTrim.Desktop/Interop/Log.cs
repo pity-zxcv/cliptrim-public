@@ -6,21 +6,22 @@ namespace ClipTrim.Desktop.Interop;
 /// 起動・終了と実行時情報の最小ログ。%LOCALAPPDATA%\ClipTrim\logs\desktop.log へ追記し、
 /// technical-spec §10 の上限（logs 合計 20 MiB）でローテーションする。
 /// <para>
-/// 書き込みは <see cref="RotatingLogWriter"/> が行う。プロセス内の複数スレッドと、
+/// 書き込みは <see cref="AsyncLogWriter"/> がバックグラウンド 1 本で行う（<see cref="RotatingLogWriter"/>）。
+/// 呼び出し側はキューへ積むだけでディスクを待たない。プロセス内の複数スレッドと、
 /// 同じ保存領域を使う他プロセスからの書き込みに耐える。ログの失敗はアプリの動作に影響させない。
 /// </para>
 /// </summary>
 internal static class Log
 {
-    private static readonly RotatingLogWriter Writer = CreateWriter();
+    private static readonly AsyncLogWriter Writer = CreateWriter();
 
-    private static RotatingLogWriter CreateWriter()
+    private static AsyncLogWriter CreateWriter()
     {
         try
         {
             var directory = ClipTrimPaths.Default.LogsDirectory;
             Directory.CreateDirectory(directory);
-            return new RotatingLogWriter(directory);
+            return new AsyncLogWriter(new RotatingLogWriter(directory));
         }
         catch (Exception)
         {
@@ -35,7 +36,7 @@ internal static class Log
                 // 書けなければ Write 側で握りつぶされる。
             }
 
-            return new RotatingLogWriter(fallback);
+            return new AsyncLogWriter(new RotatingLogWriter(fallback));
         }
     }
 
@@ -52,6 +53,19 @@ internal static class Log
 
     public static void WriteException(string message, Exception ex) =>
         Write($"{message}: {ex.GetType().Name}: {ex.Message}{Environment.NewLine}{ex.StackTrace}");
+
+    /// <summary>
+    /// まだファイルへ出ていない行を吐き切る（終了時と fatal の記録後に呼ぶ）。
+    /// 時間内に流し切れたら true。失敗しても例外は投げない。
+    /// </summary>
+    public static bool Flush() => Writer.Flush(TimeSpan.FromSeconds(5));
+
+    /// <summary>書き込み受付を止め、残りを吐き切ってワーカーを終了する。</summary>
+    public static void Shutdown()
+    {
+        Flush();
+        Writer.Dispose();
+    }
 
     /// <summary>
     /// 合計が上限を超えている分を古いログから削除する。起動時に呼ぶ（書き込み時にも自動で確認する）。

@@ -119,10 +119,16 @@ public sealed class RotatingLogWriter : IDisposable
     }
 
     /// <summary>現在のログに 1 行（複数行可）追記する。失敗しても例外は投げない。</summary>
-    public void Write(string message)
+    public void Write(string message) => Write(message, DateTime.Now);
+
+    /// <summary>
+    /// 呼び出し側が確定した時刻で 1 行追記する（<see cref="AsyncLogWriter"/> 用）。
+    /// 非同期化しても時刻は「記録した瞬間」を表す必要があるため、キューへ積んだ時刻をそのまま使う。
+    /// </summary>
+    internal void Write(string message, DateTime timestamp)
     {
         if (message is null) return;
-        var line = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture) + " " + message;
+        var line = timestamp.ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture) + " " + message;
         if (!line.EndsWith('\n')) line += Environment.NewLine;
         var bytes = Encode(line);
 
