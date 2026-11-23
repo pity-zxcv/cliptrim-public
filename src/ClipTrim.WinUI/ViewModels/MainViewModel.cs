@@ -55,12 +55,12 @@ public sealed class MainViewModel
     private readonly UiServices _services;
     private readonly IUiDispatcher _ui;
     private readonly TimeProvider _time;
-    private readonly NotificationState _notification = new();
+    /// <summary>通知帯の状態・4 秒自動消去タイマー・外部通知・未完成出力の案内。切り出した担当へ委譲する。</summary>
+    private readonly NotificationCoordinator _notification;
     private readonly Dictionary<Guid, string> _clipStatus = new();
 
     private readonly ObservableCollection<ExportResultItemViewModel> _exportResults = new();
 
-    private ITimer? _notificationTimer;
     /// <summary>セッションの自動保存・復元（ui-spec §11）。切り出した担当へ委譲する。</summary>
     private readonly EditingSessionCoordinator _sessionCoordinator;
     /// <summary>保存結果の再生（出力ファイルを開く・元動画へ戻す）。切り出した担当へ委譲する。</summary>
@@ -101,10 +101,6 @@ public sealed class MainViewModel
     private string? _playbackFailureNoticeDetail;
     private bool _playbackRecovering;
     private bool _playbackEverLoaded;
-
-    // 起動時の未完成出力の案内（technical-spec §8）
-    private IReadOnlyList<string> _residualOutputs = Array.Empty<string>();
-    private long _residualBytes;
 
     // 画面
     private UiScreenState _screen = UiScreenState.Empty;
@@ -204,6 +200,8 @@ public sealed class MainViewModel
         _services = services ?? throw new ArgumentNullException(nameof(services));
         _ui = services.Dispatcher;
         _time = services.Time;
+        // 通知帯（状態・4 秒自動消去タイマー・外部通知・未完成出力の案内）は切り出した担当が持つ。
+        _notification = new NotificationCoordinator(_ui, _time);
 
         Timeline = new TimelineModel();
         Timeline.Changed += (_, _) => RaiseTimelineChanged();
@@ -217,6 +215,15 @@ public sealed class MainViewModel
             nameof(NotificationVisible),
             nameof(NotificationHasDetail),
             nameof(NotificationIsProblem));
+        _notification.ResidualsChanged += (_, _) =>
+        {
+            OnPropertiesChanged(
+                nameof(ResidualNoticeVisible),
+                nameof(ResidualNoticeText),
+                nameof(ResidualCleanupButtonText));
+            UpdateCommandStates();
+        };
+        _notification.Ticked += (_, _) => OnNotificationTick();
 
         OpenCommand = new RelayCommand(() => _ = OpenFromPickerAsync(), () => CanOpenVideo);
         PreviousRecordingCommand = new RelayCommand(() => _ = SwitchRecordingAsync(-1), () => CanGoPreviousRecording);
@@ -273,9 +280,6 @@ public sealed class MainViewModel
             if (!string.IsNullOrEmpty(path)) _ = OpenRecordingAtAsync(IndexOfRecording(path));
         });
 
-        // タイマーはスレッドプール上で発火する。XAML へ通知する処理は必ず UI スレッドへ渡す
-        // （渡さないと PropertyChanged が RPC_E_WRONG_THREAD で落ちる）。
-        _notificationTimer = _time.CreateTimer(_ => _ui.Post(TickNotification), null, TimeSpan.FromMilliseconds(250), TimeSpan.FromMilliseconds(250));
         // セッションの自動保存（500ms デバウンス）・flush・復元は EditingSessionCoordinator が持つ。
         _sessionCoordinator = new EditingSessionCoordinator(_services.Session, _ui, _time, this);
         // 保存結果の再生とサムネイル取得も切り出した担当へ委譲する。
@@ -1380,21 +1384,10 @@ public sealed class MainViewModel
 
     /// <summary>
     /// ホスト側で起きた問題を通知帯へ出す（<see cref="ClipTrim.Core.Abstractions.IExternalNoticeSink"/> の本体）。
-    /// 元動画を読み取り専用で保持できなかったときなどに呼ばれる。
+    /// 元動画を読み取り専用で保持できなかったときなどに呼ばれる。UI スレッド以外から呼ばれても安全に配送する。
     /// </summary>
-    public void ShowExternalProblem(string title, string detail)
-    {
-        if (string.IsNullOrWhiteSpace(title)) return;
-        void Apply()
-        {
-            if (_disposed) return;
-            _notification.SetProblem(title, detail);
-            OnPropertiesChanged(nameof(NotificationText), nameof(NotificationDetail), nameof(NotificationVisible), nameof(NotificationHasDetail), nameof(NotificationIsProblem));
-        }
-
-        if (_ui.IsOnUiThread) Apply();
-        else _ui.Post(Apply);
-    }
+    public void ShowExternalProblem(string title, string detail) =>
+        _notification.ShowExternalProblem(title, detail);
 
     // ---- 起動時の未完成出力の案内（technical-spec §8・design §7） ----
 
@@ -1402,63 +1395,28 @@ public sealed class MainViewModel
     /// 保存領域に残っている未完成出力の案内。ファイルは勝手に消さず、利用者の操作（<see cref="CleanupResidualsCommand"/>）
     /// のときだけ <see cref="ResidualCleanupHandler"/> を呼ぶ。
     /// </summary>
-    public void SetResidualOutputs(IReadOnlyList<string> paths, long totalBytes)
-    {
-        _residualOutputs = paths ?? Array.Empty<string>();
-        _residualBytes = totalBytes;
-        OnPropertiesChanged(
-            nameof(ResidualNoticeVisible),
-            nameof(ResidualNoticeText),
-            nameof(ResidualCleanupButtonText));
-        UpdateCommandStates();
-    }
+    public void SetResidualOutputs(IReadOnlyList<string> paths, long totalBytes) =>
+        _notification.SetResidualOutputs(paths, totalBytes);
 
-    public bool ResidualNoticeVisible => _residualOutputs.Count > 0;
+    public bool ResidualNoticeVisible => _notification.ResidualNoticeVisible;
 
-    public string ResidualNoticeText => _residualOutputs.Count == 0
-        ? string.Empty
-        : "前回の保存が完了していない出力が " + _residualOutputs.Count + " 件あります（合計 " + UiText.Bytes(_residualBytes) + "）";
+    public string ResidualNoticeText => _notification.ResidualNoticeText;
 
-    public string ResidualCleanupButtonText => "整理する";
+    public string ResidualCleanupButtonText => _notification.ResidualCleanupButtonText;
 
     /// <summary>
     /// 未完成出力の整理。Desktop が StartupMaintenance.CleanupResidualsAsync を差し込む。
     /// 未設定なら整理しない（画面から勝手にファイルを消さない）。
     /// </summary>
-    public Func<IReadOnlyList<string>, CancellationToken, Task<bool>>? ResidualCleanupHandler { get; set; }
+    public Func<IReadOnlyList<string>, CancellationToken, Task<bool>>? ResidualCleanupHandler
+    {
+        get => _notification.ResidualCleanupHandler;
+        set => _notification.ResidualCleanupHandler = value;
+    }
 
     /// <summary>利用者の操作で未完成出力を整理する。成功したら案内を消す。</summary>
-    public async Task<bool> CleanupResidualsAsync(CancellationToken cancellationToken = default)
-    {
-        if (_residualOutputs.Count == 0) return false;
-        if (ResidualCleanupHandler is not { } handler)
-        {
-            _notification.SetProblem("未完成の出力を整理できません", "この画面では整理する機能が接続されていません");
-            return false;
-        }
-
-        var targets = _residualOutputs;
-        try
-        {
-            var removed = await handler(targets, cancellationToken).ConfigureAwait(false);
-            await EnsureUiThreadAsync().ConfigureAwait(false);
-            if (!removed)
-            {
-                _notification.SetProblem("未完成の出力を整理できませんでした", "ファイルが使用中か、内容が変わった可能性があります");
-                return false;
-            }
-
-            SetResidualOutputs(Array.Empty<string>(), 0);
-            _notification.SetResult("未完成の出力を整理しました");
-            return true;
-        }
-        catch (Exception ex)
-        {
-            await EnsureUiThreadAsync().ConfigureAwait(false);
-            _notification.SetProblem("未完成の出力を整理できませんでした", ex.Message);
-            return false;
-        }
-    }
+    public Task<bool> CleanupResidualsAsync(CancellationToken cancellationToken = default) =>
+        _notification.CleanupResidualsAsync(cancellationToken);
 
     // ---- 最近使った動画（ui-spec §3。最大10件・端末内のみ） ----
 
@@ -4129,17 +4087,10 @@ public sealed class MainViewModel
         (KeepLastCommand as RelayCommand)?.RaiseCanExecuteChanged();
     }
 
-    /// <summary>通知帯の期限切れ処理と、保存中の経過時間の更新。タイマーからは必ず UI スレッド経由で呼ぶ。</summary>
-    private void TickNotification()
+    /// <summary>通知帯のタイマー（UI スレッド）に合わせて、保存中の経過時間と遅延した再生位置を更新する。</summary>
+    private void OnNotificationTick()
     {
         if (_disposed) return;
-        if (!_ui.IsOnUiThread)
-        {
-            _ui.Post(TickNotification);
-            return;
-        }
-
-        _notification.Tick(_time.GetUtcNow());
 
         // 再生位置の間引きで残った最後の値を、250ms のタイマーでも確実に反映する。
         FlushPendingPosition();
@@ -4540,8 +4491,7 @@ public sealed class MainViewModel
         // 終了時の最終保存。自動保存のデバウンスが終わる前に状態を確実に残す（ui-spec §11）。
         FlushSessionNow();
 
-        _notificationTimer?.Dispose();
-        _notificationTimer = null;
+        _notification.Dispose();
         _sessionCoordinator.Dispose();
         _outputPlayback.Dispose();
         _thumbnails.Dispose();

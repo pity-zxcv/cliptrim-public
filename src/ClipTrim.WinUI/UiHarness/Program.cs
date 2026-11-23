@@ -79,6 +79,10 @@ internal static class Program
         await Run("スレッド親和性: 通知はすべて UI スレッドで発火する（RPC_E_WRONG_THREAD の再発防止）", TestUiThreadAffinity);
         await Run("ObservableObject: 別スレッドからの通知を UI スレッドへ移送する", TestObservableDispatcherGuard);
         await Run("M5: 録画キューの同期・保存の直列実行と結果の控え・先回り計算", TestM5QueueAndCoordinators);
+        await Run("録画キュー: 状態文言の通知・録画完了の反映・無変化で一覧を作り直さない", TestRecordingQueueBinding);
+        await Run("PrefetchCoordinator: アクティブの次から先回り・キャッシュ上限・Dispose の安全性", TestPrefetchOrderingAndCaps);
+        await Run("ExportCoordinator: 失敗後の継続・同一録画の積み直し・CancelAll/Dispose の安全性", TestExportCoordinatorSafety);
+        await Run("NotificationCoordinator: 4秒消去・問題の維持・非UIスレッド配送・未完成出力", TestNotificationCoordinator);
 
         // ---- 性能測定（同じ条件で前後比較できるように、待ち時間を実測値に合わせる） ----
         Console.WriteLine(new string('-', 70));
@@ -1082,6 +1086,321 @@ internal static class Program
         }
 
         Console.WriteLine("      キュー同期 2→1 / 直列保存 2 本（重なり 0・強検証 2 回）/ 先回り 1 本引き渡し・レベル未満は対象外");
+    }
+
+    // ---------------- 12.6 録画キューのバインディング ----------------
+
+    private static Task TestRecordingQueueBinding()
+    {
+        var queue = new RecordingQueueCoordinator();
+        var writing = new RecordingListItem(@"D:\obs\rec.mp4", "rec.mp4", 100, DateTimeOffset.Now, true);
+        var other = new RecordingListItem(@"D:\obs\done.mp4", "done.mp4", 200, DateTimeOffset.Now, false);
+        queue.Sync(new[] { writing, other });
+
+        // State の変化で StateText の PropertyChanged も発火する（XAML の {Binding StateText} が追従する）。
+        var item = queue.Find(writing.Path)!;
+        var changed = new List<string?>();
+        item.PropertyChanged += (_, e) => changed.Add(e.PropertyName);
+        item.Update(QueueItemState.Editing, true);
+        Check(changed.Contains(nameof(RecordingQueueItem.State)), "State の変化を通知する");
+        Check(changed.Contains(nameof(RecordingQueueItem.StateText)), "State の変化で StateText も通知する");
+        CheckEqual(item.StateText, "編集中", "状態文言が更新される");
+
+        // 録画完了（IsWriting → false）とサイズの増加を再 Sync で既存行へ反映する。
+        var finished = writing with { IsWriting = false, Size = 4096 };
+        changed.Clear();
+        queue.Sync(new[] { finished, other });
+        Check(ReferenceEquals(queue.Find(finished.Path), item), "既存の行を使い回す");
+        Check(!item.IsWriting, "録画完了を反映する");
+        Check(changed.Contains(nameof(RecordingQueueItem.IsWriting)), "IsWriting の変化を通知する");
+        Check(changed.Contains(nameof(RecordingQueueItem.DetailText)), "サイズの変化を通知する");
+
+        // 変化なしの再 Sync では CollectionChanged を起こさない（UI コンテナを作り直さない）。
+        var actions = new List<System.Collections.Specialized.NotifyCollectionChangedAction>();
+        queue.Items.CollectionChanged += (_, e) => actions.Add(e.Action);
+        queue.Sync(new[] { finished, other });
+        CheckEqual(actions.Count, 0, "変化なしの再同期は通知しない");
+
+        // 順序の入れ替えは Move で済ませ、Reset で全破棄しない。
+        queue.Sync(new[] { other, finished });
+        Check(actions.Count > 0 && !actions.Contains(System.Collections.Specialized.NotifyCollectionChangedAction.Reset),
+            "並べ替えは移動で済ませる");
+        CheckEqual(queue.Items[0].FileName, "done.mp4", "一覧の順序へ並べ替える");
+        Check(ReferenceEquals(queue.Items[1], item), "行の実体は維持する");
+
+        // 一覧から消えた分だけを取り除く。
+        actions.Clear();
+        queue.Sync(new[] { other });
+        Check(!actions.Contains(System.Collections.Specialized.NotifyCollectionChangedAction.Reset), "削除も全破棄しない");
+        CheckEqual(queue.Items.Count, 1, "一覧から消えた録画を取り除く");
+        Console.WriteLine("      StateText 通知 / 録画完了の反映 / 無変化で通知 0・並べ替えは Move");
+        return Task.CompletedTask;
+    }
+
+    // ---------------- 12.7 PrefetchCoordinator の順序・上限・安全性 ----------------
+
+    private static async Task TestPrefetchOrderingAndCaps()
+    {
+        var recordings = Enumerable.Range(0, 20)
+            .Select(i => new RecordingListItem(
+                $@"D:\obs\r{i:00}.mp4", $"r{i:00}.mp4", 100 + i, DateTimeOffset.Now, false))
+            .ToList();
+        var indexer = new FakePacketIndexer { BuildDelay = TimeSpan.FromMilliseconds(10) };
+
+        // アクティブな録画の次から順に、上限本数だけ先回りする。
+        var readyOrder = new List<string>();
+        using (var prefetch = new PrefetchCoordinator(indexer, suggestion: null, new ImmediateUiDispatcher()))
+        {
+            prefetch.ItemReady += (_, result) => readyOrder.Add(result.Path);
+            prefetch.Update(recordings, recordings[2].Path, AutomationLevel.Queue);
+            await WaitUntil(() => prefetch.PendingCount == 0, TimeSpan.FromSeconds(10), "先回りが一周する");
+            CheckEqual(readyOrder.Count, PrefetchCoordinator.MaximumPrefetchTargets, "先回りは上限本数まで");
+            CheckEqual(readyOrder[0], recordings[3].Path, "アクティブの直後から先回りする");
+            CheckEqual(readyOrder[^1], recordings[7].Path, "直後から順に上限まで");
+            Check(prefetch.TryPeek(recordings[8].Path) is null, "上限を超える録画は先回りしない");
+            Check(prefetch.TryPeek(recordings[2].Path) is null, "アクティブな録画は先回りしない");
+        }
+
+        // 大量の録画を繰り返し対象にしても、キャッシュは上限以内（追い出し済みは再計算しない）。
+        using (var prefetch = new PrefetchCoordinator(indexer, suggestion: null, new ImmediateUiDispatcher()))
+        {
+            for (var round = 0; round < 4; round++)
+            {
+                prefetch.Update(recordings, recordings[0].Path, AutomationLevel.Queue);
+                await WaitUntil(() => prefetch.PendingCount == 0, TimeSpan.FromSeconds(15), "先回りが一周する: " + round);
+            }
+            Check(prefetch.CachedResultCount <= PrefetchCoordinator.MaximumCachedResults,
+                "キャッシュは上限以内: " + prefetch.CachedResultCount);
+            prefetch.Update(recordings, recordings[0].Path, AutomationLevel.Queue);
+            await Task.Delay(200);
+            CheckEqual(prefetch.PendingCount, 0, "計算済みの録画を再投入しない");
+        }
+
+        // 連続した Update と、実行中の Dispose が例外なく終わる。
+        var prefetch2 = new PrefetchCoordinator(indexer, suggestion: null, new ImmediateUiDispatcher());
+        prefetch2.Update(recordings, recordings[0].Path, AutomationLevel.Queue);
+        for (var i = 0; i < 10; i++)
+        {
+            prefetch2.Update(recordings, recordings[i % 4].Path, AutomationLevel.Queue);
+        }
+        prefetch2.Dispose();
+        prefetch2.Update(recordings, null, AutomationLevel.Queue); // 破棄後の Update は何もしない
+        prefetch2.Dispose();
+        await Task.Delay(150);
+        Console.WriteLine("      先回り 5 本（アクティブの次から）/ 20 本でキャッシュ " + PrefetchCoordinator.MaximumCachedResults
+            + " 件以内 / 連続 Update + Dispose で例外なし");
+    }
+
+    // ---------------- 12.8 ExportCoordinator の安全性 ----------------
+
+    private static async Task TestExportCoordinatorSafety()
+    {
+        var verification = new ControlledStrongVerification();
+
+        // 失敗しても後続のジョブは必ず実行される。
+        var failOnce = new FailOnceExport();
+        using (var coordinator = new ExportCoordinator(failOnce, verification, new ImmediateUiDispatcher()))
+        {
+            var first = coordinator.EnqueueAsync(
+                M5Plan(@"D:\obs\x1.mp4"), @"D:\obs\x1.mp4", false, false, null, CancellationToken.None);
+            var second = coordinator.EnqueueAsync(
+                M5Plan(@"D:\obs\x2.mp4"), @"D:\obs\x2.mp4", false, false, null, CancellationToken.None);
+            await AssertThrowsAsync(first, "失敗したジョブは呼び出し側へ例外を返す");
+            var run = await second;
+            Check(run.AllSucceeded, "1 本目の失敗で後続が止まらない");
+            Check(coordinator.JobFor(@"D:\obs\x1.mp4") is { State: ExportJobState.Failed }, "失敗を状態として控える");
+            Check(!coordinator.IsBusy, "全部終われば Busy でない");
+        }
+
+        // 同じ録画へ積み直しても、CancelAll は未完了ジョブを全部止める。
+        var gate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using (var coordinator = new ExportCoordinator(new GateExport(gate.Task), verification, new ImmediateUiDispatcher()))
+        {
+            var first = coordinator.EnqueueAsync(
+                M5Plan(@"D:\obs\same.mp4"), @"D:\obs\same.mp4", false, false, null, CancellationToken.None);
+            var second = coordinator.EnqueueAsync(
+                M5Plan(@"D:\obs\same2.mp4"), @"D:\obs\same.mp4", false, false, null, CancellationToken.None);
+            coordinator.CancelAll();
+            gate.SetResult(true);
+            await AssertCancelledAsync(first, "古い未完了ジョブも止まる");
+            await AssertCancelledAsync(second, "積み直したジョブも止まる");
+            Check(!coordinator.IsBusy, "全部止まる");
+        }
+
+        // 実行中に Dispose しても例外が起きず、実行中のジョブへキャンセルが届く。
+        var gate2 = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var coordinator2 = new ExportCoordinator(new GateExport(gate2.Task), verification, new ImmediateUiDispatcher());
+        var running = coordinator2.EnqueueAsync(
+            M5Plan(@"D:\obs\run.mp4"), @"D:\obs\run.mp4", false, false, null, CancellationToken.None);
+        await WaitUntil(() => coordinator2.JobFor(@"D:\obs\run.mp4") is { State: ExportJobState.Running },
+            TimeSpan.FromSeconds(3), "実行中になる");
+        coordinator2.Dispose();   // 実行中に破棄する（キャンセルだけ。CTS はジョブ側が捨てる）
+        gate2.SetResult(true);
+        await AssertCancelledAsync(running, "Dispose で実行中のジョブが止まる");
+        await WaitUntil(() => !coordinator2.IsBusy, TimeSpan.FromSeconds(3), "未完了が残らない");
+        coordinator2.Dispose();   // 2 回目も安全
+        Console.WriteLine("      失敗後も後続を実行 / 同一録画の積み直しは CancelAll で全部停止 / 実行中 Dispose で例外なし");
+    }
+
+    private sealed class FailOnceExport : IExportService
+    {
+        private int _calls;
+
+        public Task<ExportRunResult> RunAsync(ExportPlan plan, IProgress<ExportProgress>? progress = null, CancellationToken cancellationToken = default)
+        {
+            if (Interlocked.Increment(ref _calls) == 1) throw new InvalidOperationException("fake export failure");
+            var results = plan.Clips.Select(clip => new ExportClipResult(
+                clip.RangeId, Path.Combine(plan.OutputDirectory, clip.OutputFileName), true,
+                clip.EstimatedBytes, null, null, null)).ToList();
+            return Task.FromResult(new ExportRunResult(plan.PlanId, results, false, DateTimeOffset.UtcNow));
+        }
+    }
+
+    private sealed class GateExport : IExportService
+    {
+        private readonly Task _gate;
+
+        public GateExport(Task gate) => _gate = gate;
+
+        public async Task<ExportRunResult> RunAsync(ExportPlan plan, IProgress<ExportProgress>? progress = null, CancellationToken cancellationToken = default)
+        {
+            // 解放済みのゲートでも、開始時点でキャンセル済みなら止める（WaitAsync は完了済みタスクでトークンを見ない）。
+            cancellationToken.ThrowIfCancellationRequested();
+            await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            var results = plan.Clips.Select(clip => new ExportClipResult(
+                clip.RangeId, Path.Combine(plan.OutputDirectory, clip.OutputFileName), true,
+                clip.EstimatedBytes, null, null, null)).ToList();
+            return new ExportRunResult(plan.PlanId, results, false, DateTimeOffset.UtcNow);
+        }
+    }
+
+    private static async Task AssertCancelledAsync(Task task, string what)
+    {
+        try
+        {
+            await task.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+        throw new InvalidOperationException(what + ": キャンセルされなかった");
+    }
+
+    private static async Task AssertThrowsAsync(Task task, string what)
+    {
+        try
+        {
+            await task.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+        catch (OperationCanceledException)
+        {
+            throw new InvalidOperationException(what + ": キャンセルになった");
+        }
+        catch (Exception)
+        {
+            return;
+        }
+        throw new InvalidOperationException(what + ": 例外が上がらなかった");
+    }
+
+    // ---------------- 12.9 NotificationCoordinator ----------------
+
+    /// <summary>Post を溜めるだけの配送。呼び出し側スレッドで IsOnUiThread を区別できる。</summary>
+    private sealed class ManualUiDispatcher : IUiDispatcher
+    {
+        private readonly int _threadId = Environment.CurrentManagedThreadId;
+        private readonly Queue<Action> _pending = new();
+
+        public bool IsOnUiThread => Environment.CurrentManagedThreadId == _threadId;
+
+        public void Post(Action action)
+        {
+            lock (_pending) _pending.Enqueue(action);
+        }
+
+        public void RunPending()
+        {
+            while (true)
+            {
+                Action next;
+                lock (_pending)
+                {
+                    if (_pending.Count == 0) return;
+                    next = _pending.Dequeue();
+                }
+                next();
+            }
+        }
+    }
+
+    private static async Task TestNotificationCoordinator()
+    {
+        // 操作結果は 4 秒で自動消去、問題は消えない（実タイマー駆動）。
+        using (var coordinator = new NotificationCoordinator(new ImmediateUiDispatcher(), TimeProvider.System))
+        {
+            var changes = 0;
+            coordinator.Changed += (_, _) => changes++;
+            coordinator.SetResult("保存しました");
+            Check(coordinator.HasContent, "操作結果が出る");
+            CheckEqual(coordinator.Current.Kind, NotificationKind.Result, "操作結果として出る");
+            await WaitUntil(() => !coordinator.HasContent, TimeSpan.FromSeconds(6), "4 秒で自動的に消える");
+            Check(changes >= 2, "出す・消すで Changed が発火する");
+
+            coordinator.SetProblem("空きが足りません", "残り 1 GB");
+            CheckEqual(coordinator.Current.Kind, NotificationKind.Problem, "問題として残る");
+            await Task.Delay(600); // 少なくとも 1 ティック経過しても消えない
+            Check(coordinator.HasContent, "問題は自動消去しない");
+            coordinator.Clear();
+            Check(!coordinator.HasContent, "Clear で消える");
+        }
+
+        // UI スレッド以外からの問題通知は UI スレッドへ配送される。
+        var dispatcher = new ManualUiDispatcher();
+        using (var coordinator = new NotificationCoordinator(dispatcher, TimeProvider.System))
+        {
+            var worker = new Thread(() => coordinator.ShowExternalProblem("動画を読み取り専用で開けませんでした", "録画中のため保持できません"));
+            worker.Start();
+            worker.Join();
+            Check(!coordinator.HasContent, "別スレッドでは適用されない（Post 待ち）");
+            dispatcher.RunPending();
+            Check(coordinator.HasContent, "UI スレッド側で適用される");
+            CheckEqual(coordinator.Current.Kind, NotificationKind.Problem, "問題として扱う");
+            CheckEqual(coordinator.Current.Text, "動画を読み取り専用で開けませんでした", "件名を出す");
+            CheckEqual(coordinator.Current.Detail, "録画中のため保持できません", "詳細を出す");
+        }
+
+        // 起動時の未完成出力: 案内 → 承認で整理 → 案内を消す。失敗・未接続では案内を残す。
+        using (var coordinator = new NotificationCoordinator(new ImmediateUiDispatcher(), TimeProvider.System))
+        {
+            var residualsChanged = 0;
+            coordinator.ResidualsChanged += (_, _) => residualsChanged++;
+            var calls = new List<IReadOnlyList<string>>();
+            coordinator.ResidualCleanupHandler = (paths, _) =>
+            {
+                calls.Add(paths.ToList());
+                return Task.FromResult(true);
+            };
+            coordinator.SetResidualOutputs(new[] { @"D:\obs\Clips\a.partial.mp4", @"D:\obs\Clips\b.partial.mp4" }, 123_000_000);
+            Check(coordinator.ResidualNoticeVisible, "案内を出す");
+            Check(residualsChanged >= 1, "案内の変化を通知する");
+            CheckEqual(calls.Count, 0, "案内しただけでは消さない");
+            Check(await coordinator.CleanupResidualsAsync(), "承認で整理する");
+            CheckEqual(calls.Count, 1, "整理を 1 回だけ呼ぶ");
+            Check(!coordinator.ResidualNoticeVisible, "整理後は案内を消す");
+            CheckEqual(coordinator.Current.Kind, NotificationKind.Result, "整理結果を通知する");
+
+            coordinator.ResidualCleanupHandler = (_, _) => Task.FromResult(false);
+            coordinator.SetResidualOutputs(new[] { @"D:\obs\Clips\c.partial.mp4" }, 1_000);
+            Check(!await coordinator.CleanupResidualsAsync(), "整理できなければ偽を返す");
+            Check(coordinator.ResidualNoticeVisible, "失敗では案内を残す");
+            CheckEqual(coordinator.Current.Kind, NotificationKind.Problem, "失敗は問題として出す");
+
+            coordinator.ResidualCleanupHandler = null;
+            Check(!await coordinator.CleanupResidualsAsync(), "未接続では整理しない");
+            Check(coordinator.ResidualNoticeVisible, "未接続でも案内は残す");
+        }
+        Console.WriteLine("      4秒消去 / 問題は維持 / 別スレッド→UI 配送 / 未完成出力は承認時だけ整理");
     }
 
     private static ExportPlan M5Plan(string sourcePath) =>
