@@ -718,11 +718,15 @@ internal static class LearnCommand
             "status" => Status(line),
             "import" => await ImportAsync(line).ConfigureAwait(false),
             "eval" => Eval(line),
+            "train" => Train(line),
             "suggest" => await SuggestAsync(line).ConfigureAwait(false),
-            null => throw new CliUsageException("learn には status / import / eval / suggest のいずれかを指定してください。"),
+            null => throw new CliUsageException("learn には status / import / eval / train / suggest のいずれかを指定してください。"),
             _ => throw new CliUsageException($"learn の未知の副コマンドです: {subcommand}"),
         };
     }
+
+    /// <summary>learn train が学習を試みる最低本数（Desktop の LearningTrainer.MinimumExamples と同じ）。</summary>
+    private const int MinimumExamplesForTrain = 3;
 
     /// <summary>
     /// 学習例・特徴・ディスク使用量を出す。人間向けの要約は stderr、機械向けの結果は stdout（既存のコマンドと同じ流儀）。
@@ -1068,6 +1072,158 @@ internal static class LearnCommand
         {
             CliProgress.Info("  現行モデルの再現率: " + currentModel.Metrics.ClipRecall.ToString("P1", CultureInfo.InvariantCulture)
                 + " / 新モデル: " + metrics.ClipRecall.ToString("P1", CultureInfo.InvariantCulture));
+        }
+
+        return Program.ExitSuccess;
+    }
+
+    /// <summary>
+    /// 学習を実行し、採用されたモデルを保存する（計画書 §5.5・§5.7）。
+    /// learn eval が指標を見せるだけなのに対し、こちらは世代の鎖へ積む。
+    /// </summary>
+    /// <remarks>
+    /// 学習例が足りない・学習できないのは異常ではない（まだデータが貯まっていないだけ）。
+    /// その場合は fail-open で ready: false を出して成功で終わる（I5）。
+    /// </remarks>
+    private static int Train(CommandLine line)
+    {
+        var paths = new ClipTrimPaths(line.Value("data-dir"));
+        paths.EnsureDirectories();
+        var examples = new LearningExampleStore(paths);
+        var features = new FeatureStore(paths);
+        var models = new ModelStore(paths);
+        var force = line.Flag("force");
+
+        // learn eval と同じ経路で、学習例と特徴を突き合わせる（特徴が揃っているものだけ）。
+        var all = examples.LoadAll();
+        var trainable = all.Where(example => example.IsTrainable).ToList();
+        var paired = new List<LearningExample>();
+        var signals = new List<BaseSignals>();
+        var missingFeatures = 0;
+        foreach (var example in trainable)
+        {
+            var signal = features.TryLoad(example.SourceSha256);
+            if (signal is null)
+            {
+                missingFeatures++;
+                continue;
+            }
+
+            paired.Add(example);
+            signals.Add(signal);
+        }
+
+        var currentModelId = models.CurrentModelId();
+        var currentModel = currentModelId is null ? null : models.TryLoad(currentModelId);
+
+        if (paired.Count < MinimumExamplesForTrain)
+        {
+            var shortfall = MinimumExamplesForTrain - paired.Count;
+            CliProgress.Info("学習できる録画が足りません。");
+            CliProgress.Info("  学習例: " + all.Count.ToString(CultureInfo.InvariantCulture) + " 本（学習に使える "
+                + trainable.Count.ToString(CultureInfo.InvariantCulture) + " 本）");
+            CliProgress.Info("  特徴あり: " + paired.Count.ToString(CultureInfo.InvariantCulture) + " 本");
+            if (missingFeatures > 0)
+            {
+                CliProgress.Info("  特徴が無い: " + missingFeatures.ToString(CultureInfo.InvariantCulture) + " 本（learn import で作れます）");
+            }
+
+            CliProgress.Info("  あと " + shortfall.ToString(CultureInfo.InvariantCulture) + " 本必要です。");
+            CliJson.Write(new
+            {
+                command = "learn",
+                subcommand = "train",
+                learningDirectory = paths.LearningDirectory,
+                ready = false,
+                saved = false,
+                forced = force,
+                examples = all.Count,
+                trainableExamples = trainable.Count,
+                examplesWithFeatures = paired.Count,
+                examplesMissingFeatures = missingFeatures,
+                requiredExamples = MinimumExamplesForTrain,
+                shortfall,
+                currentModel = currentModelId,
+            });
+            return Program.ExitSuccess;
+        }
+
+        var result = Trainer.Train(Trainer.TrainingInput.From(paired, signals), currentModel);
+        if (result is null)
+        {
+            CliProgress.Info("学習できませんでした（学習に使える録画が 0 本です）。");
+            CliJson.Write(new
+            {
+                command = "learn",
+                subcommand = "train",
+                learningDirectory = paths.LearningDirectory,
+                ready = false,
+                saved = false,
+                forced = force,
+                examplesWithFeatures = paired.Count,
+                currentModel = currentModelId,
+                reason = "学習に使える録画がありませんでした。",
+            });
+            return Program.ExitSuccess;
+        }
+
+        var model = result.Model;
+        var valid = model.IsValid();
+        var saved = false;
+        if (valid && (result.Accepted || force))
+        {
+            models.Save(model);
+            models.AppendGeneration(model.ModelId);
+            models.Prune();
+            saved = true;
+        }
+
+        CliJson.Write(new
+        {
+            command = "learn",
+            subcommand = "train",
+            learningDirectory = paths.LearningDirectory,
+            ready = true,
+            saved,
+            accepted = result.Accepted,
+            forced = force,
+            valid,
+            modelId = model.ModelId,
+            kind = model.Kind.ToString(),
+            kindName = model.KindName,
+            reason = result.Reason,
+            previousModel = currentModelId,
+            metrics = MetricsJson(model.Metrics),
+            decoder = DecoderJson(model.Decoder),
+            baseline = new
+            {
+                kind = "層A のみ（各折で学習し直す）",
+                metrics = MetricsJson(result.Baselines),
+            },
+            candidates = result.Candidates.Select(candidate => new
+            {
+                kind = candidate.Kind.ToString(),
+                kindName = candidate.KindName,
+                selected = candidate.Selected,
+                metrics = MetricsJson(candidate.Metrics),
+                decoder = DecoderJson(candidate.Decoder),
+            }).ToList(),
+        });
+
+        CliProgress.Info("学習（録画単位の交差検証 " + paired.Count.ToString(CultureInfo.InvariantCulture) + " 本）");
+        CliProgress.Info("  " + result.Reason);
+        if (saved)
+        {
+            CliProgress.Info("  保存: " + model.ModelId + "（" + model.KindName + "、再現率 "
+                + model.Metrics.ClipRecall.ToString("P1", CultureInfo.InvariantCulture) + "）");
+        }
+        else if (!valid)
+        {
+            CliProgress.Info("  モデルが不正なため保存しませんでした（学習は fail-open。I5）。");
+        }
+        else if (!result.Accepted)
+        {
+            CliProgress.Info("  現行モデルを据え置きました（--force で強制的に保存できます）。");
         }
 
         return Program.ExitSuccess;

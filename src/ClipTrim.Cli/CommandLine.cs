@@ -19,7 +19,7 @@ internal sealed class CommandLine
 
     private static readonly HashSet<string> FlagOptions = new(StringComparer.Ordinal)
     {
-        "no-sha256", "sha256", "include-priming", "help",
+        "no-sha256", "sha256", "include-priming", "help", "force",
     };
 
     private readonly Dictionary<string, List<string>> _values = new(StringComparer.Ordinal);

@@ -34,6 +34,11 @@
     <Compile Include="..\..\src\ClipTrim.Desktop\Services\LearningSignalCache.cs" Link="DesktopServices\LearningSignalCache.cs" />
     <!-- 学習パネルの数値と文の組み立て（learning-plan 7.3）。表示は WinUI 側（M3b）が持つ。 -->
     <Compile Include="..\..\src\ClipTrim.Desktop\Services\LearningPanelSummary.cs" Link="DesktopServices\LearningPanelSummary.cs" />
+    <!-- cliptrim learn 副コマンドをプロセス起動なしで端から端まで試験する。
+         Program.cs は Main を持つのでリンクしない（終了コード定数は試験側のシムで用意する）。 -->
+    <Compile Include="..\..\src\ClipTrim.Cli\CliCommands.cs" Link="Cli\CliCommands.cs" />
+    <Compile Include="..\..\src\ClipTrim.Cli\CommandLine.cs" Link="Cli\CommandLine.cs" />
+    <Compile Include="..\..\src\ClipTrim.Cli\PlanFile.cs" Link="Cli\PlanFile.cs" />
     <!-- BaseSignalExtractor / FfmpegAudioFeatureExtractor は ClipTrim.Media を参照しているので
          Link しない（二重定義で CS0436 になる）。 -->
   </ItemGroup>
