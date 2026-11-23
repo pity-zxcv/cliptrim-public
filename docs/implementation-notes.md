@@ -1032,3 +1032,62 @@ docs/auto-cut-learning-plan.md §10 M5 を実装した（録画キュー・保�
 - ビルド 0 警告 / 0 エラー。
 - テスト全成功（Core 284 / Media 109 / Storage 156 / Integration 86）。
 - UiHarness 全 PASS、lint-grid 違反 0。
+
+## 0u. 並列改修 Wave 1（2026-11-23）
+
+5 ワークストリームを並列実施し master に統合。安全側の不変条件（強検証+確認なしの削除禁止・
+提案のプレビュー経由・学習 fail-open・保存前キーに SHA を使わない）は全変更で維持。
+
+### 0u.1 Desktop/Storage（WS-1: afec7eb）
+
+- `AsyncLogWriter` 新設: 有界チャネルの非ブロッキング書き込み＋終了時 `Log.Shutdown` で吐き切り
+- 元動画指紋（SHA-256）先読みを開く・前後切替・キュー・履歴の全経路へ接続
+- `--selftest`/`--autotest` の終了コードを `diagnosticExitCode` で正しく返すよう修正。
+  失敗時 exit 2 を実機確認（GUI サブシステムのため cmd の ERRORLEVEL ではなく
+  Start-Process -Wait で測定）
+- 位置引数（シェル関連付け・送る）での起動オープン対応
+- `LearningTrainer` の再学習要求 coalescing 取りこぼし・Dispose 競合を修正
+- `LearningSignalCache` を LRU 上限＋Dispose 安全化
+- 試験: DesktopLifecycleHardeningTests 405 行・AsyncLogWriterTests 169 行
+
+### 0u.2 Media（WS-2: fdeef9c）
+
+- `OutputVerifier` の元動画キャッシュを上限付き LRU 化（連続保存のメモリ増大を解消）
+- `ExportProcess` は進捗購読のみの経路で 256KiB stdout バッファを蓄積しない
+- mpv タイムアウト試験・強検証削除試験の並列実行フレークを解消
+
+### 0u.3 Core/CLI（WS-3: e1b7570）
+
+- 学習例がちょうど 8/20 本で LOO-CV 各折が下限割れし 0 折になるオフバイワン修正
+  （折内は `MinimumExamples - 1` で fitting）
+- v1 スキーマ学習例を `BaseSignals` から現行特徴量へ再計算して受理。旧/無効モデルは
+  チャンピオン判定で「存在しない」扱いとし、有効な挑戦者を常に採用できるように
+- LOO-CV 各折を `Parallel.For` で決定的並列化（結果は折順に集約・再現性維持）
+- `cliptrim learn train` 追加（import → train → eval/suggest を CLI で完結。`--force` あり）
+- 試験: TrainerHardeningTests・CliLearnTrainTests 新設
+
+### 0u.4 WinUI 協調（WS-4: 2cb5a63）
+
+- `RecordingQueueItem.State` 変更で `StateText` 未通知 → チップ不更新を修正。
+  `IsWriting`・サイズ変化も反映、一覧の全再生成を回避
+- `PrefetchCoordinator` ロック/Dispose 競合修正・結果を LRU 上限化
+- `ExportCoordinator` の CancellationTokenSource リーク・同一パス上書き競合を修正
+- 通知帯・タイマー・未完成出力案内を `NotificationCoordinator` へ抽出（MainViewModel 縮小）
+
+### 0u.5 WinUI XAML（WS-5: d12bdbd + ac15d5c）
+
+- 右パネル削除確認をスクロール対応（ボタン押し出し解消）
+- 狭幅に KeepLast・学習除外・元動画削除後表示・ヘルプを補完
+- 狭幅パネル高は残り高さから逆算（最小 960×640 では 140、余裕時のみ 240）＋1px 揺れ抑止
+- キュー現在行の強調（面の段差＋ハーフライン）・切替時自動スクロール
+- `CT.ComboBox`/`CT.CheckBox` 新設、生 FontSize を全除去
+
+### 0u.6 統合検証
+
+- ビルド 0 警告/0 エラー
+- テスト全成功: Core 296 / Media 119 / Storage 184 / Integration 109
+- UiHarness 全 PASS（キュー通知・Prefetch LRU・ExportCoordinator・NotificationCoordinator の
+  新規項目を含む）、lint-grid 違反 0
+- Integration 並列実行で LearningAsyncSuggestionTests が 1 度だけ時間切れ失敗。
+  単独・全体再実行は両方合格（既知の並列タイミング系、要経過観察）
+- 残課題は変わらず人/実機依存: AAC 聴感・実素材削除・クリーン環境起動・DPI 目視・実学習評価
