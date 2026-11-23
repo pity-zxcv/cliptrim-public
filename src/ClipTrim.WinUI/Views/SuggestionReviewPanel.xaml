@@ -34,7 +34,7 @@
                         Command="{Binding RejectSuggestionCommand}"
                         ToolTipService.ToolTip="この提案を一覧から外します (Delete)" />
             </StackPanel>
-            <TextBlock Text="境界は一覧の行の左右ボタンで 1 つずつ動かせます。動かすと再確認が必要になります。"
+            <TextBlock Text="境界は一覧の行の左右ボタンで 1 つずつ動かせます・動かすと再確認が必要になります"
                        Style="{StaticResource CT.Muted}" TextWrapping="Wrap" />
         </StackPanel>
     </Border>

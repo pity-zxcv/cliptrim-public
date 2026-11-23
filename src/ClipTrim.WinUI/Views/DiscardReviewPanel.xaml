@@ -22,9 +22,9 @@
 
         <!-- 捨てる区間の一覧（時刻順・幅は長さに比例）。子は code-behind で作る -->
         <Grid x:Name="BandHost" Height="40" />
-        <TextBlock Text="帯の区間を選ぶと、その位置へ移動します。" Style="{StaticResource CT.Muted}" />
+        <TextBlock Text="帯の区間を選ぶと、その位置へ移動します" Style="{StaticResource CT.Muted}" />
 
-        <TextBlock Text="保存範囲の外にある、残す確率の高い区間です。1 件ずつ「再生」か「残さない」を押してください。"
+        <TextBlock Text="保存範囲の外にある、残す確率の高い区間です・1 件ずつ「再生」か「残さない」を押してください"
                    Style="{StaticResource CT.Muted}" TextWrapping="Wrap" />
         <ItemsControl ItemsSource="{Binding DiscardCandidates}">
             <ItemsControl.ItemTemplate>

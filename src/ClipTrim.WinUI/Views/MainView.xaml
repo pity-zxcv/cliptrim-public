@@ -143,7 +143,7 @@
             </views:CardSurface>
 
             <!-- 1: 録画キュー + プレビュー + 右パネル -->
-            <Grid Grid.Row="1" Margin="0,0,0,12" ColumnSpacing="12">
+            <Grid x:Name="CenterRow" Grid.Row="1" Margin="0,0,0,12" ColumnSpacing="12">
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="Auto" />
                     <ColumnDefinition Width="*" />
@@ -163,7 +163,7 @@
                             <TextBlock Text="{Binding QueueSummaryText}" Style="{StaticResource CT.NumericMeta}" />
                         </StackPanel>
                         <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto">
-                            <ItemsControl ItemsSource="{Binding QueueItems}">
+                            <ItemsControl x:Name="QueueItemsControl" ItemsSource="{Binding QueueItems}">
                                 <ItemsControl.ItemTemplate>
                                     <DataTemplate>
                                         <Button Style="{StaticResource CT.ButtonGhost}"
@@ -172,19 +172,26 @@
                                                 ToolTipService.ToolTip="{Binding Path}"
                                                 Command="{Binding DataContext.OpenQueueItemCommand, ElementName=RootLayer}"
                                                 CommandParameter="{Binding Path}">
-                                            <Grid ColumnSpacing="8">
-                                                <Grid.ColumnDefinitions>
-                                                    <ColumnDefinition Width="*" />
-                                                    <ColumnDefinition Width="Auto" />
-                                                </Grid.ColumnDefinitions>
-                                                <StackPanel Grid.Column="0" Spacing="2">
-                                                    <TextBlock Text="{Binding FileName}" Style="{StaticResource CT.Meta}"
-                                                               TextTrimming="CharacterEllipsis" />
-                                                    <TextBlock Text="{Binding DetailText}" Style="{StaticResource CT.Muted}" />
-                                                </StackPanel>
-                                                <Border Grid.Column="1" Style="{StaticResource CT.Chip}" VerticalAlignment="Center">
-                                                    <TextBlock Text="{Binding StateText}" Style="{StaticResource CT.Muted}" />
-                                                </Border>
+                                            <Grid>
+                                                <!-- 編集中の録画は面の段差＋1px ハーフラインで示す（アクセントは使わない） -->
+                                                <Border Background="{ThemeResource CT.RaisedBrush}"
+                                                        BorderBrush="{ThemeResource CT.HairlineBrush}" BorderThickness="1"
+                                                        CornerRadius="4"
+                                                        Visibility="{Binding IsCurrent, Converter={StaticResource BoolToVisible}}" />
+                                                <Grid ColumnSpacing="8" Margin="4,0,0,0">
+                                                    <Grid.ColumnDefinitions>
+                                                        <ColumnDefinition Width="*" />
+                                                        <ColumnDefinition Width="Auto" />
+                                                    </Grid.ColumnDefinitions>
+                                                    <StackPanel Grid.Column="0" Spacing="2">
+                                                        <TextBlock Text="{Binding FileName}" Style="{StaticResource CT.Meta}"
+                                                                   TextTrimming="CharacterEllipsis" />
+                                                        <TextBlock Text="{Binding DetailText}" Style="{StaticResource CT.Muted}" />
+                                                    </StackPanel>
+                                                    <Border Grid.Column="1" Style="{StaticResource CT.Chip}" VerticalAlignment="Center">
+                                                        <TextBlock Text="{Binding StateText}" Style="{StaticResource CT.Muted}" />
+                                                    </Border>
+                                                </Grid>
                                             </Grid>
                                         </Button>
                                     </DataTemplate>
@@ -280,9 +287,9 @@
                                 <Button Content="{Binding KeepLastButtonText}" Style="{StaticResource CT.ButtonSmall}"
                                         Command="{Binding KeepLastCommand}"
                                         ToolTipService.ToolTip="動画の最後から指定した秒数を残すクリップを作る (T)" />
-                                <ComboBox ItemsSource="{Binding KeepLastItems}"
+                                <ComboBox ItemsSource="{Binding KeepLastItems}" Style="{StaticResource CT.ComboBox}"
                                           SelectedIndex="{Binding SelectedKeepLastIndex, Mode=TwoWay}"
-                                          MinWidth="80" FontSize="13" CornerRadius="8"
+                                          MinWidth="80"
                                           ToolTipService.ToolTip="残す秒数（次回も記憶します）" />
                             </StackPanel>
 
@@ -323,7 +330,7 @@
                                     </Border>
                                     <TextBlock Text="終了" Style="{StaticResource CT.Meta}" VerticalAlignment="Center" />
                                 </StackPanel>
-                                <TextBlock Text="マウスでは、タイムラインの空き部分をドラッグして範囲を作ります。上部の「開始をここに」「終了をここに」でも指定できます。"
+                                <TextBlock Text="マウスでは、タイムラインの空き部分をドラッグして範囲を作ります・「開始をここに」「終了をここに」でも指定できます"
                                            Style="{StaticResource CT.Muted}" TextWrapping="Wrap"
                                            Visibility="{Binding ShowEmptyClipsHint, Converter={StaticResource BoolToVisible}}" />
 
@@ -406,7 +413,7 @@
                                 <StackPanel Spacing="12"
                                             Visibility="{Binding IsSourceRemovedScreen, Converter={StaticResource BoolToVisible}}">
                                     <TextBlock Text="元動画を削除しました" Style="{StaticResource CT.SectionTitle}" />
-                                    <TextBlock Text="保存したクリップは残っています。次の録画へ進めます。"
+                                    <TextBlock Text="保存したクリップは残っています・次の録画へ進めます"
                                                Style="{StaticResource CT.Secondary}" TextWrapping="Wrap" />
                                     <ItemsControl ItemsSource="{Binding ExportResults}">
                                         <ItemsControl.ItemTemplate>
@@ -425,28 +432,30 @@
                             </StackPanel>
                         </ScrollViewer>
 
-                        <!-- 削除確認 -->
+                        <!-- 削除確認（見逃し候補が並んでもボタンへ届くよう縦スクロールする） -->
                         <Border Grid.Row="1" CornerRadius="8" Background="{ThemeResource CT.CardBrush}"
                                 Visibility="{Binding IsConfirmDeleteScreen, Converter={StaticResource BoolToVisible}}">
-                            <StackPanel Spacing="12" Padding="4">
-                                <TextBlock Text="元動画を削除しますか" Style="{StaticResource CT.SectionTitle}" />
-                                <TextBlock Text="{Binding ConfirmSourceName}" Style="{StaticResource CT.Body}" TextWrapping="Wrap" />
-                                <TextBlock Text="{Binding ConfirmFreedText}" Style="{StaticResource CT.Numeric}" />
-                                <TextBlock Text="{Binding ConfirmClipsText}" Style="{StaticResource CT.Meta}" />
-                                <TextBlock Text="{Binding ConfirmWarningText}" Style="{StaticResource CT.Meta}" TextWrapping="Wrap"
-                                           Foreground="{ThemeResource SystemFillColorCriticalBrush}" />
-                                <TextBlock Text="{Binding ConfirmProgressText}" Style="{StaticResource CT.Meta}" TextWrapping="Wrap" />
-                                <ProgressBar Value="{Binding StrongVerificationPercent}" Maximum="100"
-                                             Style="{StaticResource CT.ProgressThin}"
-                                             Visibility="{Binding IsConfirmProgressVisible, Converter={StaticResource BoolToVisible}}" />
-                                <!-- 捨てる部分の確認（§6.4）。削除ボタンはこの確認の後にだけ有効になる -->
-                                <views:DiscardReviewPanel />
-                                <Button Content="{Binding ConfirmDeleteButtonText}" HorizontalAlignment="Stretch"
-                                        Style="{StaticResource CT.ButtonPrimary}" Command="{Binding ConfirmDeleteCommand}"
-                                        IsEnabled="{Binding CanConfirmDelete}" />
-                                <Button x:Name="CancelDeleteButton" Content="戻る" HorizontalAlignment="Stretch"
-                                        Style="{StaticResource CT.Button}" Command="{Binding CancelDeleteCommand}" />
-                            </StackPanel>
+                            <ScrollViewer VerticalScrollBarVisibility="Auto">
+                                <StackPanel Spacing="12" Padding="4">
+                                    <TextBlock Text="元動画を削除しますか" Style="{StaticResource CT.SectionTitle}" />
+                                    <TextBlock Text="{Binding ConfirmSourceName}" Style="{StaticResource CT.Body}" TextWrapping="Wrap" />
+                                    <TextBlock Text="{Binding ConfirmFreedText}" Style="{StaticResource CT.Numeric}" />
+                                    <TextBlock Text="{Binding ConfirmClipsText}" Style="{StaticResource CT.Meta}" />
+                                    <TextBlock Text="{Binding ConfirmWarningText}" Style="{StaticResource CT.Meta}" TextWrapping="Wrap"
+                                               Foreground="{ThemeResource SystemFillColorCriticalBrush}" />
+                                    <TextBlock Text="{Binding ConfirmProgressText}" Style="{StaticResource CT.Meta}" TextWrapping="Wrap" />
+                                    <ProgressBar Value="{Binding StrongVerificationPercent}" Maximum="100"
+                                                 Style="{StaticResource CT.ProgressThin}"
+                                                 Visibility="{Binding IsConfirmProgressVisible, Converter={StaticResource BoolToVisible}}" />
+                                    <!-- 捨てる部分の確認（§6.4）。削除ボタンはこの確認の後にだけ有効になる -->
+                                    <views:DiscardReviewPanel />
+                                    <Button Content="{Binding ConfirmDeleteButtonText}" HorizontalAlignment="Stretch"
+                                            Style="{StaticResource CT.ButtonPrimary}" Command="{Binding ConfirmDeleteCommand}"
+                                            IsEnabled="{Binding CanConfirmDelete}" />
+                                    <Button x:Name="CancelDeleteButton" Content="戻る" HorizontalAlignment="Stretch"
+                                            Style="{StaticResource CT.Button}" Command="{Binding CancelDeleteCommand}" />
+                                </StackPanel>
+                            </ScrollViewer>
                         </Border>
 
                         <!-- ショートカット一覧 -->
@@ -516,9 +525,10 @@
 
                     <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                         <TextBlock Text="速度" Style="{StaticResource CT.Meta}" VerticalAlignment="Center" />
-                        <ComboBox ItemsSource="{Binding SpeedItems}" SelectedIndex="{Binding SelectedSpeedIndex, Mode=TwoWay}"
-                                  MinWidth="80" FontSize="13" CornerRadius="8" />
-                        <CheckBox Content="ループ" IsChecked="{Binding IsLoopChecked, Mode=TwoWay}" FontSize="13" />
+                        <ComboBox ItemsSource="{Binding SpeedItems}" Style="{StaticResource CT.ComboBox}"
+                                  SelectedIndex="{Binding SelectedSpeedIndex, Mode=TwoWay}" MinWidth="80" />
+                        <CheckBox Content="ループ" IsChecked="{Binding IsLoopChecked, Mode=TwoWay}"
+                                  Style="{StaticResource CT.CheckBox}" />
                     </StackPanel>
 
                     <Border Grid.Column="3" Style="{StaticResource CT.Chip}" HorizontalAlignment="Right">
@@ -632,8 +642,10 @@
                 </Grid>
             </views:CardSurface>
 
-            <!-- 5: 狭いときの横並び一覧と保存結果（画面仕様） -->
-            <views:CardSurface Grid.Row="5" x:Name="NarrowClipPanel" Margin="0,0,0,12" MaxHeight="140"
+            <!-- 5: 狭いときの横並び一覧と保存結果（画面仕様）。
+                 上限 240 は code-behind がウィンドウの残り高さから絞る（最小 960×640 では 140 のまま）。
+                 プレビュー・タイムライン・保存バーは押し出さない。 -->
+            <views:CardSurface Grid.Row="5" x:Name="NarrowClipPanel" Margin="0,0,0,12" MaxHeight="240"
                                Padding="12" Visibility="Collapsed">
                 <ScrollViewer HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Auto">
                     <StackPanel Spacing="12">
@@ -653,6 +665,24 @@
                                 </DataTemplate>
                             </ItemsControl.ItemTemplate>
                         </ItemsControl>
+
+                        <!-- 編集中だけ出す操作（末尾から N 秒を残す・学習の記録対象外）。右パネルの上段と同じ操作 -->
+                        <StackPanel Orientation="Horizontal" Spacing="8"
+                                    Visibility="{Binding IsEditingScreen, Converter={StaticResource BoolToVisible}}">
+                            <Button Content="{Binding KeepLastButtonText}" Style="{StaticResource CT.ButtonSmall}"
+                                    Command="{Binding KeepLastCommand}"
+                                    ToolTipService.ToolTip="動画の最後から指定した秒数を残すクリップを作る (T)" />
+                            <ComboBox ItemsSource="{Binding KeepLastItems}" Style="{StaticResource CT.ComboBox}"
+                                      SelectedIndex="{Binding SelectedKeepLastIndex, Mode=TwoWay}"
+                                      MinWidth="80" VerticalAlignment="Center"
+                                      ToolTipService.ToolTip="残す秒数（次回も記憶します）" />
+                            <Button Content="{Binding LearningExcludeButtonText}" Style="{StaticResource CT.ButtonSmall}"
+                                    Command="{Binding ToggleLearningExcludedCommand}"
+                                    Visibility="{Binding CanToggleLearningExclude, Converter={StaticResource BoolToVisible}}"
+                                    ToolTipService.ToolTip="この録画の保存を学習例にしません（無関係な編集が学習に混ざるのを防ぎます）" />
+                            <TextBlock Text="学習の対象外です" Style="{StaticResource CT.Muted}" VerticalAlignment="Center"
+                                       Visibility="{Binding IsLearningExcluded, Converter={StaticResource BoolToVisible}}" />
+                        </StackPanel>
 
                         <StackPanel Spacing="8" Visibility="{Binding ExportProgressVisible, Converter={StaticResource BoolToVisible}}">
                             <TextBlock Text="{Binding ExportStageText}" Style="{StaticResource CT.BodyStrong}" />
@@ -739,6 +769,58 @@
                                     <Button x:Name="CancelDeleteButtonNarrow" Content="戻る" Style="{StaticResource CT.Button}"
                                             Command="{Binding CancelDeleteCommand}" />
                                 </StackPanel>
+                            </StackPanel>
+                        </Border>
+
+                        <!-- 元動画を削除したあとの案内（右パネルと同じ内容） -->
+                        <Border Style="{StaticResource CT.InnerPanel}" MaxWidth="560" HorizontalAlignment="Left"
+                                Visibility="{Binding IsSourceRemovedScreen, Converter={StaticResource BoolToVisible}}">
+                            <StackPanel Spacing="12">
+                                <TextBlock Text="元動画を削除しました" Style="{StaticResource CT.SectionTitle}" />
+                                <TextBlock Text="保存したクリップは残っています・次の録画へ進めます"
+                                           Style="{StaticResource CT.Secondary}" TextWrapping="Wrap" />
+                                <ItemsControl ItemsSource="{Binding ExportResults}">
+                                    <ItemsControl.ItemTemplate>
+                                        <DataTemplate>
+                                            <StackPanel Margin="0,0,0,8">
+                                                <TextBlock Text="{Binding OutputFileName}" Style="{StaticResource CT.BodyStrong}"
+                                                           TextTrimming="CharacterEllipsis" />
+                                                <TextBlock Text="{Binding SummaryLine}" Style="{StaticResource CT.Meta}" />
+                                            </StackPanel>
+                                        </DataTemplate>
+                                    </ItemsControl.ItemTemplate>
+                                </ItemsControl>
+                                <Button Content="次の録画へ" Style="{StaticResource CT.ButtonSmall}"
+                                        Command="{Binding NextRecordingFromResultCommand}" HorizontalAlignment="Left" />
+                            </StackPanel>
+                        </Border>
+
+                        <!-- ショートカット一覧（狭い幅でも ? と同じ内容を出す） -->
+                        <Border Style="{StaticResource CT.InnerPanel}" MaxWidth="560" HorizontalAlignment="Left"
+                                Visibility="{Binding IsHelpVisible, Converter={StaticResource BoolToVisible}}">
+                            <StackPanel Spacing="12">
+                                <TextBlock Text="ショートカット一覧" Style="{StaticResource CT.SectionTitle}" />
+                                <ItemsControl ItemsSource="{Binding HelpShortcuts}">
+                                    <ItemsControl.ItemTemplate>
+                                        <DataTemplate>
+                                            <Grid Height="28" ColumnSpacing="12" Margin="0,2,0,2">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="Auto" />
+                                                    <ColumnDefinition Width="*" />
+                                                </Grid.ColumnDefinitions>
+                                                <Border Grid.Column="0" Style="{StaticResource CT.KeyCap}"
+                                                        MinWidth="{Binding KeyWidth}" HorizontalAlignment="Left">
+                                                    <TextBlock Text="{Binding Key}" Style="{StaticResource CT.KeyCapText}" />
+                                                </Border>
+                                                <TextBlock Grid.Column="1" Text="{Binding Description}"
+                                                           Style="{StaticResource CT.Meta}"
+                                                           VerticalAlignment="Center" TextWrapping="Wrap" />
+                                            </Grid>
+                                        </DataTemplate>
+                                    </ItemsControl.ItemTemplate>
+                                </ItemsControl>
+                                <Button Content="閉じる" Style="{StaticResource CT.ButtonSmall}"
+                                        HorizontalAlignment="Left" Command="{Binding CloseHelpCommand}" />
                             </StackPanel>
                         </Border>
                     </StackPanel>
