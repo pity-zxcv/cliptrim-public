@@ -30,13 +30,14 @@ public sealed class OutputVerifier
     private readonly ExportFfprobe _ffprobe;
 
     /// <summary>
-    /// 元動画のパケット表の控え。パスだけで鍵にすると、同じパスに別録画が上書きされたときに
-    /// 古い表を照合してしまうので、ファイル実体（volume serial / file id / サイズ / 更新時刻）も鍵にする。
+    /// 元動画の probe 結果の控え。パスだけで鍵にすると、同じパスに別録画が上書きされたときに
+    /// 古い結果を照合してしまうので、ファイル実体（volume serial / file id / サイズ / 更新時刻）も鍵にする。
+    /// 上限を超えると最も古いものから外す（録画キューで何十本も連続保存しても永遠に保持しない）。
     /// </summary>
-    private readonly Dictionary<string, (Win32FileIdentity Identity, Task<FfprobeDocument> Task)> _sourceProbeCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly SourceEntityCache<FfprobeDocument> _sourceProbeCache = new();
 
     /// <inheritdoc cref="_sourceProbeCache"/>
-    private readonly Dictionary<string, (Win32FileIdentity Identity, Task<SourcePacketTable> Task)> _sourcePacketCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly SourceEntityCache<SourcePacketTable> _sourcePacketCache = new();
 
     private readonly object _cacheLock = new();
     private readonly object _toolLock = new();
@@ -387,16 +388,14 @@ public sealed class OutputVerifier
         Task<FfprobeDocument> task;
         lock (_cacheLock)
         {
-            if (_sourceProbeCache.TryGetValue(sourcePath, out var entry)
-                && identity is not null
-                && SameEntity(entry.Identity, identity))
+            if (identity is not null && _sourceProbeCache.TryGet(sourcePath, identity, out var cached))
             {
-                task = entry.Task;
+                task = cached;
             }
             else
             {
                 task = _ffprobe.GetDocumentAsync(sourcePath, cancellationToken);
-                if (identity is not null) _sourceProbeCache[sourcePath] = (identity, task);
+                if (identity is not null) _sourceProbeCache.Set(sourcePath, identity, task);
                 else _sourceProbeCache.Remove(sourcePath);
             }
         }
@@ -407,7 +406,7 @@ public sealed class OutputVerifier
         }
         catch
         {
-            lock (_cacheLock) _sourceProbeCache.Remove(sourcePath);
+            lock (_cacheLock) _sourceProbeCache.RemoveIfCurrent(sourcePath, task);
             throw;
         }
     }
@@ -418,16 +417,14 @@ public sealed class OutputVerifier
         Task<SourcePacketTable> task;
         lock (_cacheLock)
         {
-            if (_sourcePacketCache.TryGetValue(sourcePath, out var entry)
-                && identity is not null
-                && SameEntity(entry.Identity, identity))
+            if (identity is not null && _sourcePacketCache.TryGet(sourcePath, identity, out var cached))
             {
-                task = entry.Task;
+                task = cached;
             }
             else
             {
                 task = ReadSourcePacketsAsync(sourcePath, probe, cancellationToken);
-                if (identity is not null) _sourcePacketCache[sourcePath] = (identity, task);
+                if (identity is not null) _sourcePacketCache.Set(sourcePath, identity, task);
                 else _sourcePacketCache.Remove(sourcePath);
             }
         }
@@ -438,20 +435,10 @@ public sealed class OutputVerifier
         }
         catch
         {
-            lock (_cacheLock) _sourcePacketCache.Remove(sourcePath);
+            lock (_cacheLock) _sourcePacketCache.RemoveIfCurrent(sourcePath, task);
             throw;
         }
     }
-
-    /// <summary>
-    /// 同じファイル実体か（ボリューム通し番号・ファイル ID・サイズ・更新時刻）。
-    /// パスが同じでも中身が別物なら、控えを使ってはいけない。
-    /// </summary>
-    private static bool SameEntity(Win32FileIdentity left, Win32FileIdentity right) =>
-        string.Equals(left.VolumeSerial, right.VolumeSerial, StringComparison.OrdinalIgnoreCase)
-        && string.Equals(left.FileId, right.FileId, StringComparison.OrdinalIgnoreCase)
-        && left.Size == right.Size
-        && left.LastWriteTimeUtc == right.LastWriteTimeUtc;
 
     /// <summary>
     /// 元動画のパケット列。MP4 は moov のサンプル表から直接読む（ffprobe -show_packets は
@@ -1376,4 +1363,111 @@ public sealed class OutputVerifier
 
     private static string Truncate(string text) =>
         text.Length <= MaxDetailLength ? text : text[..MaxDetailLength] + "...";
+}
+
+/// <summary>
+/// 元動画の解析結果をファイル実体つきで保持する上限付き LRU。
+/// <para>
+/// 鍵はパス＋ファイル実体（<see cref="Win32FileIdentity"/>）。同じパスでも実体が変われば
+/// ヒットしない（差し替えた録画の古い結果を照合に使わない）。失敗・中止したタスクは
+/// 残さず、次の要求で読み直す。上限を超えると最後に使った時点が最も古いものから外す。
+/// </para>
+/// <para>すべての操作は呼び出し側のロック（<see cref="OutputVerifier._cacheLock"/>）の中で行う。</para>
+/// </summary>
+internal sealed class SourceEntityCache<T>
+{
+    /// <summary>既定の保持件数。録画キューの連続保存でも直近の録画だけを保持する。</summary>
+    internal const int DefaultCapacity = 4;
+
+    private readonly int _capacity;
+    private readonly LinkedList<Entry> _order = new();
+    private readonly Dictionary<string, LinkedListNode<Entry>> _map;
+
+    internal SourceEntityCache(int capacity = DefaultCapacity)
+    {
+        if (capacity <= 0) throw new ArgumentOutOfRangeException(nameof(capacity));
+        _capacity = capacity;
+        _map = new Dictionary<string, LinkedListNode<Entry>>(capacity, StringComparer.OrdinalIgnoreCase);
+    }
+
+    /// <summary>現在の保持件数（試験用）。</summary>
+    internal int Count => _map.Count;
+
+    /// <summary>最後に使った順（先頭が最新）のキー列（試験用）。</summary>
+    internal IReadOnlyList<string> KeysByRecency => _order.Select(entry => entry.Key).ToList();
+
+    /// <summary>
+    /// 同じ実体の控えがあれば取り出す（最後に使った時点を更新する）。
+    /// 実体が違う・失敗/中止で終わっているエントリはヒットせず、その場で取り除く。
+    /// </summary>
+    internal bool TryGet(string key, Win32FileIdentity identity, out Task<T> task)
+    {
+        if (_map.TryGetValue(key, out var node))
+        {
+            var cached = node.Value.Task;
+            if (cached.IsCompleted && cached.Status != TaskStatus.RanToCompletion)
+            {
+                // 失敗・中止した結果は残さない（次の要求で読み直す）。
+                Remove(key);
+            }
+            else if (SameEntity(node.Value.Identity, identity))
+            {
+                _order.Remove(node);
+                _order.AddFirst(node);
+                task = cached;
+                return true;
+            }
+        }
+
+        task = null!;
+        return false;
+    }
+
+    /// <summary>控えを登録する。同じキーの古い実体は置き換え、上限を超えると最古から外す。</summary>
+    internal void Set(string key, Win32FileIdentity identity, Task<T> task)
+    {
+        if (task.IsCompleted && task.Status != TaskStatus.RanToCompletion) return;
+        Remove(key);
+        _map[key] = _order.AddFirst(new Entry(key, identity, task));
+        while (_order.Count > _capacity)
+        {
+            var last = _order.Last!;
+            _order.RemoveLast();
+            _map.Remove(last.Value.Key);
+        }
+    }
+
+    /// <summary>キーの控えを捨てる。</summary>
+    internal void Remove(string key)
+    {
+        if (_map.TryGetValue(key, out var node))
+        {
+            _map.Remove(key);
+            _order.Remove(node);
+        }
+    }
+
+    /// <summary>登録されているタスクが <paramref name="task"/> と同じものなら捨てる。</summary>
+    internal bool RemoveIfCurrent(string key, Task<T> task)
+    {
+        if (_map.TryGetValue(key, out var node) && ReferenceEquals(node.Value.Task, task))
+        {
+            Remove(key);
+            return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// 同じファイル実体か（ボリューム通し番号・ファイル ID・サイズ・更新時刻）。
+    /// パスが同じでも中身が別物なら、控えを使ってはいけない。
+    /// </summary>
+    internal static bool SameEntity(Win32FileIdentity left, Win32FileIdentity right) =>
+        string.Equals(left.VolumeSerial, right.VolumeSerial, StringComparison.OrdinalIgnoreCase)
+        && string.Equals(left.FileId, right.FileId, StringComparison.OrdinalIgnoreCase)
+        && left.Size == right.Size
+        && left.LastWriteTimeUtc == right.LastWriteTimeUtc;
+
+    private sealed record Entry(string Key, Win32FileIdentity Identity, Task<T> Task);
 }

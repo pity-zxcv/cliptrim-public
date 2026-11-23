@@ -18,7 +18,7 @@ internal sealed record ExportProcessResult(
     public IReadOnlyList<string> StandardErrorLines =>
         StandardError.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
 
-    /// <summary>stderr の末尾。ffmpeg のエラー要約は最後に出るため、先頭だけ看不到。</summary>
+    /// <summary>stderr の末尾。ffmpeg のエラー要約は最後に出るため、先頭だけでは見落とす。</summary>
     public IReadOnlyList<string> StandardErrorTailLines =>
         StandardErrorTail.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
 }
@@ -70,25 +70,31 @@ internal static class ExportProcess
     /// <summary>stderr の末尾に保持する行数。</summary>
     private const int TailLineCount = 32;
 
-    /// <summary>保存（stream copy）の上限時間。異常な长时间で終わらない保存を防ぐ。</summary>
+    /// <summary>保存（stream copy）の上限時間。異常に長い時間終わらない保存を防ぐ。</summary>
     public static readonly TimeSpan DefaultSaveTimeout = TimeSpan.FromMinutes(60);
 
     /// <summary>検証（復号・照合）の上限時間。</summary>
     public static readonly TimeSpan DefaultVerifyTimeout = TimeSpan.FromMinutes(30);
 
+    /// <param name="captureStandardOutput">
+    /// false のとき stdout を返り値へ溜め込まない（onStandardOutputLine への逐次通知だけを行う）。
+    /// -progress の進捗行など、戻り値の <see cref="ExportProcessResult.StandardOutput"/> を
+    /// 参照しない呼び出しでは false にして、長い実行でバッファーが膨らむのを防ぐ。
+    /// </param>
     public static async Task<ExportProcessResult> RunAsync(
         string executablePath,
         IReadOnlyList<string> arguments,
         Action<string>? onStandardOutputLine = null,
         Action<string>? onStandardErrorLine = null,
         TimeSpan? timeout = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        bool captureStandardOutput = true)
     {
         var startInfo = ProcessRunner.CreateStartInfo(executablePath, arguments);
         using var process = ProcessRunner.StartProcess(startInfo);
         ProcessRunner.TrySetPriority(process, ProcessPriorityClass.BelowNormal);
 
-        var stdout = new StringBuilder();
+        var stdout = captureStandardOutput ? new StringBuilder() : null;
         var stderr = new HeadTailText(HeadLimitCharacters, TailLineCount);
         var stdoutTask = PumpAsync(process.StandardOutput, stdout, onStandardOutputLine);
         var stderrTask = PumpAsync(process.StandardError, stderr, onStandardErrorLine);
@@ -116,10 +122,10 @@ internal static class ExportProcess
 
         await Task.WhenAll(stdoutTask, stderrTask).ConfigureAwait(false);
         var exitCode = process.HasExited ? process.ExitCode : -1;
-        return new ExportProcessResult(exitCode, stdout.ToString(), stderr.Head, canceled, timedOut, stderr.Tail);
+        return new ExportProcessResult(exitCode, stdout?.ToString() ?? string.Empty, stderr.Head, canceled, timedOut, stderr.Tail);
     }
 
-    private static async Task PumpAsync(StreamReader reader, StringBuilder sink, Action<string>? onLine)
+    private static async Task PumpAsync(StreamReader reader, StringBuilder? sink, Action<string>? onLine)
     {
         while (true)
         {
@@ -138,7 +144,7 @@ internal static class ExportProcess
             }
 
             if (line is null) return;
-            if (sink.Length < MaxCapturedCharacters) sink.Append(line).Append('\n');
+            if (sink is not null && sink.Length < MaxCapturedCharacters) sink.Append(line).Append('\n');
             onLine?.Invoke(line);
         }
     }

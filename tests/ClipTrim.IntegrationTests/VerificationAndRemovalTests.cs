@@ -249,8 +249,7 @@ public sealed class VerificationAndRemovalTests
         var clip = setup.Run.Clips.Single();
 
         var strong = new StrongVerificationService(new OutputVerifier(locator));
-        await strong.StartStrongVerificationAsync(setup.Run, setup.Plan);
-        var state = await WaitForStrongAsync(strong);
+        var state = await RunStrongAsync(strong, setup.Run, setup.Plan);
         Assert.True(state.Ready, state.Message);
 
         var standardReceipt = await setup.Receipts.TryLoadAsync(setup.Plan.PlanId, clip.RangeId);
@@ -264,7 +263,7 @@ public sealed class VerificationAndRemovalTests
 
         var removal = new SourceRemovalService(workspace.Paths);
         var receipts = new[] { (await setup.Receipts.TryLoadAsync(setup.Plan.PlanId, clip.RangeId))! };
-        var result = await removal.RemoveSourceAsync(setup.Plan, setup.Run, receipts);
+        var result = await RemoveSourceWithRetryAsync(removal, setup.Plan, setup.Run, receipts);
 
         Assert.True(result.Removed, result.ErrorMessage);
         Assert.False(File.Exists(setup.SourcePath));
@@ -638,8 +637,7 @@ public sealed class VerificationAndRemovalTests
     private static async Task<OutputReceipt> MarkStrongAsync(RemovalSetup setup, ExportClipResult clip)
     {
         var strong = new StrongVerificationService(new OutputVerifier(MediaToolLocator.CreateDefault()));
-        await strong.StartStrongVerificationAsync(setup.Run, setup.Plan);
-        var state = await WaitForStrongAsync(strong);
+        var state = await RunStrongAsync(strong, setup.Run, setup.Plan);
         Assert.True(state.Ready, state.Message);
 
         var standardReceipt = await setup.Receipts.TryLoadAsync(setup.Plan.PlanId, clip.RangeId);
@@ -654,15 +652,63 @@ public sealed class VerificationAndRemovalTests
         return updated;
     }
 
-    private static async Task<StrongVerificationState> WaitForStrongAsync(StrongVerificationService service)
+    /// <summary>
+    /// 強検証を開始して終了状態を待つ。StateChanged への購読を開始より先に済ませるため、
+    /// 完了通知を取りこぼすことはない（開始処理が速くても、購読が遅れることもない）。
+    /// </summary>
+    private static async Task<StrongVerificationState> RunStrongAsync(
+        StrongVerificationService service, ExportRunResult run, ExportPlan plan)
     {
-        var timeout = Stopwatch.StartNew();
-        while (service.CurrentState.Running && timeout.Elapsed < TimeSpan.FromMinutes(5))
+        var finished = new TaskCompletionSource<StrongVerificationState>(TaskCreationOptions.RunContinuationsAsynchronously);
+        void OnStateChanged(object? sender, StrongVerificationState state)
         {
-            await Task.Delay(100);
+            if (!state.Running) finished.TrySetResult(state);
         }
 
-        return service.CurrentState;
+        service.StateChanged += OnStateChanged;
+        try
+        {
+            await service.StartStrongVerificationAsync(run, plan);
+            if (!service.CurrentState.Running) return service.CurrentState;
+            try
+            {
+                return await finished.Task.WaitAsync(TimeSpan.FromMinutes(5)).ConfigureAwait(false);
+            }
+            catch (TimeoutException)
+            {
+                // 時間切れでも最後の状態を返し、後続の Assert が最終メッセージを出せるようにする。
+                return service.CurrentState;
+            }
+        }
+        finally
+        {
+            service.StateChanged -= OnStateChanged;
+        }
+    }
+
+    /// <summary>
+    /// 元動画の削除を呼ぶ。削除直前の実体照合・指紋照合を何度も行うのではなく、
+    /// 別プロセス（ウイルス対策・インデクサーなど）が一瞬だけファイルを掴む
+    /// 一時的な "in-use" だけを決め打ちでやり直す。他の失敗はその場で返す。
+    /// </summary>
+    private static async Task<SourceRemovalResult> RemoveSourceWithRetryAsync(
+        SourceRemovalService removal,
+        ExportPlan plan,
+        ExportRunResult run,
+        IReadOnlyList<OutputReceipt> receipts)
+    {
+        var deadline = Stopwatch.StartNew();
+        while (true)
+        {
+            var result = await removal.RemoveSourceAsync(plan, run, receipts);
+            var transient = result.ErrorCode is "in-use" or "output-in-use";
+            if (result.Removed || !transient || deadline.Elapsed > TimeSpan.FromSeconds(30))
+            {
+                return result;
+            }
+
+            await Task.Delay(200);
+        }
     }
 
     private static async Task<ExportRunResult> ExportAsync(

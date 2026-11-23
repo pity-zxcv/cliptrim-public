@@ -695,7 +695,9 @@ public sealed class FfmpegExportService : IExportService
                             if (stderr.Length < 16 * 1024) stderr.Append(line).Append('\n');
                         },
                         timeout: ExportProcess.DefaultSaveTimeout,
-                        cancellationToken: cancellationToken)
+                        cancellationToken: cancellationToken,
+                        // -progress の行は逐次処理するだけで、戻り値の stdout は使わない。
+                        captureStandardOutput: false)
                     .ConfigureAwait(false);
             }            catch (Exception exception) when (exception is not OperationCanceledException)
             {
