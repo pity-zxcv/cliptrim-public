@@ -40,13 +40,15 @@ public sealed class RecordingQueueItem : ObservableObject
 {
     private QueueItemState _state = QueueItemState.Unprocessed;
     private bool _isCurrent;
+    private string _detailText;
+    private bool _isWriting;
 
     public RecordingQueueItem(string path, string fileName, string detailText, bool isWriting)
     {
         Path = path;
         FileName = fileName;
-        DetailText = detailText;
-        IsWriting = isWriting;
+        _detailText = detailText;
+        _isWriting = isWriting;
     }
 
     /// <summary>録画のフルパス（開くときのキー）。</summary>
@@ -56,16 +58,29 @@ public sealed class RecordingQueueItem : ObservableObject
     public string FileName { get; }
 
     /// <summary>サイズや長さなどの補足。</summary>
-    public string DetailText { get; }
+    public string DetailText
+    {
+        get => _detailText;
+        private set => SetProperty(ref _detailText, value);
+    }
 
     /// <summary>書き込み中か（録画一覧の時点の判定）。</summary>
-    public bool IsWriting { get; }
+    public bool IsWriting
+    {
+        get => _isWriting;
+        private set => SetProperty(ref _isWriting, value);
+    }
 
     /// <summary>いまの状態。</summary>
     public QueueItemState State
     {
         get => _state;
-        private set => SetProperty(ref _state, value);
+        private set
+        {
+            if (!SetProperty(ref _state, value)) return;
+            // 状態文言のバインディング（{Binding StateText}）へも変化を伝える。
+            OnPropertyChanged(nameof(StateText));
+        }
     }
 
     /// <summary>いま開いているか（カードの強調に使う）。</summary>
@@ -94,6 +109,13 @@ public sealed class RecordingQueueItem : ObservableObject
         State = state;
         IsCurrent = isCurrent;
     }
+
+    /// <summary>一覧の再取得で変わりうる表示項目を更新する（録画完了・サイズ増加）。</summary>
+    internal void Refresh(string detailText, bool isWriting)
+    {
+        DetailText = detailText;
+        IsWriting = isWriting;
+    }
 }
 
 /// <summary>
@@ -115,9 +137,14 @@ public sealed class RecordingQueueCoordinator
         foreach (var item in recordings)
         {
             seen.Add(item.Path);
-            if (!_byPath.ContainsKey(item.Path))
+            var detail = UiText.Bytes(item.Size);
+            if (_byPath.TryGetValue(item.Path, out var existing))
             {
-                var detail = UiText.Bytes(item.Size);
+                // 録画の完了・サイズの増加を既存の行へ反映する（状態はそのまま）。
+                existing.Refresh(detail, item.IsWriting);
+            }
+            else
+            {
                 _byPath[item.Path] = new RecordingQueueItem(item.Path, item.FileName, detail, item.IsWriting);
             }
         }
@@ -128,10 +155,19 @@ public sealed class RecordingQueueCoordinator
             _byPath.Remove(path);
         }
 
-        Items.Clear();
-        foreach (var item in recordings)
+        // Items は一覧の順序と一致させる。必要な追加・削除・移動だけを行い、
+        // 変化がないときは CollectionChanged を起こさない（全行の UI コンテナを作り直さない）。
+        for (var i = Items.Count - 1; i >= 0; i--)
         {
-            if (_byPath.TryGetValue(item.Path, out var entry)) Items.Add(entry);
+            if (!_byPath.ContainsKey(Items[i].Path)) Items.RemoveAt(i);
+        }
+        for (var i = 0; i < recordings.Count; i++)
+        {
+            if (!_byPath.TryGetValue(recordings[i].Path, out var entry)) continue;
+            var current = Items.IndexOf(entry);
+            if (current == i) continue;
+            if (current >= 0) Items.Move(current, i);
+            else Items.Insert(i, entry);
         }
     }
 

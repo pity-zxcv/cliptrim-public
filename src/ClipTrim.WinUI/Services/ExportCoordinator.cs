@@ -70,6 +70,8 @@ public sealed class ExportCoordinator : IDisposable
 
     private readonly object _gate = new();
     private readonly Dictionary<string, ExportJobInfo> _jobs = new(StringComparer.OrdinalIgnoreCase);
+    /// <summary>未完了のジョブ全部（同じ録画へ積み直されて _jobs から見えなくなった分も含む）。</summary>
+    private readonly List<ExportJobInfo> _unfinished = new();
     private Task _tail = Task.CompletedTask;
 
     public ExportCoordinator(IExportService export, ISourceDeletionService verification, IUiDispatcher ui)
@@ -87,7 +89,7 @@ public sealed class ExportCoordinator : IDisposable
     {
         get
         {
-            lock (_gate) return _jobs.Values.Any(job => !job.IsFinished);
+            lock (_gate) return _unfinished.Count > 0;
         }
     }
 
@@ -139,6 +141,7 @@ public sealed class ExportCoordinator : IDisposable
         lock (_gate)
         {
             _jobs[sourcePath] = info;
+            _unfinished.Add(info);
             previous = _tail;
             _tail = completion.Task;
         }
@@ -152,21 +155,24 @@ public sealed class ExportCoordinator : IDisposable
     public void Cancel(string? sourcePath)
     {
         if (string.IsNullOrEmpty(sourcePath)) return;
-        CancellationTokenSource? cancelSource = null;
+        List<CancellationTokenSource> sources;
         lock (_gate)
         {
-            if (_jobs.TryGetValue(sourcePath, out var job) && !job.IsFinished)
+            // 同じ録画に積み直された未完了ジョブも含めて全部止める。
+            sources = _unfinished
+                .Where(job => string.Equals(job.SourcePath, sourcePath, StringComparison.OrdinalIgnoreCase))
+                .Select(job => job.CancelSource)
+                .ToList();
+        }
+        foreach (var source in sources)
+        {
+            try
             {
-                cancelSource = job.CancelSource;
+                source.Cancel();
             }
-        }
-        if (cancelSource is null) return;
-        try
-        {
-            cancelSource.Cancel();
-        }
-        catch (ObjectDisposedException)
-        {
+            catch (ObjectDisposedException)
+            {
+            }
         }
     }
 
@@ -176,7 +182,7 @@ public sealed class ExportCoordinator : IDisposable
         List<CancellationTokenSource> sources;
         lock (_gate)
         {
-            sources = _jobs.Values.Where(job => !job.IsFinished).Select(job => job.CancelSource).ToList();
+            sources = _unfinished.Select(job => job.CancelSource).ToList();
         }
         foreach (var source in sources)
         {
@@ -212,6 +218,8 @@ public sealed class ExportCoordinator : IDisposable
         Record(running);
         try
         {
+            // 待っている間にキャンセルされたジョブは開始しない（サービス側のトークン確認だけに頼らない）。
+            running.CancelSource.Token.ThrowIfCancellationRequested();
             var run = await _export.RunAsync(plan, progress, running.CancelSource.Token).ConfigureAwait(false);
             var state = run.AllSucceeded ? ExportJobState.Succeeded
                 : run.Cancelled ? ExportJobState.Cancelled
@@ -245,6 +253,16 @@ public sealed class ExportCoordinator : IDisposable
             Record(running with { State = ExportJobState.Failed, Run = failed });
             completion.TrySetException(exception);
         }
+        finally
+        {
+            // キャンセル源は投入側で作り、ジョブ側で確実に捨てる。完了・キャンセル済みの
+            // ジョブが呼び出し側トークンへのリンク登録をリークし続けないようにする。
+            lock (_gate)
+            {
+                _unfinished.RemoveAll(job => job.VerificationRunId == queued.VerificationRunId);
+            }
+            queued.CancelSource.Dispose();
+        }
     }
 
     private void Record(ExportJobInfo info)
@@ -273,8 +291,11 @@ public sealed class ExportCoordinator : IDisposable
         List<CancellationTokenSource> sources;
         lock (_gate)
         {
-            sources = _jobs.Values.Select(job => job.CancelSource).ToList();
+            sources = _unfinished.Select(job => job.CancelSource).ToList();
         }
+
+        // キャンセルだけ行う。CTS の破棄は各ジョブの finally が行う
+        // （ここで Dispose すると実行中の側で ObjectDisposedException が起きうる）。
         foreach (var source in sources)
         {
             try
@@ -284,7 +305,6 @@ public sealed class ExportCoordinator : IDisposable
             catch (ObjectDisposedException)
             {
             }
-            source.Dispose();
         }
     }
 }
