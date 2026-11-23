@@ -416,7 +416,8 @@ public sealed partial class MainView : UserControl, IAppShellView, IExternalNoti
 
         var room = NarrowClipPanel.ActualHeight + CenterRow.ActualHeight - NarrowPreviewReserveDip;
         var cap = Math.Clamp(room, NarrowPanelMinHeightDip, NarrowPanelMaxHeightDip);
-        if (NarrowClipPanel.MaxHeight != cap) NarrowClipPanel.MaxHeight = cap;
+        // 実測値の丸め誤差で毎レイアウト書き換わるのを防ぐ（LayoutUpdated の繰り返し発火対策）
+        if (Math.Abs(NarrowClipPanel.MaxHeight - cap) > 1) NarrowClipPanel.MaxHeight = cap;
     }
 
     /// <summary>録画を切り替えたとき、キューが開いていれば現在の行が見える位置へスクロールする（補助）。</summary>
