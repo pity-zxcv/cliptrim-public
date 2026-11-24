@@ -20,3 +20,6 @@ out/
 *.log
 /tools/dotnet-install.ps1
 .wt/
+  
+# proptest の失敗ケース永続ファイル  
+*.proptest-regressions  

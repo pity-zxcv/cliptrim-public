@@ -1,8 +1,13 @@
 //! 保存・検証・削除の進行と結果の共有型（C# `ClipTrim.Core.Abstractions` の型部分）。
-//! `ExportPlan`・実行ロジックは R1/R4 の仕事。ここには型だけを置く。
+//! 実行ロジック（IExportService 等）は R4 の仕事。ここには型だけを置く。
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+
+use crate::editing::ClipRangeSnapshot;
+use crate::export_plan::ExportClip;
+use crate::identity::{SourceIdentity, Timestamp};
+use crate::verification::VerificationReport;
 
 /// 保存処理の段階（C# `ExportStage`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -44,14 +49,59 @@ impl ExportProgress {
     }
 }
 
+/// 1 クリップ分の保存結果（C# `ExportClipResult`）。
+#[derive(Debug, Clone)]
+pub struct ExportClipResult {
+    pub range_id: Uuid,
+    pub output_path: String,
+    pub succeeded: bool,
+    pub size: i64,
+    pub verification: Option<VerificationReport>,
+    pub error_code: Option<String>,
+    pub error_message: Option<String>,
+    /// 音声の直前 access unit（AAC priming）を物理保存できたか。
+    /// "used"（保持した）/ "fallback-single-input"（保持できないため単一入力へ戻した）/
+    /// "not-requested"（要求なし）。保存経路の選択は検証で裏付けられるが、
+    /// 記録として残す（technical-spec §7-2）。
+    pub audio_priming_mode: Option<String>,
+    /// 実際に保存・標準検証したクリップ定義。音声 priming のフォールバック時だけ
+    /// 元計画と異なる。強検証はこの定義を使う。
+    pub effective_clip: Option<ExportClip>,
+}
+
+/// 保存実行全体の結果（C# `ExportRunResult`）。
+#[derive(Debug, Clone)]
+pub struct ExportRunResult {
+    pub plan_id: String,
+    pub clips: Vec<ExportClipResult>,
+    pub cancelled: bool,
+    pub completed_at: Timestamp,
+}
+
+impl ExportRunResult {
+    pub fn succeeded(&self) -> Vec<&ExportClipResult> {
+        self.clips.iter().filter(|c| c.succeeded).collect()
+    }
+
+    pub fn failed(&self) -> Vec<&ExportClipResult> {
+        self.clips.iter().filter(|c| !c.succeeded).collect()
+    }
+
+    pub fn all_succeeded(&self) -> bool {
+        !self.clips.is_empty() && self.clips.iter().all(|c| c.succeeded)
+    }
+}
+
 /// 保存成功後の強検証と、元動画の削除可否の管理（technical-spec §9、ui-spec §7）。
 /// C# `StrongVerificationState`。
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct StrongVerificationState {
     pub running: bool,
     pub ready: bool,
     pub fraction: Option<f64>,
     pub message: Option<String>,
+    /// 強検証が成功したクリップの結果（完了時だけ Some）。
+    pub verified_clips: Option<Vec<ExportClipResult>>,
     /// この通知を生成した保存計画。別の計画の結果には適用しない。
     pub plan_id: Option<String>,
     /// 同じ計画の再実行も区別する強検証の実行 ID。
@@ -86,6 +136,27 @@ impl StorageStatus {
     pub fn is_usable(&self) -> bool {
         self.can_write && self.has_enough_space()
     }
+}
+
+/// 編集状態の自動保存・復元（C# `EditingSessionState`、ui-spec §11）。
+/// `clips` はセッション DTO（`ClipRangeSnapshot`）のまま持ち、復元時に
+/// `to_cut_range` へ変換する。
+#[derive(Debug, Clone, PartialEq)]
+pub struct EditingSessionState {
+    pub source_path: String,
+    pub source: SourceIdentity,
+    pub clips: Vec<ClipRangeSnapshot>,
+    pub target_clip_id: Option<Uuid>,
+    pub playhead_pts: i64,
+    pub zoom: f64,
+    pub saved_at: Timestamp,
+    /// セッション形式の版。現行は 1。
+    pub schema_version: i32,
+}
+
+impl EditingSessionState {
+    /// 現行のセッション形式の版（C# `SchemaVersion = 1`）。
+    pub const CURRENT_SCHEMA_VERSION: i32 = 1;
 }
 
 /// パケット索引の構築の進行（C# `IndexProgress`）。

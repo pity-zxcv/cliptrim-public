@@ -58,6 +58,33 @@ pub struct CutRange {
 }
 
 impl CutRange {
+    /// C# のレコードコンストラクタ `new CutRange(Id, Name, RequestedInPts,
+    /// RequestedOutPts, StartPts, EndPts, VideoTimeBase)` に対応。
+    /// `origin`/`suggestion_id`/`review` は既定値（Manual / None / NotRequired）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        id: Uuid,
+        name: Option<String>,
+        requested_in_pts: Option<i64>,
+        requested_out_pts: Option<i64>,
+        start_pts: Option<i64>,
+        end_pts: Option<i64>,
+        video_time_base: TimeBase,
+    ) -> Self {
+        Self {
+            id,
+            name,
+            requested_in_pts,
+            requested_out_pts,
+            start_pts,
+            end_pts,
+            video_time_base,
+            origin: ClipOrigin::Manual,
+            suggestion_id: None,
+            review: ReviewState::NotRequired,
+        }
+    }
+
     pub fn new_empty(video_time_base: TimeBase) -> Self {
         Self {
             id: Uuid::new_v4(),
@@ -172,6 +199,15 @@ pub struct ClipSet {
 }
 
 impl ClipSet {
+    /// C# のレコードコンストラクタ `new ClipSet(Clips, TargetClipId, Revision)` に対応。
+    pub fn new(clips: Vec<CutRange>, target_clip_id: Option<Uuid>, revision: i32) -> Self {
+        Self {
+            clips,
+            target_clip_id,
+            revision,
+        }
+    }
+
     pub fn empty() -> Self {
         Self {
             clips: Vec::new(),
@@ -221,6 +257,15 @@ impl ClipSet {
             .into_iter()
             .filter(|c| !c.is_complete())
             .collect()
+    }
+
+    /// 学習例として使えるか。残す範囲が 2 つ以上の録画は学習に使わない
+    /// （rust-rewrite-plan §1: 1 録画に範囲を複数持てるが、複数範囲のものは
+    /// 「何を残したか」の答えが一意でないため学習対象外）。
+    /// 未完成の範囲は保存されないので数えない（C# `LearningExample.KeptRanges`
+    /// と同じく完成範囲を数える）。
+    pub fn is_learning_eligible(&self) -> bool {
+        self.clips.iter().filter(|c| c.is_complete()).count() <= 1
     }
 }
 
