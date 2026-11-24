@@ -2,6 +2,7 @@
 
 mod common;
 
+use cliptrim_media::CancelToken;
 use cliptrim_media::error::MediaError;
 use cliptrim_media::tools::{self, MediaToolKind, MediaToolLocator};
 
@@ -53,7 +54,7 @@ fn find_executable_この環境のffmpegとffprobeとmpvを見つける() {
 fn resolve_バージョン文字列まで取得する() {
     let locator = MediaToolLocator::create_default();
     let tool = locator
-        .resolve(MediaToolKind::Ffprobe)
+        .resolve(MediaToolKind::Ffprobe, CancelToken::none())
         .expect("resolve ffprobe");
 
     assert_eq!("ffprobe", tool.name);
@@ -72,7 +73,7 @@ fn resolve_存在しないツールは日本語メッセージで例外() {
     );
 
     let error = locator
-        .resolve(MediaToolKind::Ffprobe)
+        .resolve(MediaToolKind::Ffprobe, CancelToken::none())
         .expect_err("存在しないツールは失敗する");
     let message = error.to_string();
     assert!(matches!(error, MediaError::Tool(_)), "error={error:?}");

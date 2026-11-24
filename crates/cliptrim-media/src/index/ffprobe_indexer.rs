@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use cliptrim_core::{IndexProgress, PacketEntry, PacketFlags, PacketIndex, PacketTrack};
 
 use crate::cache::{MediaIndexCache, MediaToolIdentity};
+use crate::cancel::CancelToken;
 use crate::error::{MediaError, MediaResult};
 use crate::index::PacketIndexBuildResult;
 use crate::index::csv_reader::PacketCsvStreamReader;
@@ -25,7 +26,7 @@ use crate::index::packet::{PacketDraft, PacketIndexFormat};
 use crate::probe::ProbeOutcome;
 use crate::probe::document::FfprobeDocument;
 use crate::probe::ffprobe::{FfprobeProbe, map_stream, resolve_input_path};
-use crate::process;
+use crate::process::{self, ProcessPriority};
 use crate::tools::{MediaTool, MediaToolKind, MediaToolLocator};
 use crate::win32::{self, Win32FileIdentity};
 
@@ -244,7 +245,9 @@ impl FfprobePacketIndexer {
                 }
             }
 
-            let tool = self.locator().resolve(MediaToolKind::Ffprobe)?;
+            let tool = self
+                .locator()
+                .resolve(MediaToolKind::Ffprobe, CancelToken::none())?;
 
             // 大きな入力では時間範囲を分割した並行取得を先に試す。検査に通らなければ単一パスで作り直す。
             if self.output_format == PacketIndexFormat::Csv
@@ -294,8 +297,10 @@ impl FfprobePacketIndexer {
             arguments.push(full_path.clone());
 
             // パケット取得のプロセスを先に起動し、probe の完了をその裏で待つ。
-            let command = process::create_command(&tool.executable_path, &arguments)?;
-            let mut child = process::start(command)?;
+            let mut command = process::create_command(&tool.executable_path, &arguments)?;
+            let mut child = process::start_process(&mut command)?;
+            process::try_set_priority(&child, ProcessPriority::BelowNormal);
+            process::attach_kill_on_close_job(&child);
             let stderr_task = process::spawn_reader(child.stderr.take().expect("stderr piped"));
 
             let single_pass = (|| -> MediaResult<(PacketIndexBuildResult, ProbeOutcome)> {
@@ -334,9 +339,14 @@ impl FfprobePacketIndexer {
                     }
                 }
 
-                process::wait_or_kill(&mut child, &tool.executable_path, self.timeout)?;
+                process::wait_or_kill(
+                    &mut child,
+                    &tool.executable_path,
+                    self.timeout,
+                    CancelToken::none(),
+                )?;
                 let standard_error = stderr_task.recv().unwrap_or_default();
-                let exit_code = process::child_exit_code(&mut child);
+                let exit_code = process::exit_code(&mut child).unwrap_or(-1);
                 if exit_code != 0 {
                     return Err(MediaError::tool_with_stderr(
                         format!(
@@ -533,8 +543,10 @@ fn read_partition(
         full_path.to_string(),
     ];
 
-    let command = process::create_command(executable_path, &arguments)?;
-    let mut child = process::start(command)?;
+    let mut command = process::create_command(executable_path, &arguments)?;
+    let mut child = process::start_process(&mut command)?;
+    process::try_set_priority(&child, ProcessPriority::BelowNormal);
+    process::attach_kill_on_close_job(&child);
     let stderr_task = process::spawn_reader(child.stderr.take().expect("stderr piped"));
 
     let mut packets = Vec::with_capacity(capacity);
@@ -558,7 +570,7 @@ fn read_partition(
                 break;
             }
         }
-        process::wait_or_kill(&mut child, executable_path, timeout)
+        process::wait_or_kill(&mut child, executable_path, timeout, CancelToken::none())
     })();
 
     if let Err(error) = run {
@@ -570,7 +582,7 @@ fn read_partition(
     }
 
     let _ = stderr_task.recv();
-    if process::child_exit_code(&mut child) != 0 {
+    if process::exit_code(&mut child).unwrap_or(-1) != 0 {
         return Ok(None);
     }
 

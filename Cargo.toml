@@ -35,6 +35,10 @@ uuid = { version = "1", features = ["v4", "serde"] }
 sha2 = "0.11.1"
 proptest = "1.12.0"
 clap = { version = "4", features = ["derive"] }
+# ネイティブ音声復号（波形・音声特徴。docs/rust-migration-research.md §3）。
+# 試験で版を挙げた最小構成: AAC 復号 + ISO BMFF 読み取りだけ。
+# default-features = false にしておき、必要なコーデックは各クレートで有効にする。
+symphonia = { version = "0.6.1", default-features = false }
 
 # MP4 読み取り（R3: 索引・probe のネイティブ化）。docs/rust-migration-research.md §1。
 shiguredo_mp4 = "2026.5.0"

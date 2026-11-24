@@ -14,12 +14,13 @@ use cliptrim_core::{
 use sha2::{Digest, Sha256};
 
 use crate::cache::{MediaIndexCache, MediaToolIdentity};
+use crate::cancel::CancelToken;
 use crate::error::{MediaError, MediaResult};
 use crate::probe::document::{FfprobeDocument, FfprobeStreamInfo};
 use crate::probe::eligibility;
 use crate::probe::fingerprint;
 use crate::probe::{ProbeOutcome, new_probe_outcome};
-use crate::process;
+use crate::process::{self, ProcessPriority};
 use crate::tools::{MediaToolKind, MediaToolLocator, full_path};
 use crate::win32;
 
@@ -113,7 +114,9 @@ impl FfprobeProbe {
             cache_miss_reason.unwrap_or_else(|| "内容が一致しません".to_string())
         ));
 
-        let tool = self.locator.resolve(MediaToolKind::Ffprobe)?;
+        let tool = self
+            .locator
+            .resolve(MediaToolKind::Ffprobe, CancelToken::none())?;
 
         let arguments = vec![
             "-hide_banner".to_string(),
@@ -126,8 +129,14 @@ impl FfprobeProbe {
             full_path.clone(),
         ];
 
-        let command = process::create_command(&tool.executable_path, &arguments)?;
-        let capture = process::run_to_end(command, self.timeout).map_err(|error| {
+        let mut command = process::create_command(&tool.executable_path, &arguments)?;
+        let capture = process::run_to_end(
+            &mut command,
+            self.timeout,
+            Some(ProcessPriority::BelowNormal),
+            CancelToken::none(),
+        )
+        .map_err(|error| {
             let stderr = match &error {
                 MediaError::Tool(tool) => tool.standard_error.clone(),
                 _ => None,

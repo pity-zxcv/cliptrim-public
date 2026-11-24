@@ -286,10 +286,10 @@ fn probe_command(line: &CommandLine) -> Result<u8, String> {
     let source_path = resolve_input_path(&line.positionals[0])?;
     let locator = MediaToolLocator::create_default();
     let ffmpeg = locator
-        .resolve(MediaToolKind::Ffmpeg)
+        .resolve(MediaToolKind::Ffmpeg, cliptrim_media::CancelToken::none())
         .map_err(|e| e.to_string())?;
     let ffprobe_tool = locator
-        .resolve(MediaToolKind::Ffprobe)
+        .resolve(MediaToolKind::Ffprobe, cliptrim_media::CancelToken::none())
         .map_err(|e| e.to_string())?;
     eprintln!(
         "ffmpeg: {} / ffprobe: {}",

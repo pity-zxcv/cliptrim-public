@@ -3,7 +3,12 @@ name = "cliptrim-media"
 version.workspace = true
 edition.workspace = true
 publish = false
-description = "ClipTrim media: MP4 読み取り・索引・適格性・書き出し（ffmpeg.exe）・検証・mpv IPC・サムネイル・波形・音声特徴"
+description = "ClipTrim media: MP4 読み取り・索引・適格性・mpv IPC・サムネイル・波形・音声特徴・書き出し（ffmpeg.exe）・検証"
+
+[features]
+# ffmpeg/ffprobe/mpv を子プロセスで使う経路（既定。tools-cli の予約は lib.rs 参照）。
+default = ["tools-cli"]
+tools-cli = []
 
 [dependencies]
 cliptrim-core = { workspace = true }
@@ -13,8 +18,11 @@ thiserror = { workspace = true }
 anyhow = { workspace = true }
 shiguredo_mp4 = { workspace = true }
 sha2 = { workspace = true }
+symphonia = { workspace = true, default-features = false, features = ["aac", "isomp4"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true }
-
-[dev-dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_System_JobObjects",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Pipes",
+] }

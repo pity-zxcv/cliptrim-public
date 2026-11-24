@@ -7,6 +7,10 @@ mod common;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+use cliptrim_core::learning::{
+    BaseSignalAudio, BaseSignalHeader, BaseSignalVideo, BaseSignals,
+    DateTimeOffset as SignalDateTime, SegmentGrid,
+};
 use cliptrim_core::{ClipRangeSnapshot, SourceIdentity, Timestamp};
 use cliptrim_storage::domain::{EditingSessionState, OutputReceipt, VerificationLevel};
 use cliptrim_storage::dotnet_time::{DateTimeOffset, parse_o};
@@ -22,9 +26,6 @@ use cliptrim_storage::paths::ClipTrimPaths;
 use cliptrim_storage::receipts::OutputReceiptStore;
 use cliptrim_storage::session::SessionStore;
 use cliptrim_storage::settings::{AppSettingsStore, DEFAULT_PREVIEW_VOLUME};
-use cliptrim_storage::signals::{
-    BaseSignalAudio, BaseSignalHeader, BaseSignalVideo, BaseSignals, SegmentGrid,
-};
 
 const SHA: &str = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2";
 const SOURCE_PATH: &str = "D:\\録画\\Replay 2026-11-07.mp4";
@@ -70,7 +71,7 @@ fn fixture_signals() -> BaseSignals {
         height: 1080,
         frame_rate_numerator: 30,
         frame_rate_denominator: 1,
-        captured_at: dto("2026-11-07T15:30:00.0000000+09:00"),
+        captured_at: SignalDateTime::parse("2026-11-07T15:30:00.0000000+09:00").unwrap(),
     };
     let video = BaseSignalVideo {
         segment_count: 2,
@@ -92,7 +93,7 @@ fn fixture_signals() -> BaseSignals {
         ],
         spectral_flux: vec![0.01, 0.02],
     }];
-    BaseSignals::new_unchecked(grid, header, video, audio)
+    BaseSignals::new(grid, header, video, audio).unwrap()
 }
 
 fn fixture_model() -> TrainedModel {

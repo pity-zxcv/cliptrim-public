@@ -11,13 +11,13 @@ use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
+use cliptrim_core::learning::{
+    BaseSignalAudio, BaseSignalHeader, BaseSignalVideo, BaseSignals, DateTimeOffset, SegmentGrid,
+};
+
 use crate::atomic_json;
-use crate::dotnet_time::{self, DateTimeOffset};
 use crate::learning_store::is_usable_key;
 use crate::paths::ClipTrimPaths;
-use crate::signals::{
-    BaseSignalAudio, BaseSignalHeader, BaseSignalVideo, BaseSignals, SegmentGrid,
-};
 use crate::win32;
 
 const CURRENT_SCHEMA_VERSION: i32 = BaseSignals::SCHEMA_VERSION;
@@ -244,17 +244,17 @@ fn to_file(signals: &BaseSignals, counts: &[i32]) -> BaseSignalsFile {
             height: header.height,
             frame_rate_numerator: header.frame_rate_numerator,
             frame_rate_denominator: header.frame_rate_denominator,
-            captured_at: Some(header.captured_at.to_o_string()),
+            captured_at: Some(header.captured_at.to_roundtrip_string()),
         }),
         video: Some(VideoFile {
-            segment_count: signals.video.segment_count,
+            segment_count: signals.video.segment_count as i32,
         }),
         audio: Some(
             signals
                 .audio
                 .iter()
                 .map(|t| AudioFile {
-                    segment_count: t.segment_count,
+                    segment_count: t.segment_count as i32,
                     frame_count: t.frame_start_pts.len() as i32,
                     frame_length_pts: t.frame_length_pts.to_string(),
                 })
@@ -319,7 +319,7 @@ fn try_build(file: &BaseSignalsFile, array_path: &Path) -> Option<BaseSignals> {
         let bands = take(counts);
         let flux = take(counts);
         audio.push(BaseSignalAudio {
-            segment_count: track.segment_count,
+            segment_count: track.segment_count.max(0) as usize,
             packet_bytes,
             frame_start_pts: frame_pts,
             frame_length_pts: parse_long(Some(&track.frame_length_pts)),
@@ -350,17 +350,20 @@ fn try_build(file: &BaseSignalsFile, array_path: &Path) -> Option<BaseSignals> {
         height: header_file.height,
         frame_rate_numerator: header_file.frame_rate_numerator,
         frame_rate_denominator: header_file.frame_rate_denominator,
-        captured_at: dotnet_time::parse_o(header_file.captured_at.as_deref())
+        captured_at: header_file
+            .captured_at
+            .as_deref()
+            .and_then(DateTimeOffset::parse)
             .unwrap_or(DateTimeOffset::MIN),
     };
     let video = BaseSignalVideo {
-        segment_count: video_file.segment_count,
+        segment_count: video_file.segment_count.max(0) as usize,
         total_bytes: video_total,
         key_frame_bytes: video_key,
         max_frame_bytes: video_max,
         frame_count: video_frames,
     };
-    BaseSignals::try_new(grid, header, video, audio).ok()
+    BaseSignals::new(grid, header, video, audio).ok()
 }
 
 fn parse_long(text: Option<&str>) -> i64 {

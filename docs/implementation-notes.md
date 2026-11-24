@@ -1544,3 +1544,153 @@ C# 側は無変更。索引の書き込み側（エクスポート・検証）�
   ネイティブへ切り替える際は適格性側の fail-closed 条件を再確認すること。
   `examples/dump_elst.rs`・`bench_index.rs` は検証用に残してある。
 
+## 0ac. Rust R5: ClipTrim.Media（再生・映像・解析）の移植（2026-11-24）
+
+`src/ClipTrim.Media` の Playback・Imaging・Analysis を `crates/cliptrim-media` へ
+1:1 移植した（索引・probe は R3 担当）。学習の入力となる信号型は
+`cliptrim-core::learning` に追加（R1b 側で利用）。
+
+### 構成
+
+- `error` — `MediaError`（Tool/Input/MpvCommand/Cancelled。C# の
+  MediaToolException・MediaInputException・MpvCommandException 相当）。
+- `cancel` — `CancelToken`（CancellationToken 相当の同期版。期限切れ
+  `MediaError::Tool` と呼び出し側中止 `MediaError::Cancelled` を分ける）。
+- `internal` — 子プロセス起動・出力収集・期限つき待機・BelowNormal 優先度・
+  JobObject での孤児防止（C# ProcessRunner）。
+- `tools` — `MediaToolLocator`（探索順: CLIPTRIM_TOOLS_DIR → アプリ tools →
+  %LOCALAPPDATA%\ClipTrim\tools → PATH → Program Files\MPV Player 等の
+  well-known。`ParseVersion` も同じ規則）。
+- `analysis` — `audio_frame`（16 kHz モノラル・窓 1024・ホップ 800・
+  自前の基数 2 FFT・6 帯域エネルギー・スペクトルフラックス）、
+  `signals`（BaseSignalExtractor）、`ffmpeg_extractor`（ffmpeg → f32le）、
+  `aac`（symphonia-codec-aac 0.6 でのネイティブ AAC 復号 + リサンプラ）。
+- `imaging` — `peaks`（バケット最大振幅）、`waveform`（ffmpeg → s16le 8 kHz）、
+  `waveform_native`（symphonia 経路）、`thumbnail`（showinfo 解析・
+  キーフレーム限定バッチ・SHA-256 キャッシュ・先回り）、`decode`（Auto/
+  SoftwareOnly の復号方式切替）。
+- `playback` — `options`（MpvLaunchOptions・headless・--wid 引数生成）、
+  `ipc`（MpvIpcClient）、`controller`（MpvPlaybackController。load/seek/
+  step/speed/**volume/mute**（ui-spec §4 の新規。出力ファイルには無関係）/
+  loop/track・observe_property イベント駆動の位置通知・プロセス障害と
+  IPC 切断からの自動復旧・10 秒クールダウン）。
+
+### mpv IPC の重要な実装差（発見した問題）
+
+- **同一ファイルオブジェクトの同期 I/O は Windows で並行しない**。
+  `File::try_clone` で複製したハンドルに対し、読み取りスレッドのブロッキング
+  `ReadFile` が走っていると、書き込み側の `WriteFile`（小さな要求でも）が
+  無期限に待たされた（実測でデッドロック）。C# は非同期ストリームなので
+  問題にならない点。Rust 版は `FILE_FLAG_OVERLAPPED` でパイプを開き、
+  OVERLAPPED + イベント + `GetOverlappedResult`/`WaitForSingleObject` で
+  読み・書きを同じハンドルで並行させる方式にした。期限切れの中断も
+  `CancelIoEx` で確実に効く（CancelSynchronousIo は取りこぼすケースがあった）。
+- 位置通知はポーリングではなく `observe_property`（time-pos / duration /
+  speed / pause / aid / track-list）のイベント駆動。読み取りスレッドは
+  イベント待ちで完全に寝る。**待機中 CPU は実測 0.00%**（試作の
+  30〜50ms ポーリングで約 6% だった点の是正）。
+- 期限切れは段階名（書き込みロック待ち / パイプ書き込み / 応答待ち）を
+  日本語で含める。書き込み系の失敗は接続を「使用不可」にして即座に
+  失敗させ、応答待ちの期限切れでは接続を壊さない（C# と同じ契約）。
+
+### 試験（`crates/cliptrim-media/tests/`）
+
+- `common/mod.rs` — MediaTestEnvironment 相当（CLIPTRIM_MEDIA_TESTS ゲート・
+  素材パス）・一時フォルダ・名前付きパイプ偽サーバー（echo / silent /
+  StallAfterFirstRead。4 KiB バッファで 1 MiB 書き込みを詰まらせる）・
+  NtSuspendProcess/NtResumeProcess・ffmpeg 合成素材フィクスチャ。
+- `unit_tests.rs`（22 件、実ツール不要）— AudioFrameAnalyzer（無音・
+  440 Hz 正弦波・帯域境界・32 点 FFT・インパルス・非 2 冪拒否・
+  フレーム区切り）・build_peaks（最大振幅・空/不正・多バケット・
+  従来式との完全一致）・showinfo 解析・ParseVersion・IPC 段階名/期限切れ
+  メッセージ。
+- `ipc_timeout_tests.rs`（11 件、実 mpv 不要）— echo 応答・request_id 対応・
+  応答期限切れ（「応答しませんでした」+ 段階名）・書き込み詰まり
+  （パイプ書き込み段階 + 接続使用不可 + 即座の失敗）・応答期限切れでは
+  使用不可にならない・呼び出し側キャンセルは Cancelled・接続期限切れ・
+  接続のキャンセル。
+- `real_media_tests.rs`（17 件、CLIPTRIM_MEDIA_TESTS=1 のときだけ。
+  素材は読み取り専用）— サムネイル（キーフレーム境界・非境界の実際 PTS・
+  キャッシュ・バッチ）・波形（200/1000 バケット・ffmpeg 経路と symphonia
+  経路の数値突き合わせ）・MediaToolLocator・mpv（load/seek/step/speed/
+  volume/mute/diagnostics・接続切断の自動復旧・プロセス kill の自動復旧
+  クールダウン・NtSuspendProcess による書き込み期限切れ）。
+
+### C# との数値突き合わせ（実測）
+
+- 波形: ffmpeg 経路（C# と同じ出力）と symphonia ネイティブ復号の
+  1000 バケットを実素材で比較。**最大差 0.0313**（ピーク 0〜1 スケール、
+  全バケットで許容 ±0.05 以内・0 件超過）。差はリサンプル係数と
+  ダウンミックスのみ（`analysis::aac`）。波形の symphonia 化は実用十分。
+- 音声特徴: analyze は C# と同じアルゴリズム（ハニング窓・同じ帯域区切り・
+  同じ dB 換算・FLOOR_DB=-100）。FFT の既知ビン・インパルス・境界周波数の
+  帯域帰属・440 Hz の帯域 2 支配を合成データで確認（実素材での
+  ffmpeg 経路との対比は学習移植側 R1b で継続確認する想定）。
+- mpv 待機中 CPU: 実素材を load してアイドル 5 秒、テストプロセスの
+  CPU 消費は **0.0000 秒（1 コア換算 0.00%）**。試作のポーリング方式
+  （約 6%）からの改善は実測済み。
+
+### 検証
+
+- `tools\rust-check.ps1` 全合格（build 警告 0・clippy `-D warnings`・
+  `cargo fmt --check`・workspace test 全件合格）。
+- `CLIPTRIM_MEDIA_TESTS=1` で実ツール試験 17 件を本機で実走・全合格
+  （ffmpeg 8.1.1・mpv 0.42・実素材 2560x1440/15360）。
+
+### 申し送り
+
+- U2（画面接続）: media の再生 API は「wid を受け取って mpv を操作する」口まで。
+  `MpvPlaybackController::with(options, video_time_base, locator)` →
+  `attach_video_host(hwnd)`（`--wid` は u32 として渡す）→ `load`。
+  位置通知は `on_position_changed`（PlaybackPosition = video_pts + tb +
+  media_seconds）。音量・消音は `set_volume`(0〜100)/`set_mute`（プレビュー専用）。
+- R3（索引・probe）: サムネイルは要求 pts をそのまま使い、非境界は
+  `actual_video_pts` が手前のフレームへ丸まる。バッチは同じ入力・同じ幅を
+  1 回の ffmpeg にまとめる。音声特徴の PacketIndex 入力は
+  `analysis::signals` の trait で受ける（core の PacketTrack を参照）。
+- 既知の差異: `MpvIpcClient` は `Clone` ではなく `Arc` で共有する設計。
+  `try_resolve`/`find_executable` は C# と同じく well-known（MPV Player）を
+  見ない（resolve 系だけが見る）。非 Windows ではブロッキング書き込みの
+  期限を適用できない（Windows 専用の製品で実害なし）。
+
+### 統合（R3 とのマージで決めたこと）
+
+R5 のブランチは R1b・R2・R3 より前から分かれていたため、同じ責務の型が
+2〜3 系統に重複していた。`t3/integrate-rust-r5-media` での寄せどころ:
+
+- **学習の基礎信号は `cliptrim-core::learning` を唯一の正本**。R5 が旧
+  `crates/cliptrim-core/src/learning.rs` に独自追加していた
+  `SegmentGrid`/`BaseSignals`/`BaseSignalHeader`/`BaseSignalVideo`/
+  `BaseSignalAudio`/`DateTimeOffset` は削除し、R1b の同名型（`learning/`）に
+  寄せた。R2 が `cliptrim-storage/src/signals.rs` に持っていた 3 つ目の写しも
+  削除し、storage（`feature_store`）と試験は core 型を参照する。
+  - 寄せに伴い core 側へ足した口: `BaseSignals::{SCHEMA_VERSION,
+    FEATURE_SCHEMA_VERSION, MAXIMUM_AUDIO_TRACKS}`（関連定数）、
+    `DateTimeOffset::{MIN, utc_now, from_unix_ms_utc}`。
+  - API 差の扱い: `segment_count` は i32 → usize、`try_new`/`new_unchecked` →
+    `new()`（Result）、`captured_at` は core の `DateTimeOffset`（"O" 形式の
+    parse/format は同じ意味）、`SegmentGrid::point_index` は `Option<usize>` →
+    見つからなければ -1 の i64（C# の `int` と同じ契約）。
+  - C# 互換は維持: .f32 サイドカー・ヘッダ JSON（PascalCase・"O" 時刻）・
+    `SCHEMA_VERSION=1`・`FEATURE_SCHEMA_VERSION=2` は不変。
+- **エラー型は R3 の thiserror 形 `MediaError` に R5 のバリアントを統合**。
+  `Tool(MediaToolError)`・`Input`・`MpvCommand`・`Cancelled` を持ち、
+  `Core`/`Io` の `#[from]` は残す。補助は `tool()`/`tool_with_stderr()`/
+  `input()`/`mpv_command()`/`is_tool()`/`is_cancelled()`/`mpv_error()`。
+- **子プロセス実行は R3 の `process` に統合し R5 の意味論を取り込んだ**。
+  `spawn_process`（`SpawnedProcess::finish`）・`run_to_end`・`wait_or_kill`・
+  `kill`・`spawn_reader`（mpsc）に加え、`CancelToken` による中断・
+  `WaitForSingleObject` 待機・JobObject（KILL_ON_JOB_CLOSE）による孤児防止を
+  `attach_kill_on_close_job` で提供する。R5 の `internal` モジュールは廃止
+  （呼び出し側は `process::` を使う）。
+- **ツール解決は R5 のロケーター形に寄せた**（パスを String で保持）。
+  `resolve(kind, &CancelToken)`/`try_resolve(kind, &CancelToken)`/
+  `find_executable`/`TOOLS_DIRECTORY_ENVIRONMENT_VARIABLE` を持ち、
+  R3 の呼び出し側（probe/index/CLI/試験）は `CancelToken::none()` を渡す。
+  `full_path` は CLI の入力解決用に残した。
+- **キャンセルは R5 の `CancelToken`（`cancel`）を採用**。期限切れと
+  呼び出し側中止を `MediaError` で区別する。
+- 試験の `tests/common` は両側の和集合（R3 の probe/index フィクスチャ＋
+  R5 の偽パイプサーバー・プロセス制御・`with_watchdog`）。
+- `MediaToolKind::Mpv` を列挙に追加（R5 由来）。
+
