@@ -1,0 +1,18 @@
+[package]
+name = "cliptrim-core"
+version.workspace = true
+edition.workspace = true
+publish = false
+description = "ClipTrim core: 有理数の時刻・パケット索引の要素・安全境界・残す範囲・録画の実体キー。UI・OS・メディアに依存しない"
+
+[dependencies]
+serde = { workspace = true }
+thiserror = { workspace = true }
+num-bigint = { workspace = true }
+num-integer = { workspace = true }
+num-traits = { workspace = true }
+bitflags = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

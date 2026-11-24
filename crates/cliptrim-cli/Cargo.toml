@@ -1,0 +1,18 @@
+[package]
+name = "cliptrim-cli"
+version.workspace = true
+edition.workspace = true
+publish = false
+description = "ClipTrim CLI: cliptrim probe|index|export|verify|learn（C# 版と同じ引数・同じ JSON）"
+
+[[bin]]
+name = "cliptrim"
+path = "src/main.rs"
+
+[dependencies]
+cliptrim-core = { workspace = true }
+cliptrim-media = { workspace = true }
+cliptrim-storage = { workspace = true }
+clap = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }

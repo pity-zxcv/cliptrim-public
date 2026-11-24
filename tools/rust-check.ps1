@@ -1,0 +1,54 @@
+# ClipTrim Rust quality gate (docs/rust-rewrite-plan.md section 6).
+#
+#   powershell -File tools\rust-check.ps1
+#
+# Runs: build (0 warnings, RUSTFLAGS=-D warnings) -> clippy (-D warnings)
+# -> fmt --check -> test.
+# If CARGO_TARGET_DIR is unset, uses %LOCALAPPDATA%\cliptrim-target so the
+# target dir stays outside OneDrive.
+# Exits non-zero on failure.
+#
+# NOTE: keep this file ASCII-only (or save as UTF-8 with BOM); Windows
+# PowerShell 5.1 misreads non-ASCII UTF-8 without BOM.
+
+$ErrorActionPreference = "Stop"
+Set-Location (Split-Path $PSScriptRoot -Parent)
+
+if (-not $env:CARGO_TARGET_DIR) {
+    $env:CARGO_TARGET_DIR = Join-Path $env:LOCALAPPDATA "cliptrim-target"
+    Write-Host "CARGO_TARGET_DIR is unset; using $env:CARGO_TARGET_DIR"
+}
+
+function Invoke-Step($name, [scriptblock]$body) {
+    Write-Host ""
+    Write-Host "=== $name ==="
+    & $body
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "FAILED: $name (exit $LASTEXITCODE)"
+        exit $LASTEXITCODE
+    }
+}
+
+Invoke-Step "cargo build --workspace --all-targets" {
+    $env:RUSTFLAGS = "-D warnings"
+    try {
+        & cargo build --workspace --all-targets
+    } finally {
+        Remove-Item Env:\RUSTFLAGS -ErrorAction SilentlyContinue
+    }
+}
+
+Invoke-Step "cargo clippy --workspace --all-targets -- -D warnings" {
+    & cargo clippy --workspace --all-targets -- -D warnings
+}
+
+Invoke-Step "cargo fmt --check" {
+    & cargo fmt --all -- --check
+}
+
+Invoke-Step "cargo test --workspace" {
+    & cargo test --workspace
+}
+
+Write-Host ""
+Write-Host "OK: build / clippy / fmt / test all passed"

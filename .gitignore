@@ -8,6 +8,10 @@ artifacts/
 # local toolchain (installed by tools/install-dotnet.ps1)
 .dotnet/
 
+# Rust ビルド出力（既定は %LOCALAPPDATA%\cliptrim-target。ローカルで target/ を使う場合に備える）
+# Cargo.lock は配布物の再現性のためコミットする（gpui 系の版の変動が激しいため特に）
+target/
+
 # scratch and captures
 tools/*.json
 tools/probe-*/

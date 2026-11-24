@@ -1091,3 +1091,63 @@ docs/auto-cut-learning-plan.md §10 M5 を実装した（録画キュー・保�
 - Integration 並列実行で LearningAsyncSuggestionTests が 1 度だけ時間切れ失敗。
   単独・全体再実行は両方合格（既知の並列タイミング系、要経過観察）
 - 残課題は変わらず人/実機依存: AAC 聴感・実素材削除・クリーン環境起動・DPI 目視・実学習評価
+
+## 0v. Rust R0: workspace の骨組み（2026-11-24）
+
+Rust + GPUI への全面移行の第 1 段階（docs/rust-rewrite-plan.md）。C# 側（ClipTrim.slnx）は
+無変更。後続の R1（core 移植）・R2（storage）・U1（画面）が衝突しない土台を作った。
+
+### 作ったもの
+
+- ルートに cargo workspace（`crates/*`）。`[workspace.dependencies]` で依存版を一元管理。
+  `prototypes/` は workspace に含めない。`rust-toolchain.toml` は prototypes/gpui と同じ
+  `1.98.1` / `x86_64-pc-windows-msvc`（gpui-pre の要求）。`Cargo.lock` はコミット対象
+  （gpui 系の版が動きやすいため再現性を優先）。
+- `cliptrim-core`: C# `ClipTrim.Core` の共有型だけを移植（ロジックは R1）。
+  `time`（TimeBase/MediaTime/rescale 床/gcd/lcm/format_clock）、`packets`（PacketFlags/
+  PacketEntry/PacketTrack）、`index`（PacketIndex）、`boundary`（SafeBoundarySet）、
+  `identity`（SourceIdentity/Timestamp、`key_of` は C# `LearningSignalCache.KeyOf` と同式）、
+  `streams`、`eligibility`、`editing`（CutRange/ClipSet/ReviewState/EditResult ほか）、
+  `learning`（AutomationLevel/SuggestedRange/LearningStatus）、`progress`（ExportProgress/
+  IndexProgress/StorageStatus/StrongVerificationState/SourceRemovalResult）、
+  `error`（ClipTrimError/Result）、`serde_util`（i64 を文字列で扱う serde ヘルパ）。
+  serde の形は C# の JSON と互換（i64 は `"..."`、time_base は `"num/den"`、enum は名前、
+  null は省略、セッション DTO は PascalCase）を単体試験で固定。
+- `cliptrim-app`: `backend.rs` に `Backend` trait（design/mock/index.html v3 の全画面が
+  必要とする情報をカバー。時間のかかる処理は `start_*` → `JobId` / `job_status` /
+  `drain_events` の非ブロッキング設計）、`fake.rs` に合成データを返す `FakeBackend`
+  （`FakeBackend::instant()` で全ジョブ即時完了＝試験用）、`theme.rs`（試作から転記）、
+  `main.rs` に gpui-kit の最小ウィンドウ。
+- `cliptrim-media` / `cliptrim-storage` は空枠（R3/R4・R2 の範囲）。`cliptrim-cli` は
+  clap derive で `probe/index/export/verify/learn` の骨格のみ。
+- `tools/rust-check.ps1`: build（`RUSTFLAGS=-D warnings`）→ clippy `-D warnings` →
+  `fmt --check` → `test` を一括実行。`CARGO_TARGET_DIR` 未設定時は
+  `%LOCALAPPDATA%\cliptrim-target`（OneDrive 回避）。ASCII のみで記述
+  （PowerShell 5.1 が BOM 無し UTF-8 を読み違えるため）。
+- `tests/differential/` 置き場と README。`.gitignore` に `target/`。
+- `README.md` に Rust 版の構成とビルド・実行手順を追記（C# 手順は維持）。
+
+### 固定した版
+
+- toolchain `1.98.1`。gpui `=0.9.1`、gpui-component（gpui-kit）`=0.9.1`、
+  windows `0.61`、windows-sys `0.59`（いずれも prototypes/gpui と同一）。
+- serde 1 / serde_json 1 / thiserror 2 / anyhow 1 / num-bigint 0.4 / num-integer 0.1 /
+  num-traits 0.2 / bitflags 2 / uuid 1（v4+serde）/ clap 4（derive）。
+
+### 決めたこと・ハマり
+
+- `TimeBase` の `PartialEq` は有理数比較（1/2 == 2/4、中間演算は i128）。
+  `Hash` は導出しない（Eq/Hash 契約を破るため）。
+- `rescale` は BigInt 中間演算で端数は床（負方向丸め。C# `MediaMath.Rescale` と同じ）。
+- `FakeBackend` の `recording_state` は終端状態（Saved/Deleted/Failed）を Editing より
+  優先する。開いたまま保存→削除まで遷移する流れで順序が効いた。
+- backend はアプリと同プロセス（サイドカーなし）。学習系の失敗は `Failed` にせず
+  「提案無し」として返す（fail-open）。削除は強検証 Ready + 枠外確認の fail-closed。
+- sccache 経由の rustc が gpui-component コンパイルで 1 度だけ 0xc0000005 で落ちた
+  （再実行で通過。フレークとして記録）。
+
+### 検証
+
+- `tools\rust-check.ps1` 全合格: build 警告 0（`-D warnings`）・clippy `-D warnings` ・
+  `fmt --check` ・test 32 件全成功（core 25 + app 7）。
+

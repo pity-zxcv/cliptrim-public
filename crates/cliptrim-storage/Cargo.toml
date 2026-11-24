@@ -1,0 +1,13 @@
+[package]
+name = "cliptrim-storage"
+version.workspace = true
+edition.workspace = true
+publish = false
+description = "ClipTrim storage: 原子的 JSON・セッション・レシート・学習データ・キャッシュ・ジャーナル"
+
+[dependencies]
+cliptrim-core = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+anyhow = { workspace = true }
