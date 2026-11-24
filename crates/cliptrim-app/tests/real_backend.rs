@@ -1,0 +1,426 @@
+//! RealBackend の結合試験。
+//!
+//! - 実ツール不要: 確認の無い保存・記録の無い削除を拒否する（fail-closed）、設定・保存先・学習
+//! - `CLIPTRIM_MEDIA_TESTS=1` のときだけ: ffmpeg で作った合成素材（HEVC/AAC、1 秒ごとの
+//!   キーフレーム）を一時フォルダーに置き、開く → 索引 → 容量の見積もり → サムネイル・波形 →
+//!   保存 → 強検証 → アプリの再起動 → 片付け（削除）まで本物の部品で通す。
+//!   実素材は使わない（削除は合成素材のコピーだけ）。
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use cliptrim_app::RealBackend;
+use cliptrim_app::backend::*;
+use cliptrim_core::{ClipOrigin, CutRange, ReviewState, TimeBase};
+use cliptrim_media::CancelToken;
+use cliptrim_media::tools::{MediaToolKind, MediaToolLocator};
+use cliptrim_storage::paths::ClipTrimPaths;
+
+fn media_tests_enabled() -> bool {
+    std::env::var("CLIPTRIM_MEDIA_TESTS").ok().as_deref() == Some("1")
+}
+
+struct Workspace {
+    root: PathBuf,
+}
+
+impl Workspace {
+    fn new(tag: &str) -> Self {
+        let root = std::env::temp_dir().join(format!(
+            "cliptrim-app-it-{tag}-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(root.join("replays")).unwrap();
+        Self { root }
+    }
+    fn paths(&self) -> ClipTrimPaths {
+        ClipTrimPaths::from_root(self.root.join("appdata"))
+    }
+    fn replays(&self) -> PathBuf {
+        self.root.join("replays")
+    }
+}
+
+impl Drop for Workspace {
+    fn drop(&mut self) {
+        // 子プロセス（ffmpeg）が離すのを少し待ってから消す。
+        for _ in 0..20 {
+            if std::fs::remove_dir_all(&self.root).is_ok() || !self.root.exists() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+fn wait_until(
+    b: &RealBackend,
+    limit: Duration,
+    mut done: impl FnMut(&RealBackend) -> bool,
+) -> bool {
+    let t0 = Instant::now();
+    while t0.elapsed() < limit {
+        b.drain_events();
+        if done(b) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    false
+}
+
+fn clip(tb: TimeBase, s: f64, e: f64, review: ReviewState) -> CutRange {
+    let mut c = CutRange::new_empty(tb);
+    c.start_pts = Some(tb.from_seconds(s));
+    c.end_pts = Some(tb.from_seconds(e));
+    c.requested_in_pts = c.start_pts;
+    c.requested_out_pts = c.end_pts;
+    c.review = review;
+    c
+}
+
+#[test]
+fn rejects_unconfirmed_export_and_unrecorded_delete() {
+    let ws = Workspace::new("reject");
+    let rec = ws.replays().join("Replay 2026-11-07 15-19-02.mp4");
+    std::fs::write(&rec, b"not a real mp4").unwrap();
+    // 書いた直後は「録画中」扱いになるので、更新時刻を 1 分前にしておく。
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&rec)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - Duration::from_secs(60))
+        .unwrap();
+    let b = RealBackend::open(ws.paths());
+    assert!(b.recordings_dir().is_none(), "初回はフォルダー未選択");
+    assert!(matches!(
+        b.list_recordings(),
+        Err(BackendError::NoRecordingsDir)
+    ));
+    b.set_recordings_dir(ws.replays()).unwrap();
+    let out = b.output_dir().expect("保存先");
+    assert!(out.is_default);
+    assert_eq!(out.dir, ws.replays().join("Clips"));
+
+    let tb = TimeBase::new(1, 15360).unwrap();
+    // 手で作った範囲でも確認していなければ拒否（§13.1-11）。
+    let unconfirmed = ExportRequest {
+        source: rec.clone(),
+        clips: vec![clip(tb, 1.0, 2.0, ReviewState::NotRequired)],
+        output_dir: out.dir.clone(),
+        use_for_learning: true,
+    };
+    assert!(matches!(
+        b.start_export(&unconfirmed),
+        Err(BackendError::ExportRejected(_))
+    ));
+    let mut suggested = clip(tb, 1.0, 2.0, ReviewState::Pending);
+    suggested.origin = ClipOrigin::Suggested;
+    assert!(matches!(
+        b.start_export(&ExportRequest {
+            clips: vec![suggested],
+            ..unconfirmed.clone()
+        }),
+        Err(BackendError::ExportRejected(_))
+    ));
+    // 保存の記録が無い録画・確認の無い削除は拒否。
+    let confirm = RemovalConfirmation {
+        user_confirmed: true,
+        verification_generation: 1,
+    };
+    assert!(matches!(
+        b.delete_source(&rec, &confirm),
+        Err(BackendError::RemovalRejected(_))
+    ));
+    assert!(matches!(
+        b.delete_source(
+            &rec,
+            &RemovalConfirmation {
+                user_confirmed: false,
+                ..confirm
+            }
+        ),
+        Err(BackendError::RemovalRejected(_))
+    ));
+    assert!(rec.is_file(), "何も消さない");
+
+    // 設定は C# と同じ settings.json に残り、次の起動でも同じ。
+    b.set_preview_volume(55, true);
+    b.set_last_output_dir(Some(ws.root.join("out")));
+    b.skip_recording(&rec);
+    let skipped = b
+        .list_recordings()
+        .unwrap()
+        .into_iter()
+        .find(|i| i.path == rec)
+        .unwrap();
+    assert_eq!(skipped.state, RecordingState::Skipped);
+    assert!(b.learning().enabled, "学習のデータ置き場を開けた");
+    drop(b);
+    let b2 = RealBackend::open(ws.paths());
+    assert_eq!(b2.recordings_dir(), Some(ws.replays()), "前回のフォルダー");
+    let s = b2.settings();
+    assert_eq!((s.preview_volume_percent, s.preview_muted), (55, true));
+    assert_eq!(b2.output_dir().unwrap().dir, ws.root.join("out"));
+    assert!(!b2.output_dir().unwrap().is_default);
+}
+
+/// 合成素材（12 秒・240fps・1 秒ごとのキーフレーム・AAC）。
+fn make_fixture(dir: &Path, name: &str) -> PathBuf {
+    let locator = MediaToolLocator::create_default();
+    let ffmpeg = locator
+        .resolve(MediaToolKind::Ffmpeg, CancelToken::none())
+        .expect("ffmpeg");
+    let path = dir.join(name);
+    let status = Command::new(&ffmpeg.executable_path)
+        .args([
+            "-hide_banner",
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=320x240:rate=240:duration=12",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=12",
+            "-c:v",
+            "libx265",
+            "-preset",
+            "ultrafast",
+            "-x265-params",
+            "keyint=240:min-keyint=240:scenecut=0:bframes=0",
+            "-pix_fmt",
+            "yuv420p",
+            "-tag:v",
+            "hev1",
+            "-video_track_timescale",
+            "15360",
+            "-fps_mode",
+            "cfr",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "128k",
+            "-ac",
+            "2",
+            "-shortest",
+        ])
+        .arg(&path)
+        .status()
+        .expect("ffmpeg を起動できません");
+    assert!(status.success() && path.is_file(), "合成素材を作れません");
+    path
+}
+
+#[test]
+fn full_flow_on_synthetic_recordings() {
+    if !media_tests_enabled() {
+        eprintln!("SKIP: CLIPTRIM_MEDIA_TESTS=1 のときだけ（ffmpeg を使う）");
+        return;
+    }
+    let ws = Workspace::new("flow");
+    let a = make_fixture(&ws.replays(), "Replay 2026-11-07 15-19-02.mp4");
+    let other = make_fixture(&ws.replays(), "Replay 2026-11-07 15-24-48.mp4");
+    let b = RealBackend::open(ws.paths());
+    b.set_recordings_dir(ws.replays()).unwrap();
+    // 書き終えた直後の 3 秒は「録画中」。
+    assert!(
+        wait_until(&b, Duration::from_secs(20), |b| {
+            b.list_recordings()
+                .unwrap()
+                .iter()
+                .filter(|i| !i.is_writing && i.duration.is_some())
+                .count()
+                == 2
+        }),
+        "一覧に長さが出る"
+    );
+    let item = b
+        .list_recordings()
+        .unwrap()
+        .into_iter()
+        .find(|i| i.path == a)
+        .unwrap();
+    assert!((item.duration.unwrap().seconds() - 12.0).abs() < 0.1);
+    assert!(
+        wait_until(&b, Duration::from_secs(30), |b| {
+            b.list_recordings()
+                .unwrap()
+                .iter()
+                .all(|i| i.thumbnail.is_some())
+        }),
+        "行のサムネイル"
+    );
+
+    // 開く → 索引 → 容量の見積もり。
+    let summary = b.open_recording(&a).unwrap();
+    assert_eq!(summary.video.frame_rate_label, "240fps");
+    assert!(
+        summary.eligibility.is_supported,
+        "{:?}",
+        summary.eligibility
+    );
+    b.start_index(&a);
+    b.start_thumbnails(&a);
+    b.start_waveform(&a);
+    let sug_job = b.start_suggestion(&a);
+    assert!(wait_until(&b, Duration::from_secs(30), |b| b
+        .index(&a)
+        .is_some()));
+    let index = b.index(&a).unwrap();
+    let tb = index.video().time_base();
+    let bounds: Vec<f64> = index
+        .safe_boundary_pts()
+        .iter()
+        .map(|p| tb.to_seconds(*p))
+        .collect();
+    assert!(bounds.len() >= 10, "1 秒ごとの安全境界: {bounds:?}");
+    let range = TimeRange {
+        start: cliptrim_core::MediaTime::new(tb.from_seconds(7.0), tb),
+        end: summary.duration,
+    };
+    let est = b.estimate_kept_bytes(&a, &[range]).expect("見積もり");
+    assert!(est.kept_bytes > 0 && est.freed_bytes > 0);
+    assert!(est.kept_bytes < (std::fs::metadata(&a).unwrap().len() as i64));
+    assert!(wait_until(&b, Duration::from_secs(60), |b| !b
+        .thumbnails(&a)
+        .is_empty()));
+    assert!(wait_until(&b, Duration::from_secs(30), |b| b
+        .waveform(&a)
+        .is_some()));
+    assert!(
+        b.thumbnail_at(&a, cliptrim_core::MediaTime::new(tb.from_seconds(5.3), tb))
+            .is_some()
+    );
+    // 学習データが無いので提案は出ない（fail-open: 計算は終わり、提案は無い）。
+    assert!(wait_until(&b, Duration::from_secs(60), |b| b
+        .job_status(sug_job)
+        .is_done()));
+    assert!(b.suggestion(&a).is_none());
+
+    // 保存（確認済みの 1 範囲）→ 完了の通知 → 保存済み。
+    let out_dir = ws.root.join("clips");
+    b.set_last_output_dir(Some(out_dir.clone()));
+    let request = ExportRequest {
+        source: a.clone(),
+        clips: vec![clip(tb, 7.0, 12.0, ReviewState::Approved)],
+        output_dir: out_dir.clone(),
+        use_for_learning: true,
+    };
+    b.start_export(&request).unwrap();
+    let mut finished = None;
+    let t0 = Instant::now();
+    while finished.is_none() && t0.elapsed() < Duration::from_secs(120) {
+        for e in b.drain_events() {
+            if let BackendEvent::ExportFinished {
+                path,
+                succeeded,
+                message,
+            } = e
+                && path == a
+            {
+                finished = Some((succeeded, message));
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let (ok, msg) = finished.expect("保存が終わる");
+    assert!(ok, "保存できない: {msg:?}");
+    let clips: Vec<_> = std::fs::read_dir(&out_dir).unwrap().flatten().collect();
+    assert_eq!(clips.len(), 1, "クリップが 1 本");
+    let item = b
+        .list_recordings()
+        .unwrap()
+        .into_iter()
+        .find(|i| i.path == a)
+        .unwrap();
+    assert_eq!(item.state, RecordingState::Saved);
+    assert_eq!(item.saved_ranges.len(), 1);
+    // 強検証は保存のあと backend が自分で始める。
+    assert!(
+        wait_until(&b, Duration::from_secs(180), |b| b.verification(&a)
+            == VerificationState::Ready),
+        "強検証: {:?}",
+        b.verification(&a)
+    );
+
+    // アプリを閉じて開き直しても「保存済み・照合済み」で、片付けられる。
+    drop(b);
+    let b = RealBackend::open(ws.paths());
+    assert!(wait_until(&b, Duration::from_secs(10), |b| {
+        b.list_recordings()
+            .map(|l| {
+                l.iter()
+                    .any(|i| i.path == a && i.state == RecordingState::Saved)
+            })
+            .unwrap_or(false)
+    }));
+    assert_eq!(b.verification(&a), VerificationState::Ready, "receipt から");
+    let row = b
+        .deletable_recordings()
+        .into_iter()
+        .find(|d| d.path == a)
+        .expect("片付けの行");
+    assert!(row.freed_bytes > 0);
+    // 見せた世代が違う・確認が無いものは拒否。
+    assert!(
+        b.delete_source(
+            &a,
+            &RemovalConfirmation {
+                user_confirmed: true,
+                verification_generation: row.verification_generation + 1,
+            }
+        )
+        .is_err()
+    );
+    // 盛り上がりがあれば「不要」にしてから。
+    for flag in &row.attention {
+        b.dismiss_attention(&a, flag.at);
+    }
+    let row = b
+        .deletable_recordings()
+        .into_iter()
+        .find(|d| d.path == a)
+        .unwrap();
+    assert!(row.attention.iter().all(|f| f.dismissed));
+    b.delete_source(
+        &a,
+        &RemovalConfirmation {
+            user_confirmed: true,
+            verification_generation: row.verification_generation,
+        },
+    )
+    .unwrap();
+    let mut removed = None;
+    let t0 = Instant::now();
+    while removed.is_none() && t0.elapsed() < Duration::from_secs(60) {
+        for e in b.drain_events() {
+            if let BackendEvent::SourceRemoved {
+                path,
+                removed: r,
+                message,
+                ..
+            } = e
+                && path == a
+            {
+                removed = Some((r, message));
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let (r, message) = removed.expect("削除が終わる");
+    assert!(r, "削除できない: {message:?}");
+    assert!(!a.exists(), "元の録画は消えた");
+    assert!(other.is_file(), "ほかの録画は残る");
+    assert_eq!(
+        std::fs::read_dir(&out_dir).unwrap().count(),
+        1,
+        "クリップは残る"
+    );
+    // 削除済みは保存し直せない。
+    assert!(b.start_export(&request).is_err());
+}

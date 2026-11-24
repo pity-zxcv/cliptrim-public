@@ -7,16 +7,20 @@
 //! - `ui`: GPUI の描画と入力（Model を描くだけ）
 //! - `player`: mpv を子 HWND に埋め込む（prototypes/gpui から移植）
 //!
-//! 画面から見た口は `Backend` trait にまとめ、試験・U1 では `FakeBackend` に差し替える。
-//! 本物の実装（media/storage/cli を組み立てる backend）は U2 で作る。
+//! - [`real`]: 本物の Backend（media / storage / learn / pipeline を組み立てる。U2）
+//!
+//! 画面から見た口は `Backend` trait にまとめ、試験・画面の場面づくりでは `FakeBackend` に差し替える。
 
 pub mod backend;
 pub mod controller;
+pub mod estimate;
 pub mod fake;
 pub mod model;
 pub mod player;
+pub mod real;
 pub mod theme;
 pub mod ui;
 
 pub use backend::*;
 pub use fake::FakeBackend;
+pub use real::RealBackend;

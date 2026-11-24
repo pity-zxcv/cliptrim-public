@@ -1,42 +1,21 @@
 //! 再生。実ファイルがあれば mpv を子 HWND に埋め込んで映し、無ければ何もしない
-//! （画面側が合成のプレースホルダーを描く）。FakeBackend の録画は実ファイルが無いことが多い。
+//! （画面側が合成のプレースホルダーを描く。FakeBackend の録画は実ファイルが無い）。
+//!
+//! mpv の操作は R5 の `MpvPlaybackController`（`mpv.rs` が専用スレッドで呼ぶ）。
+//! ツールの場所は cliptrim-media の `MediaToolLocator`（CLIPTRIM_TOOLS_DIR → アプリの tools →
+//! %LOCALAPPDATA%\ClipTrim\tools → PATH → 既定の場所）。
 
 pub mod mpv;
 pub mod video_host;
 
-use std::path::PathBuf;
+use std::sync::Arc;
+
+use cliptrim_media::CancelToken;
+use cliptrim_media::tools::{MediaToolKind, MediaToolLocator};
 
 use crate::controller::PlayerCmd;
 use mpv::{Cmd, Mpv};
 pub use video_host::{PhysRect, Placement, VideoHost};
-
-/// 同梱ツールの場所（C# `MediaToolLocator` と同じ優先順:
-/// %LOCALAPPDATA%\Programs\ClipTrim\tools → PATH）。
-/// U2 で cliptrim-media のツール解決へ置き換える。
-pub fn find_mpv() -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os("CLIPTRIM_MPV").map(PathBuf::from)
-        && p.is_file()
-    {
-        return Some(p);
-    }
-    let bundled = std::env::var_os("LOCALAPPDATA").map(|d| {
-        PathBuf::from(d)
-            .join("Programs")
-            .join("ClipTrim")
-            .join("tools")
-            .join("mpv")
-            .join("mpv.exe")
-    });
-    if let Some(p) = bundled
-        && p.is_file()
-    {
-        return Some(p);
-    }
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
-        .map(|d| d.join("mpv.exe"))
-        .find(|c| c.is_file())
-}
 
 pub struct Player {
     parent: isize,
@@ -75,10 +54,14 @@ impl Player {
         if self.disabled || self.parent == 0 {
             return false;
         }
-        let Some(exe) = find_mpv() else {
-            self.error = Some("mpv が見つかりません".into());
+        let locator = Arc::new(MediaToolLocator::create_default());
+        if locator
+            .try_resolve(MediaToolKind::Mpv, CancelToken::none())
+            .is_none()
+        {
+            self.error = Some("再生に使うツールが見つかりません".into());
             return false;
-        };
+        }
         let host = match VideoHost::create(self.parent) {
             Ok(h) => h,
             Err(e) => {
@@ -86,7 +69,7 @@ impl Player {
                 return false;
             }
         };
-        match Mpv::spawn(&exe, host.hwnd_value()) {
+        match Mpv::spawn(host.hwnd_value(), locator) {
             Ok(m) => {
                 m.send(Cmd::Volume(self.volume.0));
                 m.send(Cmd::Mute(self.volume.1));
@@ -95,7 +78,7 @@ impl Player {
                 true
             }
             Err(e) => {
-                self.error = Some(format!("mpv を起動できません: {e}"));
+                self.error = Some(format!("再生を始められません: {e}"));
                 false
             }
         }
@@ -108,8 +91,7 @@ impl Player {
                 if self.active
                     && let Some(m) = &self.mpv
                 {
-                    m.send(Cmd::Load(path));
-                    m.send(Cmd::SetPause(true));
+                    m.send(Cmd::Load(path, 0.0));
                 } else if let Some(m) = &self.mpv {
                     m.send(Cmd::SetPause(true));
                 }
@@ -140,6 +122,15 @@ impl Player {
                     m.send(Cmd::Mute(muted));
                 }
             }
+            PlayerCmd::Unload => {
+                if let Some(m) = &self.mpv {
+                    m.send(Cmd::Unload);
+                }
+                self.active = false;
+                if let Some(h) = self.host.as_mut() {
+                    h.set_visible(false);
+                }
+            }
         }
     }
 
@@ -151,6 +142,11 @@ impl Player {
         }
         let s = m.snapshot();
         s.loaded.then_some(s.time_pos)
+    }
+
+    /// 最初のフレームが出た時刻（起動の計測用）。
+    pub fn first_frame_at(&self) -> Option<std::time::Instant> {
+        self.mpv.as_ref()?.snapshot().first_frame_at
     }
 
     /// 映像の置き場所を合わせる。`show` が偽なら隠す（録画以外の画面）。

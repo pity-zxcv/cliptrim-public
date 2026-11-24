@@ -208,6 +208,13 @@ struct AppSettingsFile {
         skip_serializing_if = "Option::is_none"
     )]
     preview_muted: Option<bool>,
+    /// 最後に開いたリプレイのフォルダー（Rust 版で追加。次回の起動はここから始める）。
+    #[serde(
+        default,
+        alias = "lastRecordingsDirectory",
+        skip_serializing_if = "Option::is_none"
+    )]
+    last_recordings_directory: Option<String>,
 }
 
 /// 保存の失敗を伝える先の型（ホストがログへ差し込む。C# `Log` プロパティ相当）。
@@ -336,6 +343,33 @@ impl AppSettingsStore {
         } else {
             DEFAULT_PREVIEW_VOLUME
         });
+    }
+
+    /// 保存したプレビュー音量そのもの（未設定・範囲外は None）。画面が自分の既定値を
+    /// 使い分けるための口（ui-spec v4 §4 の既定は 40%）。
+    pub fn preview_volume_setting(&self) -> Option<f64> {
+        self.gate
+            .lock()
+            .unwrap()
+            .preview_volume
+            .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
+    }
+
+    /// 最後に開いたリプレイのフォルダー（Rust 版で追加。未設定・空白なら None）。
+    pub fn last_recordings_directory(&self) -> Option<String> {
+        self.gate
+            .lock()
+            .unwrap()
+            .last_recordings_directory
+            .as_deref()
+            .filter(|d| !d.trim().is_empty())
+            .map(|d| d.to_string())
+    }
+
+    pub fn set_last_recordings_directory(&self, directory: Option<&str>) {
+        self.gate.lock().unwrap().last_recordings_directory = directory
+            .filter(|d| !d.trim().is_empty())
+            .map(|d| d.to_string());
     }
 
     /// プレビューのミュート（Rust 版で追加。未設定は false）。

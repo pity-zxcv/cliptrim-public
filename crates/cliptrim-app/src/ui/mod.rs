@@ -21,8 +21,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
+use crate::backend::Backend;
 use crate::controller::Controller;
-use crate::fake::FakeBackend;
 use crate::model::{Key, Model, Pop, Screen, Toast};
 use crate::player::{PhysRect, Player};
 use crate::theme::{self, Palette};
@@ -33,8 +33,8 @@ pub use perf::Perf;
 
 pub use perf::ms_since_process_start;
 
-/// U1 の Backend は偽物。U2 で本物に差し替える。
-pub type AppBackend = FakeBackend;
+/// 画面が使う Backend（本物の `RealBackend` か、場面づくり用の `FakeBackend`）。
+pub type AppBackend = Box<dyn Backend>;
 
 /// 起動時の場面（スクリーンショット・計測用）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -71,6 +71,12 @@ pub struct Options {
     pub pop: Option<Pop>,
     /// 起動後にこの番号の録画を開く（mpv の確認用）。
     pub open: Option<usize>,
+    /// 実機確認の自動操作: 確認再生が済むたびに「保存して次へ」を押す（N 本まで）。
+    /// 画面と同じゲート（`can_save`）を通る。
+    pub auto_save: Option<u32>,
+    /// 実機確認の自動操作: 保存し終えたら片付けを開き、照合が済んだら盛り上がりを「不要」にして
+    /// 「N 本を削除」を押す（画面と同じゲート）。
+    pub auto_delete: bool,
 }
 
 pub(crate) const SIDEBAR_W: f32 = 280.0;
@@ -92,7 +98,7 @@ struct PopAnim {
 }
 
 pub struct AppView {
-    pub(crate) ctl: Controller<AppBackend>,
+    pub(crate) ctl: Controller,
     pub(crate) m: Model,
     pub(crate) pal: Palette,
     focus: FocusHandle,
@@ -133,7 +139,7 @@ impl AppView {
             None => Palette::for_appearance(window.appearance()),
         };
         theme::apply(&pal, cx);
-        let mut ctl = Controller::new(backend);
+        let mut ctl = Controller::boxed(backend);
         let mut m = Model::new();
         m.preview_frozen_at = opts.preview_at;
         let mut player = Player::new(hwnd_of(window), opts.no_mpv);
@@ -221,8 +227,42 @@ impl AppView {
         }));
     }
 
+    /// `--auto-save` / `--auto-delete`（実機確認用。押すボタンは利用者と同じ）。
+    fn drive_auto(&mut self) -> bool {
+        let mut acted = false;
+        if let Some(n) = self.opts.auto_save
+            && n > 0
+            && self.m.screen == Screen::Review
+            && self.m.can_save()
+        {
+            self.m.save_next();
+            self.opts.auto_save = Some(n - 1);
+            acted = true;
+        }
+        if self.opts.auto_delete && self.opts.auto_save == Some(0) {
+            if self.m.screen != Screen::Tidy {
+                self.m.enter_tidy();
+                return true;
+            }
+            let rows = self.m.tidy_rows();
+            if !rows.is_empty() && self.m.tidy_ready().len() == rows.len() {
+                for i in rows {
+                    while self.m.recs[i].blocking_attention().is_some() {
+                        self.m.tidy_dismiss(i);
+                    }
+                }
+                if self.m.tidy_delete() {
+                    self.opts.auto_delete = false;
+                }
+                acted = true;
+            }
+        }
+        acted
+    }
+
     fn poll(&mut self, cx: &mut Context<Self>) {
-        let changed = self.ctl.pump(&mut self.m);
+        let auto = self.drive_auto();
+        let changed = self.ctl.pump(&mut self.m) || auto;
         let had_toast = self.m.toast.is_some();
         let now = self.now();
         if had_toast && !self.m.is_animating() {
@@ -255,6 +295,18 @@ impl AppView {
 
     fn on_key(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let k = &ev.keystroke;
+        if k.modifiers.control && !k.modifiers.alt {
+            // Ctrl+Z / Ctrl+Y（Ctrl+Shift+Z）: 範囲の編集を戻す・やり直す（ui-spec v4 §13.1-8）。
+            let key = match (k.key.as_str(), k.modifiers.shift) {
+                ("z", false) => Key::Undo,
+                ("z", true) | ("y", _) => Key::Redo,
+                _ => return,
+            };
+            self.m.key(key);
+            cx.stop_propagation();
+            self.after(cx);
+            return;
+        }
         if k.modifiers.control || k.modifiers.alt || k.modifiers.platform {
             return;
         }
@@ -301,6 +353,29 @@ impl AppView {
                 for c in v.ctl.pick_folder(&mut v.m, dir) {
                     v.player.handle(c);
                 }
+                v.after(cx);
+            });
+        })
+        .detach();
+    }
+
+    /// 保存先を選び直す（ui-spec v4 §13.1-7）。
+    pub(crate) fn pick_output_dir(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("保存先を選ぶ".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            let Some(dir) = paths.into_iter().next() else {
+                return;
+            };
+            let _ = this.update(cx, |v, cx| {
+                v.ctl.pick_output_dir(&mut v.m, Some(dir));
                 v.after(cx);
             });
         })
@@ -496,13 +571,14 @@ impl AppView {
             )),
             _ => None,
         };
+        // 学習のピル: 無効なら出さない、収集中は灰色の点（ui-spec v4 §13.1-13）。
         let learning = self
             .ctl
             .assets
             .learning
             .as_ref()
-            .map(|l| l.status.example_count)
-            .unwrap_or(0);
+            .filter(|l| l.enabled)
+            .map(|l| (l.status.example_count, l.is_collecting()));
         let caption = |id: &'static str, icon: Icon, area: WindowControlArea, close: bool| {
             div()
                 .id(id)
@@ -582,20 +658,22 @@ impl AppView {
                     .h_full()
                     .gap(px(4.))
                     .flex_shrink_0()
-                    .child(
-                        self.pill(
-                            "pill-learn",
-                            h_flex()
-                                .gap(px(8.))
-                                .child(Self::dot(p.green))
-                                .child(format!("学習 {learning} 本")),
-                            cx,
-                            |this, _, cx| {
-                                this.m.toggle_pop(Pop::Learn);
-                                cx.notify();
-                            },
-                        ),
-                    )
+                    .when_some(learning, |d, (count, collecting)| {
+                        d.child(
+                            self.pill(
+                                "pill-learn",
+                                h_flex()
+                                    .gap(px(8.))
+                                    .child(Self::dot(if collecting { p.label_3 } else { p.green }))
+                                    .child(format!("学習 {count} 本")),
+                                cx,
+                                |this, _, cx| {
+                                    this.m.toggle_pop(Pop::Learn);
+                                    cx.notify();
+                                },
+                            ),
+                        )
+                    })
                     .child(self.pill("pill-keys", div().child("?"), cx, |this, _, cx| {
                         this.m.toggle_pop(Pop::Keys);
                         cx.notify();
@@ -762,11 +840,38 @@ impl AppView {
             .map(|l| l.keep_length_histogram.clone())
             .unwrap_or_default();
         let max = hist.iter().copied().max().unwrap_or(0).max(1);
-        let typical = info
-            .as_ref()
-            .and_then(|l| l.typical_keep_seconds)
+        let band = info.as_ref().and_then(|l| l.typical_keep_seconds);
+        let bounds = info.as_ref().and_then(|l| l.histogram_bounds_seconds);
+        let typical = band
             .map(|(a, b)| format!("。残す長さはたいてい {a}〜{b} 秒です"))
             .unwrap_or_default();
+        let collecting = info.as_ref().is_some_and(|l| l.is_collecting());
+        // 棒 i が「たいてい」の帯に入るか（棒の区間と帯が重なる）。境界が分からなければ
+        // 最頻の 6 割以上で代用する（モックの見た目）。
+        let n = hist.len().max(1);
+        let in_band = move |i: usize, v: u32| -> bool {
+            match (bounds, band) {
+                (Some((lo, hi)), Some((a, b))) if hi > lo => {
+                    let w = (hi - lo) / n as f64;
+                    let (s, e) = (lo + w * i as f64, lo + w * (i + 1) as f64);
+                    s <= b as f64 + 0.5 && e >= a as f64 - 0.5
+                }
+                _ => v as f32 >= max as f32 * 0.6,
+            }
+        };
+        let axis = |secs: f64| -> String {
+            let secs = secs.max(0.0).round() as i64;
+            if secs >= 60 && secs % 60 == 0 {
+                format!("{} 分", secs / 60)
+            } else if secs >= 60 {
+                format!("{}:{:02}", secs / 60, secs % 60)
+            } else {
+                format!("{secs} 秒")
+            }
+        };
+        let (axis_lo, axis_hi) = bounds
+            .map(|(a, b)| (axis(a), axis(b)))
+            .unwrap_or_else(|| ("10 秒".to_string(), "2 分".to_string()));
         let ratio = info.as_ref().and_then(|l| l.accepted_ratio);
         let small = |text: String| {
             div()
@@ -785,9 +890,11 @@ impl AppView {
                     .child("あなたの切り方"),
             )
             .child(
-                small(format!(
-                    "保存した {count} 本から、どこを残すかを覚えています{typical}"
-                ))
+                small(if collecting && count < 3 {
+                    format!("保存した {count} 本から、どこを残すかを覚え始めています")
+                } else {
+                    format!("保存した {count} 本から、どこを残すかを覚えています{typical}")
+                })
                 .mt(px(4.)),
             )
             .child(
@@ -796,9 +903,9 @@ impl AppView {
                     .h(px(48.))
                     .items_end()
                     .gap(px(2.))
-                    .children(hist.iter().map(|&v| {
-                        // 最頻の 6 割以上を「いつもの長さ」として黄色にする（モックの 4〜6 本目）。
-                        let on = v as f32 >= max as f32 * 0.6;
+                    .children(hist.iter().enumerate().map(|(i, &v)| {
+                        // 「たいてい」の帯に入る棒を黄色にする。
+                        let on = in_band(i, v);
                         div()
                             .flex_1()
                             .h(px(8.0 + v as f32 * 4.0))
@@ -814,9 +921,9 @@ impl AppView {
                     .text_size(theme::T12)
                     .line_height(px(16.))
                     .text_color(p.label_3)
-                    .child("10 秒")
+                    .child(axis_lo)
                     .child("残す長さ")
-                    .child("2 分"),
+                    .child(axis_hi),
             )
             .when_some(ratio, |d, r| {
                 d.child(
@@ -910,17 +1017,21 @@ impl AppView {
             .border_color(p.float_line)
             .opacity(e)
             .mb(px(-8.0 * (1.0 - e)))
-            .child(
-                div()
-                    .w(px(20.))
-                    .h(px(20.))
-                    .rounded(px(10.))
-                    .bg(p.green)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(paint::icon(Icon::Check, 12.0, p.on_color)),
-            )
+            // チェックは保存・削除などの完了だけ（ui-spec v4 §13.1-16）。
+            .when(toast.done, |d| {
+                d.child(
+                    div()
+                        .w(px(20.))
+                        .h(px(20.))
+                        .rounded(px(10.))
+                        .bg(p.green)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(paint::icon(Icon::Check, 12.0, p.on_color)),
+                )
+            })
+            .when(!toast.done, |d| d.pl(px(16.)))
             .child(div().whitespace_nowrap().child(toast.text));
         if !p.dark {
             card = card.shadow(vec![BoxShadow {
@@ -931,12 +1042,19 @@ impl AppView {
                 inset: false,
             }]);
         }
+        // 録画を開いている画面では操作行（高さ 44 + ドックの下 24）の上に出し、
+        // 状態の文言を隠さない（ui-spec v4 §13.1-17）。
+        let bottom = if self.m.screen == Screen::Review && self.m.rec().is_some() {
+            24.0 + 44.0 + 16.0
+        } else {
+            24.0
+        };
         Some(
             h_flex()
                 .absolute()
                 .left(px(SIDEBAR_W))
                 .right_0()
-                .bottom(px(24.))
+                .bottom(px(bottom))
                 .justify_center()
                 .child(card)
                 .into_any_element(),

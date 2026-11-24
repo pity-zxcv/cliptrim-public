@@ -12,9 +12,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use cliptrim_core::{
-    AudioStreamInfo, AutomationLevel, ClipOrigin, EligibilityResult, ExportProgress,
-    LearningStatus, MediaTime, PacketEntry, PacketFlags, PacketIndex, PacketTrack, ReviewState,
-    SourceIdentity, StreamDescriptor, StreamKind, TimeBase, Timestamp, VideoStreamInfo,
+    AudioStreamInfo, AutomationLevel, EligibilityResult, ExportProgress, LearningStatus, MediaTime,
+    PacketEntry, PacketFlags, PacketIndex, PacketTrack, ReviewState, SourceIdentity,
+    StreamDescriptor, StreamKind, TimeBase, Timestamp, VideoStreamInfo,
 };
 
 use crate::backend::*;
@@ -92,6 +92,8 @@ struct FakeRecording {
     verified: bool,
     attention: Vec<AttentionFlag>,
     thumb_seed: u32,
+    /// 照合の世代（保存・強検証のたびに進む）。
+    generation: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -167,9 +169,11 @@ impl FakeBackend {
                     last_evaluated_at_utc_ticks: None,
                     summary: "学習 34 本・提案".to_string(),
                 },
+                enabled: true,
                 keep_length_histogram: vec![0, 1, 2, 3, 6, 9, 7, 4, 2, 1, 1, 0],
                 accepted_ratio: Some(0.82),
                 typical_keep_seconds: Some((40, 55)),
+                histogram_bounds_seconds: Some((10.0, 120.0)),
             }),
             ..Inner::default()
         };
@@ -221,6 +225,11 @@ impl FakeBackend {
                     inner
                         .events
                         .push_back(BackendEvent::ExportChanged { path: path.clone() });
+                    inner.events.push_back(BackendEvent::ExportFinished {
+                        path: path.clone(),
+                        succeeded: true,
+                        message: None,
+                    });
                 }
                 JobKind::Verification => {
                     inner
@@ -228,6 +237,7 @@ impl FakeBackend {
                         .insert(path.clone(), VerificationState::Ready);
                     if let Some(rec) = inner.recordings.iter_mut().find(|r| r.path == path) {
                         rec.verified = true;
+                        rec.generation += 1;
                     }
                     inner
                         .events
@@ -235,9 +245,17 @@ impl FakeBackend {
                     inner.events.push_back(BackendEvent::RecordingsChanged);
                 }
                 JobKind::Delete => {
+                    let mut freed = 0;
                     if let Some(rec) = inner.recordings.iter_mut().find(|r| r.path == path) {
                         rec.state = RecordingState::Deleted;
+                        freed = Self::freed_of(rec);
                     }
+                    inner.events.push_back(BackendEvent::SourceRemoved {
+                        path: path.clone(),
+                        removed: true,
+                        freed_bytes: freed,
+                        message: None,
+                    });
                     inner.events.push_back(BackendEvent::RecordingsChanged);
                 }
             }
@@ -256,6 +274,7 @@ impl FakeBackend {
         if let Some(rec) = inner.recordings.iter_mut().find(|r| r.path == path) {
             rec.state = RecordingState::Saved;
             rec.verified = false;
+            rec.generation += 1;
         }
         inner
             .verification
@@ -288,6 +307,15 @@ impl FakeBackend {
         JobId(id)
     }
 
+    fn freed_of(rec: &FakeRecording) -> i64 {
+        let kept: i64 = rec
+            .saved_ranges
+            .iter()
+            .map(|r| r.end.ticks() - r.start.ticks())
+            .sum();
+        rec.size - (rec.size as f64 * kept as f64 / rec.duration_ticks as f64) as i64
+    }
+
     fn find_recording<'a>(inner: &'a Inner, path: &Path) -> BackendResult<&'a FakeRecording> {
         inner
             .recordings
@@ -301,8 +329,13 @@ impl FakeBackend {
             RecordingState::Recording
         } else if matches!(
             rec.state,
-            RecordingState::Saved | RecordingState::Deleted | RecordingState::Failed
-        ) {
+            RecordingState::Saved
+                | RecordingState::Exporting
+                | RecordingState::Deleted
+                | RecordingState::Failed
+        ) || (inner.current.as_deref() != Some(rec.path.as_path())
+            && rec.state == RecordingState::Skipped)
+        {
             rec.state
         } else if inner.current.as_deref() == Some(rec.path.as_path()) {
             RecordingState::Editing
@@ -539,6 +572,7 @@ impl Backend for FakeBackend {
                     verified,
                     attention: Vec::new(),
                     thumb_seed: seed,
+                    generation: 1,
                 }
             };
             let mut recs = vec![
@@ -807,6 +841,47 @@ impl Backend for FakeBackend {
         })
     }
 
+    fn estimate_kept_bytes(&self, path: &Path, ranges: &[TimeRange]) -> Option<KeptEstimate> {
+        let index = self.index(path)?;
+        let size = {
+            let inner = self.inner.lock().unwrap();
+            inner.recordings.iter().find(|r| r.path == path)?.size
+        };
+        Some(crate::estimate::kept_estimate(&index, size, ranges))
+    }
+
+    fn output_dir(&self) -> Option<OutputDirInfo> {
+        let inner = self.inner.lock().unwrap();
+        let dir = inner.dir.clone()?;
+        Some(match inner.settings.last_output_dir.clone() {
+            Some(d) => OutputDirInfo {
+                dir: d,
+                is_default: false,
+                free_bytes: Some(400_000_000_000),
+                problem: None,
+            },
+            None => OutputDirInfo {
+                dir: dir.join("Clips"),
+                is_default: true,
+                free_bytes: Some(400_000_000_000),
+                problem: None,
+            },
+        })
+    }
+
+    fn skip_recording(&self, path: &Path) {
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(rec) = inner.recordings.iter_mut().find(|r| r.path == path)
+            && !matches!(
+                rec.state,
+                RecordingState::Saved | RecordingState::Exporting | RecordingState::Deleted
+            )
+        {
+            rec.state = RecordingState::Skipped;
+            inner.events.push_back(BackendEvent::RecordingsChanged);
+        }
+    }
+
     fn start_export(&self, request: &ExportRequest) -> BackendResult<JobId> {
         let mut inner = self.inner.lock().unwrap();
         self.poll(&mut inner);
@@ -816,14 +891,14 @@ impl Backend for FakeBackend {
                 request.source.display().to_string(),
             ));
         }
-        // 未確認の提案クリップは拒否（I2、fail-closed）。
+        // 未確認の範囲は拒否（提案も手で作った範囲も。I2・ui-spec v4 §13.1-11、fail-closed）。
         if request
             .clips
             .iter()
-            .any(|c| c.origin == ClipOrigin::Suggested && c.review != ReviewState::Approved)
+            .any(|c| c.review != ReviewState::Approved)
         {
             return Err(BackendError::ExportRejected(
-                "未確認の提案クリップがあります".to_string(),
+                "確かめていない範囲があります".to_string(),
             ));
         }
         if request.clips.iter().all(|c| !c.is_complete()) {
@@ -952,13 +1027,7 @@ impl Backend for FakeBackend {
             .iter()
             .filter(|r| r.state == RecordingState::Saved)
         {
-            let kept: i64 = rec
-                .saved_ranges
-                .iter()
-                .map(|r| r.end.ticks() - r.start.ticks())
-                .sum();
-            let freed =
-                rec.size - (rec.size as f64 * kept as f64 / rec.duration_ticks as f64) as i64;
+            let freed = Self::freed_of(rec);
             let verification =
                 inner
                     .verification
@@ -975,16 +1044,31 @@ impl Backend for FakeBackend {
                 saved_ranges: rec.saved_ranges.clone(),
                 freed_bytes: freed,
                 verification,
+                verification_generation: rec.generation,
                 attention: rec.attention.clone(),
             });
         }
         out
     }
 
-    fn delete_source(&self, path: &Path) -> BackendResult<JobId> {
+    fn delete_source(
+        &self,
+        path: &Path,
+        confirmation: &RemovalConfirmation,
+    ) -> BackendResult<JobId> {
         let mut inner = self.inner.lock().unwrap();
         self.poll(&mut inner);
         let rec = Self::find_recording(&inner, path)?;
+        if !confirmation.user_confirmed {
+            return Err(BackendError::RemovalRejected(
+                "削除の確認がありません".to_string(),
+            ));
+        }
+        if confirmation.verification_generation != rec.generation {
+            return Err(BackendError::RemovalRejected(
+                "確かめた内容が変わりました".to_string(),
+            ));
+        }
         // fail-closed: 強検証 Ready と枠外の確認が揃っていなければ拒否。
         let verified =
             matches!(inner.verification.get(path), Some(VerificationState::Ready)) || rec.verified;
@@ -1025,9 +1109,11 @@ impl Backend for FakeBackend {
                 last_evaluated_at_utc_ticks: None,
                 summary: String::new(),
             },
+            enabled: true,
             keep_length_histogram: Vec::new(),
             accepted_ratio: None,
             typical_keep_seconds: None,
+            histogram_bounds_seconds: None,
         })
     }
 
@@ -1090,7 +1176,7 @@ impl Backend for FakeBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cliptrim_core::CutRange;
+    use cliptrim_core::{ClipOrigin, CutRange};
 
     fn fake() -> FakeBackend {
         let b = FakeBackend::instant();
@@ -1180,6 +1266,7 @@ mod tests {
         let mut clip = CutRange::new_empty(video_base());
         clip.start_pts = Some(1_000_000);
         clip.end_pts = Some(2_000_000);
+        clip.review = ReviewState::Approved;
         let req = ExportRequest {
             source: path.clone(),
             clips: vec![clip],
@@ -1192,6 +1279,27 @@ mod tests {
         assert!(!state.running);
         assert!(state.result.as_ref().unwrap().all_succeeded());
         assert_eq!(b.list_recordings().unwrap()[3].state, RecordingState::Saved);
+        assert!(b.drain_events().iter().any(|e| matches!(
+            e,
+            BackendEvent::ExportFinished {
+                succeeded: true,
+                ..
+            }
+        )));
+        // 手で作った範囲でも、確かめていなければ拒否（§13.1-11）。
+        let path3 = b.list_recordings().unwrap()[5].path.clone();
+        let mut manual = CutRange::new_empty(video_base());
+        manual.start_pts = Some(1);
+        manual.end_pts = Some(2);
+        assert!(matches!(
+            b.start_export(&ExportRequest {
+                source: path3,
+                clips: vec![manual],
+                output_dir: PathBuf::from(r"D:\obs\Clips"),
+                use_for_learning: true,
+            }),
+            Err(BackendError::ExportRejected(_))
+        ));
         // 提案由来で未確認のクリップは拒否。
         let path2 = b.list_recordings().unwrap()[4].path.clone();
         let mut pending = CutRange::new_empty(video_base());
@@ -1210,6 +1318,19 @@ mod tests {
         ));
     }
 
+    fn confirm(b: &FakeBackend, path: &Path) -> RemovalConfirmation {
+        let generation = b
+            .deletable_recordings()
+            .into_iter()
+            .find(|d| d.path == path)
+            .map(|d| d.verification_generation)
+            .unwrap_or(0);
+        RemovalConfirmation {
+            user_confirmed: true,
+            verification_generation: generation,
+        }
+    }
+
     #[test]
     fn delete_is_fail_closed() {
         let b = fake();
@@ -1220,13 +1341,13 @@ mod tests {
             .find(|r| r.state == RecordingState::Saved && !r.verified)
             .unwrap();
         assert!(matches!(
-            b.delete_source(&unverified.path),
+            b.delete_source(&unverified.path, &confirm(&b, &unverified.path)),
             Err(BackendError::RemovalRejected(_))
         ));
         // 検証済みでも枠外の盛り上がりが未確認なら拒否（15-06-40）。
         let with_flag = &items[1];
         assert!(matches!(
-            b.delete_source(&with_flag.path),
+            b.delete_source(&with_flag.path, &confirm(&b, &with_flag.path)),
             Err(BackendError::RemovalRejected(_))
         ));
         // 「不要」にすれば削除できる。
@@ -1234,10 +1355,20 @@ mod tests {
             &with_flag.path,
             MediaTime::new(62 * VIDEO_DEN, video_base()),
         );
-        assert!(b.delete_source(&with_flag.path).is_ok());
-        // 確認済み・フラグ無しは削除できる（15-02-11）。
+        assert!(
+            b.delete_source(&with_flag.path, &confirm(&b, &with_flag.path))
+                .is_ok()
+        );
+        // 利用者の確認が無い・見せた世代が古いものは拒否。
         let ok = &items[0];
-        let job = b.delete_source(&ok.path).unwrap();
+        let mut stale = confirm(&b, &ok.path);
+        stale.verification_generation += 1;
+        assert!(b.delete_source(&ok.path, &stale).is_err());
+        let mut unconfirmed = confirm(&b, &ok.path);
+        unconfirmed.user_confirmed = false;
+        assert!(b.delete_source(&ok.path, &unconfirmed).is_err());
+        // 確認済み・フラグ無しは削除できる（15-02-11）。
+        let job = b.delete_source(&ok.path, &confirm(&b, &ok.path)).unwrap();
         assert!(matches!(b.job_status(job), JobStatus::Completed));
         assert_eq!(
             b.list_recordings().unwrap()[0].state,

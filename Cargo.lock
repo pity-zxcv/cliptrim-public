@@ -880,6 +880,10 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "cliptrim-core",
+ "cliptrim-learn",
+ "cliptrim-media",
+ "cliptrim-pipeline",
+ "cliptrim-storage",
  "gpui-kit",
  "image",
  "raw-window-handle",
@@ -955,6 +959,8 @@ dependencies = [
  "cliptrim-core",
  "cliptrim-media",
  "cliptrim-storage",
+ "serde",
+ "serde_json",
  "uuid",
 ]
 
