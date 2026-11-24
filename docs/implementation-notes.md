@@ -1207,8 +1207,9 @@ design/mock/index.html（v3）の全画面を `crates/cliptrim-app` に GPUI で
 
 ### 検証
 
-- `tools\rust-check.ps1` 全合格（build 警告 0・clippy `-D warnings`・fmt・test）。app の試験 59 件
-  （model 31・controller 7・theme 4・mpv 1・fake 7 ほか）。
+- `tools\rust-check.ps1` 全合格（build 警告 0・clippy `-D warnings`・fmt・test）。試験は app 50 件 + core 25 件
+  （app: model 31・controller 7・fake 7・theme 4・mpv 1）。test の段で sccache 経由の rustc が gpui-component
+  のコンパイルで 0xc0000005 で 1 度落ちた（R0 と同じフレーク。再実行で通過）。
 - スクリーンショット（1440×900、`crates/cliptrim-app/screenshots/`）: 確認中・確認済み・複数範囲・片付け・空 ×
   ダーク / ライト、学習 / キーのポップオーバー、ホバー、実ファイル（mpv）+ 空域の穴あけ。撮影は
   `crates/cliptrim-app/tools/shot.ps1`（wincap = prototypes/gpui/tools/wincap.rs を単独 crate で build）。
