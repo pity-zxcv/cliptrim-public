@@ -1151,3 +1151,90 @@ Rust + GPUI への全面移行の第 1 段階（docs/rust-rewrite-plan.md）。C
 - `tools\rust-check.ps1` 全合格: build 警告 0（`-D warnings`）・clippy `-D warnings` ・
   `fmt --check` ・test 32 件全成功（core 25 + app 7）。
 
+## 0w. Rust R2: cliptrim-storage の移植（2026-11-24）
+
+`src/ClipTrim.Storage` を `crates/cliptrim-storage` へ移植。C# 側は無変更（git status で
+確認）。C# が書いた既存ファイルをそのまま読めることが最重要条件。
+
+### 移植した構成
+
+- `atomic_json`: 一時ファイル → flush → 置換の原子的 JSON 書き込み。置換は
+  `ReplaceFileW`（既存あり）/ `MoveFileExW`（新規）の使い分けと共有モード・再試行を
+  C# と同じに。容量不足注入用に temp stream ファクトリを注入口として残す
+  （プロセス全域の静的なので試験は mutex で直列化）。
+- `dotnet_time`: .NET `DateTimeOffset` 相当（UTC ticks + offset 分、"O" 書式の
+  文字列変換）。`win32`: ファイル実体識別（`GetFileInformationByHandleEx` の
+  volume/fileId・`ReplaceFileW`・`MoveFileExW`・`CreateMutexW`）と SHA-256。
+- `paths`: `ClipTrimPaths`（`%LOCALAPPDATA%\ClipTrim` 配下、
+  `CLIPTRIM_DATA_DIR` 環境変数）。`pathutil`: `Path.GetFullPath` 相当の絶対化・
+  大文字小文字を無視したパス比較。
+- `session`: バックグラウンド直列化の `save_async`（`SaveHandle`）＋終了時用の
+  同期 `save_now`（先行保存を 5s だけ待つ）。ファイル名は
+  `SHA256(UTF8(絶対パス)).json` で C# と同じ。
+- `receipts`: `OutputReceiptStore`（保存・`try_load`・`load_all`・期限切れ
+  cleanup の `ReceiptMaintenanceService`）。
+- `journal` + `transaction`: `ExportJournal`（mutex `Local\ClipTrim.Journal.*` 付き
+  add/remove/find_residual/prune、読み取り不能時の fail-closed 挙動）と
+  `ExportTransaction`（partial 作成 → レシート → リネーム → ジャーナル除去）。
+- `learning_store` / `feature_store` / `model_store`: `learning/` 配下の例・
+  特徴 `.json`+`.f32` サイドカー・`models/`（`generations.json` 管理、`is_safe_model_id`
+  ≤128 文字・`prune(keep=10)`・`try_rollback`）。`exclusions.json` は実体キー
+  （パス+サイズ+更新時刻）で引き、除外理由は `Manual`/`MultipleRanges` を区別して保持
+  （v3 の「範囲 2 つ以上は学習例を作らない」を recorder 側で使えるように）。
+- `cache`（`LearningSignalCache` 相当の容量管理）、`settings`（`settings.json`。
+  新規キー `PreviewVolume`（既定 0.8）/`PreviewMuted`（既定 false）を追加、
+  キー無しの古い設定は既定値で読む。`AutomationThresholds` は C# と同じ形）、
+  `inspector`（StorageInspector 相当）、`scanner`（残骸 partial スキャン）、
+  `lease`（読み取り専用ハンドルのソースリース）、`removal`（元動画削除 fail-closed）、
+  `log_rotate`/`log_async`（RotatingLogWriter/AsyncLogWriter）。
+- ドメイン型は `domain`（receipt/plan/result/session DTO）、`learning_domain`
+  （LearningExample/Range/Commit/Outcome、AutomationThresholds）、`model`
+  （TrainedModel/TreeSplit/DecoderParameters/EvaluationMetrics、`is_valid` は
+  C# と同規則）、`signals`（BaseSignals/SegmentGrid 系。`new_unchecked` は試験用）。
+
+### 試験の対応件数
+
+- C# `ClipTrim.Storage.Tests` 176 件を 1:1 移植し `tests/` 5 バイナリ 175 件
+  （atomic_json 4・export_journal 46・inspector_lease_logs 34・learning_stores 39・
+  settings_and_sessions 52）＋ `csharp_compat` 2 件＝177 件。lib 内単体試験 3 件。
+  容量不足注入・長い日本語/絵文字パス・`.tmp` 残骸・破損ファイルの fail-closed・
+  領域消失の再現をすべて含む。
+- `csharp_compat`: `tools/StorageRoundtrip`（C# `ClipTrim.Storage` を
+  ProjectReference する小さな exe、ソリューションには含めない）を使い、
+  同一 fixture を C# が書いて Rust が読む／Rust が書いて C# が読む双方向を確認。
+  settings/session/receipt/example+exclusion/features(.f32)/model+journal の
+  全ストアで OK。Rust 独自キー `PreviewVolume`/`PreviewMuted` は C# 側で無視され、
+  C# が書かない場合は Rust 側が既定値を返すことも固定。exe が無い環境ではスキップ。
+
+### 突き合わせで見つけて直した不具合（実装側の実バグ）
+
+| 不具合 | 原因 | 修正 |
+| --- | --- | --- |
+| `to_o_string` が ticks=0 で "-1969-03-02" | Hinnant の civil 変換が 0000-03-01 基点のままでエポックずれ補正が無かった | `civil_from_days` に +306 日、`days_from_civil` に -306 日のシフトを追加 |
+| `save_now` が容量不足を `Ok(())` で握り潰す | ワーカー応答受信時に内部の `Err` を捨てていた | 内部結果をそのまま返すよう修正（C# と同じく失敗を伝播） |
+| `abort` がジャーナル削除失敗を握り潰す | C# は `IOException` を伝播するのに Rust は `Ok` を返していた | 失敗を伝播するよう修正 |
+| ログライター系 12 件が file not found | `RotatingLogWriter`/`AsyncLogWriter` が出力先ディレクトリを作らなかった | 書き込み前に `create_dir_all` を追加 |
+
+### Windows 固有で判断したこと
+
+- 置換は `ReplaceFileW`（`REPLACEFILE_IGNORE_MERGE_ERRORS` 等 C# と同じフラグ）と
+  `MoveFileExW`（`MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH`）を
+  対象の有無で使い分け。共有違反は C# と同じ間隔・回数で再試行。
+- 260 文字超の長パスは `\\?\` verbatim 形式で開く（std fs が verbatim をそのまま通す）。
+  深さ判定は UTF-16 要素数 > 260（UTF-8 バイト長ではない）。
+- ジャーナル更新の共有は `CreateMutexW`（`Local\ClipTrim.Journal.<sha>`）。
+  タイムアウト・破棄済みを C# と同じ `ExportJournalUnavailableReason` に写像。
+- 試験注入の `set_temp_stream_factory` はプロセス全域の静的のため、並列試験が互いの
+  注入を消さないよう `INJECTION_LOCK` mutex + `InjectionGuard`（Drop で解除・
+  poison 復旧）にした。
+
+### 検証
+
+- `tools\rust-check.ps1` 全合格: build 警告 0（`-D warnings`）・clippy `-D warnings` ・
+  `fmt --check` ・test 全成功（workspace 全体 217 件。storage 移植試験 177 + lib 3 +
+  core 25 + app 7 + media 0・doc-test 0）。
+- C# 側差分ゼロ（`git status` で確認）。`tools/StorageRoundtrip` は追加した
+  ハーネスで既存 C# コードは触らない。
+- rustc 1.98.1 が増分コンパイルで 1 度 ICE（incremental dep_graph 破損）。
+  `CARGO_TARGET_DIR` の incremental キャッシュ削除で解消（コードの問題ではない）。
+
