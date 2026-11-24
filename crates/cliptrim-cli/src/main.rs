@@ -5,6 +5,8 @@
 //! 終了コード（C# `Program` と同じ）: 0=成功 / 2=検証失敗 / 1=実行エラー。
 //! 使い方エラーも 1（C# は CliUsageException を 1 で返す）。
 
+mod learn;
+
 use std::collections::{HashMap, HashSet};
 use std::process::ExitCode;
 
@@ -61,8 +63,15 @@ fn run(args: &[String]) -> u8 {
                 EXIT_ERROR
             }
         },
-        "export" | "verify" | "learn" => {
-            eprintln!("エラー: このコマンドはまだ実装されていません（R4〜R5 で実装予定）");
+        "learn" => match learn::run(&line) {
+            Ok(code) => code,
+            Err(error) => {
+                eprintln!("エラー: {error}");
+                EXIT_ERROR
+            }
+        },
+        "export" | "verify" => {
+            eprintln!("エラー: このコマンドはまだ実装されていません（R4 で実装予定）");
             EXIT_ERROR
         }
         _ => {

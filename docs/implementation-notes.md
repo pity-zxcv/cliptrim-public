@@ -1694,3 +1694,129 @@ R5 のブランチは R1b・R2・R3 より前から分かれていたため、�
   R5 の偽パイプサーバー・プロセス制御・`with_watchdog`）。
 - `MediaToolKind::Mpv` を列挙に追加（R5 由来）。
 
+## 0ae. Rust R5b: 学習パイプライン（記録・学習・提案・cli learn）（2026-11-25）
+
+学習を「動く仕組み」にする部分を移植した。新クレート `cliptrim-learn` に
+サービス層を置き、`cliptrim-cli` に `learn` 副コマンド（status/import/eval/
+train/suggest）を C# と同じ引数・同じ JSON で実装した。C# 側は無変更。
+
+### 構成（`crates/cliptrim-learn`）
+
+- `shared_task` — C# のホット `Task<T>` 相当。`SharedTask::spawn`（body +
+  on_done）、`wait`/`wait_timeout`/`wait_cancel`（20ms ポーリング）、
+  `WaitOutcome::{Done,Timeout,Cancelled}`。
+- `signal_cache` — `LearningSignalCache`（LRU 3 件、抽出は単一ランナーで直列化、
+  実体キー = パス+サイズ+更新時刻の `key_of`）。抽出は注入クロージャ
+  `SignalExtractor`（`Fn(&PacketIndex)->Result<BaseSignals,TaskFailure>`）で、
+  media への依存を型の外に出した。
+- `recorder` — `LearningRecorder`（C# `LearningRecorder`）。保存成功を
+  `record_commit(&ExportPlan, &ExportRunResult)` で受けて学習例を更新・
+  特徴を非同期で永続化・提案との差分（`note_suggestion`/`PendingSuggestion`）
+  とずれ統計の埋め直し。**範囲が 2 つ以上の保存は学習例にしない**
+  （除外理由 `MultipleRanges`。v3 ルール・ui-spec v4 §13.1-12）。
+  記録対象外（実体キー）は `set_training_excluded` で尊重。スキップは記録
+  しない。全経路 fail-open（失敗しても保存を止めない）。
+- `trainer` — `LearningTrainer`（C# `LearningTrainer`）。単一実行 +
+  保留 1 件の合体（`train_once` で最新データへ追いつく）、`DataSignature`
+  変化検知、採否 → `ModelStore` 保存 → 世代の鎖 append + `prune(3)`。
+- `suggestion` — `LearningSuggestionService`（C# `LearningSuggestionService`）。
+  `suggest`（`SuggestionTask` を即返す非同期）/`suggest_blocking`/`warm_up`、
+  自動化レベル評価と `cap`、除外トグル、`panel()`（LearningPanelView）/
+  `current()`（LearningStatus）、`rollback_model`/`forget_all`/
+  `invalidate_model`、ログ行とステータス通知。
+- `settings` — `AppSettingsAutomationLevels`（`AppSettingsStore` →
+  `AutomationLevelSettingsSource` のアダプタ。cap 変更を `changed` フックで
+  サービスへ伝える）。
+- `prefetch` — `PrefetchCoordinator`（レベル 3 で次の録画を先に計算する
+  キュー。索引→基礎信号→推論まで先回り、UI 側は `try_take` で取得）。
+- `status` — `learning_summary`（学習本数・収集中か・提案をそのまま保存した
+  割合・残す長さの分布と「たいてい X〜Y 秒」の帯 = UI のピル/ポップオーバー用）。
+- `export_service` — `LearningExportService`（保存ランナーを包む装飾。
+  成功結果を recorder へ渡す口。export 本体は R4 の範囲で、`ExportRunner`
+  クロージャを注入する形にして R4 の型に依存しない）。
+- `convert` — storage DTO（`LearningExample`/`TrainedModel`/`DecoderParameters`
+  等）と core の学習型の相互変換。`DateTimeOffset` は core / storage で
+  2 系統あるためここで橋渡しする。
+
+### `cliptrim-cli` の `learn`
+
+`status`/`import`/`eval`/`train`/`suggest` を C# `LearnCommand` と同じ引数・
+同じ JSON で実装（`crates/cliptrim-cli/src/learn.rs`）。`train` は
+評価 → 採否 → 保存 → 世代の鎖まで CLI で完結（`--force` で採否を飛ばす）。
+`import` は sessions+receipts から保存済みを取り込む（他は `learning/` 直下
+だけを対象にする）。
+
+### C# とのバイト一致で直した点（`cliptrim-storage::atomic_json`）
+
+System.Text.Json（`WriteIndented = true`）と serde_json の出力差を
+`serialize()` の 1 か所で吸収した。すべての原子的 JSON 書き込み
+（examples/features/models/generations/sessions/receipts/…）に効く:
+
+- **整数値の浮動小数は小数点無し**（STJ は `0`/`1`、serde_json は `0.0`/`1.0`
+  と書く）。`to_value` 後に整数の f64 を i64 として出す。
+- **構造上の改行は CRLF**（STJ は Windows で `\r\n`）。文字列値中の `\n` は
+  エスケープ済みなので実改行は構造上のものだけ。
+- 結果、同じ学習データから学習したモデルファイルが C# と内容一致
+  （`CreatedAt` を除き全行一致、`bytes.models` の差分 0）。
+
+### 試験
+
+- `cliptrim-learn` 移植試験 **48 件**（C# Integration の 1:1 対応）:
+  `recorder_tests` 20（LearningRecorderTests）、`loop_tests` 5
+  （LearningLoopTests）、`async_suggestion_tests` 7
+  （LearningAsyncSuggestionTests。`Gate` = Mutex+Condvar で抽出器を塞ぐ）、
+  `continuation_tests` 11（LearningContinuationTests。レベル遷移・キャップ・
+  単一実行合体・fail-open 例外注入）、`serving_path_tests` 1
+  （BoostedTrees の保存→再読込→提案の一致）、`eval_path_tests` 4
+  （LearningEvalPathTests）。共通素材は `tests/common/`（`synthetic` +
+  `dotnet_random` を core の試験から複写、`helpers` に 6 セグメント
+  `signals(seed)` を集約）。
+- `cliptrim-cli` **8 件**: `cli_learn_train_tests` 4（CliLearnTrainTests.cs の
+  移植。実バイナリを子プロセスで呼び JSON を読む）、`learn_differential` 4
+  （下記）。共有の種まき道具は `tests/common/mod.rs`。
+
+### 差分試験（C# vs Rust）
+
+`learning/examples`+`learning/features` をストア経由で同じ内容に種まきし、
+C# `cliptrim.dll` と Rust バイナリの出力 JSON をキー単位で比較（揮発キー:
+`modelId`/`learningDirectory`/`source`/`capturedAt`/`elapsedMs`）:
+
+- `learn status` / `learn eval`: 同じ `--data-dir` を読むだけ → **全一致**。
+- `learn train`: 同じ内容の 2 ディレクトリで学習 → JSON 一致、学習後の
+  `status`（`bytes.models` まで）も一致。
+- `learn suggest`: 両側で学習したモデル + 合成素材（ffmpeg 生成）で
+  `ranges`/`model`/`segments` 一致。
+- worktree では `.dotnet`/bin が無いので、`git rev-parse --git-common-dir`
+  の親（主チェックアウト）の SDK とビルド済み `cliptrim.dll` に
+  フォールバックする経路を足した（`CLIPTRIM_DOTNET`/`CLIPTRIM_KEEP_DIFF`
+  の環境変数も用意）。
+
+### 決めたこと・fail-open の確認方法
+
+- **範囲 2 つ以上の保存は学習例にしない**（`MultipleRanges` として除外理由を
+  残す）。この版の C# 試験は複数範囲を記録する古い期待を持つので、
+  移植では v3 ルールに合わせて期待を書き換えた。
+- fail-open は「例外注入」で機械確認: continuation_tests で抽出器・ストアが
+  panic/Err を返す経路を植え、提案が空・保存が止まらない・ステータス通知が
+  継続することを確認（C# と同じ注入点）。
+- `-0.0` が JSON で `-0.0` と出るのを防ぐため `learn status` の丸め
+  （`round`）で +0.0 に正規化（C# は `0` と出る）。
+
+### 申し送り
+
+- **U2（画面接続）**: `LearningSuggestionService::new(examples, features,
+  models, Some(levels), cache)` + `AppSettingsAutomationLevels::new(store)` を
+  組み立てれば Backend の口になる。ピルは `current()`、ポップオーバーは
+  `panel()`、先回りは `PrefetchCoordinator::update`/`try_take`、
+  「学習データを消去」は `forget_all`、巻き戻しは `rollback_model`。
+  状態表示の帯・割合は `status::learning_summary`。
+- **R4（export）**: 記録係の口は `LearningRecorder::record_commit(&ExportPlan,
+  &ExportRunResult)`（core の共有型。R4 固有型に依存しない）。包み方は
+  `export_service::LearningExportService`（`ExportRunner` クロージャを装飾）
+  を使うか、保存成功点から `record_commit` を直接呼ぶかのどちらでもよい。
+  `note_suggestion` は提案表示時、`set_training_excluded` は実体キーでの
+  記録対象外切替時に呼ぶ。
+- **差分試験の拡張**: `learn import`（sessions+receipts が必要）と実素材の
+  suggest は未対象。`CLIPTRIM_KEEP_DIFF=1` で突き合わせ後のディレクトリを
+  残せる（models/generations の手検証用）。
+

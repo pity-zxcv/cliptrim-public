@@ -895,8 +895,11 @@ name = "cliptrim-cli"
 version = "0.1.0"
 dependencies = [
  "cliptrim-core",
+ "cliptrim-learn",
  "cliptrim-media",
+ "cliptrim-storage",
  "serde_json",
+ "uuid",
 ]
 
 [[package]]
@@ -912,6 +915,18 @@ dependencies = [
  "serde_json",
  "sha2 0.11.1",
  "thiserror 2.0.21",
+ "uuid",
+]
+
+[[package]]
+name = "cliptrim-learn"
+version = "0.1.0"
+dependencies = [
+ "cliptrim-core",
+ "cliptrim-storage",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
  "uuid",
 ]
 

@@ -8,6 +8,7 @@ members = [
     "crates/cliptrim-core",
     "crates/cliptrim-media",
     "crates/cliptrim-storage",
+    "crates/cliptrim-learn",
     "crates/cliptrim-cli",
     "crates/cliptrim-app",
 ]
@@ -21,6 +22,7 @@ edition = "2024"
 cliptrim-core = { path = "crates/cliptrim-core" }
 cliptrim-media = { path = "crates/cliptrim-media" }
 cliptrim-storage = { path = "crates/cliptrim-storage" }
+cliptrim-learn = { path = "crates/cliptrim-learn" }
 
 serde = { version = "1", features = ["derive"] }
 # preserve_order: C# 版 CLI・保存 JSON が宣言順で書くため、キー順を合わせる。
