@@ -14,6 +14,13 @@
 $ErrorActionPreference = "Stop"
 Set-Location (Split-Path $PSScriptRoot -Parent)
 
+# rustc crashed (0xc0000005 / 0xc0000374) several times only when run through sccache.
+# Bypass the wrapper unless CLIPTRIM_USE_SCCACHE=1.
+if ($env:CLIPTRIM_USE_SCCACHE -ne "1") {
+    $env:RUSTC_WRAPPER = ""
+    $env:CARGO_BUILD_RUSTC_WRAPPER = ""
+}
+
 if (-not $env:CARGO_TARGET_DIR) {
     # One target dir per checkout (worktrees build in parallel and must not overwrite each other).
     $root = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path.ToLowerInvariant()
