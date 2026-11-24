@@ -1151,3 +1151,75 @@ Rust + GPUI への全面移行の第 1 段階（docs/rust-rewrite-plan.md）。C
 - `tools\rust-check.ps1` 全合格: build 警告 0（`-D warnings`）・clippy `-D warnings` ・
   `fmt --check` ・test 32 件全成功（core 25 + app 7）。
 
+## 0w. Rust R1b: Learning の移植（2026-11-24）
+
+R1 の学習側（`src/ClipTrim.Core/Learning`）を `crates/cliptrim-core/src/learning/` へ手書き移植。
+外部 ML クレートは使わず、浮動小数の演算順を C# と揃えた（決定性の不変条件）。
+R1a（編集・保存計画）は別ワークストリーム。C# 側は無変更。
+
+### 移植した構成（C# → Rust）
+
+- `features`: `FeatureBuilder`/`RecordingFeatures`/`RecordingFeatureContext`。
+  行は C# と同じ `float`（f32）。0r の修正（信号系特徴の録画内正規化）を再現。
+- `models`: `logistic`（IRLS、L2 正則化。`MINIMUM_EXAMPLES=8`）、`trees`
+  （勾配ブースティング木、早期打ち切り 15 巡。`MINIMUM_EXAMPLES=20`）、`prior`
+  （層 A 位置の癖。FromEnd/FromStart の両帯域カウント）、`shape`
+  （ClipShapeStatistics。`NOISE_GUARD_MEDIAN_FRACTION=0.25`）、`matrix`
+  （`SegmentMatrix`、層 A は対数オッズ列）、`SegmentScorer` trait ＋ `Scorer` enum。
+- `decoder`: 2 状態 Viterbi（w_keep は捨てる側のコストに掛ける向きを 0r どおり再現）
+  ＋後処理（最短長・隙間結合・本数上限）。
+- `trainer`: `Prepare` → 特徴量 → 層 A 基準選択 → 層 B 候補 → 録画単位 LOO-CV →
+  復号格子探索 → 採否（`RejectionMargin=0.02`）。C# の `Parallel.For` は
+  out-of-fold への書き込みだけなので直列で同一結果（完全決定性）。
+- `evaluation`: `EvaluationMetrics`/`EvaluationAccumulator`/`Compare`/LORO 分割。
+- `automation_policy`: 直近実績の集計 → 自動化レベル判定。
+- `examples`: `LearningExample`/`LearningRange`/`merge`/`is_trainable`（C# と同じ
+  「範囲 1 つ以上＋未除外」。v3 の「範囲 2 つ以上は学習例にしない」は作成入口の判定。
+  判定関数は `ClipSet` 側が R1a で置く予定 → **関数名は `has_multiple_ranges` で合わせる**。
+  `LearningExample::has_multiple_ranges` に同名で置いて試験で固定済み）。
+- `datetime`: .NET `DateTimeOffset` 相当（tick 内部表現。"O" 形式と
+  `model-yyyyMMddHHmmss` の ID を C# と同じ文字列で生成）。
+- `model_file`（private）: C# `ModelStore` の JSON を serde で読み書き。
+  `FeatureSchemaVersion` 不一致・破損は `None`（fail-open）。
+
+### 試験（C# 側を 1:1 移植 + 差分試験）
+
+- `tests/common/`: `dotnet_random`（.NET `new Random(seed)` の減算式互換を厳密移植）
+  と `synthetic`（`SyntheticRecording` の移植）を共有。
+- `segment_grid_tests`（16）/`decoder_tests`（9 = SegmentGrid + DecoderContract +
+  MinimumLength）/`logistic_optimization_tests`（2）/
+  `boosted_trees_regression_tests`（4）/`cross_recording_feature_tests`（3）/
+  `trainer_tests`（14 = Adoption + Hardening + v3 範囲ルール固定）/
+  `automation_policy_tests`（19）/`differential_tests`（4）+ lib 単体試験 28。
+  **計 99 件、全成功。**
+- C# 差分突き合わせ: 一時の C# 出力テスト（`tests/ClipTrim.Core.Tests` に置いて実行後に
+  削除。C# ツリーは無変更）で `SyntheticRecording.Create(30, seed: 777, 120s)` →
+  `Trainer.Train` → 推論・復号までの全中間値を
+  `crates/cliptrim-core/tests/differential/synthetic_seed777.json`（約 2.9 MB）へ出力。
+- 一致したもの: `Random(777).NextDouble()` の列、全 30 録画の特徴量行列（f32）、
+  キープマスク、`updatedAt` の tick、学習結果（採用 = BoostedTrees、
+  clipRecall 0.9634146341463414 / clipPrecision 0.9875 / TP 79・FN 3・FP 1 / F2 0.9681…）、
+  候補 3 種の metrics・decoder、モデルの mean/scale/nodes/treeRoots/treeWeights/
+  initialLogit、reasons（日本語文字列含む）、各録画の推論確率・復号範囲・信頼度。
+- 許容誤差: 整数・bool・PTS は完全一致。浮動小数は超越関数の 1 ulp 差を想定して
+  f64 は 1e-9、f32 は 1e-6（実測ではこれを大きく下回る差で一致）。
+
+### 決めたこと・ハマり
+
+- `serde_json` は `cliptrim-core` の `[dependencies]` へ移動（モデル JSON は lib 側で読む）。
+- `DateTimeOffset::civil_local` の時刻計算が 100 倍ずれていた（tick→時の除数
+  `3_600*TICKS_PER_SECOND`）— 移植テストで捕捉して修正。
+- clippy で `!(x > 0)` が `neg_cmp_op_on_partial_ord` になる。C# の `!(x > 0)` は
+  NaN で `x <= 0` と結果が変わる防御的ガードなので、書き換えず
+  `learning/mod.rs` のモジュール内 allow（理由をコメント添え）で対応。
+  `needless_range_loop`（番号自体が意味を持つ移植ループ）・`too_many_arguments`
+  （`from_parts` の C# 引数並び）も同様にモジュール内 allow。
+- `TrainerOptions` は record → pub フィールドの構造体＋`Default` 実装に写した。
+- worktree に `.dotnet` SDK が無いため、C# 側の実行は本体 checkout の
+  `.dotnet\dotnet.exe`（10.0.403、global.json と同一）を使った。
+
+### 検証
+
+- `tools\rust-check.ps1` 全合格: build 警告 0・clippy `-D warnings` ・`fmt --check`・
+  test 全成功（cliptrim-core 99 件）。
+
