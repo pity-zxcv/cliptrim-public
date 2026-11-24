@@ -304,3 +304,7 @@ pub fn source() -> SourceIdentity {
         "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
     )
 }
+
+// 学習試験（R1b）の共通ヘルパー: C# System.Random 互換と合成録画
+pub mod dotnet_random;
+pub mod synthetic;

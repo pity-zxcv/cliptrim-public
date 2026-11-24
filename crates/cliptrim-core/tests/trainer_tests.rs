@@ -1,0 +1,370 @@
+//! 学習一式の試験（C# `TrainerAdoptionTests` + `TrainerHardeningTests` の移植）。
+//!
+//! - 採用判定（チャンピオン/チャレンジャー。docs/auto-cut-learning-plan.md §5.5）。
+//!   新モデルが現行より 0.02 以上悪ければ据え置き、それ以外は採用。
+//! - 境界条件・採否・完全決定性。録画単位の交差検証は各折が全体より 1 本少ない。
+//!   下限ちょうどの本数でも全折が評価されること、スキーマ版アップグレードで
+//!   過去の学習例・現行モデルが正しく扱われることを固定する。
+
+mod common;
+
+use cliptrim_core::learning::evaluation::EvaluationMetrics;
+use cliptrim_core::learning::features;
+use cliptrim_core::learning::models::logistic;
+use cliptrim_core::learning::models::trees;
+use cliptrim_core::learning::trainer::{self, TrainerOptions, TrainingInput};
+use cliptrim_core::learning::{DateTimeOffset, TrainedModelKind};
+
+use common::synthetic;
+
+/// C# テストの `Now`（2026-11-13 09:00 +09:00 → UTC 00:00）。
+fn now() -> DateTimeOffset {
+    DateTimeOffset::from_local(2026, 11, 13, 9, 0, 0, 9 * 60)
+}
+
+fn make_input(count: usize, seed: i32) -> TrainingInput {
+    let samples = synthetic::create(count, seed, 20.0, false);
+    TrainingInput::from(
+        samples.iter().map(|s| s.example.clone()).collect(),
+        samples.iter().map(|s| s.signals.clone()).collect(),
+    )
+}
+
+fn logistic_only_options() -> TrainerOptions {
+    TrainerOptions {
+        maximum_trees: 30,
+        enable_boosted_trees: false,
+        ..TrainerOptions::default()
+    }
+}
+
+// ---- TrainerAdoptionTests ----
+
+#[test]
+fn 現行より0_02以上悪ければ据え置き() {
+    let cases: &[(f64, f64, bool)] = &[
+        (0.80, 0.80, false),  // 同じ成績 → 採用
+        (0.80, 0.79, false),  // 0.01 低いだけ → 採用
+        (0.80, 0.781, false), // 0.019 低いだけ → 採用
+        (0.80, 0.779, true),  // 0.021 低い → 据え置き
+        (0.80, 0.70, true),   // 0.10 低い → 据え置き
+    ];
+    for &(champion_recall, challenger_recall, expected_worse) in cases {
+        let champion = EvaluationMetrics {
+            clip_recall: champion_recall,
+            ..EvaluationMetrics::empty()
+        };
+        let challenger = EvaluationMetrics {
+            clip_recall: challenger_recall,
+            ..EvaluationMetrics::empty()
+        };
+
+        assert_eq!(
+            expected_worse,
+            trainer::is_worse(&challenger, &champion),
+            "champion={champion_recall} challenger={challenger_recall}"
+        );
+    }
+}
+
+#[test]
+fn 据え置きの余裕は0_02() {
+    // 計画書 §5.5 の値（0.02）。ここを変えると「少し悪くなっただけ」で現行を捨て始める。
+    assert!((trainer::REJECTION_MARGIN - 0.02).abs() < 1e-6);
+}
+
+#[test]
+fn 現行モデルが良すぎるとチャレンジャーは採用されない() {
+    let input = make_input(8, 4242);
+    let options = logistic_only_options();
+
+    let first = trainer::train(&input, None, now(), Some(&options));
+    let first = first.expect("学習が成功する");
+    assert!(first.accepted, "現行モデルが無いので最初のモデルは採用する");
+
+    // 現行がチャレンジャーより 0.5 も良ければ据え置き。合成データでは層 B-1 が再現率 1.0 に
+    // 届くので「0.99」のような実測っぽい値では差が付かない。比較は保存された数値同士でしか
+    // ないので、チャレンジャーの成績を必ず上回る値を置く。
+    let mut strong_champion = first.model.clone();
+    strong_champion.metrics.clip_recall += 0.5;
+    let rejected = trainer::train(&input, Some(&strong_champion), now(), Some(&options));
+
+    let rejected = rejected.expect("学習が成功する");
+    assert!(!rejected.accepted);
+    assert!(rejected.reason.contains("据え置き"));
+    // モデル自体は作れている（捨てているのは採用だけ）。
+    assert!(rejected.model.is_valid());
+}
+
+#[test]
+fn 現行モデルが悪ければチャレンジャーを採用する() {
+    let input = make_input(8, 4242);
+    let options = logistic_only_options();
+
+    let first = trainer::train(&input, None, now(), Some(&options));
+    let first = first.expect("学習が成功する");
+
+    // 現行が 0.0（学習できていない）なら、同じ分割のチャレンジャーを使う。
+    let mut weak_champion = first.model.clone();
+    weak_champion.metrics.clip_recall = 0.0;
+    let accepted = trainer::train(&input, Some(&weak_champion), now(), Some(&options));
+
+    let accepted = accepted.expect("学習が成功する");
+    assert!(accepted.accepted);
+    assert!(!accepted.reason.contains("据え置き"));
+}
+
+#[test]
+fn 同じデータなら同じモデルになる() {
+    let input = make_input(8, 4242);
+    let options = logistic_only_options();
+
+    let left = trainer::train(&input, None, now(), Some(&options));
+    let right = trainer::train(&input, None, now(), Some(&options));
+
+    let left = left.expect("学習が成功する");
+    let right = right.expect("学習が成功する");
+    assert_eq!(left.model.model_id, right.model.model_id);
+    assert!((left.model.metrics.clip_recall - right.model.metrics.clip_recall).abs() < 1e-9);
+    assert_eq!(left.model.weights, right.model.weights);
+    assert_eq!(left.model.decoder, right.model.decoder);
+}
+
+// ---- TrainerHardeningTests ----
+
+#[test]
+fn ちょうど8本でも層b1の交差検証が全8録画で評価される() {
+    let input = make_input(logistic::MINIMUM_EXAMPLES, 4242);
+    let result = trainer::train(&input, None, now(), Some(&logistic_only_options()));
+
+    let result = result.expect("学習が成功する");
+    // 以前は全体 8 本で学習できるのに各折が 7 本で Train が null を返し、
+    // 録画数 0 の空評価が候補に載っていた。
+    let logistic_candidates: Vec<_> = result
+        .candidates
+        .iter()
+        .filter(|candidate| candidate.kind == TrainedModelKind::Logistic)
+        .collect();
+    assert_eq!(1, logistic_candidates.len());
+    assert_eq!(
+        logistic::MINIMUM_EXAMPLES as i32,
+        logistic_candidates[0].metrics.recording_count
+    );
+}
+
+#[test]
+fn ちょうど20本でも層b2の交差検証が全20録画で評価される() {
+    let input = make_input(trees::MINIMUM_EXAMPLES, 4242);
+    let options = TrainerOptions {
+        maximum_trees: 10,
+        ..TrainerOptions::default()
+    };
+    let result = trainer::train(&input, None, now(), Some(&options));
+
+    let result = result.expect("学習が成功する");
+    let tree_candidates: Vec<_> = result
+        .candidates
+        .iter()
+        .filter(|candidate| candidate.kind == TrainedModelKind::BoostedTrees)
+        .collect();
+    assert_eq!(1, tree_candidates.len());
+    assert_eq!(
+        trees::MINIMUM_EXAMPLES as i32,
+        tree_candidates[0].metrics.recording_count
+    );
+}
+
+#[test]
+fn 旧スキーマ版の学習例も基礎信号から現行特徴で学習できる() {
+    let samples = synthetic::create(logistic::MINIMUM_EXAMPLES, 5150, 20.0, false);
+    // 特徴量 v1 の時代に記録された学習例。基礎信号は加工前に近い形で保存してあるので、
+    // FeatureBuilder が現在の v2 の特徴量を作り直せる。
+    let examples: Vec<_> = samples
+        .iter()
+        .map(|s| {
+            let mut example = s.example.clone();
+            example.feature_schema_version = 1;
+            example
+        })
+        .collect();
+    let signals: Vec<_> = samples.iter().map(|s| s.signals.clone()).collect();
+    let input = TrainingInput::from(examples.clone(), signals);
+
+    assert_eq!(examples.len(), trainer::prepare(&input).len());
+
+    let result = trainer::train(&input, None, now(), Some(&logistic_only_options()));
+
+    let result = result.expect("学習が成功する");
+    assert_eq!(
+        features::FEATURE_SET_VERSION,
+        result.model.feature_schema_version
+    );
+    assert!(result.model.is_valid());
+}
+
+#[test]
+fn 不正なスキーマ版の学習例は学習から除外する() {
+    for version in [0, -1] {
+        let samples = synthetic::create(4, 6161, 20.0, false);
+        let examples: Vec<_> = samples
+            .iter()
+            .enumerate()
+            .map(|(index, s)| {
+                let mut example = s.example.clone();
+                if index == 0 {
+                    example.feature_schema_version = version;
+                }
+                example
+            })
+            .collect();
+        let signals: Vec<_> = samples.iter().map(|s| s.signals.clone()).collect();
+
+        let prepared = trainer::prepare(&TrainingInput::from(examples.clone(), signals));
+
+        assert_eq!(examples.len() - 1, prepared.len());
+        assert!(
+            !prepared
+                .iter()
+                .any(|item| item.example.feature_schema_version == version)
+        );
+    }
+}
+
+#[test]
+fn 未来のスキーマ版の学習例は学習から除外する() {
+    let future = features::FEATURE_SET_VERSION + 1;
+    let samples = synthetic::create(4, 6162, 20.0, false);
+    let examples: Vec<_> = samples
+        .iter()
+        .enumerate()
+        .map(|(index, s)| {
+            let mut example = s.example.clone();
+            if index == 0 {
+                example.feature_schema_version = future;
+            }
+            example
+        })
+        .collect();
+    let signals: Vec<_> = samples.iter().map(|s| s.signals.clone()).collect();
+
+    let prepared = trainer::prepare(&TrainingInput::from(examples.clone(), signals));
+
+    assert_eq!(examples.len() - 1, prepared.len());
+    assert!(
+        !prepared
+            .iter()
+            .any(|item| item.example.feature_schema_version == future)
+    );
+}
+
+#[test]
+fn 旧スキーマの現行モデルは比較対象にせず新モデルを採用する() {
+    let input = make_input(logistic::MINIMUM_EXAMPLES, 7777);
+    let options = logistic_only_options();
+
+    let first = trainer::train(&input, None, now(), Some(&options));
+    let first = first.expect("学習が成功する");
+
+    // 旧スキーマのモデルは推論に使えない（is_valid が false）。再現率 0.99 の強い現行が
+    // いても比較対象にしないので、新しい有効モデルは必ず採用される。
+    let mut old_champion = first.model.clone();
+    old_champion.feature_schema_version = features::FEATURE_SET_VERSION - 1;
+    old_champion.metrics.clip_recall = 0.99;
+    assert!(!old_champion.is_valid());
+
+    let result = trainer::train(&input, Some(&old_champion), now(), Some(&options));
+
+    let result = result.expect("学習が成功する");
+    assert!(result.accepted);
+}
+
+#[test]
+fn 無効な現行モデルも比較対象にせず新モデルを採用する() {
+    let input = make_input(logistic::MINIMUM_EXAMPLES, 8888);
+    let options = logistic_only_options();
+
+    let first = trainer::train(&input, None, now(), Some(&options));
+    let first = first.expect("学習が成功する");
+
+    // 壊れたモデル（列数の齟齬で is_valid が false）も比較対象にしない。
+    let mut broken_champion = first.model.clone();
+    broken_champion.column_count += 1;
+    broken_champion.metrics.clip_recall = 0.99;
+    assert!(!broken_champion.is_valid());
+
+    let result = trainer::train(&input, Some(&broken_champion), now(), Some(&options));
+
+    let result = result.expect("学習が成功する");
+    assert!(result.accepted);
+}
+
+#[test]
+fn 直列の交差検証は何度走らせても完全に同じ結果になる() {
+    // 20 本（C# では並列の閾値を超え、層 B-2 も候補に入る）。
+    // 各回で係数・指標・復号パラメーター・候補の成績が一致すること。
+    let input = make_input(trees::MINIMUM_EXAMPLES, 31337);
+    let options = TrainerOptions {
+        maximum_trees: 10,
+        ..TrainerOptions::default()
+    };
+
+    let first = trainer::train(&input, None, now(), Some(&options));
+    let first = first.expect("学習が成功する");
+
+    for _ in 0..2 {
+        let again = trainer::train(&input, None, now(), Some(&options));
+        let again = again.expect("学習が成功する");
+
+        assert_eq!(first.model.model_id, again.model.model_id);
+        assert_eq!(first.model.kind, again.model.kind);
+        assert_eq!(first.model.anchor, again.model.anchor);
+        assert_eq!(first.model.metrics, again.model.metrics);
+        assert_eq!(first.model.baseline_metrics, again.model.baseline_metrics);
+        assert_eq!(first.model.decoder, again.model.decoder);
+        assert_eq!(first.model.mean, again.model.mean);
+        assert_eq!(first.model.scale, again.model.scale);
+        assert_eq!(first.model.weights, again.model.weights);
+        assert_eq!(first.model.initial_logit, again.model.initial_logit);
+        assert_eq!(first.model.learning_rate, again.model.learning_rate);
+        assert_eq!(first.model.nodes, again.model.nodes);
+        assert_eq!(first.model.tree_roots, again.model.tree_roots);
+        assert_eq!(first.model.tree_weights, again.model.tree_weights);
+        assert_eq!(first.accepted, again.accepted);
+
+        assert_eq!(first.candidates.len(), again.candidates.len());
+        for (a, b) in first.candidates.iter().zip(again.candidates.iter()) {
+            assert_eq!(a.kind, b.kind);
+            assert_eq!(a.metrics, b.metrics);
+            assert_eq!(a.decoder, b.decoder);
+            assert_eq!(a.selected, b.selected);
+        }
+    }
+}
+
+// ---- v3 の範囲ルール（docs/rust-rewrite-plan.md）----
+// 範囲が 2 つ以上の録画は学習例にしない。判定は「学習例を作る入口」（ClipSet 側、R1a の担当）
+// で行う。ここでは判定関数 `LearningExample::has_multiple_ranges` を固定する。
+
+#[test]
+fn 範囲が2つ以上ある録画は学習例の作成から除外される() {
+    let samples = synthetic::create(4, 9999, 20.0, false);
+
+    // 範囲 1 つの学習例は作成してよい。
+    let single = samples[0].example.clone();
+    let single = cliptrim_core::learning::LearningExample {
+        kept_ranges: vec![cliptrim_core::learning::LearningRange::new(1000, 2000)],
+        ..single
+    };
+    assert!(!single.has_multiple_ranges());
+    assert!(single.is_trainable());
+
+    // 範囲が 2 つある録画は学習例の作成入口で除外する（判定関数は ClipSet 側）。
+    let multiple = cliptrim_core::learning::LearningExample {
+        kept_ranges: vec![
+            cliptrim_core::learning::LearningRange::new(1000, 2000),
+            cliptrim_core::learning::LearningRange::new(5000, 6000),
+        ],
+        ..single.clone()
+    };
+    assert!(multiple.has_multiple_ranges());
+}

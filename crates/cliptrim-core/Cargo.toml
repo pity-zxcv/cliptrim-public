@@ -7,6 +7,7 @@ description = "ClipTrim core: 有理数の時刻・パケット索引の要素�
 
 [dependencies]
 serde = { workspace = true }
+serde_json = { workspace = true }
 thiserror = { workspace = true }
 num-bigint = { workspace = true }
 num-integer = { workspace = true }
@@ -17,4 +18,3 @@ sha2 = { workspace = true }
 
 [dev-dependencies]
 proptest = { workspace = true }
-serde_json = { workspace = true }
