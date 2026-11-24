@@ -2100,3 +2100,133 @@ cargo-about と about.toml が揃えばそちらで生成する経路も残し�
   vcruntime 等の VC 再頒布は Windows 標準搭載に依存している
   （必要になったら同梱を検討）。
 
+
+## 0ag. Rust U2: 画面を本物の Backend（RealBackend）につなぐ（2026-11-25）
+
+`crates/cliptrim-app` を FakeBackend から本物の処理へつないだ。計算（索引・保存計画・保存・
+検証・強検証・削除ゲート・学習）は書き直さず、media / storage / learn / pipeline の既存部品を
+組み立てるだけにした。FakeBackend は同じ口に合わせて残し、試験と場面づくり（`--fake`）に使う。
+
+### RealBackend の構成（`src/real/`）
+
+- `mod.rs` — 組み立て（`ExportServices`・`FfmpegThumbnailService`・`LearningSuggestionService`・
+  `LearningRecorder`・`LearningTrainer`・`AppSettingsStore` 1 つを共有）と `Backend` の実装。
+  共有の状態（`State`）を Mutex で持ち、結果を置いて `BackendEvent` を積む。`drain_events` は
+  連続する `RecordingsChanged` を 1 つにまとめる
+- `media.rs` — 一覧（`RecordingFolderService`）・probe（ネイティブ → ffprobe）・索引
+  （`NativePacketIndexer` → だめなら `FfprobePacketIndexer`）・帯のサムネイル（キーフレームだけを
+  1 回の ffmpeg で 24 枚）と吹き出しのサムネイル（安全境界すべて、上限 480）・波形（symphonia →
+  ffmpeg）・提案（索引を待って `suggest`、45 秒で打ち切り = 提案なし。fail-open）。裏のスレッド
+  1 本でフォルダーの見張り（2 秒。名前・大きさ・更新時刻の指紋が変わったときだけ「録画中か」まで
+  読む）・一覧の長さ・行のサムネイル・「これから」先頭 3 本の提案の先回り
+- `save.rs` — 保存（cli `export` と同じ順序: 索引 → SHA-256 → core の吸着 → `ExportPlanBuilder` →
+  空きの確認 → `exporter().run` → 標準検証 → receipt）、強検証（1 本ずつ。
+  `ReceiptVerificationService` が receipt を Strong に上げてから Ready）、削除
+  （`ExportServices::remove_source`。プレーヤーが閉じきる前の共有違反 `in-use` だけ 300ms おきに
+  10 回までやり直す）、保存先（設定、無ければリプレイのフォルダーの Clips。`inspect_storage`）
+- `ledger.rs` — 画面専用の控え `app\saved.json`（保存済みの印・範囲・出力・盛り上がり・照合の
+  世代・削除済み）と計画 `app\plans\<planId>.json`（`cliptrim_pipeline::plan_file`。C# `PlanFile`
+  と同じ形）。C# 版は計画をメモリにしか持たず再起動すると片付けられなかったが、これで再起動後も
+  片付けられる。削除の可否は receipt（保存領域）が正本で、控えは根拠にしない
+- `attention.rs` — 枠の外の盛り上がり（C# `DiscardReviewCoordinator` の移植）。提案の「残す」確率
+  0.5 以上（C# は 0.2。片付けのゲートには多すぎた）、モデルが無い時期は残した範囲のどこより音が
+  大きい区間。1 秒以上・最大 5 件
+
+### Backend 口の変更（ui-spec v4 §12・§13.1、U1 の要望）
+
+| 口 | 変更 |
+| --- | --- |
+| `delete_source(path, &RemovalConfirmation)` | 利用者の確認と、片付け画面が見せた照合の世代（`DeletableRecording::verification_generation`）を渡す。違えば拒否 |
+| `dismiss_attention` | 控えに記録（再起動後も残る） |
+| `skip_recording` / `RecordingState::Skipped` | 学習には記録しない。「これから」の末尾に「スキップ」 |
+| `estimate_kept_bytes(path, ranges)` | 索引の圧縮パケット量（core `CapacityEstimator` の `sample_bytes`）。実素材で保存結果と一致（264,476,070 B ≒ 表示 264 MB） |
+| `output_dir()` / `set_last_output_dir` | 保存先の 1 行（既定かどうか・空き・保存できない理由） |
+| `LearningInfo` | `enabled`・`histogram_bounds_seconds`（learn の `LearningSummary` に足した）・`is_collecting()` |
+| `BackendEvent` | `ExportFinished`・`VerificationProgress`・`SourceRemoved` |
+| `ExportRequest.clips[].review` | 範囲ごとの確認済み。**すべて `Approved` でなければ拒否**（手で作った範囲も。§13.1-11） |
+| `thumbnail_at` | キャッシュ方針を明記（0.5 秒刻み → 手前の安全境界の 1 枚、ディスクと録画ごとのメモリ。画面は 96 枚） |
+
+`Controller` は `Box<dyn Backend>` を持つ（ジェネリックをやめた）。
+
+### 画面（§13.1 の残り）
+
+- 範囲の最短は安全境界 1 区間（3 秒をやめた）。プリセットの押下は「その秒数で吸着した位置と一致」
+  でも判定（OBS の 2 秒ごとのキーフレームで「最後の 30 秒」が 32 秒になっても押下に見える）
+- Ctrl+Z / Ctrl+Y（Ctrl+Shift+Z）。いま開いている録画の範囲の編集だけ、50 段、録画を移ると消える。
+  押しただけの枠は段に積まない
+- 索引ができるまで枠と暗がりを出さず「準備しています」。索引のあと提案を最大 2.5 秒待ってから
+  確認再生を始め、遅れて届いた提案は未操作なら置き換えて流し直す
+- 失敗は「これから」に戻して行に「保存できませんでした」、保存できない録画は「この録画は保存
+  できません」で保存を閉じる、削除済みは一覧から外し、削除が終わってから「N 本を削除しました・
+  X 空きました」
+- 一覧の見出しの「D:\obs」と、片付けの上の「保存先 …」の 1 行を押すとフォルダー選択。空き不足は
+  その行に赤で理由
+- 通知のチェックは完了（保存・削除）だけ。録画を開いている画面では操作行の上（下から 84）に出す
+- 学習のピルは無効なら出さず、収集中は灰色の点。分布の黄色は「たいてい」の帯と重なる棒だけ、
+  軸は分布の両端の秒
+- 提案が無い録画では「提案」プリセットを出さない。一覧の行 id は本数ぶん作る（実フォルダーは 60 本）
+
+### mpv
+
+試作の IPC コード（`player/mpv.rs` の自前実装）を捨て、R5 の `MpvPlaybackController` を専用スレッド
+1 本で呼ぶ形にした（シークは位置が届くまで待つ同期 API なので、溜まったシークは最後の 1 つに
+まとめる）。位置は `on_position_changed`。画面の決まり（`--keep-open` など）は
+`additional_arguments` で足した。mpv の場所は `MediaToolLocator::resolve`（`try_resolve` は既定の
+場所 Program Files\MPV Player を見ないので使わない）。削除の前に `PlayerCmd::Unload`（mpv `stop`）
+で元の録画を閉じる。
+
+### 起動（main.rs）
+
+`RealBackend::open_default()`（`%LOCALAPPDATA%\ClipTrim`、`CLIPTRIM_DATA_DIR`）。前回のフォルダーは
+設定の `LastRecordingsDirectory`（storage に追加。C# は知らないキーを無視する）。`--dir` で指定、
+`--fake` で合成データ。実機確認用に `--auto-save N` / `--auto-delete`（利用者と同じゲートを通る
+自動操作）。`CLIPTRIM_DEBUG_EVENTS=1` で Backend の通知を標準エラーへ。
+
+### core 以外の crate への変更（最小限）
+
+- storage `settings`: `LastRecordingsDirectory` と `preview_volume_setting()`（未設定を区別。画面の
+  既定 40% と storage の既定 0.8 が違うため）
+- pipeline: `plan_file`（cli `export_cmd.rs` の PlanFile をそのまま移した。cli は呼ぶだけ。JSON 不変）
+- learn `status`: `histogram_bounds_seconds`（軸の文字と黄色の棒の判定に必要）
+- cli: 上の移設に伴う import の整理だけ
+
+### 実機確認（D:\obs、60 本、1920×1080 120fps HEVC）
+
+実データを汚さないよう、`%LOCALAPPDATA%\ClipTrim` の receipts・sessions（C# 版のデータ）を一時の
+データ置き場へ複製し、保存先も一時フォルダーにした。`cliptrim learn import` で C# のセッションから
+取り込めた学習例は 1 本だけ（強検証済み receipt と対応するのが 1 本）なので、提案は出ず
+「収集中・最後の 30 秒」の fail-open 経路で確かめた。
+
+- 開く → 索引・サムネイル帯・波形 → 確認再生 → 「保存して次へ」→ 保存（264 MB、見積もりと一致）→
+  学習に記録（学習 1 → 2 本）→ 強検証 → 片付けの欄「保存を確かめた 1 本を削除すると 264 MB
+  空きます」→ 片付け画面（盛り上がり 1 か所で削除は閉じる）まで。実素材は削除していない（60 本のまま）
+- 削除まで: D:\obs から小さい 2 本を一時フォルダーへコピーし、別のデータ置き場で保存 → 強検証 →
+  片付け → 削除を 18 秒で通した（クリップ 2 本は残る、通知「2 本を削除しました・66 MB 空きました」）
+- スクリーンショット: `crates/cliptrim-app/screenshots/u2-*.png`（準備中・確認中・確認済み・照合済み・
+  片付け・削除後・学習のポップオーバー、ダーク / ライト）
+- 性能（release、1440×900、`--bench` 3 回、`u2-bench-*.json`）: 端のドラッグ中の 1 フレームの作業時間
+  p50 2.5–2.6 ms / p95 3.5–3.8 ms、フレーム間隔 p50 3.5 ms / p95 4.6–5.1 ms。最初の描画は
+  プロセス生成から 271–287 ms、最初の映像（mpv が最初の位置を報告）593–611 ms
+- 待機中 CPU（1 コア換算、30 秒）: アプリ 2.4%・mpv 0.00%。合成データや空のフォルダーでも 1.3%
+  （画面の 100ms の見回りと描画側の基礎分）で、通知は起動直後の数件しか出ていないことを確かめた
+
+### 試験
+
+- app: 単体 66（model 47・controller 11・fake 7 ほか。最短 = 境界 1 区間、元に戻す 50 段、索引待ち、
+  提案の後着、スキップ、失敗、通知のアイコン、見せた世代の拒否、プレーヤーを閉じてから削除、
+  保存先の変更、プリセットの押下、mpv のシークのまとめ、控え、盛り上がり）
+- app 結合 `tests/real_backend.rs`: 確認の無い保存・記録の無い削除の拒否と設定の持ち越し（常時）、
+  合成素材で開く → 索引 → 見積もり → サムネイル・波形 → 提案なし → 保存 → 強検証 → 再起動 → 世代
+  違いの拒否 → 盛り上がりの「不要」→ 削除 → 削除済みは保存し直せない（`CLIPTRIM_MEDIA_TESTS=1`）
+- storage 1・learn 2 を追加
+
+### 残課題
+
+- 確認再生は U1 のまま「範囲を 3.2 秒でなぞるシーク」。ui-spec §3.3 の「始まり 3 秒を等速 → 中ほど
+  4 倍速 → 終わり 3 秒を等速」の実再生（mpv の速度と位置に従う）にはしていない
+- 実データでは学習例が 1 本しか取り込めず、提案ありの経路は合成の試験と FakeBackend でしか見て
+  いない（モデルが育てば同じ口で出る）
+- 「準備中」（`RecordingState::Preparing`）の行の文言「提案を計算中」は未表示（Rec に状態が無い）
+- 待機中 CPU の基礎分 1.3%（100ms の見回り）は U1 から。イベント駆動の起こし方にすれば下げられる
+- storage の設定読み込みは BOM 付き UTF-8 の settings.json を読めず既定値で開く（実機確認の準備で
+  気づいた。C# は BOM なしで書くので実害は小さい）

@@ -402,6 +402,33 @@ fn preview_volume_and_muted_default_and_round_trip() {
     assert!(reloaded.preview_muted());
 }
 
+#[test]
+fn recordings_directory_and_raw_volume_round_trip() {
+    // U2 で追加した新キー。古い settings.json には無い（None で読む）。
+    let root = TempRoot::new("settings");
+    let paths = create_paths(&root, "recordings-dir");
+    fs::write(settings_path(&paths), "{ \"SchemaVersion\": 1 }").unwrap();
+
+    let store = AppSettingsStore::new(paths.clone());
+    assert_eq!(store.last_recordings_directory(), None);
+    assert_eq!(store.preview_volume_setting(), None);
+
+    store.set_last_recordings_directory(Some(r"D:\obs"));
+    store.set_preview_volume(0.4);
+    store.save();
+    let text = fs::read_to_string(settings_path(&paths)).unwrap();
+    assert!(text.contains("LastRecordingsDirectory"), "{text}");
+
+    let reloaded = AppSettingsStore::new(paths);
+    assert_eq!(
+        reloaded.last_recordings_directory().as_deref(),
+        Some(r"D:\obs")
+    );
+    assert_eq!(reloaded.preview_volume_setting(), Some(0.4));
+    reloaded.set_last_recordings_directory(Some("  "));
+    assert_eq!(reloaded.last_recordings_directory(), None);
+}
+
 // ---------- AppSettingsAutomationTests ----------
 
 #[test]

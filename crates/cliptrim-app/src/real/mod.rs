@@ -1,0 +1,728 @@
+//! 本物の Backend（U2）。media / storage / learn / pipeline の既存部品を組み立てるだけで、
+//! 計算そのもの（索引・保存計画・保存・検証・強検証・削除ゲート・学習）は書き直さない。
+//!
+//! # スレッド
+//!
+//! `Backend` の口はすべてブロックしない（`start_*` は JobId を即返す）。時間のかかる処理は
+//! 専用スレッドで動かし、結果は共有の状態（[`State`]）に置いて [`BackendEvent`] を積む。
+//! 画面は 100ms ごとに `drain_events` で受け取る。
+//!
+//! - 開いた録画: 索引（ネイティブ → だめなら ffprobe）・帯のサムネイル（キーフレームだけを
+//!   1 回の ffmpeg で）・吹き出しのサムネイル（安全境界すべて）・波形（symphonia）・提案（学習）
+//! - 裏の作業（1 本のスレッド）: フォルダーの見張り（2 秒ごと）・一覧の長さ（probe）・行の
+//!   サムネイル・次の録画の提案の先回り（`PrefetchCoordinator` の考え方。上限 3 本）
+//! - 保存: 1 本ずつ（SHA-256 → 計画 → ffmpeg `-c copy` → 標準検証 → receipt）。成功したら
+//!   学習に記録（範囲 1 つのときだけ。fail-open）し、強検証の列に積む
+//! - 強検証: 1 本ずつ（`ReceiptVerificationService`。receipt を Strong に引き上げてから Ready）
+//! - 削除: `ExportServices::remove_source`（receipt・出力・元の実体を照合し直す。fail-closed）
+//!
+//! # データ
+//!
+//! `%LOCALAPPDATA%\ClipTrim`（`CLIPTRIM_DATA_DIR` で差し替え）。C# 版のセッション・receipt・
+//! 学習データをそのまま読む。画面専用の控え（保存済みの印・計画・盛り上がり）は `app\`。
+
+mod attention;
+mod ledger;
+mod media;
+mod save;
+
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
+
+use cliptrim_core::{
+    EligibilityResult, MediaTime, PacketIndex, SourceIdentity, TimeBase, Timestamp,
+};
+use cliptrim_learn::recorder::{IndexFactory, LearningRecorder};
+use cliptrim_learn::shared_task::TaskFailure;
+use cliptrim_learn::signal_cache::LearningSignalCache;
+use cliptrim_learn::suggestion::{
+    AutomationLevelSettings, AutomationLevelSettingsSource, LearningSuggestionService,
+};
+use cliptrim_learn::trainer::LearningTrainer;
+use cliptrim_media::CancelToken;
+use cliptrim_media::analysis::BaseSignalExtractor;
+use cliptrim_media::imaging::FfmpegThumbnailService;
+use cliptrim_media::tools::MediaToolLocator;
+use cliptrim_pipeline::ExportServices;
+use cliptrim_storage::feature_store::FeatureStore;
+use cliptrim_storage::learning_store::LearningExampleStore;
+use cliptrim_storage::model_store::ModelStore;
+use cliptrim_storage::paths::ClipTrimPaths;
+use cliptrim_storage::settings::AppSettingsStore;
+
+use crate::backend::*;
+pub use attention::{Candidate, find as find_attention};
+use ledger::Ledger;
+
+/// 一覧の 1 件（フォルダーを読んだ結果）。
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Listed {
+    pub path: PathBuf,
+    pub file_name: String,
+    pub size: i64,
+    pub last_write: Timestamp,
+    pub is_writing: bool,
+}
+
+/// 開く前に分かる軽い情報（probe）。
+#[derive(Debug, Clone)]
+pub(crate) struct Probed {
+    pub identity: SourceIdentity,
+    pub time_base: TimeBase,
+    pub duration_ticks: i64,
+    pub video: VideoSummary,
+    pub audio_track_count: usize,
+    pub eligibility: EligibilityResult,
+}
+
+impl Probed {
+    pub fn duration(&self) -> MediaTime {
+        MediaTime::new(self.duration_ticks, self.time_base)
+    }
+}
+
+/// 録画 1 本の素材のキャッシュ（大きさ・更新時刻が変わったら捨てる）。
+#[derive(Default)]
+pub(crate) struct MediaEntry {
+    pub key: (i64, i64),
+    pub probe: Option<Probed>,
+    pub probe_failed: bool,
+    pub index: Option<Arc<PacketIndex>>,
+    /// 索引から分かった保存可否（probe の判定に索引の事実を足したもの）。
+    pub index_eligibility: Option<EligibilityResult>,
+    pub index_failed: Option<String>,
+    pub index_running: bool,
+    pub strip: Vec<TimelineThumbnail>,
+    pub strip_running: bool,
+    /// 吹き出しのサムネイル（安全境界の映像 tick → 画像）。
+    pub hover: BTreeMap<i64, ThumbnailImage>,
+    pub row_thumb: Option<ThumbnailImage>,
+    pub row_thumb_tried: bool,
+    pub wave: Option<WaveformData>,
+    pub wave_running: bool,
+    pub suggestion: Option<SuggestionView>,
+    /// 提案の計算が終わった（無しで終わったときも true）。
+    pub sug_done: bool,
+    pub sug_running: bool,
+}
+
+pub(crate) struct JobEntry {
+    pub status: JobStatus,
+    pub cancel: Option<CancelToken>,
+}
+
+/// 強検証の状態（録画ごと）。
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct VerifyEntry {
+    pub state: VerificationState,
+}
+
+#[derive(Default)]
+pub(crate) struct State {
+    pub dir: Option<PathBuf>,
+    pub listing: Vec<Listed>,
+    /// 一覧を読んだときのフォルダーの軽い指紋。
+    pub listing_sig: u64,
+    pub media: HashMap<PathBuf, MediaEntry>,
+    pub current: Option<PathBuf>,
+    pub skipped: HashSet<PathBuf>,
+    pub failed: HashMap<PathBuf, String>,
+    pub exporting: HashMap<PathBuf, ExportState>,
+    pub verify: HashMap<PathBuf, VerifyEntry>,
+    pub jobs: HashMap<u64, JobEntry>,
+    /// 直前の保存で分かった保存先の問題（空き不足など）。保存先を変えるか保存できたら消す。
+    pub output_problem: Option<String>,
+    /// 保存した直後の実行結果（強検証・削除に使う。再起動後は控えから組み立てる）。
+    pub runs: HashMap<PathBuf, cliptrim_core::ExportRunResult>,
+    /// 提案の先回りを済ませた・試みた録画。
+    pub prefetched: HashSet<PathBuf>,
+}
+
+/// 学習（無ければ提案なし・記録なしで動く。fail-open）。
+pub(crate) struct Learning {
+    pub examples: Arc<LearningExampleStore>,
+    pub service: Arc<LearningSuggestionService>,
+    pub recorder: Arc<LearningRecorder>,
+    pub trainer: Arc<LearningTrainer>,
+}
+
+/// `AppSettingsStore` を設定と自動化レベルで 1 つだけ共有する
+/// （`cliptrim_learn::settings::AppSettingsAutomationLevels` はストアを所有するので、
+/// 2 つ作ると互いの保存で上書きし合う）。読むだけの口。
+struct SharedLevels(Arc<AppSettingsStore>);
+
+impl AutomationLevelSettingsSource for SharedLevels {
+    fn current(&self) -> AutomationLevelSettings {
+        use cliptrim_core::learning::AutomationLevel;
+        AutomationLevelSettings {
+            cap: match self.0.automation_level_cap() {
+                1 => AutomationLevel::Suggest,
+                2 => AutomationLevel::Draft,
+                3 => AutomationLevel::Queue,
+                _ => AutomationLevel::Collecting,
+            },
+            thresholds: cliptrim_learn::convert::to_core_thresholds(self.0.automation_thresholds()),
+        }
+    }
+}
+
+pub(crate) struct Shared {
+    pub paths: ClipTrimPaths,
+    pub settings: Arc<AppSettingsStore>,
+    pub locator: Arc<MediaToolLocator>,
+    pub services: Option<ExportServices>,
+    pub thumbs: FfmpegThumbnailService,
+    pub learning: std::sync::OnceLock<Learning>,
+    pub ledger: Ledger,
+    pub st: Mutex<State>,
+    events: Mutex<VecDeque<BackendEvent>>,
+    next_job: AtomicU64,
+    pub shutdown: AtomicBool,
+    /// 裏の作業を起こす（フォルダーが変わった・一覧が変わった）。
+    pub wake: (Mutex<bool>, Condvar),
+    /// 強検証の列（1 本ずつ）。
+    pub verify_queue: (Mutex<VecDeque<PathBuf>>, Condvar),
+    settings_dirty: AtomicBool,
+}
+
+impl Shared {
+    pub fn emit(&self, e: BackendEvent) {
+        self.events.lock().unwrap().push_back(e);
+    }
+
+    pub fn new_job(&self, cancel: Option<CancelToken>) -> JobId {
+        let id = self.next_job.fetch_add(1, Ordering::SeqCst) + 1;
+        self.st.lock().unwrap().jobs.insert(
+            id,
+            JobEntry {
+                status: JobStatus::Queued,
+                cancel,
+            },
+        );
+        self.emit(BackendEvent::JobChanged { job: JobId(id) });
+        JobId(id)
+    }
+
+    /// 既に終わったジョブ（結果は既にある）。
+    pub fn done_job(&self) -> JobId {
+        let job = self.new_job(None);
+        self.set_job(job, JobStatus::Completed);
+        job
+    }
+
+    pub fn set_job(&self, job: JobId, status: JobStatus) {
+        if let Some(j) = self.st.lock().unwrap().jobs.get_mut(&job.0) {
+            if matches!(j.status, JobStatus::Cancelled) {
+                return;
+            }
+            j.status = status;
+        }
+        self.emit(BackendEvent::JobChanged { job });
+    }
+
+    pub fn wake_worker(&self) {
+        let (lock, cv) = &self.wake;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+
+    /// 一覧の 1 件（パスで）。
+    pub fn listed(&self, path: &Path) -> Option<Listed> {
+        self.st
+            .lock()
+            .unwrap()
+            .listing
+            .iter()
+            .find(|l| l.path == path)
+            .cloned()
+    }
+
+    /// その録画のキャッシュ（大きさ・更新時刻が変わっていたら作り直す）を触る。
+    pub fn with_media<R>(&self, path: &Path, f: impl FnOnce(&mut MediaEntry) -> R) -> R {
+        let key = file_key(path);
+        let mut st = self.st.lock().unwrap();
+        let entry = st.media.entry(path.to_path_buf()).or_default();
+        if entry.key != key {
+            *entry = MediaEntry {
+                key,
+                ..MediaEntry::default()
+            };
+        }
+        f(entry)
+    }
+
+    pub fn index_of(&self, path: &Path) -> Option<Arc<PacketIndex>> {
+        self.with_media(path, |m| m.index.clone())
+    }
+
+    fn mark_settings_dirty(self: &Arc<Self>) {
+        // 音量のスライダーは 1 秒に何十回も来る。まとめて 300ms 後に 1 回だけ書く。
+        if self.settings_dirty.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let s = self.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            s.settings_dirty.store(false, Ordering::SeqCst);
+            s.settings.save();
+        });
+    }
+}
+
+/// ファイルの大きさと更新時刻（キャッシュと控えの照合に使う。不変条件 4 の実体キーと同じ材料）。
+pub(crate) fn file_key(path: &Path) -> (i64, i64) {
+    match std::fs::metadata(path) {
+        Ok(m) => (
+            m.len() as i64,
+            m.modified()
+                .map(|t| Timestamp::from_system_time(t).utc_ticks())
+                .unwrap_or(0),
+        ),
+        Err(_) => (-1, -1),
+    }
+}
+
+/// 本物の Backend。
+pub struct RealBackend {
+    s: Arc<Shared>,
+}
+
+/// 起動時の組み立ての結果（ログ・確認用）。
+#[derive(Debug, Clone)]
+pub struct RealBackendInfo {
+    pub data_dir: PathBuf,
+    pub learning: bool,
+    pub ffmpeg: Option<String>,
+}
+
+impl RealBackend {
+    /// `%LOCALAPPDATA%\ClipTrim`（`CLIPTRIM_DATA_DIR`）で組み立てる。
+    pub fn open_default() -> Self {
+        Self::open(ClipTrimPaths::new())
+    }
+
+    pub fn open(paths: ClipTrimPaths) -> Self {
+        let _ = paths.ensure_directories();
+        let settings = Arc::new(AppSettingsStore::new(paths.clone()));
+        let locator = Arc::new(MediaToolLocator::create_default());
+        let services = ExportServices::with_parts(
+            paths.clone(),
+            locator.clone(),
+            Arc::new(cliptrim_media::export::OutputVerifier::new(
+                MediaToolLocator::create_default(),
+            )),
+            Some(&paths.cache_directory().join("temp").to_string_lossy()),
+        )
+        .map_err(|e| eprintln!("保存の組み立てに失敗しました: {e}"))
+        .ok();
+        let thumbs = FfmpegThumbnailService::with(
+            Some(locator.clone()),
+            Some(paths.cache_directory().join("thumb")),
+            None,
+        );
+        let ledger = Ledger::open(&paths);
+        let shared = Arc::new(Shared {
+            learning: std::sync::OnceLock::new(),
+            paths: paths.clone(),
+            settings: settings.clone(),
+            locator,
+            services,
+            thumbs,
+            ledger,
+            st: Mutex::new(State::default()),
+            events: Mutex::new(VecDeque::new()),
+            next_job: AtomicU64::new(0),
+            shutdown: AtomicBool::new(false),
+            wake: (Mutex::new(false), Condvar::new()),
+            verify_queue: (Mutex::new(VecDeque::new()), Condvar::new()),
+            settings_dirty: AtomicBool::new(false),
+        });
+        // 学習は Shared ができてから（記録係の索引の作り方が Shared のキャッシュを使う）。
+        if let Some(l) = build_learning(&paths, &settings, &shared) {
+            let _ = shared.learning.set(l);
+        }
+        if let Some(l) = shared.learning.get() {
+            let weak = Arc::downgrade(&shared);
+            l.service.on_status_changed(Box::new(move |_| {
+                if let Some(s) = weak.upgrade() {
+                    s.emit(BackendEvent::LearningChanged);
+                }
+            }));
+            let weak = Arc::downgrade(&shared);
+            let trainer = l.trainer.clone();
+            l.recorder.on_retrain_requested(Box::new(move || {
+                let trainer = trainer.clone();
+                let weak = weak.clone();
+                std::thread::spawn(move || {
+                    trainer.train_once(&|| false);
+                    if let Some(s) = weak.upgrade() {
+                        s.emit(BackendEvent::LearningChanged);
+                    }
+                });
+            }));
+        }
+        // 前回のフォルダー。
+        if let Some(dir) = shared
+            .settings
+            .last_recordings_directory()
+            .map(PathBuf::from)
+            && dir.is_dir()
+        {
+            shared.st.lock().unwrap().dir = Some(dir);
+        }
+        media::spawn_background(&shared);
+        save::spawn_verifier(&shared);
+        Self { s: shared }
+    }
+
+    pub fn info(&self) -> RealBackendInfo {
+        RealBackendInfo {
+            data_dir: self.s.paths.base_directory().clone(),
+            learning: self.s.learning.get().is_some(),
+            ffmpeg: self
+                .s
+                .locator
+                .try_resolve(cliptrim_media::MediaToolKind::Ffmpeg, CancelToken::none())
+                .map(|t| t.executable_path),
+        }
+    }
+
+    /// 裏の作業を止める（試験の後片付け）。
+    pub fn shutdown(&self) {
+        self.s.shutdown.store(true, Ordering::SeqCst);
+        self.s.wake_worker();
+        self.s.verify_queue.1.notify_all();
+        if let Some(l) = self.s.learning.get() {
+            l.trainer.shutdown_now();
+        }
+    }
+}
+
+impl Drop for RealBackend {
+    fn drop(&mut self) {
+        self.shutdown();
+        if self.s.settings_dirty.load(Ordering::SeqCst) {
+            self.s.settings.save();
+        }
+    }
+}
+
+fn build_learning(
+    paths: &ClipTrimPaths,
+    settings: &Arc<AppSettingsStore>,
+    shared: &Arc<Shared>,
+) -> Option<Learning> {
+    let examples = Arc::new(LearningExampleStore::new(paths.clone()).ok()?);
+    let features = Arc::new(FeatureStore::new(paths.clone()).ok()?);
+    let models = Arc::new(ModelStore::new(paths.clone()).ok()?);
+    let extractor = Arc::new(BaseSignalExtractor::with_ffmpeg());
+    let signals = Arc::new(LearningSignalCache::new(Arc::new(move |index| {
+        extractor
+            .extract(index, None, CancelToken::none())
+            .map_err(|e| TaskFailure::new(e.to_string()))
+    })));
+    let service = LearningSuggestionService::new(
+        examples.clone(),
+        features.clone(),
+        models.clone(),
+        Some(Arc::new(SharedLevels(settings.clone()))),
+        signals.clone(),
+    );
+    let weak = Arc::downgrade(shared);
+    let index_factory: IndexFactory = Arc::new(move |path: &str| {
+        let s = weak.upgrade()?;
+        let p = Path::new(path);
+        s.index_of(p)
+            .map(|i| (*i).clone())
+            .or_else(|| media::build_index(p).ok().map(|(i, _)| i))
+    });
+    let recorder = LearningRecorder::with_stores(
+        examples.clone(),
+        features.clone(),
+        Some(index_factory),
+        signals,
+    );
+    let invalidate = service.clone();
+    let trainer = Arc::new(LearningTrainer::new(
+        examples.clone(),
+        features,
+        models,
+        Some(Arc::new(move || invalidate.invalidate_model())),
+    ));
+    Some(Learning {
+        examples,
+        service,
+        recorder,
+        trainer,
+    })
+}
+
+/// サムネイル（BGRA）を画面の RGBA にする。
+pub(crate) fn rgba_of(r: &cliptrim_core::ThumbnailResult) -> Option<ThumbnailImage> {
+    if r.is_empty() {
+        return None;
+    }
+    let mut px = r.bgra_pixels.clone();
+    for c in px.as_chunks_mut::<4>().0 {
+        c.swap(0, 2);
+    }
+    Some(ThumbnailImage {
+        width: r.width as u32,
+        height: r.height as u32,
+        rgba: px.into(),
+    })
+}
+
+impl Backend for RealBackend {
+    fn recordings_dir(&self) -> Option<PathBuf> {
+        self.s.st.lock().unwrap().dir.clone()
+    }
+
+    fn set_recordings_dir(&self, dir: PathBuf) -> BackendResult<()> {
+        if !dir.is_dir() {
+            return Err(BackendError::NotFound(dir.display().to_string()));
+        }
+        {
+            let mut st = self.s.st.lock().unwrap();
+            st.dir = Some(dir.clone());
+            st.listing.clear();
+            st.current = None;
+            st.skipped.clear();
+            st.prefetched.clear();
+            st.output_problem = None;
+        }
+        self.s
+            .settings
+            .set_last_recordings_directory(Some(&dir.to_string_lossy()));
+        self.s.settings.save();
+        media::refresh_listing(&self.s);
+        self.s.wake_worker();
+        self.s.emit(BackendEvent::RecordingsChanged);
+        self.s.emit(BackendEvent::SettingsChanged);
+        Ok(())
+    }
+
+    fn list_recordings(&self) -> BackendResult<Vec<RecordingItem>> {
+        if self.s.st.lock().unwrap().dir.is_none() {
+            return Err(BackendError::NoRecordingsDir);
+        }
+        if self.s.st.lock().unwrap().listing.is_empty() {
+            media::refresh_listing(&self.s);
+        }
+        Ok(media::items(&self.s))
+    }
+
+    fn open_recording(&self, path: &Path) -> BackendResult<RecordingSummary> {
+        media::open(&self.s, path)
+    }
+
+    fn start_index(&self, path: &Path) -> JobId {
+        media::start_index(&self.s, path)
+    }
+
+    fn index(&self, path: &Path) -> Option<Arc<PacketIndex>> {
+        self.s.index_of(path)
+    }
+
+    fn start_thumbnails(&self, path: &Path) -> JobId {
+        media::start_thumbnails(&self.s, path)
+    }
+
+    fn thumbnails(&self, path: &Path) -> Vec<TimelineThumbnail> {
+        self.s.with_media(path, |m| m.strip.clone())
+    }
+
+    fn thumbnail_at(&self, path: &Path, at: MediaTime) -> Option<ThumbnailImage> {
+        media::thumbnail_at(&self.s, path, at)
+    }
+
+    fn start_waveform(&self, path: &Path) -> JobId {
+        media::start_waveform(&self.s, path)
+    }
+
+    fn waveform(&self, path: &Path) -> Option<WaveformData> {
+        self.s.with_media(path, |m| m.wave.clone())
+    }
+
+    fn start_suggestion(&self, path: &Path) -> JobId {
+        media::start_suggestion(&self.s, path)
+    }
+
+    fn suggestion(&self, path: &Path) -> Option<SuggestionView> {
+        self.s.with_media(path, |m| m.suggestion.clone())
+    }
+
+    fn estimate_kept_bytes(&self, path: &Path, ranges: &[TimeRange]) -> Option<KeptEstimate> {
+        let index = self.s.index_of(path)?;
+        let size = file_key(path).0;
+        Some(crate::estimate::kept_estimate(&index, size, ranges))
+    }
+
+    fn output_dir(&self) -> Option<OutputDirInfo> {
+        save::output_dir(&self.s)
+    }
+
+    fn start_export(&self, request: &ExportRequest) -> BackendResult<JobId> {
+        save::start_export(&self.s, request)
+    }
+
+    fn skip_recording(&self, path: &Path) {
+        self.s.st.lock().unwrap().skipped.insert(path.to_path_buf());
+        self.s.emit(BackendEvent::RecordingsChanged);
+    }
+
+    fn export_state(&self, path: &Path) -> ExportState {
+        self.s
+            .st
+            .lock()
+            .unwrap()
+            .exporting
+            .get(path)
+            .cloned()
+            .unwrap_or(ExportState {
+                running: false,
+                progress: cliptrim_core::ExportProgress::preparing(None),
+                result: None,
+            })
+    }
+
+    fn start_verification(&self, path: &Path) -> JobId {
+        save::enqueue_verification(&self.s, path);
+        self.s.done_job()
+    }
+
+    fn verification(&self, path: &Path) -> VerificationState {
+        save::verification_of(&self.s, path)
+    }
+
+    fn deletable_recordings(&self) -> Vec<DeletableRecording> {
+        save::deletable(&self.s)
+    }
+
+    fn delete_source(
+        &self,
+        path: &Path,
+        confirmation: &RemovalConfirmation,
+    ) -> BackendResult<JobId> {
+        save::delete_source(&self.s, path, confirmation)
+    }
+
+    fn dismiss_attention(&self, path: &Path, at: MediaTime) {
+        let updated = self.s.ledger.update(path, |r| {
+            let tb = TimeBase::new(r.time_base.0, r.time_base.1).unwrap_or(TimeBase::SECONDS);
+            for a in r.attention.iter_mut() {
+                if (tb.to_seconds(a.at) - at.seconds()).abs() < 1e-3 {
+                    a.dismissed = true;
+                }
+            }
+        });
+        if updated.is_some() {
+            self.s.emit(BackendEvent::RecordingsChanged);
+        }
+    }
+
+    fn learning(&self) -> LearningInfo {
+        let Some(l) = self.s.learning.get() else {
+            return LearningInfo {
+                enabled: false,
+                status: cliptrim_core::LearningStatus {
+                    level: cliptrim_core::AutomationLevel::Collecting,
+                    example_count: 0,
+                    required_example_count: 0,
+                    model_id: None,
+                    last_evaluated_at_utc_ticks: None,
+                    summary: String::new(),
+                },
+                keep_length_histogram: Vec::new(),
+                accepted_ratio: None,
+                typical_keep_seconds: None,
+                histogram_bounds_seconds: None,
+            };
+        };
+        let examples = l.examples.load_all();
+        let s = cliptrim_learn::status::learning_summary(&l.service, &examples);
+        LearningInfo {
+            enabled: true,
+            status: s.status,
+            keep_length_histogram: s.keep_length_histogram,
+            accepted_ratio: s.accepted_ratio,
+            typical_keep_seconds: s.typical_keep_seconds,
+            histogram_bounds_seconds: s.histogram_bounds_seconds,
+        }
+    }
+
+    fn settings(&self) -> AppSettings {
+        let st = &self.s.settings;
+        AppSettings {
+            preview_volume_percent: st
+                .preview_volume_setting()
+                .map(|v| (v * 100.0).round().clamp(0.0, 100.0) as u8)
+                .unwrap_or(40),
+            preview_muted: st.preview_muted(),
+            keep_last_seconds: st.keep_last_seconds().max(1) as u32,
+            last_output_dir: st.last_output_directory().map(PathBuf::from),
+        }
+    }
+
+    fn set_preview_volume(&self, volume_percent: u8, muted: bool) {
+        self.s
+            .settings
+            .set_preview_volume(volume_percent.min(100) as f64 / 100.0);
+        self.s.settings.set_preview_muted(muted);
+        self.s.mark_settings_dirty();
+    }
+
+    fn set_keep_last_seconds(&self, seconds: u32) {
+        self.s.settings.set_keep_last_seconds(seconds as i32);
+        self.s.settings.save();
+        self.s.emit(BackendEvent::SettingsChanged);
+    }
+
+    fn set_last_output_dir(&self, dir: Option<PathBuf>) {
+        let text = dir.as_ref().map(|d| d.to_string_lossy().into_owned());
+        self.s.settings.set_last_output_directory(text.as_deref());
+        self.s.settings.save();
+        self.s.st.lock().unwrap().output_problem = None;
+        self.s.emit(BackendEvent::SettingsChanged);
+    }
+
+    fn job_status(&self, job: JobId) -> JobStatus {
+        self.s
+            .st
+            .lock()
+            .unwrap()
+            .jobs
+            .get(&job.0)
+            .map(|j| j.status.clone())
+            .unwrap_or(JobStatus::Cancelled)
+    }
+
+    fn cancel_job(&self, job: JobId) {
+        let mut st = self.s.st.lock().unwrap();
+        if let Some(j) = st.jobs.get_mut(&job.0)
+            && !j.status.is_done()
+        {
+            if let Some(c) = &j.cancel {
+                c.cancel();
+            }
+            j.status = JobStatus::Cancelled;
+        }
+        drop(st);
+        self.s.emit(BackendEvent::JobChanged { job });
+    }
+
+    fn drain_events(&self) -> Vec<BackendEvent> {
+        let mut q = self.s.events.lock().unwrap();
+        // 同じ通知が続いたら 1 つにまとめる（再取得すれば正しくなるという約束なので）。
+        let mut out: Vec<BackendEvent> = Vec::with_capacity(q.len());
+        for e in q.drain(..) {
+            if !out.contains(&e) || !matches!(e, BackendEvent::RecordingsChanged) {
+                out.push(e);
+            }
+        }
+        out
+    }
+}

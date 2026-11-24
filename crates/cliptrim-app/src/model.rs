@@ -5,7 +5,9 @@
 //! 状態遷移（確認前は保存不可・範囲の重なり禁止・吸着・削除ゲートなど）を単体試験できるようにする。
 //!
 //! 時刻はすべて録画先頭からの秒（f64）。保存範囲の端は安全境界（キーフレーム）に吸着させる。
-//! 境界の一覧は索引ができるまで空で、その間は 1 秒刻みで代用する（モックと同じ）。
+//! 境界の一覧は索引ができるまで空で、その間は枠を出さず「準備しています」とする
+//! （ui-spec v4 §13.1-6）。試験などで境界を与えないときは 1 秒刻みで代用する。
+//! 範囲の最短は安全境界 1 区間（§13.1-14）。範囲の編集は録画ごとに 50 段まで元に戻せる（§13.1-8）。
 
 use std::path::PathBuf;
 
@@ -19,8 +21,11 @@ pub const CHECK_MS: f64 = 1600.0;
 pub const PREVIEW_DELAY_MS: f64 = 400.0;
 /// 通知の表示時間。
 pub const TOAST_MS: f64 = 2200.0;
-/// 範囲の最短（秒）。
-pub const MIN_LEN: f64 = 3.0;
+/// 索引ができたあと、提案を待つ上限（ms）。提案が遅れたら「最後の N 秒」で確認再生を始め、
+/// あとから提案が来たら（まだ触っていなければ）提案へ置き換えて流し直す（学習は fail-open）。
+pub const SUGGESTION_WAIT_MS: f64 = 2500.0;
+/// 元に戻す（Ctrl+Z）の段数。録画を移ると消える（ui-spec v4 §13.1-8）。
+pub const UNDO_LIMIT: usize = 50;
 /// 枠本体のドラッグを始めるしきい値（px）。
 pub const DRAG_THRESHOLD_PX: f32 = 3.0;
 /// 既定のフレームレート（←→ の 1 コマ）。録画の情報が来たら置き換える。
@@ -92,11 +97,22 @@ pub enum RecStatus {
     Saved,
     /// 元の録画を削除済み（一覧から消す）。
     Deleted,
+    /// スキップした（「これから」の末尾に「スキップ」の印で残る）。
+    Skipped,
+    /// 保存できなかった（「これから」に戻り「保存できませんでした」）。
+    Failed,
 }
 
 impl RecStatus {
     pub fn is_saved(self) -> bool {
         matches!(self, RecStatus::Saved | RecStatus::Exporting)
+    }
+    /// 編集して保存できる（これから・スキップ・保存できなかった）。
+    pub fn is_todo(self) -> bool {
+        matches!(
+            self,
+            RecStatus::Todo | RecStatus::Skipped | RecStatus::Failed
+        )
     }
 }
 
@@ -129,6 +145,12 @@ pub struct Rec {
     pub attention: Vec<Attention>,
     /// 合成の映像・サムネイルのシード。
     pub seed: u32,
+    /// Backend が索引から見積もった容量（残す, 減る）。無ければ長さの割合で代用する。
+    pub est: Option<(f64, f64)>,
+    /// 照合の世代（片付けで削除を頼むときに渡す）。
+    pub verify_gen: u64,
+    /// 保存済みを「もう一度保存し直す」で開き直した（Backend の古い「保存済み」で戻さない）。
+    pub reopened: bool,
 }
 
 impl Rec {
@@ -136,12 +158,18 @@ impl Rec {
         self.ranges.iter().map(Range::len).sum()
     }
     pub fn keep_bytes(&self) -> f64 {
+        if let Some((kept, _)) = self.est {
+            return kept;
+        }
         if self.dur <= 0.0 {
             return 0.0;
         }
         self.keep_len() / self.dur * self.size as f64
     }
     pub fn freed_bytes(&self) -> f64 {
+        if let Some((_, freed)) = self.est {
+            return freed;
+        }
         self.size as f64 - self.keep_bytes()
     }
     pub fn is_multi(&self) -> bool {
@@ -206,6 +234,16 @@ pub struct Toast {
     pub shown_ms: f64,
     /// 同じ文言を続けて出しても出直しが分かるように通し番号を持つ。
     pub serial: u64,
+    /// 完了の通知（保存・削除など）。チェックの丸はこれだけに付ける（ui-spec v4 §13.1-16）。
+    pub done: bool,
+}
+
+/// 元に戻す 1 段（範囲の編集の前の状態）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Snap {
+    pub ranges: Vec<Range>,
+    pub sel: usize,
+    pub manual: bool,
 }
 
 /// プリセット（最後の N 秒 / 提案）。
@@ -247,17 +285,27 @@ pub enum Key {
     Enter,
     I,
     O,
-    Left { shift: bool },
-    Right { shift: bool },
+    Left {
+        shift: bool,
+    },
+    Right {
+        shift: bool,
+    },
     N,
     Plus,
     Delete,
-    Tab { shift: bool },
+    Tab {
+        shift: bool,
+    },
     M,
     Up,
     Down,
     Question,
     Escape,
+    /// Ctrl+Z
+    Undo,
+    /// Ctrl+Y / Ctrl+Shift+Z
+    Redo,
 }
 
 /// 画面の外へ出す作用。`controller` が Backend・プレーヤーへ渡す。
@@ -281,8 +329,12 @@ pub enum Effect {
     EnterTidy,
     /// 枠の外の盛り上がりを「不要」にした。
     DismissAttention { path: PathBuf, at: f64 },
-    /// 元の録画を削除する（強検証済み・確認ゲートを通ったものだけ）。
-    Delete(Vec<PathBuf>),
+    /// 元の録画を削除する（強検証済み・確認ゲートを通ったものだけ）。画面が見せた照合の世代を添える。
+    Delete(Vec<(PathBuf, u64)>),
+    /// スキップした（今は保存しない。学習には記録しない）。
+    Skip(PathBuf),
+    /// 範囲が変わった（Backend に容量を見積もり直してもらう）。
+    RangesChanged,
 }
 
 /// 画面全体の状態（mock の `st`）。
@@ -322,6 +374,22 @@ pub struct Model {
     pub now_ms: f64,
     /// 確認再生の長さを掛ける（スクリーンショット用に止めることもできる）。
     pub preview_frozen_at: Option<f64>,
+    /// 索引ができて安全境界が分かった（枠を出し、確認再生を始められる）。
+    pub ready: bool,
+    /// 索引ができた時刻（提案を待つ上限の起点）。
+    pub ready_ms: f64,
+    /// 提案の計算が終わっていない（索引のあと少しだけ待ってから確認再生を始める）。
+    pub sug_pending: bool,
+    /// 保存できない録画（対応していない形式など）の理由。保存ボタンは閉じる。
+    pub blocked: Option<String>,
+    /// 保存先の 1 行（「D:\obs\Clips」）と、保存できない理由。
+    pub output_label: Option<String>,
+    pub output_problem: Option<String>,
+    /// 元に戻す / やり直す（いま開いている録画の範囲の編集だけ。最大 50 段）。
+    pub undo: Vec<Snap>,
+    pub redo: Vec<Snap>,
+    /// 編集の途中（ドラッグ中など）の開始時点。
+    edit_base: Option<Snap>,
     effects: Vec<Effect>,
     toast_serial: u64,
 }
@@ -387,6 +455,15 @@ impl Model {
             presets: vec![30, 60],
             now_ms: 0.0,
             preview_frozen_at: None,
+            ready: false,
+            ready_ms: 0.0,
+            sug_pending: false,
+            blocked: None,
+            output_label: None,
+            output_problem: None,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            edit_base: None,
             effects: Vec::new(),
             toast_serial: 0,
         }
@@ -442,13 +519,33 @@ impl Model {
         self.boundaries.get(i).copied().unwrap_or(d).min(d)
     }
 
+    /// x より手前（x を含まない）で最も近い境界。無ければ 0。範囲の最短（境界 1 区間）に使う。
+    fn boundary_before(&self, x: f64) -> f64 {
+        if self.boundaries.is_empty() {
+            return ((x - SNAP_EPS).ceil() - 1.0).max(0.0);
+        }
+        let i = self.boundaries.partition_point(|b| *b < x - SNAP_EPS);
+        if i == 0 { 0.0 } else { self.boundaries[i - 1] }
+    }
+
+    /// x より後（x を含まない）で最も近い境界。無ければ録画の末尾。
+    fn boundary_after(&self, x: f64) -> f64 {
+        let d = self.dur();
+        if self.boundaries.is_empty() {
+            return ((x + SNAP_EPS).floor() + 1.0).min(d);
+        }
+        let i = self.boundaries.partition_point(|b| *b <= x + SNAP_EPS);
+        self.boundaries.get(i).copied().unwrap_or(d).min(d)
+    }
+
     // ---- 一覧 ----
 
-    /// 「これから」（未処理 + 録画中）。
+    /// 「これから」（未処理・保存できなかった → スキップ → 録画中の順）。
     pub fn todo_indices(&self) -> Vec<usize> {
         let mut v: Vec<usize> = (0..self.recs.len())
-            .filter(|&i| self.recs[i].status == RecStatus::Todo)
+            .filter(|&i| matches!(self.recs[i].status, RecStatus::Todo | RecStatus::Failed))
             .collect();
+        v.extend((0..self.recs.len()).filter(|&i| self.recs[i].status == RecStatus::Skipped));
         v.extend((0..self.recs.len()).filter(|&i| self.recs[i].status == RecStatus::Live));
         v
     }
@@ -492,8 +589,21 @@ impl Model {
                 if old.status.is_saved() && new.status == RecStatus::Todo {
                     new.status = old.status;
                 }
+                if old.status == RecStatus::Skipped && new.status == RecStatus::Todo {
+                    new.status = RecStatus::Skipped;
+                }
+                // 「もう一度保存し直す」で開き直した録画は、保存するまで画面側が正。
+                if old.reopened && new.status == RecStatus::Saved {
+                    new.status = old.status;
+                    new.reopened = true;
+                    new.ranges = old.ranges.clone();
+                    new.sel = old.sel;
+                }
+                if new.est.is_none() && new.status.is_todo() {
+                    new.est = old.est;
+                }
                 // 編集中の範囲は画面側が正。
-                if new.status == RecStatus::Todo && !old.ranges.is_empty() {
+                if new.status.is_todo() && !old.ranges.is_empty() {
                     new.ranges = old.ranges.clone();
                     new.sel = old.sel.min(new.ranges.len().saturating_sub(1));
                 }
@@ -526,9 +636,9 @@ impl Model {
             return;
         }
         let first = self
-            .recs
-            .iter()
-            .position(|r| r.status == RecStatus::Todo)
+            .todo_indices()
+            .into_iter()
+            .find(|&i| self.recs[i].status != RecStatus::Live)
             .or_else(|| self.recs.iter().position(|r| r.status.is_saved()));
         match first {
             Some(i) => self.open(i),
@@ -559,12 +669,21 @@ impl Model {
         self.hover = None;
         self.boundaries.clear();
         self.video_label = None;
+        self.ready = false;
+        self.sug_pending = false;
+        self.blocked = None;
+        self.undo.clear();
+        self.redo.clear();
+        self.edit_base = None;
         let saved = r.status.is_saved();
         let path = r.path.clone();
+        let keep = self.presets.first().copied().unwrap_or(30) as f64;
         {
             let r = self.recs.get_mut(i).expect("index");
             if !saved {
-                r.ranges = vec![r.sug.unwrap_or(Range::new((r.dur - 30.0).max(0.0), r.dur))];
+                if !r.reopened {
+                    r.ranges = vec![r.sug.unwrap_or(Range::new((r.dur - keep).max(0.0), r.dur))];
+                }
                 r.sel = 0;
             } else if r.ranges.is_empty() {
                 r.ranges = vec![Range::new(0.0, r.dur)];
@@ -583,6 +702,85 @@ impl Model {
         self.emit(Effect::Play(false));
         self.emit(Effect::Open(path));
         self.emit(Effect::Seek(self.t));
+    }
+
+    /// 索引ができた（安全境界が分かった）。枠を出し、確認再生を始められるようにする。
+    /// 提案の無い初期の範囲（最後の N 秒）は境界へ吸着し直す。
+    pub fn set_index(&mut self, boundaries: Vec<f64>) {
+        self.boundaries = boundaries;
+        if !self.ready {
+            self.ready = true;
+            self.ready_ms = self.now_ms;
+        }
+        let keep = self.presets.first().copied().unwrap_or(30) as f64;
+        let editable = self.editable();
+        let manual = self.manual;
+        let snapped = self.snap_in(self.dur() - keep);
+        if let Some(r) = self.rec_mut()
+            && editable
+            && !manual
+            && !r.reopened
+            && r.sug.is_none()
+            && r.ranges.len() == 1
+        {
+            let d = r.dur;
+            r.ranges = vec![Range::new(snapped, d)];
+            r.sel = 0;
+            self.t = snapped;
+            self.emit(Effect::Seek(snapped));
+        }
+        self.emit(Effect::RangesChanged);
+    }
+
+    /// 提案が届いた（無ければ None = 提案なしで確定）。まだ触っていなければ提案へ置き換え、
+    /// 確認再生を流し直す。届いたのが別の録画なら一覧の表示だけを更新する。
+    pub fn set_suggestion(&mut self, path: &std::path::Path, sug: Option<(Range, String)>) {
+        let Some(i) = self.recs.iter().position(|r| r.path == path) else {
+            return;
+        };
+        let is_cur = self.cur == Some(i);
+        {
+            let r = &mut self.recs[i];
+            if r.status.is_saved() {
+                return;
+            }
+            match &sug {
+                Some((range, label)) => {
+                    r.sug = Some(*range);
+                    r.conf = Some(label.clone());
+                }
+                None => {
+                    r.sug = None;
+                    r.conf = None;
+                }
+            }
+        }
+        if !is_cur {
+            return;
+        }
+        self.sug_pending = false;
+        let untouched = !self.manual
+            && self.undo.is_empty()
+            && self.edit_base.is_none()
+            && self
+                .rec()
+                .is_some_and(|r| !r.reopened && r.ranges.len() == 1);
+        if let (true, Some((range, _))) = (self.editable() && untouched, sug) {
+            let changed = self.rec().is_some_and(|r| r.ranges[0] != range);
+            if changed {
+                let r = self.rec_mut().expect("cur");
+                r.ranges = vec![range];
+                r.sel = 0;
+                self.t = range.s;
+                self.emit(Effect::Seek(range.s));
+                self.emit(Effect::RangesChanged);
+                if self.preview.is_some() || self.confirmed.is_some() {
+                    // 流していた確認再生は古い範囲のもの。新しい範囲で流し直す。
+                    self.confirmed = None;
+                    self.start_preview(PREVIEW_MS);
+                }
+            }
+        }
     }
 
     /// 次の「これから」へ（`goNext`）。無ければ片付けへ。
@@ -624,17 +822,23 @@ impl Model {
         }
     }
 
-    /// 保存できる: これから・確認済み・範囲がある。
+    /// 保存できる: これから・索引あり・保存できる録画・確認済み・範囲がある。
     pub fn can_save(&self) -> bool {
-        self.rec().is_some_and(|r| {
-            r.status == RecStatus::Todo
-                && !r.ranges.is_empty()
-                && r.ranges.iter().all(|x| !x.is_empty())
-        }) && self.is_confirmed()
+        self.ready
+            && self.blocked.is_none()
+            && self.rec().is_some_and(|r| {
+                r.status.is_todo() && !r.ranges.is_empty() && r.ranges.iter().all(|x| !x.is_empty())
+            })
+            && self.is_confirmed()
     }
 
     fn start_preview(&mut self, dur_ms: f64) {
         if self.screen != Screen::Review || self.rec().is_none() {
+            return;
+        }
+        if !self.ready {
+            // 索引ができるまでは端が吸着できない。できたら始める。
+            self.preview_at = Some(self.now_ms);
             return;
         }
         self.playing = false;
@@ -698,8 +902,11 @@ impl Model {
     pub fn tick(&mut self, now_ms: f64, player_t: Option<f64>) {
         let dt = (now_ms - self.now_ms).max(0.0);
         self.now_ms = now_ms;
+        let waiting_sug = self.sug_pending && now_ms < self.ready_ms + SUGGESTION_WAIT_MS;
         if let Some(at) = self.preview_at
             && now_ms >= at
+            && self.ready
+            && !waiting_sug
         {
             self.start_preview(PREVIEW_MS);
         }
@@ -754,6 +961,12 @@ impl Model {
         if r.status.is_saved() {
             return "保存済み";
         }
+        if self.blocked.is_some() {
+            return "この録画は保存できません";
+        }
+        if !self.ready {
+            return "準備しています";
+        }
         match self.preview {
             Some(pv) if pv.p < 0.3 => "始まりを再生中",
             Some(pv) if pv.p < 0.8 => "中ほどを早送り中",
@@ -774,7 +987,7 @@ impl Model {
             self.emit(Effect::Play(false));
             return;
         }
-        if r.status == RecStatus::Todo && !self.is_confirmed() {
+        if r.status.is_todo() && !self.is_confirmed() && self.blocked.is_none() {
             self.start_preview(PREVIEW_MS);
             return;
         }
@@ -805,7 +1018,81 @@ impl Model {
     // ---- 範囲の編集 ----
 
     fn editable(&self) -> bool {
-        self.screen == Screen::Review && self.rec().is_some_and(|r| r.status == RecStatus::Todo)
+        self.screen == Screen::Review
+            && self.ready
+            && self.rec().is_some_and(|r| r.status.is_todo())
+    }
+
+    // ---- 元に戻す ----
+
+    fn snap(&self) -> Option<Snap> {
+        self.rec().map(|r| Snap {
+            ranges: r.ranges.clone(),
+            sel: r.sel,
+            manual: self.manual,
+        })
+    }
+
+    /// 範囲の編集を始める（その前の状態を控える）。
+    fn begin_edit(&mut self) {
+        if self.edit_base.is_none() {
+            self.edit_base = self.snap();
+        }
+    }
+
+    /// 範囲の編集を終える。範囲が変わっていれば 1 段として積み、やり直しは消す。
+    fn end_edit(&mut self) {
+        let Some(base) = self.edit_base.take() else {
+            return;
+        };
+        if self.rec().is_some_and(|r| r.ranges != base.ranges) {
+            self.undo.push(base);
+            if self.undo.len() > UNDO_LIMIT {
+                self.undo.remove(0);
+            }
+            self.redo.clear();
+            self.emit(Effect::RangesChanged);
+        }
+    }
+
+    fn restore(&mut self, snap: Snap) {
+        self.stop_preview();
+        self.manual = snap.manual;
+        let r = self.rec_mut().expect("editable");
+        r.ranges = snap.ranges;
+        r.sel = snap.sel.min(r.ranges.len().saturating_sub(1));
+        self.t = self
+            .rec()
+            .and_then(Rec::selected)
+            .map(|x| x.s)
+            .unwrap_or(0.0);
+        self.emit(Effect::Seek(self.t));
+        self.emit(Effect::RangesChanged);
+        self.check();
+    }
+
+    /// Ctrl+Z: 範囲の編集を 1 段戻す。
+    pub fn undo(&mut self) {
+        if !self.editable() || self.drag.is_some() {
+            return;
+        }
+        let Some(prev) = self.undo.pop() else { return };
+        if let Some(cur) = self.snap() {
+            self.redo.push(cur);
+        }
+        self.restore(prev);
+    }
+
+    /// Ctrl+Y: 戻した編集をやり直す。
+    pub fn redo(&mut self) {
+        if !self.editable() || self.drag.is_some() {
+            return;
+        }
+        let Some(next) = self.redo.pop() else { return };
+        if let Some(cur) = self.snap() {
+            self.undo.push(cur);
+        }
+        self.restore(next);
     }
 
     /// プリセット（最後の N 秒 / 提案）。
@@ -814,6 +1101,7 @@ impl Model {
             return;
         }
         self.stop_preview();
+        self.begin_edit();
         let snapped = match p {
             Preset::Suggestion => None,
             Preset::Last(v) => Some(self.snap_in(self.dur() - v as f64)),
@@ -833,6 +1121,7 @@ impl Model {
             }
             _ => {}
         }
+        self.end_edit();
         self.t = self
             .rec()
             .and_then(Rec::selected)
@@ -848,7 +1137,11 @@ impl Model {
         let Some(x) = r.selected() else { return false };
         let tail = (x.e - r.dur).abs() < 0.01;
         match p {
-            Preset::Last(v) => (x.len() - v as f64).abs() < 1.5 && tail,
+            // その秒数を押したときに吸着する位置と同じ（キーフレームが粗い素材でも押下が出る）。
+            Preset::Last(v) => {
+                tail && ((x.s - self.snap_in(r.dur - v as f64)).abs() < 0.01
+                    || (x.len() - v as f64).abs() < 1.5)
+            }
             Preset::Suggestion => {
                 !self.manual && r.sug.is_some_and(|s| (x.s - s.s).abs() < 0.01) && tail
             }
@@ -864,7 +1157,7 @@ impl Model {
         let mut s0 = self.snap_in(t - 7.0);
         let mut e0 = self.snap_out(t + 8.0);
         let r = self.rec().expect("editable");
-        if r.ranges.iter().any(|x| x.overlaps(s0, e0)) || e0 - s0 < MIN_LEN {
+        if r.ranges.iter().any(|x| x.overlaps(s0, e0)) || e0 <= s0 {
             let mut gaps = Vec::new();
             let mut cx = 0.0f64;
             let mut sorted = r.ranges.clone();
@@ -890,19 +1183,21 @@ impl Model {
             let half = (7.5f64).min((g1 - g0) / 2.0 - 0.5);
             s0 = self.snap_out(mid - half).max(g0);
             e0 = self.snap_in(mid + half).min(g1);
-            if e0 - s0 < MIN_LEN {
+            if e0 <= s0 {
                 // 境界が粗くて縮みすぎたら、空き全体を使う。
                 s0 = g0;
                 e0 = g1;
             }
         }
         self.stop_preview();
+        self.begin_edit();
         let nr = Range::new(s0, e0);
         let r = self.rec_mut().expect("editable");
         r.ranges.push(nr);
         r.sel = r.ranges.len() - 1;
         r.sort_ranges();
         self.manual = true;
+        self.end_edit();
         self.t = s0;
         self.emit(Effect::Seek(s0));
         self.toast("範囲を足しました・2 か所以上ある録画は学習に使いません");
@@ -915,10 +1210,12 @@ impl Model {
             return;
         }
         self.stop_preview();
+        self.begin_edit();
         let r = self.rec_mut().expect("editable");
         r.ranges.remove(r.sel);
         r.sel = r.sel.min(r.ranges.len() - 1);
         let multi = r.is_multi();
+        self.end_edit();
         self.t = self
             .rec()
             .and_then(Rec::selected)
@@ -974,14 +1271,15 @@ impl Model {
         (lo, hi)
     }
 
-    /// 始まりを動かす（端のドラッグ・I）。境界へ吸着し、最短 3 秒・隣の範囲で止まる。
+    /// 始まりを動かす（端のドラッグ・I）。境界へ吸着し、最短は境界 1 区間・隣の範囲で止まる。
     fn set_start(&mut self, t: f64, lo: f64) {
         let Some(x) = self.rec().and_then(Rec::selected) else {
             return;
         };
-        let mut s = self.snap_in(t.min(x.e - MIN_LEN));
+        let last = self.boundary_before(x.e);
+        let mut s = self.snap_in(t).min(last);
         if s < lo {
-            s = self.snap_out(lo).min(x.e - MIN_LEN).max(lo);
+            s = self.snap_out(lo).min(last).max(lo);
         }
         let s = s.max(0.0);
         let r = self.rec_mut().expect("rec");
@@ -994,9 +1292,10 @@ impl Model {
         let Some(x) = self.rec().and_then(Rec::selected) else {
             return;
         };
-        let mut e = self.snap_out(t.max(x.s + MIN_LEN));
+        let first = self.boundary_after(x.s);
+        let mut e = self.snap_out(t).max(first);
         if e > hi {
-            e = self.snap_in(hi).max(x.s + MIN_LEN).min(hi);
+            e = self.snap_in(hi).max(first).min(hi);
         }
         let e = e.min(self.dur());
         let r = self.rec_mut().expect("rec");
@@ -1010,9 +1309,11 @@ impl Model {
             return;
         }
         self.stop_preview();
+        self.begin_edit();
         let (lo, _) = self.neighbors();
         self.set_start(self.t, lo);
         self.manual = true;
+        self.end_edit();
         self.emit(Effect::Seek(self.t));
         self.check();
     }
@@ -1023,9 +1324,11 @@ impl Model {
             return;
         }
         self.stop_preview();
+        self.begin_edit();
         let (_, hi) = self.neighbors();
         self.set_end(self.t, hi);
         self.manual = true;
+        self.end_edit();
         self.emit(Effect::Seek(self.t));
         self.check();
     }
@@ -1055,10 +1358,10 @@ impl Model {
         let Some(r) = self.rec() else {
             return Hit::Empty;
         };
-        if !(tl::STRIP_Y..=tl::STRIP_Y + tl::STRIP_H).contains(&y) {
+        if !(tl::STRIP_Y..=tl::STRIP_Y + tl::STRIP_H).contains(&y) || !self.ready {
             return Hit::Empty;
         }
-        if r.status == RecStatus::Todo
+        if r.status.is_todo()
             && let Some(x0) = r.selected()
         {
             let (xs, xe) = (self.x_of(x0.s, width), self.x_of(x0.e, width));
@@ -1094,6 +1397,7 @@ impl Model {
                     self.emit(Effect::Play(false));
                 }
                 let (lo, hi) = self.neighbors();
+                self.begin_edit();
                 self.drag = Some(Drag::Edge { left, lo, hi });
             }
             Hit::Body(i) => {
@@ -1116,6 +1420,7 @@ impl Model {
                     self.select_time(s);
                 }
                 let (lo, hi) = self.neighbors();
+                self.begin_edit();
                 let len = self
                     .rec()
                     .and_then(Rec::selected)
@@ -1189,7 +1494,7 @@ impl Model {
                     ns = self.snap_in(ns).max(lo);
                 }
                 let ne = self.snap_out(ns + len).min(hi).min(d);
-                if ne - ns >= MIN_LEN
+                if ne > ns
                     && let Some(r) = self.rec_mut()
                 {
                     let sel = r.sel;
@@ -1208,12 +1513,16 @@ impl Model {
             Drag::Seek => {}
             Drag::Edge { .. } => {
                 self.manual = true;
+                self.end_edit();
                 self.check();
             }
             Drag::Body { moved, .. } => {
                 if moved {
                     self.manual = true;
+                    self.end_edit();
                     self.check();
+                } else {
+                    self.edit_base = None;
                 }
             }
         }
@@ -1228,7 +1537,9 @@ impl Model {
     /// 保存して次へ（`saveNext`）。確認が済んでいなければ何もしない（不変条件 I2）。
     pub fn save_next(&mut self) -> bool {
         if !self.can_save() {
-            if self.rec().is_some_and(|r| r.status == RecStatus::Todo) {
+            if let Some(reason) = self.blocked.clone() {
+                self.toast(&reason);
+            } else if self.rec().is_some_and(|r| r.status.is_todo()) && self.ready {
                 self.toast("確かめ終わると保存できます");
             }
             return false;
@@ -1243,6 +1554,7 @@ impl Model {
         let r = self.rec_mut().expect("can_save");
         r.status = RecStatus::Exporting;
         r.verified = false;
+        r.reopened = false;
         let (path, ranges) = (r.path.clone(), r.ranges.clone());
         let n = ranges.len();
         let msg = if n > 1 {
@@ -1255,13 +1567,20 @@ impl Model {
             ranges,
             from_suggestion,
         });
-        self.toast(&msg);
+        self.toast_done(&msg);
         self.go_next();
         true
     }
 
-    /// スキップ（保存せずに次へ）。
+    /// スキップ（保存せずに次へ）。学習には記録しない。「これから」の末尾に残る。
     pub fn skip(&mut self) {
+        let Some(r) = self.rec_mut() else { return };
+        if !r.status.is_todo() {
+            return;
+        }
+        r.status = RecStatus::Skipped;
+        let path = r.path.clone();
+        self.emit(Effect::Skip(path));
         self.toast("スキップしました");
         self.go_next();
     }
@@ -1274,6 +1593,7 @@ impl Model {
         }
         self.recs[i].status = RecStatus::Todo;
         self.recs[i].verified = false;
+        self.recs[i].reopened = true;
         self.confirmed = None;
         self.manual = true;
         self.preview_at = Some(self.now_ms + PREVIEW_DELAY_MS);
@@ -1344,14 +1664,12 @@ impl Model {
             return false;
         }
         let ready = self.tidy_ready();
-        let freed: f64 = ready.iter().map(|&i| self.recs[i].freed_bytes()).sum();
-        let paths = ready.iter().map(|&i| self.recs[i].path.clone()).collect();
+        let paths = ready
+            .iter()
+            .map(|&i| (self.recs[i].path.clone(), self.recs[i].verify_gen))
+            .collect();
+        // 通知は Backend が削除を終えてから（controller が結果を数えて出す）。
         self.emit(Effect::Delete(paths));
-        self.toast(&format!(
-            "{} 本を削除しました・{} 空きました",
-            ready.len(),
-            fmt_bytes(freed)
-        ));
         true
     }
 
@@ -1381,12 +1699,23 @@ impl Model {
 
     // ---- 浮く部品 ----
 
+    /// 案内の通知（アイコンなし）。
     pub fn toast(&mut self, text: &str) {
+        self.show_toast(text, false);
+    }
+
+    /// 完了の通知（保存・削除など。緑の丸のチェック付き）。
+    pub fn toast_done(&mut self, text: &str) {
+        self.show_toast(text, true);
+    }
+
+    fn show_toast(&mut self, text: &str, done: bool) {
         self.toast_serial += 1;
         self.toast = Some(Toast {
             text: text.to_string(),
             shown_ms: self.now_ms,
             serial: self.toast_serial,
+            done,
         });
     }
 
@@ -1405,6 +1734,14 @@ impl Model {
             }
             Key::Escape => {
                 self.pop = None;
+                return;
+            }
+            Key::Undo => {
+                self.undo();
+                return;
+            }
+            Key::Redo => {
+                self.redo();
                 return;
             }
             _ => {}
@@ -1441,7 +1778,7 @@ impl Model {
             }
             Key::Up => self.nudge_volume(10.0),
             Key::Down => self.nudge_volume(-10.0),
-            Key::Question | Key::Escape => {}
+            Key::Question | Key::Escape | Key::Undo | Key::Redo => {}
         }
     }
 
@@ -1543,6 +1880,9 @@ pub(crate) mod tests {
             verified: false,
             attention: Vec::new(),
             seed,
+            est: None,
+            verify_gen: 1,
+            reopened: false,
         };
         let mut recs = vec![
             mk("15-02-11", 179.1, None, 2_310_000_000, 1, RecStatus::Saved),
@@ -1600,12 +1940,19 @@ pub(crate) mod tests {
     fn opened() -> Model {
         let mut m = sample();
         m.start();
+        // 索引ができた（1 秒刻みの安全境界）。
+        let d = m.dur();
+        m.set_index((0..=d.floor() as i64).map(|s| s as f64).collect());
         m.take_effects();
         m
     }
 
-    /// 確認再生を最後まで進める。
+    /// 確認再生を最後まで進める（索引がまだなら 1 秒刻みの境界で索引ができたことにする）。
     fn finish_preview(m: &mut Model) {
+        if !m.ready {
+            let d = m.dur();
+            m.set_index((0..=d.floor() as i64).map(|s| s as f64).collect());
+        }
         let t0 = m.now_ms;
         m.tick(t0 + PREVIEW_DELAY_MS + 1.0, None);
         let t1 = m.now_ms;
@@ -1786,8 +2133,12 @@ pub(crate) mod tests {
         assert!(matches!(m.drag, Some(Drag::Edge { left: true, .. })));
         m.pointer_move(1305.5, w); // 130.55 秒
         assert_eq!(m.rec().unwrap().ranges[0].s, 130.0, "始まりは手前の境界へ");
-        m.pointer_move(1785.0, w); // 終わりの 3 秒前より後へ
-        assert_eq!(m.rec().unwrap().ranges[0].s, 176.0, "最短 3 秒で止まる");
+        m.pointer_move(1785.0, w); // 終わりの直前まで
+        assert_eq!(
+            m.rec().unwrap().ranges[0].s,
+            178.0,
+            "最短は安全境界 1 区間（終わりの手前の境界）で止まる"
+        );
         m.pointer_up();
         assert!(m.manual);
         assert!(m.preview.is_some(), "離すと確認再生");
@@ -1960,11 +2311,11 @@ pub(crate) mod tests {
             m.verdict().unwrap().headline,
             Headline::Plain { secs: 51 }
         ));
-        // O を始まりより前にしても最短 3 秒。
+        // O を始まりより前にしても最短は境界 1 区間（120 の次の境界 121）。
         m.seek(100.0);
         m.key(Key::O);
         let r = m.rec().unwrap().ranges[0];
-        assert!(r.len() >= MIN_LEN, "{r:?}");
+        assert_eq!(r, Range::new(120.0, 121.0), "{r:?}");
     }
 
     #[test]
@@ -2026,7 +2377,12 @@ pub(crate) mod tests {
             Effect::Delete(p) => Some(p.clone()),
             _ => None,
         });
-        assert_eq!(del.unwrap().len(), 2, "強検証済みの 2 本だけ");
+        let del = del.unwrap();
+        assert_eq!(del.len(), 2, "強検証済みの 2 本だけ");
+        assert!(
+            del.iter().all(|(_, generation)| *generation == 1),
+            "見せた世代を渡す"
+        );
         assert!(
             fx.iter()
                 .any(|e| matches!(e, Effect::DismissAttention { at, .. } if *at == 62.0))
@@ -2100,6 +2456,172 @@ pub(crate) mod tests {
         m.toast("x");
         m.tick(m.now_ms + TOAST_MS + 1.0, None);
         assert!(m.toast.is_none());
+    }
+
+    #[test]
+    fn min_len_follows_coarse_boundaries() {
+        let mut m = opened();
+        // 2 秒ごとのキーフレームの素材: 最短は 2 秒（境界 1 区間）。
+        m.boundaries = (0..=89).map(|s| s as f64 * 2.0).collect();
+        m.seek(150.0);
+        m.key(Key::I);
+        m.seek(178.9);
+        m.key(Key::I);
+        let r = m.rec().unwrap().ranges[0];
+        assert_eq!(r.s, 178.0, "終わり（録画の末尾 179）の手前の境界");
+        assert!(r.len() > 0.0);
+    }
+
+    #[test]
+    fn preset_pressed_with_coarse_keyframes() {
+        let mut m = opened();
+        // OBS の 2 秒ごとのキーフレーム: 「最後の 30 秒」は 32 秒前（147 が無いので 146）に吸着する。
+        m.boundaries = (0..90).map(|s| s as f64 * 2.0).collect();
+        m.preset(Preset::Last(30));
+        let r = m.rec().unwrap().ranges[0];
+        assert_eq!(r.s, 148.0);
+        assert!(m.preset_on(Preset::Last(30)), "吸着しても押下に見える");
+        assert!(!m.preset_on(Preset::Last(60)));
+    }
+
+    #[test]
+    fn undo_redo_range_edits() {
+        let mut m = opened();
+        let r0 = m.rec().unwrap().ranges.clone();
+        m.preset(Preset::Last(60));
+        let r1 = m.rec().unwrap().ranges.clone();
+        m.seek(40.0);
+        m.add_range();
+        assert_eq!(m.rec().unwrap().ranges.len(), 2);
+        m.key(Key::Undo);
+        assert_eq!(m.rec().unwrap().ranges, r1);
+        assert!(m.preview.is_some(), "戻したら確認し直し");
+        m.key(Key::Undo);
+        assert_eq!(m.rec().unwrap().ranges, r0);
+        assert!(!m.manual, "提案のままに戻る");
+        m.key(Key::Undo);
+        assert_eq!(m.rec().unwrap().ranges, r0, "それ以上は戻らない");
+        m.key(Key::Redo);
+        assert_eq!(m.rec().unwrap().ranges, r1);
+        m.key(Key::Redo);
+        assert_eq!(m.rec().unwrap().ranges.len(), 2);
+        // 新しい編集でやり直しは消える。
+        m.key(Key::Undo);
+        m.preset(Preset::Last(30));
+        assert!(m.redo.is_empty());
+        // 録画を移ると履歴は消える。
+        m.go_next();
+        assert!(m.undo.is_empty() && m.redo.is_empty());
+    }
+
+    #[test]
+    fn undo_keeps_at_most_fifty_steps_and_ignores_unmoved_drag() {
+        let mut m = opened();
+        let w = 1790.0;
+        for i in 0..60 {
+            m.preset(if i % 2 == 0 {
+                Preset::Last(60)
+            } else {
+                Preset::Last(30)
+            });
+        }
+        assert_eq!(m.undo.len(), UNDO_LIMIT);
+        let before = m.undo.len();
+        // 押しただけ（3px 未満）の枠は段に積まない。
+        let r = m.rec().unwrap().ranges[0];
+        let mid = m.x_of((r.s + r.e) / 2.0, w);
+        m.pointer_down(mid, 40.0, w);
+        m.pointer_up();
+        assert_eq!(m.undo.len(), before);
+    }
+
+    #[test]
+    fn preparing_until_index_and_waits_for_suggestion() {
+        let mut m = sample();
+        m.start();
+        assert!(!m.ready);
+        assert_eq!(m.status_text(), "準備しています");
+        m.sug_pending = true;
+        // 400ms たっても索引が無ければ確認再生は始まらない。
+        m.tick(m.now_ms + PREVIEW_DELAY_MS + 1.0, None);
+        assert!(m.preview.is_none());
+        assert!(!m.can_save());
+        let w = 1790.0;
+        assert_eq!(m.hit_test(1500.0, 40.0, w), Hit::Empty, "枠を出さない");
+        m.set_index((0..=179).map(|s| s as f64).collect());
+        m.tick(m.now_ms + 10.0, None);
+        assert!(m.preview.is_none(), "提案を少し待つ");
+        m.tick(m.now_ms + SUGGESTION_WAIT_MS + 1.0, None);
+        assert!(m.preview.is_some(), "待ちきれなければ始める（fail-open）");
+    }
+
+    #[test]
+    fn late_suggestion_replaces_untouched_default() {
+        let mut m = sample();
+        m.recs[3].sug = None;
+        m.recs[3].conf = None;
+        m.start();
+        m.sug_pending = true;
+        m.set_index((0..=179).map(|s| s as f64).collect());
+        assert_eq!(
+            m.rec().unwrap().ranges,
+            vec![Range::new(149.0, 179.0)],
+            "提案が無い間は最後の 30 秒"
+        );
+        let path = m.rec().unwrap().path.clone();
+        m.set_suggestion(
+            &path,
+            Some((Range::new(130.0, 179.0), "いつもの切り方に近い".into())),
+        );
+        assert_eq!(m.rec().unwrap().ranges, vec![Range::new(130.0, 179.0)]);
+        assert!(!m.sug_pending);
+        assert!(m.preset_on(Preset::Suggestion));
+        // 手で触ったあとに届いた提案では置き換えない。
+        m.preset(Preset::Last(60));
+        m.set_suggestion(&path, Some((Range::new(100.0, 179.0), "x".into())));
+        assert_eq!(m.rec().unwrap().ranges, vec![Range::new(119.0, 179.0)]);
+    }
+
+    #[test]
+    fn skip_marks_and_keeps_in_todo_tail() {
+        let mut m = opened();
+        let path = m.rec().unwrap().path.clone();
+        m.key(Key::N);
+        assert_eq!(m.recs[3].status, RecStatus::Skipped);
+        assert!(m.take_effects().contains(&Effect::Skip(path)));
+        let todo = m.todo_indices();
+        assert_eq!(todo, vec![4, 5, 6, 3, 7], "スキップは末尾、録画中はその後");
+        assert_eq!(m.cur, Some(4));
+        // スキップした録画も開けば保存できる。
+        m.open(3);
+        finish_preview(&mut m);
+        assert!(m.can_save());
+    }
+
+    #[test]
+    fn failed_save_returns_to_todo_and_blocked_recording_cannot_save() {
+        let mut m = opened();
+        m.recs[4].status = RecStatus::Failed;
+        assert!(m.todo_indices().starts_with(&[3, 4]));
+        finish_preview(&mut m);
+        m.blocked = Some("この録画は保存できない形式です".into());
+        assert!(!m.can_save());
+        assert!(!m.save_next());
+        assert_eq!(m.status_text(), "この録画は保存できません");
+        assert_eq!(
+            m.toast.as_ref().unwrap().text,
+            "この録画は保存できない形式です"
+        );
+    }
+
+    #[test]
+    fn done_toasts_have_check_only_for_completion() {
+        let mut m = opened();
+        finish_preview(&mut m);
+        m.save_next();
+        assert!(m.toast.as_ref().unwrap().done, "保存は完了の通知");
+        m.key(Key::N);
+        assert!(!m.toast.as_ref().unwrap().done, "スキップは案内");
     }
 
     #[test]

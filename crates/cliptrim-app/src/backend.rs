@@ -13,10 +13,20 @@
 //!   `start_thumbnails` / `thumbnails` / `thumbnail_at` / `start_waveform` / `waveform`
 //! - 提案と確認（提案範囲・理由）→ `start_suggestion` / `suggestion`
 //! - 保存（段階・クリップ番号・進捗）→ `start_export` / `export_state`
+//! - 判定行の容量（残す・減る）→ [`Backend::estimate_kept_bytes`]（索引から実際の保存容量）
+//! - スキップ（今は保存しない。学習には記録しない）→ [`Backend::skip_recording`]
 //! - 片付け（検証済み・空く容量・枠外の盛り上がり）→ `verification` /
-//!   `deletable_recordings` / `delete_source`
-//! - 学習パネル（レベル・本数・残す長さの分布・採用率）→ [`Backend::learning`]
-//! - 設定（プレビュー音量・残す秒数・保存先）→ [`Backend::settings`] と各 setter
+//!   `deletable_recordings` / `dismiss_attention` / `delete_source`
+//! - 学習のピルとポップオーバー（本数・残す長さの分布・「たいてい」・採用率）→ [`Backend::learning`]
+//! - 保存先の 1 行（表示と変更・空き不足の理由）→ [`Backend::output_dir`] / `set_last_output_dir`
+//! - 設定（プレビュー音量・リプレイのフォルダー）→ [`Backend::settings`] と各 setter
+//!
+//! 安全の規則（docs/rust-rewrite-plan.md §2。画面だけでなく Backend でも守る）:
+//! - 保存の依頼は範囲ごとに「確認済み」（`CutRange::review == Approved`）を持つ。未確認が 1 つでも
+//!   あれば `ExportRejected`（手で作った範囲も同じ。ui-spec v4 §13.1-11）
+//! - 範囲が 2 つ以上の保存は学習に使わない
+//! - 元の録画の削除は強検証の成功と利用者の確認（[`RemovalConfirmation`]）の両方が要る。
+//!   片付け画面に見せた照合の世代と違えば拒否する（fail-closed）
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -104,8 +114,26 @@ pub enum BackendEvent {
     SuggestionChanged { path: PathBuf },
     /// 保存の進行が変わった（`export_state` を見る）。
     ExportChanged { path: PathBuf },
-    /// 強検証の状態が変わった（`verification` を見る）。
+    /// 強検証の状態が変わった（`verification` を見る）。開始・完了・失敗で出る。
     VerificationChanged { path: PathBuf },
+    /// 強検証の進み具合（0.0〜1.0。分からなければ None）。一覧の取り直しは要らない。
+    VerificationProgress {
+        path: PathBuf,
+        fraction: Option<f64>,
+    },
+    /// 保存が終わった（成功・失敗とも 1 回だけ）。`message` は失敗の理由（利用者に見せてよい文）。
+    ExportFinished {
+        path: PathBuf,
+        succeeded: bool,
+        message: Option<String>,
+    },
+    /// 元の録画の削除が終わった（`delete_source` 1 件につき 1 回）。
+    SourceRemoved {
+        path: PathBuf,
+        removed: bool,
+        freed_bytes: i64,
+        message: Option<String>,
+    },
     /// 学習の状態が変わった（`learning` を見る）。
     LearningChanged,
     /// 設定が変わった（`settings` を見る）。
@@ -133,8 +161,10 @@ pub enum RecordingState {
     Saved,
     /// 元動画を削除済み。
     Deleted,
-    /// 保存に失敗した・一部だけ保存できた。
+    /// 保存に失敗した・一部だけ保存できた（「これから」に戻り、行に「保存できませんでした」）。
     Failed,
+    /// スキップした（今は保存しない）。「これから」の末尾に「スキップ」の印で残る。
+    Skipped,
 }
 
 /// 録画キューの 1 件（サイドバーの行。design/mock の `RECS` 相当）。
@@ -251,8 +281,11 @@ pub struct SuggestedRangeView {
 }
 
 /// 保存の要求。計画（`ExportPlan`）への組み立ては backend が行う。
-/// 提案由来のクリップは `review == Approved` のものだけが保存対象になる
-/// （未確認は backend が拒否する。不変条件 I2、fail-closed）。
+///
+/// `clips` の `review` は範囲ごとの「確認済み」フラグ。**すべてが `Approved`** でなければ
+/// backend は `ExportRejected` で拒否する（提案由来も手で作った範囲も同じ。不変条件 I2、
+/// ui-spec v4 §13.1-11、fail-closed）。提案をそのまま確かめた範囲は `origin = Suggested` と
+/// `suggestion_id` を持つ（学習の「提案をそのまま保存した」記録に使う）。
 #[derive(Debug, Clone)]
 pub struct ExportRequest {
     pub source: PathBuf,
@@ -322,6 +355,9 @@ pub struct DeletableRecording {
     pub freed_bytes: i64,
     /// 強検証の状態。`Ready` だけが削除できる。
     pub verification: VerificationState,
+    /// 照合の世代（保存・強検証のたびに変わる）。削除の依頼には画面が見せた世代を
+    /// [`RemovalConfirmation`] で渡し、違えば backend が拒否する。
+    pub verification_generation: u64,
     /// 枠の外にある盛り上がり（「見る」「不要」の確認が要る候補）。
     pub attention: Vec<AttentionFlag>,
 }
@@ -337,9 +373,44 @@ pub struct AttentionFlag {
     pub dismissed: bool,
 }
 
+/// 元の録画の削除に添える利用者の確認（ui-spec v4 §12）。
+/// 片付け画面そのものが確認の画面なので、「N 本を削除」を押したことと、そのとき画面に
+/// 見せていた照合の世代を渡す。盛り上がりの確認（「不要」）は backend が自分の記録で確かめる。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RemovalConfirmation {
+    /// 利用者が削除を確認した（片付け画面の「N 本を削除」）。
+    pub user_confirmed: bool,
+    /// 画面に見せた `DeletableRecording::verification_generation`。
+    pub verification_generation: u64,
+}
+
+/// 判定行の容量（索引から見積もった実際の保存容量。ui-spec v4 §13.1-10）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeptEstimate {
+    /// 残すクリップの大きさの見積もり（圧縮パケットの合計 + 管理情報の余裕）。
+    pub kept_bytes: i64,
+    /// 元の録画を消したときに減る容量（元の大きさ − 残す分）。
+    pub freed_bytes: i64,
+}
+
+/// 保存先の 1 行（ui-spec v4 §13.1-7）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct OutputDirInfo {
+    /// 実際に保存する先。
+    pub dir: PathBuf,
+    /// 既定（リプレイのフォルダーの Clips）を使っている。
+    pub is_default: bool,
+    /// 空き容量（分からなければ None）。
+    pub free_bytes: Option<i64>,
+    /// 保存できない理由（書き込めない・空きが足りないなど）。保存は止まる。
+    pub problem: Option<String>,
+}
+
 /// 学習パネルに出す情報（`LearningStatus` に画面向け項目を足したもの）。
 #[derive(Debug, Clone)]
 pub struct LearningInfo {
+    /// 学習が使える（データ置き場を開けた）。偽ならピルを出さない（ui-spec v4 §13.1-13）。
+    pub enabled: bool,
     pub status: LearningStatus,
     /// 残す長さの分布（棒グラフ。空なら未集計）。
     pub keep_length_histogram: Vec<u32>,
@@ -348,6 +419,15 @@ pub struct LearningInfo {
     /// 残す長さの「たいてい」の幅（秒。学習パネルの「たいてい 40〜55 秒」）。
     /// 分からなければ None（U1 で追加）。
     pub typical_keep_seconds: Option<(u32, u32)>,
+    /// 分布の横軸の両端（秒）。棒はこの間を等分した区間（軸の文字と黄色の棒の判定に使う）。
+    pub histogram_bounds_seconds: Option<(f64, f64)>,
+}
+
+impl LearningInfo {
+    /// 学習が収集中（提案はまだ出ない）。ピルの点を灰色にする。
+    pub fn is_collecting(&self) -> bool {
+        self.status.level == AutomationLevel::Collecting
+    }
 }
 
 /// 端末内に保存する小さな設定。録画をまたいで覚える（mock の `cliptrim.volume`）。
@@ -363,6 +443,10 @@ pub struct AppSettings {
     pub last_output_dir: Option<PathBuf>,
 }
 
+/// ホバーの吹き出しのサムネイルの刻み（秒）。backend はこの刻みに丸めた時刻（実際には
+/// その時刻以前の安全境界のフレーム）を返し、画面も同じ刻みで手元に持つ。
+pub const HOVER_THUMB_STEP_SECONDS: f64 = 0.5;
+
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
@@ -374,8 +458,8 @@ impl Default for AppSettings {
     }
 }
 
-/// 画面が使う backend の口。実装は `FakeBackend`（試験・U1）と、
-/// media/storage/cli を組み立てる本物の backend（U2）の 2 つを予定する。
+/// 画面が使う backend の口。実装は `FakeBackend`（試験・画面の場面づくり）と、
+/// media / storage / learn / pipeline を組み立てる `RealBackend`（U2）の 2 つ。
 ///
 /// メソッドはすべてブロックしない。時間のかかる処理は `start_*` が `JobId` を即返しし、
 /// 進行は `job_status`・完了は `drain_events` で受け取る。getter 系（`index` / `suggestion`
@@ -415,6 +499,11 @@ pub trait Backend {
 
     /// ホバー用の任意時刻のサムネイル。帯に無い位置は生成を始めて None を返してよい
     /// （出来たら `ThumbnailsChanged` で知らせる）。
+    ///
+    /// キャッシュの方針: backend は `at` を [`HOVER_THUMB_STEP_SECONDS`] の刻み（実体は
+    /// その時刻以前の安全境界 = キーフレーム。復号が 1 枚で済む）に丸めて扱い、ディスク
+    /// （`cache\thumb`）と録画ごとのメモリに持つ。画面は同じ刻みで最大 96 枚を手元に持ち、
+    /// 録画を移ったら捨てる。
     fn thumbnail_at(&self, path: &Path, at: MediaTime) -> Option<ThumbnailImage>;
 
     /// 波形の生成を始める。
@@ -435,9 +524,21 @@ pub trait Backend {
 
     // ---- 保存 ----
 
-    /// 保存を始める。未確認の提案クリップが含まれる等、前提を満たさなければ
-    /// `ExportRejected` で即拒否する（fail-closed）。
+    /// 残す範囲の容量の見積もり（索引の圧縮パケットから。core の `CapacityEstimator`）。
+    /// 索引がまだ無ければ None（画面は長さの割合で代用する）。重い処理はしない。
+    fn estimate_kept_bytes(&self, path: &Path, ranges: &[TimeRange]) -> Option<KeptEstimate>;
+
+    /// 保存先（設定の保存先、未設定ならリプレイのフォルダーの Clips）と空き・問題。
+    /// フォルダー未選択なら None。
+    fn output_dir(&self) -> Option<OutputDirInfo>;
+
+    /// 保存を始める。未確認の範囲が含まれる・保存先の空きが足りない等、前提を満たさなければ
+    /// `ExportRejected` で即拒否する（fail-closed）。終わったら `ExportFinished` を出す。
     fn start_export(&self, request: &ExportRequest) -> BackendResult<JobId>;
+
+    /// スキップ（今は保存しない）。学習には記録しない（ui-spec v4 §13.1-12）。
+    /// 録画の状態は `Skipped` になり、「これから」の末尾に残る。
+    fn skip_recording(&self, path: &Path);
 
     /// その録画の保存実行の状態。走っていなければ `running == false`。
     fn export_state(&self, path: &Path) -> ExportState;
@@ -455,9 +556,15 @@ pub trait Backend {
     /// 削除を検討できる録画の一覧（保存済みのもの）。
     fn deletable_recordings(&self) -> Vec<DeletableRecording>;
 
-    /// 元動画を削除する。強検証 `Ready` と利用者の確認が揃っていなければ
-    /// `RemovalRejected` で即拒否する（不変条件 I1/I4、fail-closed）。
-    fn delete_source(&self, path: &Path) -> BackendResult<JobId>;
+    /// 元動画を削除する。強検証 `Ready`・利用者の確認・見せた照合の世代の一致・
+    /// 枠外の盛り上がりの「不要」が揃っていなければ `RemovalRejected` で即拒否する
+    /// （不変条件 I1/I4、fail-closed）。まとめて削除は 1 本ずつ呼ぶ。終わったら
+    /// `SourceRemoved` を出す（その直前にも receipt と実体を照合し直す）。
+    fn delete_source(
+        &self,
+        path: &Path,
+        confirmation: &RemovalConfirmation,
+    ) -> BackendResult<JobId>;
 
     /// 枠の外の盛り上がりを「不要」と記録する（片付け画面の確認ゲート。U1 で追加）。
     /// `at` が一致する `AttentionFlag` の `dismissed` を立てる。知らない録画・時刻は無視。

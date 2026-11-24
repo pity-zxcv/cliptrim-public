@@ -1,12 +1,13 @@
 //! 画面の状態（[`Model`]）と [`Backend`] の受け渡し。GPUI には依存しない。
 //!
-//! - [`Controller::apply`]: Model が積んだ [`Effect`] を Backend へ渡す（開く・保存・音量・
+//! - [`Controller::apply`]: Model が積んだ [`Effect`] を Backend へ渡す（開く・保存・スキップ・音量・
 //!   片付け）。プレーヤー向けの作用（シーク・再生）は呼び出し側へ返す
 //! - [`Controller::pump`]: Backend の通知を取り出し、一覧・索引（境界）・サムネイル・波形・
-//!   提案・検証を取り込む。保存が終わったら強検証を始める
+//!   提案・検証・保存と削除の結果を取り込む
 //!
 //! 学習は fail-open: 提案が無い・失敗でも編集と保存は止めない。削除は Model のゲートを
-//! 通ったものだけを渡し、Backend 側でも強検証と確認を再確認する（fail-closed）。
+//! 通ったものだけを、画面が見せた照合の世代を添えて渡し、Backend 側でも強検証と確認を
+//! 再確認する（fail-closed）。
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -15,7 +16,7 @@ use std::time::Instant;
 use cliptrim_core::{ClipOrigin, CutRange, MediaTime, ReviewState, TimeBase};
 
 use crate::backend::*;
-use crate::model::{Attention, Effect, Model, Range, Rec, RecStatus};
+use crate::model::{Attention, Effect, Model, Range, Rec, RecStatus, fmt_bytes};
 
 /// 画面が描くために Backend から受け取った素材。
 #[derive(Default)]
@@ -31,6 +32,10 @@ pub struct Assets {
     /// 出ている提案（提案由来のクリップの ID に使う）。
     pub suggestions: HashMap<PathBuf, SuggestionView>,
     pub learning: Option<LearningInfo>,
+    /// 強検証の進み（片付け画面の「確認中…」）。
+    pub verify_progress: HashMap<PathBuf, Option<f64>>,
+    /// サムネイルが増えた回数（吹き出しの手元のキャッシュを取り直す合図）。
+    pub thumbs_gen: u64,
 }
 
 /// プレーヤー（mpv または合成の映像）へ渡す作用。
@@ -39,16 +44,33 @@ pub enum PlayerCmd {
     Load(PathBuf),
     Seek(f64),
     Play(bool),
-    Volume { percent: u8, muted: bool },
+    Volume {
+        percent: u8,
+        muted: bool,
+    },
+    /// 読み込んでいる録画を閉じる（元の録画を削除する前。自分のハンドルが削除を塞がないように）。
+    Unload,
 }
 
-pub struct Controller<B: Backend> {
-    pub backend: B,
+/// まとめて削除の集計（結果がそろったら 1 回だけ通知する）。
+#[derive(Default)]
+struct DeleteBatch {
+    pending: HashSet<PathBuf>,
+    removed: usize,
+    freed: i64,
+    failure: Option<String>,
+}
+
+pub struct Controller {
+    pub backend: Box<dyn Backend>,
     pub assets: Assets,
     /// 強検証を始めた録画（重ねて始めない）。
     verifying: HashSet<PathBuf>,
-    /// 保存を始めた録画（終わったら強検証へ）。
-    exporting: HashSet<PathBuf>,
+    /// 提案の計算（開いた録画）。終わるまで確認再生を少し待つ。
+    sug_job: Option<(PathBuf, JobId)>,
+    delete_batch: Option<DeleteBatch>,
+    /// 最後に容量を見積もった範囲（同じなら見積もり直さない）。
+    estimated: Option<(PathBuf, Vec<Range>)>,
     started: Instant,
 }
 
@@ -64,13 +86,19 @@ fn range_of(r: &TimeRange) -> Range {
     Range::new(r.start.seconds(), r.end.seconds())
 }
 
-impl<B: Backend> Controller<B> {
-    pub fn new(backend: B) -> Self {
+impl Controller {
+    pub fn new(backend: impl Backend + 'static) -> Self {
+        Self::boxed(Box::new(backend))
+    }
+
+    pub fn boxed(backend: Box<dyn Backend>) -> Self {
         Self {
             backend,
             assets: Assets::default(),
             verifying: HashSet::new(),
-            exporting: HashSet::new(),
+            sug_job: None,
+            delete_batch: None,
+            estimated: None,
             started: Instant::now(),
         }
     }
@@ -102,6 +130,8 @@ impl<B: Backend> Controller<B> {
         match self.backend.recordings_dir() {
             Some(dir) => {
                 model.dir_label = dir.display().to_string();
+                model.recs.clear();
+                model.cur = None;
                 self.refresh_recs(model);
                 model.start();
             }
@@ -112,6 +142,7 @@ impl<B: Backend> Controller<B> {
                 model.screen = crate::model::Screen::Empty;
             }
         }
+        self.refresh_output(model);
         let fx = model.take_effects();
         self.apply(model, fx)
     }
@@ -122,6 +153,26 @@ impl<B: Backend> Controller<B> {
             return Vec::new();
         }
         self.load_dir(model)
+    }
+
+    /// 保存先を変える（None で既定 = リプレイのフォルダーの Clips に戻す）。
+    pub fn pick_output_dir(&mut self, model: &mut Model, dir: Option<PathBuf>) {
+        self.backend.set_last_output_dir(dir);
+        self.refresh_output(model);
+    }
+
+    /// 保存先の 1 行を取り直す。
+    pub fn refresh_output(&mut self, model: &mut Model) {
+        match self.backend.output_dir() {
+            Some(info) => {
+                model.output_label = Some(info.dir.display().to_string());
+                model.output_problem = info.problem;
+            }
+            None => {
+                model.output_label = None;
+                model.output_problem = None;
+            }
+        }
     }
 
     /// 一覧（と片付けの盛り上がり）を取り直して Model へ。
@@ -146,6 +197,8 @@ impl<B: Backend> Controller<B> {
                     RecordingState::Saved => RecStatus::Saved,
                     RecordingState::Exporting => RecStatus::Exporting,
                     RecordingState::Deleted => RecStatus::Deleted,
+                    RecordingState::Skipped => RecStatus::Skipped,
+                    RecordingState::Failed => RecStatus::Failed,
                     _ if item.is_writing => RecStatus::Live,
                     _ => RecStatus::Todo,
                 };
@@ -181,6 +234,9 @@ impl<B: Backend> Controller<B> {
                         })
                         .unwrap_or_default(),
                     seed: seed_of(&item.file_name),
+                    est: del.map(|d| ((item.size - d.freed_bytes) as f64, d.freed_bytes as f64)),
+                    verify_gen: del.map(|d| d.verification_generation).unwrap_or(0),
+                    reopened: false,
                 }
             })
             .collect();
@@ -210,29 +266,85 @@ impl<B: Backend> Controller<B> {
                     self.backend
                         .dismiss_attention(&path, MediaTime::new(tb.from_seconds(at), tb));
                 }
-                Effect::Delete(paths) => {
-                    for p in paths {
-                        if let Err(err) = self.backend.delete_source(&p) {
-                            model.toast(&err.to_string());
-                        }
-                    }
+                Effect::Delete(items) => {
+                    // 自分のプレーヤーが元の録画を開いたままだと削除が塞がれる。
+                    out.push(PlayerCmd::Unload);
+                    self.delete(model, items);
                 }
+                Effect::Skip(path) => self.backend.skip_recording(&path),
+                Effect::RangesChanged => self.estimate(model, true),
             }
         }
         // 作用の処理中に Model が積んだもの（通知など）は次の apply で拾う。
         out
     }
 
+    fn delete(&mut self, model: &mut Model, items: Vec<(PathBuf, u64)>) {
+        let mut batch = DeleteBatch::default();
+        for (p, generation) in items {
+            let confirmation = RemovalConfirmation {
+                user_confirmed: true,
+                verification_generation: generation,
+            };
+            match self.backend.delete_source(&p, &confirmation) {
+                Ok(_) => {
+                    batch.pending.insert(p);
+                }
+                Err(err) => {
+                    batch.failure.get_or_insert_with(|| err.to_string());
+                }
+            }
+        }
+        if batch.pending.is_empty() {
+            if let Some(msg) = batch.failure {
+                model.toast(&msg);
+            }
+            return;
+        }
+        self.delete_batch = Some(batch);
+    }
+
     fn time_base_for(&self, path: &Path) -> TimeBase {
         self.assets
             .summary
             .as_ref()
-            .filter(|s| s.identity.canonical_path == path.to_string_lossy())
+            .filter(|s| Path::new(&s.identity.canonical_path) == path)
             .map(|s| s.duration.time_base())
             .unwrap_or_else(|| TimeBase::new(1, 15360).expect("有効な time_base"))
     }
 
+    fn time_range(&self, path: &Path, r: &Range) -> TimeRange {
+        let tb = self.time_base_for(path);
+        TimeRange {
+            start: MediaTime::new(tb.from_seconds(r.s), tb),
+            end: MediaTime::new(tb.from_seconds(r.e), tb),
+        }
+    }
+
+    /// 判定行の容量を Backend に見積もってもらう（索引が無ければ長さの割合のまま）。
+    fn estimate(&mut self, model: &mut Model, force: bool) {
+        let Some(r) = model.rec() else { return };
+        let (path, ranges) = (r.path.clone(), r.ranges.clone());
+        if !force
+            && self
+                .estimated
+                .as_ref()
+                .is_some_and(|(p, rs)| *p == path && *rs == ranges)
+        {
+            return;
+        }
+        let trs: Vec<TimeRange> = ranges.iter().map(|x| self.time_range(&path, x)).collect();
+        let est = self.backend.estimate_kept_bytes(&path, &trs);
+        if let Some(r) = model.recs.iter_mut().find(|r| r.path == path) {
+            r.est = est.map(|e| (e.kept_bytes as f64, e.freed_bytes as f64));
+        }
+        if est.is_some() {
+            self.estimated = Some((path, ranges));
+        }
+    }
+
     fn open(&mut self, model: &mut Model, path: &Path) -> Vec<PlayerCmd> {
+        self.estimated = None;
         match self.backend.open_recording(path) {
             Ok(summary) => {
                 let fps: f64 = summary
@@ -246,6 +358,14 @@ impl<B: Backend> Controller<B> {
                     "{}×{} {}",
                     summary.video.width, summary.video.height, summary.video.frame_rate_label
                 ));
+                model.blocked = (!summary.eligibility.is_supported).then(|| {
+                    summary
+                        .eligibility
+                        .blocking()
+                        .next()
+                        .map(|i| i.message.clone())
+                        .unwrap_or_else(|| "この録画は保存できない形式です".to_string())
+                });
                 self.assets.summary = Some(summary);
             }
             Err(err) => {
@@ -256,32 +376,65 @@ impl<B: Backend> Controller<B> {
         self.backend.start_index(path);
         self.backend.start_thumbnails(path);
         self.backend.start_waveform(path);
-        self.backend.start_suggestion(path);
+        let saved = model.rec().is_some_and(|r| r.status.is_saved());
+        if !saved {
+            let job = self.backend.start_suggestion(path);
+            let done = self.backend.job_status(job).is_done();
+            model.sug_pending = !done;
+            self.sug_job = (!done).then(|| (path.to_path_buf(), job));
+        }
         // すぐ取れるもの（既にできている索引など）は取り込む。
         self.pull_media(model, path);
         vec![PlayerCmd::Load(path.to_path_buf())]
     }
 
     fn pull_media(&mut self, model: &mut Model, path: &Path) {
-        if model.rec().is_some_and(|r| r.path == path)
+        let is_cur = model.rec().is_some_and(|r| r.path == path);
+        if is_cur
+            && !model.ready
             && let Some(index) = self.backend.index(path)
         {
             let tb = index.video().descriptor().time_base;
-            model.boundaries = index
-                .safe_boundary_pts()
-                .iter()
-                .map(|p| tb.to_seconds(*p))
-                .collect();
+            model.set_index(
+                index
+                    .safe_boundary_pts()
+                    .iter()
+                    .map(|p| tb.to_seconds(*p))
+                    .collect(),
+            );
         }
         let thumbs = self.backend.thumbnails(path);
         if !thumbs.is_empty() {
             self.assets.thumbs.insert(path.to_path_buf(), thumbs);
+            self.assets.thumbs_gen += 1;
         }
         if let Some(w) = self.backend.waveform(path) {
             self.assets.waves.insert(path.to_path_buf(), w);
         }
-        if let Some(s) = self.backend.suggestion(path) {
-            self.assets.suggestions.insert(path.to_path_buf(), s);
+        match self.backend.suggestion(path) {
+            Some(s) => {
+                let first = s
+                    .ranges
+                    .first()
+                    .map(|r| (range_of(&r.range), r.label.clone()));
+                self.assets.suggestions.insert(path.to_path_buf(), s);
+                if is_cur {
+                    self.sug_job = None;
+                }
+                model.set_suggestion(path, first);
+            }
+            None => {
+                // 計算が終わって提案が無い（学習が収集中・失敗。fail-open）。
+                if let Some((p, job)) = self.sug_job.clone()
+                    && p == path
+                    && self.backend.job_status(job).is_done()
+                {
+                    self.sug_job = None;
+                    if is_cur {
+                        model.sug_pending = false;
+                    }
+                }
+            }
         }
     }
 
@@ -297,7 +450,7 @@ impl<B: Backend> Controller<B> {
             .assets
             .summary
             .as_ref()
-            .filter(|s| s.identity.canonical_path == path.to_string_lossy())
+            .filter(|s| Path::new(&s.identity.canonical_path) == path)
             .map(|s| s.duration.ticks());
         let suggestion_id = self
             .assets
@@ -318,17 +471,17 @@ impl<B: Backend> Controller<B> {
                 c.requested_out_pts = Some(e);
                 c.start_pts = Some(s);
                 c.end_pts = Some(e);
+                // Model の保存ゲート（全範囲の確認再生）を通った = 範囲ごとに確認済み。
+                c.review = ReviewState::Approved;
                 if from_suggestion && suggestion_id.is_some() {
-                    // 提案をそのまま最後まで確かめた（Model の保存ゲートを通った）。
+                    // 提案をそのまま最後まで確かめた。
                     c.origin = ClipOrigin::Suggested;
                     c.suggestion_id = suggestion_id;
-                    c.review = ReviewState::Approved;
                 }
                 c
             })
             .collect();
-        let settings = self.backend.settings();
-        let output_dir = settings.last_output_dir.unwrap_or_else(|| {
+        let output_dir = self.backend.output_dir().map(|o| o.dir).unwrap_or_else(|| {
             path.parent()
                 .map(|p| p.join("Clips"))
                 .unwrap_or_else(|| PathBuf::from("Clips"))
@@ -339,17 +492,14 @@ impl<B: Backend> Controller<B> {
             output_dir,
             use_for_learning: ranges.len() == 1,
         };
-        match self.backend.start_export(&req) {
-            Ok(_) => {
-                self.exporting.insert(path.to_path_buf());
+        if let Err(err) = self.backend.start_export(&req) {
+            // 保存できなかった: これからに戻し、行に「保存できませんでした」。
+            if let Some(r) = model.recs.iter_mut().find(|r| r.path == path) {
+                r.status = RecStatus::Failed;
             }
-            Err(err) => {
-                // 保存できなかった: これからに戻す。
-                if let Some(r) = model.recs.iter_mut().find(|r| r.path == path) {
-                    r.status = RecStatus::Todo;
-                }
-                model.toast(&err.to_string());
-            }
+            let msg = err.to_string();
+            self.refresh_output(model);
+            model.toast(&msg);
         }
     }
 
@@ -369,6 +519,9 @@ impl<B: Backend> Controller<B> {
     /// Backend の通知を取り込む。描き直しが要るなら true。
     pub fn pump(&mut self, model: &mut Model) -> bool {
         let events = self.backend.drain_events();
+        if std::env::var_os("CLIPTRIM_DEBUG_EVENTS").is_some() && !events.is_empty() {
+            eprintln!("events: {events:?}");
+        }
         if events.is_empty() {
             return false;
         }
@@ -382,30 +535,94 @@ impl<B: Backend> Controller<B> {
                 | BackendEvent::ThumbnailsChanged { path }
                 | BackendEvent::WaveformReady { path }
                 | BackendEvent::SuggestionChanged { path } => self.pull_media(model, &path),
-                BackendEvent::ExportChanged { path } => {
+                BackendEvent::VerificationProgress { path, fraction } => {
+                    self.assets.verify_progress.insert(path, fraction);
+                }
+                BackendEvent::ExportChanged { .. } => refresh = true,
+                BackendEvent::ExportFinished {
+                    path,
+                    succeeded,
+                    message,
+                } => {
                     refresh = true;
-                    let state = self.backend.export_state(&path);
-                    if !state.running && self.exporting.remove(&path) {
-                        match state.result {
-                            Some(r) if r.all_succeeded() => {
-                                self.verifying.insert(path.clone());
-                                self.backend.start_verification(&path);
-                            }
-                            Some(r) if r.cancelled => {}
-                            _ => model.toast("保存できませんでした"),
+                    if succeeded {
+                        // 強検証は保存のすぐあとに裏で（Backend が重ねて始めないようにしている）。
+                        self.verifying.insert(path.clone());
+                        self.backend.start_verification(&path);
+                    } else {
+                        if let Some(r) = model.recs.iter_mut().find(|r| r.path == path) {
+                            r.status = RecStatus::Failed;
                         }
+                        model.toast(&match message {
+                            Some(m) => format!("保存できませんでした・{m}"),
+                            None => "保存できませんでした".to_string(),
+                        });
                     }
+                }
+                BackendEvent::SourceRemoved {
+                    path,
+                    removed,
+                    freed_bytes,
+                    message,
+                } => {
+                    refresh = true;
+                    self.note_removed(model, &path, removed, freed_bytes, message);
                 }
                 BackendEvent::LearningChanged => {
                     self.assets.learning = Some(self.backend.learning());
                 }
-                BackendEvent::SettingsChanged | BackendEvent::JobChanged { .. } => {}
+                BackendEvent::SettingsChanged => self.refresh_output(model),
+                BackendEvent::JobChanged { job } => {
+                    if let Some((p, j)) = self.sug_job.clone()
+                        && j == job
+                    {
+                        self.pull_media(model, &p);
+                    }
+                }
             }
         }
         if refresh {
             self.refresh_recs(model);
         }
+        self.estimate(model, false);
         true
+    }
+
+    fn note_removed(
+        &mut self,
+        model: &mut Model,
+        path: &Path,
+        removed: bool,
+        freed: i64,
+        message: Option<String>,
+    ) {
+        let Some(batch) = self.delete_batch.as_mut() else {
+            return;
+        };
+        if !batch.pending.remove(path) {
+            return;
+        }
+        if removed {
+            batch.removed += 1;
+            batch.freed += freed;
+        } else {
+            batch
+                .failure
+                .get_or_insert_with(|| message.unwrap_or_else(|| "削除できませんでした".into()));
+        }
+        if !batch.pending.is_empty() {
+            return;
+        }
+        let batch = self.delete_batch.take().expect("batch");
+        if batch.removed > 0 {
+            model.toast_done(&format!(
+                "{} 本を削除しました・{} 空きました",
+                batch.removed,
+                fmt_bytes(batch.freed as f64)
+            ));
+        } else if let Some(msg) = batch.failure {
+            model.toast(&msg);
+        }
     }
 
     /// 起動からの経過（ms）。Model の時計に使う。
@@ -420,7 +637,7 @@ mod tests {
     use crate::FakeBackend;
     use crate::model::{CHECK_MS, PREVIEW_DELAY_MS, PREVIEW_MS, Screen};
 
-    fn setup() -> (Controller<FakeBackend>, Model) {
+    fn setup() -> (Controller, Model) {
         let b = FakeBackend::instant();
         b.set_recordings_dir(PathBuf::from(r"D:\obs")).unwrap();
         let mut c = Controller::new(b);
@@ -428,6 +645,8 @@ mod tests {
         let cmds = c.init(&mut m);
         assert!(cmds.iter().any(|c| matches!(c, PlayerCmd::Load(_))));
         c.pump(&mut m);
+        let fx = m.take_effects();
+        c.apply(&mut m, fx);
         (c, m)
     }
 
@@ -436,6 +655,15 @@ mod tests {
         m.tick(t + PREVIEW_DELAY_MS + 1.0, None);
         let t = m.now_ms;
         m.tick(t + PREVIEW_MS + 1.0, None);
+    }
+
+    /// 次の録画を開いたあと、索引・提案を取り込む（FakeBackend::instant は即座にできる）。
+    fn settle(c: &mut Controller, m: &mut Model) {
+        let fx = m.take_effects();
+        c.apply(m, fx);
+        c.pump(m);
+        let fx = m.take_effects();
+        c.apply(m, fx);
     }
 
     #[test]
@@ -447,12 +675,18 @@ mod tests {
         assert_eq!(r.ranges.len(), 1);
         assert!((r.ranges[0].s - 141.6).abs() < 0.01);
         assert_eq!(m.vol, 40);
+        assert!(m.ready, "索引ができた");
         assert!(!m.boundaries.is_empty(), "索引の安全境界を取り込む");
         assert!((m.boundaries[1] - 1.0).abs() < 1e-9);
         assert_eq!(m.video_label.as_deref(), Some("2560×1440 240fps"));
         assert!(c.assets.thumbs.contains_key(&r.path));
         assert!(c.assets.waves.contains_key(&r.path));
         assert_eq!(m.progress(), (3, 7));
+        assert_eq!(m.output_label.as_deref(), Some(r"D:\obs\Clips"));
+        // 容量は索引から見積もる（長さの割合ではない）。
+        let (kept, freed) = r.est.expect("索引からの見積もり");
+        assert!(kept > 0.0 && freed > 0.0);
+        assert!((kept + freed - r.size as f64).abs() < 1.0);
     }
 
     #[test]
@@ -461,15 +695,14 @@ mod tests {
         let path = m.rec().unwrap().path.clone();
         confirm(&mut m);
         assert!(m.save_next());
-        let fx = m.take_effects();
-        c.apply(&mut m, fx);
-        c.pump(&mut m);
+        settle(&mut c, &mut m);
         // 保存の完了 → 強検証 → 検証済み。
         c.pump(&mut m);
         let r = m.recs.iter().find(|r| r.path == path).unwrap();
         assert_eq!(r.status, RecStatus::Saved);
         assert!(r.verified);
         assert_eq!(r.ranges.len(), 1);
+        assert!(m.ready, "次の録画も索引を取り込む");
     }
 
     #[test]
@@ -538,15 +771,20 @@ mod tests {
         );
         assert!(m.tidy_delete());
         let fx = m.take_effects();
-        c.apply(&mut m, fx);
+        let cmds = c.apply(&mut m, fx);
         assert!(
-            m.toast
-                .as_ref()
-                .unwrap()
-                .text
-                .starts_with("3 本を削除しました")
+            cmds.contains(&PlayerCmd::Unload),
+            "削除の前にプレーヤーを閉じる"
         );
+        // 通知は削除が終わってから。
         c.pump(&mut m);
+        let toast = m.toast.as_ref().unwrap();
+        assert!(
+            toast.text.starts_with("3 本を削除しました"),
+            "{}",
+            toast.text
+        );
+        assert!(toast.done);
         assert!(m.tidy_rows().is_empty());
         assert_eq!(
             m.recs
@@ -555,6 +793,47 @@ mod tests {
                 .count(),
             3
         );
+    }
+
+    #[test]
+    fn stale_generation_is_refused_by_backend() {
+        let (mut c, mut m) = setup();
+        m.enter_tidy();
+        let fx = m.take_effects();
+        c.apply(&mut m, fx);
+        c.pump(&mut m);
+        let ok = m.tidy_ready()[0];
+        let path = m.recs[ok].path.clone();
+        // 画面が見せた世代と Backend の世代が違う（見せたあとに照合し直した）。
+        c.apply(&mut m, vec![Effect::Delete(vec![(path.clone(), 999)])]);
+        c.pump(&mut m);
+        assert_ne!(
+            m.recs.iter().find(|r| r.path == path).unwrap().status,
+            RecStatus::Deleted
+        );
+        assert_eq!(
+            m.toast.as_ref().unwrap().text,
+            "削除の前提を満たしていません: 確かめた内容が変わりました"
+        );
+    }
+
+    #[test]
+    fn skip_is_sent_to_backend_and_kept_in_todo() {
+        let (mut c, mut m) = setup();
+        let path = m.rec().unwrap().path.clone();
+        m.skip();
+        settle(&mut c, &mut m);
+        c.refresh_recs(&mut m);
+        let r = m.recs.iter().find(|r| r.path == path).unwrap();
+        assert_eq!(r.status, RecStatus::Skipped);
+        let item = c
+            .backend
+            .list_recordings()
+            .unwrap()
+            .into_iter()
+            .find(|i| i.path == path)
+            .unwrap();
+        assert_eq!(item.state, RecordingState::Skipped);
     }
 
     #[test]
@@ -577,8 +856,18 @@ mod tests {
         let mut m = Model::new();
         c.init(&mut m);
         assert_eq!(m.screen, Screen::Empty);
+        assert!(m.output_label.is_none());
         c.pick_folder(&mut m, PathBuf::from(r"D:\obs"));
         assert_eq!(m.screen, Screen::Review);
         assert_eq!(m.dir_label, r"D:\obs");
+    }
+
+    #[test]
+    fn output_dir_can_be_changed() {
+        let (mut c, mut m) = setup();
+        c.pick_output_dir(&mut m, Some(PathBuf::from(r"E:\clips")));
+        assert_eq!(m.output_label.as_deref(), Some(r"E:\clips"));
+        c.pick_output_dir(&mut m, None);
+        assert_eq!(m.output_label.as_deref(), Some(r"D:\obs\Clips"));
     }
 }

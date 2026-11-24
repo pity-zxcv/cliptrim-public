@@ -55,6 +55,8 @@ impl HoverFx {
 #[derive(Default)]
 pub struct HoverThumbs {
     path: Option<PathBuf>,
+    /// Backend のサムネイルが増えた回数（増えたら手元の粗い代用を捨てて取り直す）。
+    generation: u64,
     map: HashMap<i64, ThumbnailImage>,
     order: VecDeque<i64>,
 }
@@ -69,11 +71,13 @@ impl HoverThumbs {
     pub fn get_or(
         &mut self,
         path: &Path,
+        generation: u64,
         t: f64,
         fetch: impl FnOnce(f64) -> Option<ThumbnailImage>,
     ) -> Option<ThumbnailImage> {
-        if self.path.as_deref() != Some(path) {
+        if self.path.as_deref() != Some(path) || self.generation != generation {
             self.path = Some(path.to_path_buf());
+            self.generation = generation;
             self.map.clear();
             self.order.clear();
         }

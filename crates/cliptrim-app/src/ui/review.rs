@@ -10,7 +10,6 @@ use gpui_kit::*;
 use super::paint::{self, Icon};
 use super::perf::BENCH_PHASE;
 use super::{AppView, Btn, BtnSize};
-use crate::backend::Backend;
 use crate::model::{Chip, Drag, Headline, Preset, Range, fmt_time, tl};
 use crate::player::{PhysRect, Placement};
 use crate::theme;
@@ -28,6 +27,8 @@ struct TlPaint {
     thumbs: Vec<(f64, Arc<RenderImage>)>,
     peaks: Option<Arc<[f32]>>,
     body_dragging: bool,
+    /// 索引ができた（できるまでは枠も暗がりも描かない。ui-spec v4 §13.1-6）。
+    ready: bool,
 }
 
 impl AppView {
@@ -138,7 +139,8 @@ impl AppView {
             .children(chip);
 
         let mut presets = h_flex().gap(px(4.)).flex_shrink_0();
-        if !saved {
+        let has_sug = self.m.rec().is_some_and(|r| r.sug.is_some());
+        if !saved && self.m.ready && self.m.blocked.is_none() {
             if multi {
                 presets = presets
                     .child(self.preset_button(
@@ -180,8 +182,9 @@ impl AppView {
                     ));
                 }
                 let on = self.m.preset_on(Preset::Suggestion);
-                presets = presets
-                    .child(self.preset_button(
+                // 提案が無い録画では「提案」を出さない（ui-spec v4 §2.5）。
+                if has_sug {
+                    presets = presets.child(self.preset_button(
                         "preset-sug",
                         "提案",
                         on,
@@ -191,18 +194,19 @@ impl AppView {
                             this.m.preset(Preset::Suggestion);
                             this.after(cx);
                         },
-                    ))
-                    .child(self.preset_button(
-                        "add-range",
-                        "＋ 範囲を足す",
-                        false,
-                        true,
-                        cx,
-                        |this, _, cx| {
-                            this.m.add_range();
-                            this.after(cx);
-                        },
                     ));
+                }
+                presets = presets.child(self.preset_button(
+                    "add-range",
+                    "＋ 範囲を足す",
+                    false,
+                    true,
+                    cx,
+                    |this, _, cx| {
+                        this.m.add_range();
+                        this.after(cx);
+                    },
+                ));
             }
         }
         h_flex()
@@ -225,11 +229,13 @@ impl AppView {
                 }
             }
         }
+        let ready = self.m.ready;
         Some(TlPaint {
             dur: r.dur,
-            ranges: r.ranges.clone(),
+            ranges: if ready { r.ranges.clone() } else { Vec::new() },
             sel: r.sel,
-            editable: r.status == crate::model::RecStatus::Todo,
+            editable: r.status.is_todo() && ready,
+            ready,
             t: self.m.t,
             thumbs,
             peaks: self.ctl.assets.waves.get(&r.path).map(|w| w.peaks.clone()),
@@ -429,9 +435,23 @@ impl AppView {
             .map(|s| s.duration.time_base())
             .unwrap_or_else(|| TimeBase::new(1, 15360).expect("time_base"));
         let backend = &self.ctl.backend;
-        let thumb = self.hover_thumbs.get_or(&r.path, ht, |t| {
-            backend.thumbnail_at(&r.path, MediaTime::new(tb.from_seconds(t), tb))
-        });
+        let strip = self.ctl.assets.thumbs.get(&r.path);
+        let generation = self.ctl.assets.thumbs_gen;
+        let thumb = self
+            .hover_thumbs
+            .get_or(&r.path, generation, ht, |t| {
+                backend.thumbnail_at(&r.path, MediaTime::new(tb.from_seconds(t), tb))
+            })
+            .or_else(|| {
+                // 吹き出し用がまだ無ければ、帯の中でその時刻以前の 1 枚で代用する。
+                strip.and_then(|list| {
+                    list.iter()
+                        .rev()
+                        .find(|x| x.at.seconds() <= ht)
+                        .or_else(|| list.first())
+                        .map(|x| x.image.clone())
+                })
+            });
         let img = thumb.as_ref().and_then(|t| self.images.get(t));
         let tip_w = 176.0 + 8.0 + 2.0;
         let half = tip_w / 2.0;
@@ -938,6 +958,10 @@ impl AppView {
             "all": { "work_ms": super::perf::stats(&all_work), "interval_ms": super::perf::stats(&all_iv) },
             "main_ms_since_process": perf.main_ms_since_process,
             "first_paint_ms_since_process": perf.first_paint_ms_since_process,
+            // 最初の映像（mpv が最初の位置を報告した時刻）。プロセス生成からの ms。
+            "first_video_frame_ms_since_process": self.player.first_frame_at().map(|t| {
+                super::perf::ms_since_process_start() - t.elapsed().as_secs_f64() * 1000.0
+            }),
             "mpv_active": self.player.is_active(),
             "video_host_moves": self.player.host_moves(),
         });
@@ -992,8 +1016,11 @@ fn paint_timeline(window: &mut Window, b: Bounds<Pixels>, d: &TlPaint, p: &theme
             }
         });
     }
-    // 範囲の外を暗くする
+    // 範囲の外を暗くする（索引ができるまでは範囲を出さないので暗くもしない）
     let mut sorted = d.ranges.clone();
+    if !d.ready {
+        sorted.clear();
+    }
     sorted.sort_by(|a, b| a.s.total_cmp(&b.s));
     let mut cx0 = 0.0f32;
     for x in &sorted {
@@ -1006,7 +1033,7 @@ fn paint_timeline(window: &mut Window, b: Bounds<Pixels>, d: &TlPaint, p: &theme
         }
         cx0 = cx0.max(x_of(x.e));
     }
-    if cx0 < w {
+    if cx0 < w && d.ready {
         window.paint_quad(fill(
             Bounds::new(at(cx0, tl::STRIP_Y), size(px(w - cx0), px(tl::STRIP_H))),
             p.dim,

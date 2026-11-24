@@ -10,9 +10,11 @@
 //! - `receipt_verification`: 強検証の結果を receipt に反映してから削除可否を
 //!   通知するサービス（C# `ReceiptVerificationService` の移植）。
 //! - `services`: 保存系サービス群の組み立て窓口（`ExportServices`）。
+//! - `plan_file`: 保存計画のファイル（C# `PlanFile` 互換。cli と画面の Backend が共有）。
 
 pub mod adapters;
 pub mod convert;
+pub mod plan_file;
 pub mod receipt_verification;
 pub mod services;
 

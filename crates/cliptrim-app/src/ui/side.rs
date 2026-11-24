@@ -9,16 +9,18 @@ use super::{AppView, Btn, BtnSize, SIDEBAR_W};
 use crate::model::{RecStatus, Screen, fmt_bytes, fmt_time};
 use crate::theme;
 
-/// 行の id（ホバーの記録に &'static str が要るので、行数ぶん用意しておく）。
-const ROW_IDS: [&str; 64] = [
-    "rec-0", "rec-1", "rec-2", "rec-3", "rec-4", "rec-5", "rec-6", "rec-7", "rec-8", "rec-9",
-    "rec-10", "rec-11", "rec-12", "rec-13", "rec-14", "rec-15", "rec-16", "rec-17", "rec-18",
-    "rec-19", "rec-20", "rec-21", "rec-22", "rec-23", "rec-24", "rec-25", "rec-26", "rec-27",
-    "rec-28", "rec-29", "rec-30", "rec-31", "rec-32", "rec-33", "rec-34", "rec-35", "rec-36",
-    "rec-37", "rec-38", "rec-39", "rec-40", "rec-41", "rec-42", "rec-43", "rec-44", "rec-45",
-    "rec-46", "rec-47", "rec-48", "rec-49", "rec-50", "rec-51", "rec-52", "rec-53", "rec-54",
-    "rec-55", "rec-56", "rec-57", "rec-58", "rec-59", "rec-60", "rec-61", "rec-62", "rec-63",
-];
+/// 行の id（ホバーの記録に &'static str が要る）。リプレイのフォルダーは数十〜数百本あるので、
+/// 番号ごとに 1 度だけ作って使い回す。
+fn row_id(i: usize) -> &'static str {
+    use std::sync::{Mutex, OnceLock};
+    static IDS: OnceLock<Mutex<Vec<&'static str>>> = OnceLock::new();
+    let mut ids = IDS.get_or_init(|| Mutex::new(Vec::new())).lock().unwrap();
+    while ids.len() <= i {
+        let n = ids.len();
+        ids.push(Box::leak(format!("rec-{n}").into_boxed_str()));
+    }
+    ids[i]
+}
 
 impl AppView {
     fn group_label(&self, text: String) -> Div {
@@ -35,7 +37,7 @@ impl AppView {
     fn rec_row(&mut self, i: usize, cx: &mut Context<Self>) -> AnyElement {
         let p = self.pal;
         let r = &self.m.recs[i];
-        let id = ROW_IDS.get(i).copied().unwrap_or("rec-x");
+        let id = row_id(i);
         let cur = self.m.cur == Some(i) && self.m.screen != Screen::Tidy;
         let k = self.fx.k(id);
         let bg = if cur {
@@ -76,8 +78,18 @@ impl AppView {
                     }
                 ))
                 .into_any_element(),
-            RecStatus::Exporting => div().child("保存中").into_any_element(),
+            RecStatus::Exporting => div().child("保存中…").into_any_element(),
             RecStatus::Live => div().text_color(p.red).child("録画中").into_any_element(),
+            RecStatus::Failed => div()
+                .text_color(p.red)
+                .child("保存できませんでした")
+                .into_any_element(),
+            RecStatus::Skipped => h_flex()
+                .gap(px(4.))
+                .child(format!("{}・", fmt_time(r.dur, false)))
+                .child(div().text_color(p.label_2).child("スキップ"))
+                .into_any_element(),
+            _ if r.dur <= 0.0 => div().child("準備しています").into_any_element(),
             _ => div()
                 .child(match r.sug {
                     Some(s) => format!(
@@ -166,25 +178,70 @@ impl AppView {
             .into_any_element()
     }
 
+    /// 保存先の 1 行（ui-spec v4 §13.1-7）。押すと変更、保存できない理由はその下に。
+    fn render_output_row(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let p = self.pal;
+        let Some(label) = self.m.output_label.clone() else {
+            return div().into_any_element();
+        };
+        let k = self.fx.k("out-pick");
+        v_flex()
+            .px(px(8.))
+            .py(px(8.))
+            .border_t_1()
+            .border_color(p.separator)
+            .child(
+                h_flex()
+                    .id("out-pick")
+                    .gap(px(8.))
+                    .px(px(8.))
+                    .h(px(28.))
+                    .rounded(theme::R8)
+                    .bg(theme::mix(theme::alpha(p.fill, 0.0), p.fill, k))
+                    .text_size(theme::T12)
+                    .cursor_pointer()
+                    .on_hover(cx.listener(|this, h: &bool, _, cx| {
+                        this.fx.set("out-pick", *h);
+                        cx.notify();
+                    }))
+                    .on_click(cx.listener(|this, _, _, cx| this.pick_output_dir(cx)))
+                    .child(div().flex_shrink_0().text_color(p.label_3).child("保存先"))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
+                            .text_color(theme::mix(p.label_2, p.label, k))
+                            .child(label),
+                    ),
+            )
+            .when_some(self.m.output_problem.clone(), |d, why| {
+                d.child(
+                    div()
+                        .px(px(8.))
+                        .pt(px(4.))
+                        .text_size(theme::T12)
+                        .line_height(px(16.))
+                        .text_color(p.red)
+                        .child(why),
+                )
+            })
+            .into_any_element()
+    }
+
     pub(crate) fn render_sidebar(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let p = self.pal;
-        let head = |t: Div, s: Option<String>| {
+        let head = |t: Div, s: Option<AnyElement>| {
             h_flex()
                 .px(px(16.))
                 .pt(px(16.))
                 .pb(px(12.))
                 .items_baseline()
                 .justify_between()
+                .gap(px(8.))
                 .child(t)
-                .when_some(s, |d, s| {
-                    d.child(
-                        div()
-                            .text_size(theme::T12)
-                            .text_color(p.label_3)
-                            .whitespace_nowrap()
-                            .child(s),
-                    )
-                })
+                .when_some(s, |d, s| d.child(s))
         };
         let title = div()
             .font_family(theme::FONT_DISPLAY)
@@ -234,69 +291,98 @@ impl AppView {
         } else {
             done as f32 / total as f32
         };
-        side.child(head(
-            title,
-            Some(format!("{}・{done} / {total} 本済み", self.m.dir_label)),
-        ))
-        .child(
-            div()
-                .mx(px(16.))
-                .mb(px(8.))
-                .h(px(4.))
-                .rounded(theme::R2)
-                .bg(p.fill_2)
-                .overflow_hidden()
-                .child(
-                    div()
-                        .h_full()
-                        .w(relative(frac))
-                        .rounded(theme::R2)
-                        .bg(p.label),
-                ),
-        )
-        .child(
-            div()
-                .id("list")
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .px(px(8.))
-                .pb(px(8.))
-                .children(rows),
-        )
-        .child(
-            v_flex()
-                .p(px(16.))
-                .gap(px(8.))
-                .border_t_1()
-                .border_color(p.separator)
-                .child(div().font_weight(theme::W500).child("元の録画を片付ける"))
-                .child(
-                    div()
-                        .text_size(theme::T12)
-                        .line_height(px(16.))
-                        .text_color(p.label_2)
-                        .child(format!(
-                            "保存を確かめた {verified} 本を削除すると {} 空きます",
-                            fmt_bytes(freed)
-                        )),
-                )
-                .child(
-                    self.button(
-                        "tidy-open",
-                        Btn::Normal,
-                        BtnSize::Md,
-                        "片付ける…",
-                        None,
-                        verified > 0,
-                        cx,
-                        |this, _, cx| {
-                            this.m.enter_tidy();
-                            this.after(cx);
-                        },
+        // 「D:\obs」を押すとフォルダーを選び直す（ui-spec v4 §13.1-2）。
+        let k = self.fx.k("dir-pick");
+        let dir_button = h_flex()
+            .min_w_0()
+            .text_size(theme::T12)
+            .text_color(p.label_3)
+            .whitespace_nowrap()
+            .child(
+                div()
+                    .id("dir-pick")
+                    .min_w_0()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .px(px(4.))
+                    .rounded(theme::R4)
+                    .bg(theme::mix(theme::alpha(p.fill_2, 0.0), p.fill_2, k))
+                    .text_color(theme::mix(p.label_3, p.label, k))
+                    .cursor_pointer()
+                    .on_hover(cx.listener(|this, h: &bool, _, cx| {
+                        this.fx.set("dir-pick", *h);
+                        cx.notify();
+                    }))
+                    .on_click(cx.listener(|this, _, _, cx| this.pick_folder(cx)))
+                    .child(self.m.dir_label.clone()),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .child(format!("・{done} / {total} 本済み")),
+            )
+            .into_any_element();
+        side.child(head(title, Some(dir_button)))
+            .child(
+                div()
+                    .mx(px(16.))
+                    .mb(px(8.))
+                    .h(px(4.))
+                    .rounded(theme::R2)
+                    .bg(p.fill_2)
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .h_full()
+                            .w(relative(frac))
+                            .rounded(theme::R2)
+                            .bg(p.label),
+                    ),
+            )
+            .child(
+                div()
+                    .id("list")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .px(px(8.))
+                    .pb(px(8.))
+                    .children(rows),
+            )
+            .child(self.render_output_row(cx))
+            .child(
+                v_flex()
+                    .p(px(16.))
+                    .gap(px(8.))
+                    .border_t_1()
+                    .border_color(p.separator)
+                    .child(div().font_weight(theme::W500).child("元の録画を片付ける"))
+                    .child(
+                        div()
+                            .text_size(theme::T12)
+                            .line_height(px(16.))
+                            .text_color(p.label_2)
+                            .child(format!(
+                                "保存を確かめた {verified} 本を削除すると {} 空きます",
+                                fmt_bytes(freed)
+                            )),
                     )
-                    .w_full(),
-                ),
-        )
+                    .child(
+                        self.button(
+                            "tidy-open",
+                            Btn::Normal,
+                            BtnSize::Md,
+                            "片付ける…",
+                            None,
+                            verified > 0,
+                            cx,
+                            |this, _, cx| {
+                                this.m.enter_tidy();
+                                this.after(cx);
+                            },
+                        )
+                        .w_full(),
+                    ),
+            )
     }
 }

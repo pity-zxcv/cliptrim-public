@@ -23,6 +23,9 @@ pub struct LearningSummary {
     pub accepted_ratio: Option<f64>,
     /// 残す長さの「たいてい」帯（秒の (下限, 上限)）。データ無しなら None。
     pub typical_keep_seconds: Option<(u32, u32)>,
+    /// 分布の横軸の両端（秒の (最短, 最長)。棒は この間を `HISTOGRAM_BINS` 等分した区間）。
+    /// 画面の軸の文字（「10 秒」「2 分」）と「たいてい」の帯に入る棒の判定に使う。データ無しなら None。
+    pub histogram_bounds_seconds: Option<(f64, f64)>,
 }
 
 /// 提案サービス＋学習例から UI 用の状態一式を作る。
@@ -52,11 +55,16 @@ pub fn learning_summary_of(
         .collect();
     lengths.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
 
-    let (keep_length_histogram, typical_keep_seconds) = if lengths.is_empty() {
-        (Vec::new(), None)
-    } else {
-        (histogram_of(&lengths), typical_band(&lengths))
-    };
+    let (keep_length_histogram, typical_keep_seconds, histogram_bounds_seconds) =
+        if lengths.is_empty() {
+            (Vec::new(), None, None)
+        } else {
+            (
+                histogram_of(&lengths),
+                typical_band(&lengths),
+                Some((lengths[0], lengths[lengths.len() - 1])),
+            )
+        };
 
     // 「提案をそのまま保存した割合」= 全履歴での無修正率（直近 10 本ではなく全体）。
     let core_examples: Vec<learning::LearningExample> =
@@ -69,6 +77,7 @@ pub fn learning_summary_of(
         keep_length_histogram,
         accepted_ratio,
         typical_keep_seconds,
+        histogram_bounds_seconds,
     }
 }
 
@@ -101,4 +110,64 @@ fn typical_band(lengths: &[f64]) -> Option<(u32, u32)> {
     let lo = lo.round().max(0.0) as u32;
     let hi = hi.round().max(0.0) as u32;
     Some((lo.min(hi), lo.max(hi)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cliptrim_core::learning::AutomationLevel;
+    use cliptrim_storage::dotnet_time::DateTimeOffset;
+    use cliptrim_storage::learning_domain::LearningRange;
+
+    fn example(seconds: f64, excluded: bool) -> LearningExample {
+        LearningExample {
+            source_sha256: format!("{seconds}"),
+            file_name: "a.mp4".into(),
+            directory: String::new(),
+            profile_key: String::new(),
+            feature_schema_version: 2,
+            kept_ranges: vec![LearningRange::new(0, (seconds * 15360.0) as i64)],
+            commits: Vec::new(),
+            excluded_from_training: excluded,
+            first_recorded_at: DateTimeOffset::MIN,
+            updated_at: DateTimeOffset::MIN,
+        }
+    }
+
+    fn status() -> LearningStatus {
+        LearningStatus {
+            level: AutomationLevel::Suggest,
+            example_count: 4,
+            required_example_count: 0,
+            model_id: None,
+            last_evaluated_at_utc_ticks: None,
+            summary: String::new(),
+        }
+    }
+
+    #[test]
+    fn histogram_bounds_follow_trainable_lengths() {
+        let examples = vec![
+            example(10.0, false),
+            example(40.0, false),
+            example(55.0, false),
+            example(120.0, false),
+            example(600.0, true),
+        ];
+        let s = learning_summary_of(&status(), &examples);
+        assert_eq!(s.keep_length_histogram.len(), HISTOGRAM_BINS);
+        let (lo, hi) = s.histogram_bounds_seconds.unwrap();
+        assert!(
+            (lo - 10.0).abs() < 1e-6 && (hi - 120.0).abs() < 1e-6,
+            "除外は数えない"
+        );
+        assert!(s.typical_keep_seconds.is_some());
+    }
+
+    #[test]
+    fn no_examples_means_no_bounds() {
+        let s = learning_summary_of(&status(), &[]);
+        assert!(s.histogram_bounds_seconds.is_none());
+        assert!(s.keep_length_histogram.is_empty());
+    }
 }

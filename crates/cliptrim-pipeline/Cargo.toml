@@ -10,5 +10,7 @@ cliptrim-core = { workspace = true }
 cliptrim-media = { workspace = true }
 cliptrim-storage = { workspace = true }
 uuid = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 
 [dev-dependencies]
