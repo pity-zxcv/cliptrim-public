@@ -256,8 +256,9 @@ fn read_moov(file: &mut std::fs::File, file_length: i64) -> std::io::Result<Opti
             if box_length <= header_size as u64 || box_length > MAX_MOOV_BYTES {
                 return Ok(None);
             }
-            let mut data = vec![0u8; (box_length - header_size as u64) as usize];
-            file.seek(SeekFrom::Start(position as u64 + header_size as u64))?;
+            // `MoovBox::decode` はヘッダー込みのボックス全体を受け取る。
+            let mut data = vec![0u8; box_length as usize];
+            file.seek(SeekFrom::Start(position as u64))?;
             file.read_exact(&mut data)?;
             let (moov, _) = MoovBox::decode(&data)
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
