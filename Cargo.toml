@@ -23,7 +23,8 @@ cliptrim-media = { path = "crates/cliptrim-media" }
 cliptrim-storage = { path = "crates/cliptrim-storage" }
 
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# preserve_order: C# 版 CLI・保存 JSON が宣言順で書くため、キー順を合わせる。
+serde_json = { version = "1", features = ["preserve_order"] }
 thiserror = "2"
 anyhow = "1"
 num-bigint = "0.4"
@@ -34,6 +35,17 @@ uuid = { version = "1", features = ["v4", "serde"] }
 sha2 = "0.11.1"
 proptest = "1.12.0"
 clap = { version = "4", features = ["derive"] }
+
+# MP4 読み取り（R3: 索引・probe のネイティブ化）。docs/rust-migration-research.md §1。
+shiguredo_mp4 = "2026.5.0"
+# ファイル実体識別（CreateFileW + GetFileInformationByHandle）・共有違反の検出。
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Threading",
+] }
 
 # GPUI。版の変動が激しいため試作と同じ版で固定（prototypes/gpui/README.md §5）。
 # 上げるときは作業として見積もる。
