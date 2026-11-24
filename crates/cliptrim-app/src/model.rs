@@ -11,12 +11,10 @@
 
 use std::path::PathBuf;
 
+use crate::review::{Abort, Phase, Plan, Run, Step, Tolerance};
+
 // ---- 定数（モックの値） ----
 
-/// 提案の確認再生の長さ（`autoPreview(3200)`）。
-pub const PREVIEW_MS: f64 = 3200.0;
-/// 端を変えたあとの確認再生（`boundaryCheck` = `autoPreview(1600)`）。
-pub const CHECK_MS: f64 = 1600.0;
 /// 録画を開いてから確認再生を始めるまで（`setTimeout(autoPreview, 400)`）。
 pub const PREVIEW_DELAY_MS: f64 = 400.0;
 /// 通知の表示時間。
@@ -33,6 +31,8 @@ pub const DEFAULT_FPS: f64 = 240.0;
 /// 吸着の許容差（秒）。ポインタ座標の丸めで 1 つ手前の境界へ落ちないように。
 /// 240fps の 1 コマ（4.2ms）より十分小さい。
 pub const SNAP_EPS: f64 = 1e-4;
+/// 通常再生で位置がこれだけ動かなければ止める（ms。末尾・読めない録画）。
+pub const PLAY_STALL_MS: f64 = 1500.0;
 /// 音量の既定（消音から戻すときの値）。
 pub const DEFAULT_VOLUME: u8 = 40;
 
@@ -151,6 +151,8 @@ pub struct Rec {
     pub verify_gen: u64,
     /// 保存済みを「もう一度保存し直す」で開き直した（Backend の古い「保存済み」で戻さない）。
     pub reopened: bool,
+    /// 提案を計算中（Backend の `RecordingState::Preparing`。一覧の行に「提案を計算中」）。
+    pub preparing: bool,
 }
 
 impl Rec {
@@ -212,14 +214,6 @@ pub enum Screen {
     Review,
     /// 片付け（元の録画の削除）。
     Tidy,
-}
-
-/// 確認再生（`st.prev`）。範囲を順に見る。
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Preview {
-    pub started_ms: f64,
-    pub dur_ms: f64,
-    pub p: f64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -325,6 +319,8 @@ pub enum Effect {
     Seek(f64),
     /// プレーヤーの再生 / 停止。
     Play(bool),
+    /// プレーヤーの速度（確認再生の中ほどの 4 倍速。止めたら 1 に戻す）。
+    Speed(f64),
     /// 片付け画面に入った（強検証・サムネイルを始める）。
     EnterTidy,
     /// 枠の外の盛り上がりを「不要」にした。
@@ -346,9 +342,11 @@ pub struct Model {
     /// 再生位置（秒）。
     pub t: f64,
     pub playing: bool,
-    pub preview: Option<Preview>,
-    /// 確認が済んだ範囲。いまの範囲と同じときだけ保存できる（範囲を変えたら確認し直し）。
-    pub confirmed: Option<Vec<Range>>,
+    /// 進行中の確認再生（1 つの範囲。プレーヤーの位置で進む）。
+    pub preview: Option<Run>,
+    /// 最後まで流して確かめた範囲（いま開いている録画）。いまの範囲がすべてここにあるときだけ
+    /// 保存できる。範囲を変えると値が変わるので確認し直しになる（ui-spec v4 §3.3）。
+    pub confirmed: Vec<Range>,
     /// 確認再生を始める予定の時刻（開いた直後の 400ms 待ち）。
     pub preview_at: Option<f64>,
     /// 手で調整した（チップ「手で調整」・提案ボタンの押下状態）。
@@ -364,6 +362,10 @@ pub struct Model {
     pub hover: Option<(f32, f64)>,
     /// 1 コマの長さ（秒）。
     pub frame: f64,
+    /// 映像の time_base の 1 tick（秒）。索引から取る（確認再生の位置の判定）。
+    pub tick: f64,
+    /// 通常再生で位置が最後に動いた時刻（ms）。
+    play_moved_ms: f64,
     /// 録画フォルダーの表示（「D:\obs」）。
     pub dir_label: String,
     /// ツールバーの補足（「2:59・2.29 GB・2560×1440 240fps」の解像度部分）。
@@ -427,9 +429,6 @@ pub fn fmt_bytes(bytes: f64) -> String {
     }
 }
 
-/// 確認再生の段階（始まり 0–.3 / 中ほど .3–.8 / 終わり .8–1）。
-pub const STEPS: [(f64, f64); 3] = [(0.0, 0.3), (0.3, 0.8), (0.8, 1.0)];
-
 impl Model {
     pub fn new() -> Self {
         Self {
@@ -439,7 +438,7 @@ impl Model {
             t: 0.0,
             playing: false,
             preview: None,
-            confirmed: None,
+            confirmed: Vec::new(),
             preview_at: None,
             manual: false,
             vol: DEFAULT_VOLUME,
@@ -450,6 +449,8 @@ impl Model {
             drag: None,
             hover: None,
             frame: 1.0 / DEFAULT_FPS,
+            tick: 1.0 / 15360.0,
+            play_moved_ms: 0.0,
             dir_label: String::new(),
             video_label: None,
             presets: vec![30, 60],
@@ -659,11 +660,11 @@ impl Model {
         if r.status == RecStatus::Deleted {
             return;
         }
+        // 流していた確認再生は止めて速度を戻す（mpv の速度は録画をまたいで残る）。
+        self.stop_preview();
         self.cur = Some(i);
         self.screen = Screen::Review;
         self.playing = false;
-        self.preview = None;
-        self.preview_at = None;
         self.manual = false;
         self.drag = None;
         self.hover = None;
@@ -675,6 +676,7 @@ impl Model {
         self.undo.clear();
         self.redo.clear();
         self.edit_base = None;
+        let r = &self.recs[i];
         let saved = r.status.is_saved();
         let path = r.path.clone();
         let keep = self.presets.first().copied().unwrap_or(30) as f64;
@@ -694,9 +696,9 @@ impl Model {
         self.t = r.ranges[r.sel].s;
         if saved {
             // 保存済み: 確認済みとして開く（範囲は「もう一度保存し直す」まで動かさない）。
-            self.confirmed = Some(r.ranges.clone());
+            self.confirmed = r.ranges.clone();
         } else {
-            self.confirmed = None;
+            self.confirmed.clear();
             self.preview_at = Some(self.now_ms + PREVIEW_DELAY_MS);
         }
         self.emit(Effect::Play(false));
@@ -741,6 +743,7 @@ impl Model {
         let is_cur = self.cur == Some(i);
         {
             let r = &mut self.recs[i];
+            r.preparing = false;
             if r.status.is_saved() {
                 return;
             }
@@ -774,13 +777,23 @@ impl Model {
                 self.t = range.s;
                 self.emit(Effect::Seek(range.s));
                 self.emit(Effect::RangesChanged);
-                if self.preview.is_some() || self.confirmed.is_some() {
+                if self.preview.is_some() || !self.confirmed.is_empty() {
                     // 流していた確認再生は古い範囲のもの。新しい範囲で流し直す。
-                    self.confirmed = None;
-                    self.start_preview(PREVIEW_MS);
+                    self.stop_preview();
+                    self.start_review(None);
                 }
             }
         }
+    }
+
+    /// 一覧の行に「提案を計算中」を出す（先回りで計算中か、開いている録画の提案を待っている）。
+    pub fn row_preparing(&self, i: usize) -> bool {
+        let Some(r) = self.recs.get(i) else {
+            return false;
+        };
+        r.status == RecStatus::Todo
+            && r.sug.is_none()
+            && (r.preparing || (self.cur == Some(i) && self.sug_pending))
     }
 
     /// 次の「これから」へ（`goNext`）。無ければ片付けへ。
@@ -797,10 +810,9 @@ impl Model {
     }
 
     pub fn enter_tidy(&mut self) {
+        self.stop_preview();
         self.screen = Screen::Tidy;
         self.playing = false;
-        self.preview = None;
-        self.preview_at = None;
         self.drag = None;
         self.hover = None;
         self.emit(Effect::Play(false));
@@ -814,12 +826,23 @@ impl Model {
 
     // ---- 確認再生 ----
 
-    /// 確認が済んでいる（いまの範囲が確認した範囲と同じ）。
+    /// その範囲を最後まで流して確かめた。
+    pub fn range_confirmed(&self, x: &Range) -> bool {
+        self.confirmed.iter().any(|c| c == x)
+    }
+
+    /// 確認が済んでいる（いまの範囲がすべて確かめた範囲）。
     pub fn is_confirmed(&self) -> bool {
-        match (self.rec(), &self.confirmed) {
-            (Some(r), Some(c)) => *c == r.ranges,
-            _ => false,
-        }
+        self.rec().is_some_and(|r| {
+            !r.ranges.is_empty() && r.ranges.iter().all(|x| self.range_confirmed(x))
+        })
+    }
+
+    /// 選んでいる範囲の確認が済んでいる（状態の文言と進みの線は選んでいる範囲のもの）。
+    fn sel_confirmed(&self) -> bool {
+        self.rec()
+            .and_then(Rec::selected)
+            .is_some_and(|x| self.range_confirmed(&x))
     }
 
     /// 保存できる: これから・索引あり・保存できる録画・確認済み・範囲がある。
@@ -832,7 +855,18 @@ impl Model {
             && self.is_confirmed()
     }
 
-    fn start_preview(&mut self, dur_ms: f64) {
+    /// 位置の判定に使う素材の刻み（1 コマ・time_base の 1 tick）。
+    pub fn tolerance(&self) -> Tolerance {
+        Tolerance {
+            frame: self.frame,
+            tick: self.tick,
+        }
+    }
+
+    /// 確認再生を始める。選んでいる範囲が未確認ならそれを、済んでいれば次の未確認の範囲を選んで流す。
+    /// `edge_from` は端だけを動かす前の範囲。それを確かめ済みなら端の確認再生（始まりと終わり）にする。
+    /// 確かめていない範囲の端を動かしたときは、中ほどもまだ見ていないので 3 段すべてを流す。
+    fn start_review(&mut self, edge_from: Option<Range>) {
         if self.screen != Screen::Review || self.rec().is_none() {
             return;
         }
@@ -841,66 +875,112 @@ impl Model {
             self.preview_at = Some(self.now_ms);
             return;
         }
-        self.playing = false;
         self.preview_at = None;
-        self.preview = Some(Preview {
-            started_ms: self.now_ms,
-            dur_ms,
-            p: 0.0,
-        });
-        self.emit(Effect::Play(false));
-        self.apply_preview_position();
-    }
-
-    /// 端を変えたあとの確認（`boundaryCheck`）。
-    fn check(&mut self) {
-        self.confirmed = None;
-        self.start_preview(CHECK_MS);
+        self.preview = None;
+        self.playing = false;
+        let Some(r) = self.rec() else { return };
+        if !r.status.is_todo() || self.blocked.is_some() {
+            return;
+        }
+        let n = r.ranges.len();
+        let Some(i) = (0..n)
+            .map(|k| (r.sel + k) % n)
+            .find(|&i| !self.range_confirmed(&r.ranges[i]) && !r.ranges[i].is_empty())
+        else {
+            return;
+        };
+        let range = r.ranges[i];
+        let edge_only = i == r.sel && edge_from.is_some_and(|b| self.range_confirmed(&b));
+        if let Some(r) = self.rec_mut() {
+            r.sel = i;
+        }
+        let mut run = Run::start(Plan::new(range, edge_only), self.now_ms);
+        if let Some(p) = self.preview_frozen_at {
+            // スクリーンショット用: 進みを止めた絵（再生しない）。
+            run.frozen = Some(p);
+            let (_, t) = run.plan.at_fraction(p);
+            self.t = t;
+            self.preview = Some(run);
+            self.emit(Effect::Play(false));
+            self.emit(Effect::Seek(t));
+            return;
+        }
+        let first = run.current();
+        self.t = first.s;
+        self.preview = Some(run);
+        self.emit(Effect::Speed(first.speed));
+        self.emit(Effect::Seek(first.s));
+        self.emit(Effect::Play(true));
     }
 
     /// 確認再生を最後まで済ませた状態にする（スクリーンショットの場面づくり用）。
     pub fn finish_preview_now(&mut self) {
-        self.preview = None;
-        self.preview_at = None;
-        self.confirmed = self.rec().map(|r| r.ranges.clone());
+        self.stop_preview();
+        self.confirmed = self.rec().map(|r| r.ranges.clone()).unwrap_or_default();
     }
 
-    /// 進行中の確認再生を止める（済んだ確認は消さない）。
+    /// 進行中の確認再生を止める（済んだ確認は消さない）。プレーヤーは止めて速度を戻す。
     fn stop_preview(&mut self) {
-        self.preview = None;
         self.preview_at = None;
+        if self.preview.take().is_some() {
+            self.emit(Effect::Play(false));
+            self.emit(Effect::Speed(1.0));
+        }
     }
 
-    /// 確認再生の進み p を、範囲を順につないだ位置に写す。
-    fn preview_time(&self, p: f64) -> Option<f64> {
-        let r = self.rec()?;
-        let total = r.keep_len();
-        if total <= 0.0 {
-            return None;
+    /// 確認再生中に、プレーヤーが報告した位置を取り込む。区間を進め、最後まで流れたら確認済みにする。
+    fn review_position(&mut self, t: f64) {
+        let tol = self.tolerance();
+        let now = self.now_ms;
+        let still_there = self.preview.as_ref().is_some_and(|run| {
+            self.rec()
+                .is_some_and(|r| r.ranges.contains(&run.plan.range))
+        });
+        if !still_there {
+            // 範囲が変わった（編集の口はどれも止めてから変えるが、念のため）。
+            self.stop_preview();
+            return;
         }
-        let mut left = (p.clamp(0.0, 1.0) * total).min(total);
-        for x in &r.ranges {
-            if left <= x.len() {
-                return Some(x.s + left);
+        let Some(run) = self.preview.as_mut() else {
+            return;
+        };
+        let step = run.on_position(t, now, tol);
+        let (shown, range) = (run.t, run.plan.range);
+        self.t = shown;
+        match step {
+            Step::Continue => {}
+            Step::Next { seek, speed } => {
+                self.emit(Effect::Speed(speed));
+                if let Some(s) = seek {
+                    self.emit(Effect::Seek(s));
+                }
             }
-            left -= x.len();
+            Step::Done => {
+                self.preview = None;
+                if !self.range_confirmed(&range) {
+                    self.confirmed.push(range);
+                }
+                self.emit(Effect::Play(false));
+                self.emit(Effect::Speed(1.0));
+                // 確かめていない範囲が残っていれば続けて流す。
+                if !self.is_confirmed() {
+                    self.start_review(None);
+                }
+            }
+            Step::Abort(why) => {
+                self.stop_preview();
+                self.toast(match why {
+                    Abort::Jumped | Abort::WentBack => "再生が飛んだので確認は済んでいません",
+                    Abort::Stalled => "再生が止まったので確認は済んでいません",
+                });
+            }
         }
-        r.ranges.last().map(|x| x.e)
     }
 
-    fn apply_preview_position(&mut self) {
-        if let Some(p) = self.preview.map(|p| p.p)
-            && let Some(t) = self.preview_time(p)
-        {
-            self.t = t;
-            self.emit(Effect::Seek(t));
-        }
-    }
-
-    /// 時計を進める。確認再生・通常再生（プレーヤーが無いとき）・通知の期限を扱う。
-    /// `player_t` はプレーヤーが報告した再生位置（あれば通常再生はそれに従う）。
+    /// 時計を進める。確認再生・通常再生・通知の期限を扱う。
+    /// `player_t` はプレーヤー（mpv、無ければ模擬の再生）が報告した再生位置。確認再生も通常再生も
+    /// これに従う（Model は自分で時間を進めない。合成の映像でも実再生でも同じ流れになる）。
     pub fn tick(&mut self, now_ms: f64, player_t: Option<f64>) {
-        let dt = (now_ms - self.now_ms).max(0.0);
         self.now_ms = now_ms;
         let waiting_sug = self.sug_pending && now_ms < self.ready_ms + SUGGESTION_WAIT_MS;
         if let Some(at) = self.preview_at
@@ -908,27 +988,29 @@ impl Model {
             && self.ready
             && !waiting_sug
         {
-            self.start_preview(PREVIEW_MS);
+            self.start_review(None);
         }
-        if let Some(mut pv) = self.preview {
-            pv.p = match self.preview_frozen_at {
-                Some(p) => p,
-                None => ((now_ms - pv.started_ms) / pv.dur_ms).clamp(0.0, 1.0),
-            };
-            self.preview = Some(pv);
-            self.apply_preview_position();
-            if pv.p >= 1.0 {
-                self.preview = None;
-                self.confirmed = self.rec().map(|r| r.ranges.clone());
+        if self.preview.is_some() {
+            if let Some(t) = player_t {
+                self.review_position(t);
             }
         } else if self.playing {
             let d = self.dur();
-            self.t = match player_t {
-                Some(t) => t,
-                None => self.t + dt / 1000.0,
-            };
-            if self.t >= d {
-                self.t = d;
+            match player_t {
+                Some(t) => {
+                    if (t - self.t).abs() > 1e-9 {
+                        self.play_moved_ms = now_ms;
+                    }
+                    self.t = t;
+                }
+                // シークの途中（位置はまだ古い）は止まったとみなさない。
+                None => self.play_moved_ms = now_ms,
+            }
+            // 末尾に着いた、または位置が動かなくなった（mpv は録画の末尾で最後のフレームに止まる）。
+            // 止めないと毎フレームの描画が続く。
+            let stalled = now_ms - self.play_moved_ms >= PLAY_STALL_MS;
+            if self.t >= d - self.frame || stalled {
+                self.t = self.t.min(d);
                 self.playing = false;
                 self.emit(Effect::Play(false));
             }
@@ -941,18 +1023,23 @@ impl Model {
     }
 
     /// 時計で動いているものがある（GPUI はこの間だけ毎フレーム描く）。
+    /// 索引待ちの確認再生の予約は含めない（索引ができたら Backend の通知で起きる）。
     pub fn is_animating(&self) -> bool {
-        self.preview.is_some() || self.preview_at.is_some() || self.playing
+        self.preview.is_some() || (self.preview_at.is_some() && self.ready) || self.playing
     }
 
-    /// 確認の進み（3 段）。保存済みは表示しない。
+    /// 次に時計を進める必要がある時刻（通知の期限）。動いているものが無いときの起こし方に使う。
+    pub fn next_deadline_ms(&self) -> Option<f64> {
+        self.toast.as_ref().map(|t| t.shown_ms + TOAST_MS)
+    }
+
+    /// 確認の進み（3 段）。選んでいる範囲のもの。
     pub fn steps(&self) -> [f64; 3] {
-        let p = match (self.preview, self.is_confirmed()) {
-            (Some(pv), _) => pv.p,
-            (None, true) => 1.0,
-            _ => 0.0,
-        };
-        STEPS.map(|(a, b)| ((p - a) / (b - a)).clamp(0.0, 1.0))
+        match &self.preview {
+            Some(run) => run.lines(),
+            None if self.sel_confirmed() => [1.0; 3],
+            None => [0.0; 3],
+        }
     }
 
     /// 中央の文言（`statusTxt`）。
@@ -967,11 +1054,30 @@ impl Model {
         if !self.ready {
             return "準備しています";
         }
-        match self.preview {
-            Some(pv) if pv.p < 0.3 => "始まりを再生中",
-            Some(pv) if pv.p < 0.8 => "中ほどを早送り中",
-            Some(_) => "終わりを再生中",
-            None if self.is_confirmed() => "確かめました",
+        match &self.preview {
+            Some(run) if run.plan.short => {
+                // 20 秒以下は全編を等速。中ほども早送りしない。
+                let p = run.frozen.unwrap_or_else(|| run.plan.fraction(run.t));
+                if p < 0.3 {
+                    "始まりを再生中"
+                } else if p < 0.8 {
+                    "中ほどを再生中"
+                } else {
+                    "終わりを再生中"
+                }
+            }
+            Some(run) => {
+                let phase = match run.frozen {
+                    Some(p) => run.plan.spans[run.plan.at_fraction(p).0].phase,
+                    None => run.phase(),
+                };
+                match phase {
+                    Phase::Head => "始まりを再生中",
+                    Phase::Middle => "中ほどを早送り中",
+                    Phase::Tail => "終わりを再生中",
+                }
+            }
+            None if self.sel_confirmed() => "確かめました",
             None => "再生して確かめます",
         }
     }
@@ -984,15 +1090,15 @@ impl Model {
         if self.preview.is_some() {
             self.stop_preview();
             self.playing = false;
-            self.emit(Effect::Play(false));
             return;
         }
         if r.status.is_todo() && !self.is_confirmed() && self.blocked.is_none() {
-            self.start_preview(PREVIEW_MS);
+            self.start_review(None);
             return;
         }
         self.playing = !self.playing;
-        if self.playing && self.t >= self.dur() - 1e-6 {
+        self.play_moved_ms = self.now_ms;
+        if self.playing && self.t >= self.dur() - self.frame {
             self.t = 0.0;
             self.emit(Effect::Seek(0.0));
         }
@@ -1068,7 +1174,7 @@ impl Model {
             .unwrap_or(0.0);
         self.emit(Effect::Seek(self.t));
         self.emit(Effect::RangesChanged);
-        self.check();
+        self.start_review(None);
     }
 
     /// Ctrl+Z: 範囲の編集を 1 段戻す。
@@ -1128,7 +1234,7 @@ impl Model {
             .map(|x| x.s)
             .unwrap_or(0.0);
         self.emit(Effect::Seek(self.t));
-        self.check();
+        self.start_review(None);
     }
 
     /// プリセットが押された状態か（`presetOn`）。
@@ -1201,7 +1307,8 @@ impl Model {
         self.t = s0;
         self.emit(Effect::Seek(s0));
         self.toast("範囲を足しました・2 か所以上ある録画は学習に使いません");
-        self.check();
+        // 足した範囲だけが未確認（確かめ済みの範囲はそのまま）。
+        self.start_review(None);
     }
 
     /// 選んでいる範囲を外す（`removeRange`）。最後の 1 つは外せない。
@@ -1227,7 +1334,7 @@ impl Model {
         } else {
             "範囲を外しました・1 か所なので学習に使います"
         });
-        self.check();
+        self.start_review(None);
     }
 
     /// Tab / Shift+Tab で範囲を切り替える。
@@ -1310,12 +1417,13 @@ impl Model {
         }
         self.stop_preview();
         self.begin_edit();
+        let before = self.rec().and_then(Rec::selected);
         let (lo, _) = self.neighbors();
         self.set_start(self.t, lo);
         self.manual = true;
         self.end_edit();
         self.emit(Effect::Seek(self.t));
-        self.check();
+        self.start_review(before);
     }
 
     /// O: 終わりを再生位置に。
@@ -1325,12 +1433,13 @@ impl Model {
         }
         self.stop_preview();
         self.begin_edit();
+        let before = self.rec().and_then(Rec::selected);
         let (_, hi) = self.neighbors();
         self.set_end(self.t, hi);
         self.manual = true;
         self.end_edit();
         self.emit(Effect::Seek(self.t));
-        self.check();
+        self.start_review(before);
     }
 
     // ---- タイムラインのポインタ ----
@@ -1512,15 +1621,20 @@ impl Model {
         match drag {
             Drag::Seek => {}
             Drag::Edge { .. } => {
+                // 端だけを動かした: 動かす前の範囲を確かめ済みなら端の確認再生。
+                let before = self
+                    .edit_base
+                    .as_ref()
+                    .and_then(|b| b.ranges.get(b.sel).copied());
                 self.manual = true;
                 self.end_edit();
-                self.check();
+                self.start_review(before);
             }
             Drag::Body { moved, .. } => {
                 if moved {
                     self.manual = true;
                     self.end_edit();
-                    self.check();
+                    self.start_review(None);
                 } else {
                     self.edit_base = None;
                 }
@@ -1594,7 +1708,7 @@ impl Model {
         self.recs[i].status = RecStatus::Todo;
         self.recs[i].verified = false;
         self.recs[i].reopened = true;
-        self.confirmed = None;
+        self.confirmed.clear();
         self.manual = true;
         self.preview_at = Some(self.now_ms + PREVIEW_DELAY_MS);
     }
@@ -1753,8 +1867,16 @@ impl Model {
         match k {
             Key::Space => self.toggle_play(),
             Key::Enter => {
+                let can_review = !saved
+                    && self.ready
+                    && self.blocked.is_none()
+                    && self.preview.is_none()
+                    && !self.is_confirmed();
                 if saved {
                     self.go_next();
+                } else if can_review {
+                    // 確認が済んでいなければ確認再生を始める（止めたあとの再開も Enter）。
+                    self.start_review(None);
                 } else {
                     self.save_next();
                 }
@@ -1864,6 +1986,7 @@ pub struct Verdict {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::review::SimPlayer;
 
     /// mock の RECS と同じ並び（保存済み 3・これから 4・録画中 1）。
     pub fn sample() -> Model {
@@ -1883,6 +2006,7 @@ pub(crate) mod tests {
             est: None,
             verify_gen: 1,
             reopened: false,
+            preparing: false,
         };
         let mut recs = vec![
             mk("15-02-11", 179.1, None, 2_310_000_000, 1, RecStatus::Saved),
@@ -1947,16 +2071,84 @@ pub(crate) mod tests {
         m
     }
 
+    /// 模擬の再生（プレーヤーの代わり）で `ms` だけ時計を進める。積まれた作用はプレーヤーへ
+    /// 渡して消える（作用を調べる試験は先に `take_effects` する）。16ms ごとに位置を報告する。
+    pub(crate) fn drive(m: &mut Model, sim: &mut SimPlayer, ms: f64) {
+        sim.dur = Some(m.dur());
+        let end = m.now_ms + ms;
+        loop {
+            for e in m.take_effects() {
+                sim.on_effect(&e);
+            }
+            if m.now_ms >= end {
+                break;
+            }
+            let dt = 16.0f64.min(end - m.now_ms);
+            sim.advance(dt / 1000.0);
+            let now = m.now_ms + dt;
+            m.tick(now, Some(sim.t));
+        }
+    }
+
+    /// 確認再生（予定も含む）が終わるまで模擬の再生で進める。かかった時間（ms）を返す。
+    pub(crate) fn review_to_end(m: &mut Model, sim: &mut SimPlayer) -> f64 {
+        let t0 = m.now_ms;
+        drive(m, sim, 1.0);
+        while m.preview.is_some() || m.preview_at.is_some() {
+            drive(m, sim, 100.0);
+            assert!(m.now_ms - t0 < 600_000.0, "確認再生が終わらない");
+        }
+        m.now_ms - t0
+    }
+
     /// 確認再生を最後まで進める（索引がまだなら 1 秒刻みの境界で索引ができたことにする）。
     fn finish_preview(m: &mut Model) {
         if !m.ready {
             let d = m.dur();
             m.set_index((0..=d.floor() as i64).map(|s| s as f64).collect());
         }
-        let t0 = m.now_ms;
-        m.tick(t0 + PREVIEW_DELAY_MS + 1.0, None);
-        let t1 = m.now_ms;
-        m.tick(t1 + PREVIEW_MS + 1.0, None);
+        let mut sim = SimPlayer::default();
+        sim.seek(m.t);
+        review_to_end(m, &mut sim);
+    }
+
+    #[test]
+    fn playback_stops_when_player_stops_moving() {
+        // mpv は録画の末尾で最後のフレームに止まり、終わりの時刻に届かない。止めないと描画が続く。
+        let mut m = opened();
+        finish_preview(&mut m);
+        m.key(Key::Space);
+        assert!(m.playing);
+        let mut sim = SimPlayer::default();
+        sim.seek(m.t);
+        drive(&mut m, &mut sim, 500.0);
+        assert!(m.playing);
+        sim.playing = false;
+        sim.dur = None;
+        let t = m.now_ms;
+        m.tick(t + PLAY_STALL_MS / 2.0, Some(sim.t));
+        assert!(m.playing);
+        m.tick(t + PLAY_STALL_MS + 20.0, Some(sim.t));
+        assert!(!m.playing, "位置が止まったら再生も止める");
+        assert!(!m.is_animating());
+    }
+
+    #[test]
+    fn rows_show_suggestion_in_progress() {
+        let mut m = opened();
+        // 先回りで計算中の行（提案はまだ無い）。
+        m.recs[5].sug = None;
+        m.recs[5].preparing = true;
+        assert!(m.row_preparing(5));
+        assert!(!m.row_preparing(4), "提案が出ている行は「提案 0:53」");
+        // 開いている録画の提案を待っている間も同じ文言。
+        let i = m.cur.unwrap();
+        m.recs[i].sug = None;
+        m.sug_pending = true;
+        assert!(m.row_preparing(i));
+        let path = m.recs[5].path.clone();
+        m.set_suggestion(&path, Some((Range::new(120.0, 179.0), "x".into())));
+        assert!(!m.row_preparing(5), "届いたら外す");
     }
 
     #[test]
@@ -1990,25 +2182,158 @@ pub(crate) mod tests {
                 .iter()
                 .all(|e| !matches!(e, Effect::Export { .. }))
         );
-        m.tick(m.now_ms + PREVIEW_DELAY_MS + 1.0, None);
+        let mut sim = SimPlayer::default();
+        drive(&mut m, &mut sim, PREVIEW_DELAY_MS + 20.0);
         assert!(m.preview.is_some());
-        m.tick(m.now_ms + PREVIEW_MS * 0.5, None);
+        assert_eq!(m.status_text(), "始まりを再生中");
+        // 141–179（38 秒）: 始まり 3 秒を等速 → 中ほど 32 秒を 4 倍速（8 秒）→ 終わり 3 秒を等速。
+        drive(&mut m, &mut sim, 4000.0);
         assert_eq!(m.status_text(), "中ほどを早送り中");
+        assert_eq!(sim.speed, 4.0, "中ほどはプレーヤーを 4 倍速にする");
         assert!(!m.can_save(), "途中では保存できない");
-        m.tick(m.now_ms + PREVIEW_MS, None);
+        let s = m.steps();
+        assert_eq!(s[0], 1.0);
+        assert!(s[1] > 0.0 && s[1] < 1.0 && s[2] == 0.0, "{s:?}");
+        drive(&mut m, &mut sim, 8000.0);
+        assert_eq!(m.status_text(), "終わりを再生中");
+        assert_eq!(sim.speed, 1.0);
+        let ms = review_to_end(&mut m, &mut sim);
         assert!(m.can_save());
         assert_eq!(m.status_text(), "確かめました");
         assert_eq!(m.steps(), [1.0, 1.0, 1.0]);
+        assert!(!sim.playing, "確認が済んだらプレーヤーは止まる");
+        assert!(ms < 3000.0, "{ms}");
     }
 
     #[test]
-    fn preview_walks_the_ranges() {
+    fn preview_follows_the_player_position() {
         let mut m = opened();
-        m.tick(m.now_ms + PREVIEW_DELAY_MS + 1.0, None);
-        let start = m.now_ms;
-        m.tick(start + PREVIEW_MS * 0.5, None);
-        let r = m.rec().unwrap().ranges[0];
-        assert!((m.t - (r.s + r.len() * 0.5)).abs() < 0.1, "{}", m.t);
+        let mut sim = SimPlayer::default();
+        drive(&mut m, &mut sim, PREVIEW_DELAY_MS + 20.0);
+        // 始まり 3 秒 + 中ほどを 4 倍速で 2 秒 = 141 + 3 + 8。
+        drive(&mut m, &mut sim, 5000.0);
+        assert!((m.t - 152.0).abs() < 0.2, "{}", m.t);
+        assert!((m.t - sim.t).abs() < 1e-3, "再生位置はプレーヤーの位置");
+        // プレーヤーが遅れれば確認再生も遅れる（時計では進めない）。
+        sim.playing = false;
+        let t = m.t;
+        m.tick(m.now_ms + 1000.0, Some(sim.t));
+        assert!((m.t - t).abs() < 1e-9);
+        assert!(m.preview.is_some());
+    }
+
+    #[test]
+    fn total_review_time_matches_spec() {
+        // 38 秒の範囲: 3 + 32 / 4 + 3 = 14 秒（＋開いてから 400ms）。
+        let mut m = opened();
+        let mut sim = SimPlayer::default();
+        let ms = review_to_end(&mut m, &mut sim);
+        assert!((ms - (PREVIEW_DELAY_MS + 14_000.0)).abs() < 200.0, "{ms}");
+        assert!(m.can_save());
+    }
+
+    #[test]
+    fn short_range_plays_everything_at_normal_speed() {
+        let mut m = opened();
+        finish_preview(&mut m);
+        // 最後の 12 秒にする（20 秒以下 = 全編を等速）。
+        m.boundaries = (0..=179).map(|s| s as f64).collect();
+        m.preset(Preset::Last(12));
+        assert_eq!(m.rec().unwrap().ranges, vec![Range::new(167.0, 179.0)]);
+        let mut sim = SimPlayer::default();
+        drive(&mut m, &mut sim, 7000.0);
+        assert_eq!(m.status_text(), "中ほどを再生中", "早送りはしない");
+        assert_eq!(sim.speed, 1.0);
+        let ms = review_to_end(&mut m, &mut sim);
+        assert!(m.can_save());
+        assert!(ms < 6000.0, "{ms}");
+    }
+
+    #[test]
+    fn edge_only_check_plays_head_and_tail() {
+        let mut m = opened();
+        finish_preview(&mut m);
+        // 確かめた範囲（141–179）の始まりだけを動かす（I）。
+        m.seek(130.0);
+        m.take_effects();
+        m.mark_in();
+        assert_eq!(m.rec().unwrap().ranges, vec![Range::new(130.0, 179.0)]);
+        assert!(m.preview.as_ref().unwrap().plan.edge_only, "端の確認再生");
+        assert_eq!(m.steps()[1], 1.0, "中ほどの線は即座に満たす");
+        let mut sim = SimPlayer::default();
+        let ms = review_to_end(&mut m, &mut sim);
+        assert!(
+            (ms - 6000.0).abs() < 300.0,
+            "始まり 3 秒 + 終わり 3 秒: {ms}"
+        );
+        assert!(m.can_save());
+    }
+
+    #[test]
+    fn edge_change_before_confirmation_plays_all_three() {
+        let mut m = opened();
+        m.seek(130.0);
+        m.mark_in();
+        let run = m.preview.as_ref().unwrap();
+        assert!(!run.plan.edge_only, "中ほどをまだ見ていないので 3 段すべて");
+        assert_eq!(run.plan.spans.len(), 3);
+    }
+
+    #[test]
+    fn user_seek_interrupts_and_enter_resumes() {
+        let mut m = opened();
+        let mut sim = SimPlayer::default();
+        drive(&mut m, &mut sim, PREVIEW_DELAY_MS + 5000.0);
+        assert!(m.preview.is_some());
+        m.seek(100.0);
+        assert!(m.preview.is_none(), "利用者のシークで止まる");
+        drive(&mut m, &mut sim, 10.0);
+        assert!(!sim.playing && sim.speed == 1.0, "止めて速度を戻す");
+        assert_eq!(m.status_text(), "再生して確かめます");
+        assert!(!m.can_save());
+        // コマ送りでも止まる。
+        m.key(Key::Enter);
+        assert!(m.preview.is_some(), "Enter で始め直す");
+        m.key(Key::Right { shift: false });
+        assert!(m.preview.is_none());
+        m.key(Key::Enter);
+        review_to_end(&mut m, &mut sim);
+        assert!(m.can_save());
+        m.key(Key::Space);
+        drive(&mut m, &mut sim, 500.0);
+        m.seek(10.0);
+        assert!(m.can_save(), "済んだ確認は範囲を変えるまで保つ");
+    }
+
+    #[test]
+    fn jump_during_review_is_not_confirmed() {
+        let mut m = opened();
+        let mut sim = SimPlayer::default();
+        drive(&mut m, &mut sim, PREVIEW_DELAY_MS + 4000.0);
+        assert_eq!(m.status_text(), "中ほどを早送り中");
+        // プレーヤーが（利用者の操作を経ずに）先へ飛んだ。
+        sim.seek(175.0);
+        drive(&mut m, &mut sim, 100.0);
+        assert!(m.preview.is_none());
+        assert!(!m.can_save(), "飛ばした確認は済みにしない");
+        assert_eq!(m.status_text(), "再生して確かめます");
+        assert_eq!(
+            m.toast.as_ref().unwrap().text,
+            "再生が飛んだので確認は済んでいません"
+        );
+    }
+
+    #[test]
+    fn volume_applies_during_review() {
+        let mut m = opened();
+        let mut sim = SimPlayer::default();
+        drive(&mut m, &mut sim, PREVIEW_DELAY_MS + 1000.0);
+        m.key(Key::M);
+        m.key(Key::Up);
+        assert!(m.preview.is_some(), "音量は確認再生を止めない");
+        let fx = m.take_effects();
+        assert!(fx.iter().any(|e| matches!(e, Effect::Volume { .. })));
+        assert!(!fx.iter().any(|e| matches!(e, Effect::Speed(_))));
     }
 
     #[test]
@@ -2020,8 +2345,9 @@ pub(crate) mod tests {
         assert!(!m.can_save(), "範囲を変えたら確認し直し");
         assert_eq!(m.rec().unwrap().ranges, vec![Range::new(149.0, 179.0)]);
         assert!(m.manual);
-        assert!(m.preview.is_some(), "端の確認再生が始まる");
-        m.tick(m.now_ms + CHECK_MS + 1.0, None);
+        let run = m.preview.as_ref().expect("確認再生が始まる");
+        assert!(!run.plan.edge_only, "範囲そのものが変わった: 3 段すべて");
+        finish_preview(&mut m);
         assert!(m.can_save());
     }
 
@@ -2160,7 +2486,7 @@ pub(crate) mod tests {
         let mut m = opened();
         m.boundaries = (0..=179).map(|s| s as f64).collect();
         m.preset(Preset::Last(60));
-        m.tick(m.now_ms + CHECK_MS + 1.0, None);
+        finish_preview(&mut m);
         // 範囲を前へずらしておく（119..179 → 末尾から離す）。
         let w = 1790.0;
         let r0 = m.rec().unwrap().ranges[0];
@@ -2255,7 +2581,7 @@ pub(crate) mod tests {
         let mut m = opened();
         m.seek(40.0);
         m.add_range();
-        m.tick(m.now_ms + CHECK_MS + 1.0, None);
+        finish_preview(&mut m);
         m.take_effects();
         assert!(m.save_next());
         let fx = m.take_effects();

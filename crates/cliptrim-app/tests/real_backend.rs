@@ -166,6 +166,38 @@ fn rejects_unconfirmed_export_and_unrecorded_delete() {
     assert!(!b2.output_dir().unwrap().is_default);
 }
 
+/// 画面は待機中に見回らない: 通知を積んだら起こし口が呼ばれる（裏のスレッドからでも）。
+#[test]
+fn emits_wake_the_screen() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let ws = Workspace::new("wake");
+    let b = RealBackend::open(ws.paths());
+    let woke = Arc::new(AtomicUsize::new(0));
+    let w = woke.clone();
+    b.set_waker(Arc::new(move || {
+        w.fetch_add(1, Ordering::SeqCst);
+    }));
+    assert_eq!(b.next_poll(), None, "時刻で見回る必要は無い");
+    b.drain_events();
+    let before = woke.load(Ordering::SeqCst);
+    // 設定の変更（同じスレッド）と、フォルダーの見張り（裏のスレッド）の通知。
+    b.set_keep_last_seconds(30);
+    assert!(woke.load(Ordering::SeqCst) > before, "設定の通知で起こす");
+    b.set_recordings_dir(ws.replays()).unwrap();
+    let t0 = Instant::now();
+    let after_dir = woke.load(Ordering::SeqCst);
+    std::fs::write(ws.replays().join("Replay 2026-11-07 16-00-00.mp4"), b"x").unwrap();
+    while woke.load(Ordering::SeqCst) == after_dir && t0.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        woke.load(Ordering::SeqCst) > after_dir,
+        "新しい録画（見張りのスレッド）でも起こす"
+    );
+    assert!(!b.drain_events().is_empty());
+}
+
 /// 合成素材（12 秒・240fps・1 秒ごとのキーフレーム・AAC）。
 fn make_fixture(dir: &Path, name: &str) -> PathBuf {
     let locator = MediaToolLocator::create_default();

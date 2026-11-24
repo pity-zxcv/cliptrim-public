@@ -1,5 +1,6 @@
-//! 再生。実ファイルがあれば mpv を子 HWND に埋め込んで映し、無ければ何もしない
-//! （画面側が合成のプレースホルダーを描く。FakeBackend の録画は実ファイルが無い）。
+//! 再生。実ファイルがあれば mpv を子 HWND に埋め込んで映し、無ければ模擬の再生（[`SimPlayer`]）が
+//! 同じ命令に従って位置を進める（画面側が合成のプレースホルダーを描く。FakeBackend の録画は
+//! 実ファイルが無い）。どちらでも Model は報告された位置で確認再生を進める。
 //!
 //! mpv の操作は R5 の `MpvPlaybackController`（`mpv.rs` が専用スレッドで呼ぶ）。
 //! ツールの場所は cliptrim-media の `MediaToolLocator`（CLIPTRIM_TOOLS_DIR → アプリの tools →
@@ -9,11 +10,13 @@ pub mod mpv;
 pub mod video_host;
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use cliptrim_media::CancelToken;
 use cliptrim_media::tools::{MediaToolKind, MediaToolLocator};
 
 use crate::controller::PlayerCmd;
+use crate::review::SimPlayer;
 use mpv::{Cmd, Mpv};
 pub use video_host::{PhysRect, Placement, VideoHost};
 
@@ -27,6 +30,11 @@ pub struct Player {
     pub error: Option<String>,
     /// 合成の映像を使う（`--no-mpv`）。
     disabled: bool,
+    /// 実ファイルが無いときの模擬の再生と、最後に進めた時刻。
+    sim: SimPlayer,
+    sim_at: Instant,
+    /// 送ったシークの番号（mpv の `seek_done` がここに届くまでの位置は古い）。
+    seek_sent: u64,
 }
 
 impl Player {
@@ -39,7 +47,18 @@ impl Player {
             volume: (40, false),
             error: None,
             disabled,
+            sim: SimPlayer::default(),
+            sim_at: Instant::now(),
+            seek_sent: 0,
         }
+    }
+
+    /// 模擬の再生を今の時刻まで進める。
+    fn advance_sim(&mut self) {
+        let now = Instant::now();
+        self.sim
+            .advance(now.duration_since(self.sim_at).as_secs_f64());
+        self.sim_at = now;
     }
 
     /// 実ファイルを映している（画面はプレースホルダーを描かない）。
@@ -86,6 +105,8 @@ impl Player {
     }
 
     pub fn handle(&mut self, cmd: PlayerCmd) {
+        self.advance_sim();
+        self.sim.on_cmd(&cmd);
         match cmd {
             PlayerCmd::Load(path) => {
                 self.active = path.is_file() && self.ensure();
@@ -106,7 +127,8 @@ impl Player {
                 if self.active
                     && let Some(m) = &self.mpv
                 {
-                    m.send(Cmd::Seek(t));
+                    self.seek_sent += 1;
+                    m.send(Cmd::Seek(t, self.seek_sent));
                 }
             }
             PlayerCmd::Play(p) => {
@@ -114,6 +136,13 @@ impl Player {
                     && let Some(m) = &self.mpv
                 {
                     m.send(Cmd::SetPause(!p));
+                }
+            }
+            PlayerCmd::Speed(v) => {
+                if self.active
+                    && let Some(m) = &self.mpv
+                {
+                    m.send(Cmd::Speed(v));
                 }
             }
             PlayerCmd::Volume { percent, muted } => {
@@ -135,14 +164,18 @@ impl Player {
         }
     }
 
-    /// 再生中の位置（mpv が報告したもの）。
-    pub fn time(&self) -> Option<f64> {
-        let m = self.mpv.as_ref()?;
-        if !self.active {
-            return None;
+    /// 再生位置。mpv が映していればその報告（`time-pos` の通知）。読み込み中と、送ったシークが
+    /// まだ済んでいない間は None（その間の位置はシークの前のもので、確認再生の判定を誤らせる）。
+    /// 実ファイルが無ければ模擬の再生の位置。
+    pub fn time(&mut self) -> Option<f64> {
+        if self.active
+            && let Some(m) = self.mpv.as_ref()
+        {
+            let s = m.snapshot();
+            return (s.loaded && s.seek_done >= self.seek_sent).then_some(s.time_pos);
         }
-        let s = m.snapshot();
-        s.loaded.then_some(s.time_pos)
+        self.advance_sim();
+        Some(self.sim.t)
     }
 
     /// 最初のフレームが出た時刻（起動の計測用）。

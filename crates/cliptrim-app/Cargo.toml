@@ -28,6 +28,8 @@ thiserror = { workspace = true }
 uuid = { workspace = true }
 # サムネイル（RGBA）を GPUI の RenderImage（BGRA フレーム）にする。gpui-pre と同じ版。
 image = { version = "0.25", default-features = false }
+# Backend の通知で画面を起こす（スレッド → GPUI の前景タスク）。gpui-pre と同じ版。
+async-channel = "2.5"
 
 # mpv を子 HWND に埋め込む（prototypes/gpui と同じ版）。アプリは Windows x64 専用。
 [dependencies.windows-sys]

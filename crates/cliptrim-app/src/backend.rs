@@ -598,6 +598,20 @@ pub trait Backend {
     fn cancel_job(&self, job: JobId);
 
     /// 積まれた通知をすべて取り出す（取り出した分は消える）。
-    /// UI はタイマーかイベント駆動で定期的に呼ぶ。
+    /// UI は [`Backend::set_waker`] の起こし口で起きたときと [`Backend::next_poll`] の時刻に呼ぶ
+    /// （待機中に見回らない）。
     fn drain_events(&self) -> Vec<BackendEvent>;
+
+    /// 通知を積んだら呼ぶ起こし口を渡す（どのスレッドから呼んでもよい。何度呼んでもよい）。
+    /// 画面はこれで起きて `drain_events` する。既定は何もしない（`next_poll` だけで回す実装）。
+    fn set_waker(&self, _waker: Waker) {}
+
+    /// 通知が来なくても次に `drain_events` を呼んでほしいまでの時間。時間で進む偽物
+    /// （FakeBackend のジョブ）のためのもの。起こし口で知らせる実装は None。
+    fn next_poll(&self) -> Option<std::time::Duration> {
+        None
+    }
 }
+
+/// Backend が通知を積んだことを画面へ知らせる起こし口。
+pub type Waker = Arc<dyn Fn() + Send + Sync>;

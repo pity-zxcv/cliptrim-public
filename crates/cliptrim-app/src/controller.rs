@@ -44,6 +44,8 @@ pub enum PlayerCmd {
     Load(PathBuf),
     Seek(f64),
     Play(bool),
+    /// 再生の速度（確認再生の中ほどの 4 倍速）。
+    Speed(f64),
     Volume {
         percent: u8,
         muted: bool,
@@ -237,6 +239,7 @@ impl Controller {
                     est: del.map(|d| ((item.size - d.freed_bytes) as f64, d.freed_bytes as f64)),
                     verify_gen: del.map(|d| d.verification_generation).unwrap_or(0),
                     reopened: false,
+                    preparing: item.state == RecordingState::Preparing,
                 }
             })
             .collect();
@@ -251,6 +254,7 @@ impl Controller {
                 Effect::Open(path) => out.extend(self.open(model, &path)),
                 Effect::Seek(t) => out.push(PlayerCmd::Seek(t)),
                 Effect::Play(p) => out.push(PlayerCmd::Play(p)),
+                Effect::Speed(v) => out.push(PlayerCmd::Speed(v)),
                 Effect::Volume { percent, muted } => {
                     self.backend.set_preview_volume(percent, muted);
                     out.push(PlayerCmd::Volume { percent, muted });
@@ -395,6 +399,8 @@ impl Controller {
             && let Some(index) = self.backend.index(path)
         {
             let tb = index.video().descriptor().time_base;
+            // 確認再生の位置の判定は素材の刻みで（C# ReviewCoordinator と同じ考え方）。
+            model.tick = tb.to_seconds(1).abs().max(1e-9);
             model.set_index(
                 index
                     .safe_boundary_pts()
@@ -635,7 +641,8 @@ impl Controller {
 mod tests {
     use super::*;
     use crate::FakeBackend;
-    use crate::model::{CHECK_MS, PREVIEW_DELAY_MS, PREVIEW_MS, Screen};
+    use crate::model::Screen;
+    use crate::review::SimPlayer;
 
     fn setup() -> (Controller, Model) {
         let b = FakeBackend::instant();
@@ -650,11 +657,25 @@ mod tests {
         (c, m)
     }
 
-    fn confirm(m: &mut Model) {
-        let t = m.now_ms;
-        m.tick(t + PREVIEW_DELAY_MS + 1.0, None);
-        let t = m.now_ms;
-        m.tick(t + PREVIEW_MS + 1.0, None);
+    /// 画面と同じ道筋（Model の作用 → Controller → プレーヤーへの命令）で、模擬の再生に
+    /// 確認再生を最後まで流させる。かかった時間（ms）を返す。
+    fn confirm(c: &mut Controller, m: &mut Model) -> f64 {
+        let mut sim = SimPlayer::default();
+        sim.seek(m.t);
+        let t0 = m.now_ms;
+        loop {
+            let fx = m.take_effects();
+            for cmd in c.apply(m, fx) {
+                sim.on_cmd(&cmd);
+            }
+            if m.can_save() && m.preview.is_none() {
+                return m.now_ms - t0;
+            }
+            assert!(m.now_ms - t0 < 600_000.0, "確認再生が終わらない");
+            sim.advance(0.016);
+            let now = m.now_ms + 16.0;
+            m.tick(now, Some(sim.t));
+        }
     }
 
     /// 次の録画を開いたあと、索引・提案を取り込む（FakeBackend::instant は即座にできる）。
@@ -693,7 +714,7 @@ mod tests {
     fn save_exports_suggested_clip_and_verifies() {
         let (mut c, mut m) = setup();
         let path = m.rec().unwrap().path.clone();
-        confirm(&mut m);
+        confirm(&mut c, &mut m);
         assert!(m.save_next());
         settle(&mut c, &mut m);
         // 保存の完了 → 強検証 → 検証済み。
@@ -710,8 +731,9 @@ mod tests {
         let (mut c, mut m) = setup();
         m.seek(40.0);
         m.add_range();
-        let t = m.now_ms;
-        m.tick(t + CHECK_MS + 1.0, None);
+        // 範囲が 2 つ: どちらも最後まで流してから保存が開く。
+        let ms = confirm(&mut c, &mut m);
+        assert!(ms > 15_000.0, "2 つの範囲を順に流す: {ms}");
         assert!(m.save_next());
         let fx = m.take_effects();
         // FakeBackend は use_for_learning を記録しないので、組み立てを直接確かめる。
