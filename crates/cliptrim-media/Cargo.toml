@@ -1,0 +1,13 @@
+[package]
+name = "cliptrim-media"
+version.workspace = true
+edition.workspace = true
+publish = false
+description = "ClipTrim media: MP4 読み取り・索引・適格性・書き出し（ffmpeg.exe）・検証・mpv IPC・サムネイル・波形・音声特徴"
+
+[dependencies]
+cliptrim-core = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+anyhow = { workspace = true }

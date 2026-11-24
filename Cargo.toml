@@ -1,0 +1,52 @@
+# ClipTrim Rust 版ワークスペース（docs/rust-rewrite-plan.md §3）
+# C# のソリューション（ClipTrim.slnx）は差分試験の正解として残す。
+# prototypes/ は workspace に含めない（試作は独立したビルド）。
+
+[workspace]
+resolver = "3"
+members = [
+    "crates/cliptrim-core",
+    "crates/cliptrim-media",
+    "crates/cliptrim-storage",
+    "crates/cliptrim-cli",
+    "crates/cliptrim-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+# 依存版はここで一元管理する。docs/rust-migration-research.md 付録 A が根拠。
+[workspace.dependencies]
+cliptrim-core = { path = "crates/cliptrim-core" }
+cliptrim-media = { path = "crates/cliptrim-media" }
+cliptrim-storage = { path = "crates/cliptrim-storage" }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+anyhow = "1"
+num-bigint = "0.4"
+num-integer = "0.1"
+num-traits = "0.2"
+bitflags = "2"
+uuid = { version = "1", features = ["v4", "serde"] }
+clap = { version = "4", features = ["derive"] }
+
+# GPUI。版の変動が激しいため試作と同じ版で固定（prototypes/gpui/README.md §5）。
+# 上げるときは作業として見積もる。
+gpui-kit = "=0.9.1"
+raw-window-handle = "0.6"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 16
+strip = true
+debug = false
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2

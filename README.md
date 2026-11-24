@@ -181,6 +181,42 @@ Windows 11 の Mica を活かした、余白の多いカード型レイアウト
 - フォルダー選択は Win32 標準の IFileOpenDialog を使う。WinRT の FolderPicker は
   この XAML Island ホストでは表示されないことを実測したため採用しない。
 
+## Rust 版（移行中）
+
+C# 版から Rust + GPUI への全面移行を段階的に進めている（計画: [docs/rust-rewrite-plan.md](docs/rust-rewrite-plan.md)）。
+現状は段階 R0（workspace の骨組み）で、C# 版はそのまま動く。
+
+```text
+crates/
+  cliptrim-core/     共有型: 有理数時刻（TimeBase/MediaTime）、パケット索引の要素、
+                     安全境界、残す範囲（CutRange/ClipSet）、録画の実体キー
+                     （SourceIdentity）、エラー型、C# と同じ形の serde
+  cliptrim-media/    （R3/R4: ffprobe・索引・mpv・エクスポート。現状は空枠）
+  cliptrim-storage/  （R2: セッション・receipt・学習データ。現状は空枠）
+  cliptrim-cli/      cliptrim コマンド（probe/index/export/verify/learn の骨格）
+  cliptrim-app/      GPUI アプリ。Backend trait + FakeBackend + 最小ウィンドウ
+tests/differential/  C# 版との出力比較（差分試験）の置き場所
+```
+
+### ビルド・実行（Rust 版）
+
+ツールチェーンは `rust-toolchain.toml` で 1.98.1 / x86_64-pc-windows-msvc に固定してある
+（rustup が自動で使う）。gpui / gpui-kit は prototypes/gpui と同じ版に固定。
+
+```powershell
+# 品質ゲート（build -D warnings / clippy -D warnings / fmt --check / test）
+powershell -File tools\rust-check.ps1
+
+# アプリ（最小ウィンドウが開くだけ。画面は U1 で実装）
+cargo run -p cliptrim-app --bin cliptrim-app
+
+# CLI（コマンドの骨格のみ）
+cargo run -p cliptrim-cli -- --help
+```
+
+リポジトリは OneDrive 配下にあるため、`CARGO_TARGET_DIR` が未設定なら
+`tools\rust-check.ps1` は `%LOCALAPPDATA%\cliptrim-target` を使う。
+
 ## 開発の原則
 
 - 見た目は [unslop](https://github.com/heydamir/unslop)（Damir Sokolovsky, CC BY 4.0）の監査手法で点検する（[docs/unslop-audit.md](docs/unslop-audit.md)）。

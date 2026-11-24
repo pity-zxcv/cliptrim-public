@@ -1,0 +1,1240 @@
+//! 試験と U1 用の偽の backend。design/mock/index.html（v3）と同じ形の
+//! 合成データを返す。ディスク・ffmpeg・mpv・学習には一切触れない。
+//!
+//! ジョブは実時間で進む（`start_*` → `job_status` で fraction が進み、
+//! 時間が来ると Completed になり結果が getter から取れる）。試験では
+//! [`FakeBackend::instant`] ですべてのジョブを即座に完了させられる。
+
+use std::collections::HashMap;
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+
+use cliptrim_core::{
+    AudioStreamInfo, AutomationLevel, ClipOrigin, EligibilityResult, ExportProgress,
+    LearningStatus, MediaTime, PacketEntry, PacketFlags, PacketIndex, PacketTrack, ReviewState,
+    SourceIdentity, StreamDescriptor, StreamKind, TimeBase, Timestamp, VideoStreamInfo,
+};
+
+use crate::backend::*;
+
+/// 偽のジョブがかかる時間。既定値は実機の体感に近い遅延にしてある
+/// （一覧が一瞬で出ないこと・進行が見えることの確認用）。
+#[derive(Debug, Clone)]
+pub struct FakeJobDurations {
+    pub index: Duration,
+    pub thumbnails: Duration,
+    pub waveform: Duration,
+    pub suggestion: Duration,
+    pub export: Duration,
+    pub verification: Duration,
+    pub delete: Duration,
+}
+
+impl Default for FakeJobDurations {
+    fn default() -> Self {
+        Self {
+            index: Duration::from_millis(400),
+            thumbnails: Duration::from_millis(800),
+            waveform: Duration::from_millis(500),
+            suggestion: Duration::from_millis(250),
+            export: Duration::from_millis(2000),
+            verification: Duration::from_millis(3000),
+            delete: Duration::from_millis(300),
+        }
+    }
+}
+
+impl FakeJobDurations {
+    /// 全ジョブが最初の `job_status` で Completed になる（試験用）。
+    pub fn instant() -> Self {
+        Self {
+            index: Duration::ZERO,
+            thumbnails: Duration::ZERO,
+            waveform: Duration::ZERO,
+            suggestion: Duration::ZERO,
+            export: Duration::ZERO,
+            verification: Duration::ZERO,
+            delete: Duration::ZERO,
+        }
+    }
+}
+
+const VIDEO_NUM: i64 = 1;
+const VIDEO_DEN: i64 = 15360;
+const AUDIO_DEN: i64 = 48000;
+const FPS: i64 = 240;
+const FRAME_TICKS: i64 = VIDEO_DEN / FPS; // 64
+const AAC_FRAME_TICKS: i64 = 1024;
+
+fn video_base() -> TimeBase {
+    TimeBase::new_unchecked(VIDEO_NUM, VIDEO_DEN)
+}
+
+fn audio_base() -> TimeBase {
+    TimeBase::new_unchecked(1, AUDIO_DEN)
+}
+
+#[derive(Debug, Clone)]
+struct FakeRecording {
+    path: PathBuf,
+    file_name: String,
+    size: i64,
+    last_write: Timestamp,
+    is_writing: bool,
+    state: RecordingState,
+    /// 長さ（映像 tick 数）。
+    duration_ticks: i64,
+    /// 提案の開始（映像 tick）。
+    suggested_start_ticks: Option<i64>,
+    saved_ranges: Vec<TimeRange>,
+    verified: bool,
+    attention: Vec<AttentionFlag>,
+    thumb_seed: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum JobKind {
+    Index,
+    Thumbnails,
+    Waveform,
+    Suggestion,
+    Export,
+    Verification,
+    Delete,
+}
+
+struct Job {
+    kind: JobKind,
+    path: PathBuf,
+    started: Instant,
+    duration: Duration,
+    done: bool,
+    cancelled: bool,
+}
+
+#[derive(Default)]
+struct Inner {
+    dir: Option<PathBuf>,
+    current: Option<PathBuf>,
+    recordings: Vec<FakeRecording>,
+    jobs: HashMap<u64, Job>,
+    next_job: u64,
+    events: VecDeque<BackendEvent>,
+    indexes: HashMap<PathBuf, Arc<PacketIndex>>,
+    waveform_ready: Vec<PathBuf>,
+    thumbs_ready: Vec<PathBuf>,
+    suggestion_ready: Vec<PathBuf>,
+    export: HashMap<PathBuf, ExportState>,
+    verification: HashMap<PathBuf, VerificationState>,
+    settings: AppSettings,
+    learning: Option<LearningInfo>,
+}
+
+/// 合成データを返す `Backend`。U1 の画面実装と backend 呼び出しの試験用。
+pub struct FakeBackend {
+    inner: Mutex<Inner>,
+    durations: FakeJobDurations,
+}
+
+impl Default for FakeBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FakeBackend {
+    /// mock と同じ並びの録画一覧を持つ偽物。実時間でジョブが進む。
+    pub fn new() -> Self {
+        Self::with_durations(FakeJobDurations::default())
+    }
+
+    /// 全ジョブが即座に完了する偽物（試験用）。
+    pub fn instant() -> Self {
+        Self::with_durations(FakeJobDurations::instant())
+    }
+
+    pub fn with_durations(durations: FakeJobDurations) -> Self {
+        let inner = Inner {
+            settings: AppSettings::default(),
+            learning: Some(LearningInfo {
+                status: LearningStatus {
+                    level: AutomationLevel::Suggest,
+                    example_count: 34,
+                    required_example_count: 40,
+                    model_id: Some("fake-model-v3".to_string()),
+                    last_evaluated_at_utc_ticks: None,
+                    summary: "学習 34 本・提案".to_string(),
+                },
+                keep_length_histogram: vec![0, 1, 2, 3, 6, 9, 7, 4, 2, 1, 1, 0],
+                accepted_ratio: Some(0.82),
+            }),
+            ..Inner::default()
+        };
+        Self {
+            inner: Mutex::new(inner),
+            durations,
+        }
+    }
+
+    /// ジョブの完了を確定させ、結果・イベントへ反映する（全 public メソッドの先頭で呼ぶ）。
+    fn poll(&self, inner: &mut Inner) {
+        let now = Instant::now();
+        let finished: Vec<(u64, PathBuf, JobKind)> = inner
+            .jobs
+            .iter_mut()
+            .filter(|(_, j)| !j.done && !j.cancelled && now.duration_since(j.started) >= j.duration)
+            .map(|(id, j)| {
+                j.done = true;
+                (*id, j.path.clone(), j.kind)
+            })
+            .collect();
+        for (id, path, kind) in finished {
+            match kind {
+                JobKind::Index => {
+                    inner
+                        .events
+                        .push_back(BackendEvent::IndexReady { path: path.clone() });
+                }
+                JobKind::Thumbnails => {
+                    inner.thumbs_ready.push(path.clone());
+                    inner
+                        .events
+                        .push_back(BackendEvent::ThumbnailsChanged { path: path.clone() });
+                }
+                JobKind::Waveform => {
+                    inner.waveform_ready.push(path.clone());
+                    inner
+                        .events
+                        .push_back(BackendEvent::WaveformReady { path: path.clone() });
+                }
+                JobKind::Suggestion => {
+                    inner.suggestion_ready.push(path.clone());
+                    inner
+                        .events
+                        .push_back(BackendEvent::SuggestionChanged { path: path.clone() });
+                }
+                JobKind::Export => {
+                    Self::finish_export(inner, &path);
+                    inner
+                        .events
+                        .push_back(BackendEvent::ExportChanged { path: path.clone() });
+                }
+                JobKind::Verification => {
+                    inner
+                        .verification
+                        .insert(path.clone(), VerificationState::Ready);
+                    if let Some(rec) = inner.recordings.iter_mut().find(|r| r.path == path) {
+                        rec.verified = true;
+                    }
+                    inner
+                        .events
+                        .push_back(BackendEvent::VerificationChanged { path: path.clone() });
+                    inner.events.push_back(BackendEvent::RecordingsChanged);
+                }
+                JobKind::Delete => {
+                    if let Some(rec) = inner.recordings.iter_mut().find(|r| r.path == path) {
+                        rec.state = RecordingState::Deleted;
+                    }
+                    inner.events.push_back(BackendEvent::RecordingsChanged);
+                }
+            }
+            inner
+                .events
+                .push_back(BackendEvent::JobChanged { job: JobId(id) });
+        }
+    }
+
+    /// 保存ジョブの完了: 録画を Saved に戻し、強検証を未実施へ戻す。
+    /// saved_ranges は `start_export` の時点で控えてある。
+    fn finish_export(inner: &mut Inner, path: &Path) {
+        if let Some(state) = inner.export.get_mut(path) {
+            state.running = false;
+        }
+        if let Some(rec) = inner.recordings.iter_mut().find(|r| r.path == path) {
+            rec.state = RecordingState::Saved;
+            rec.verified = false;
+        }
+        inner
+            .verification
+            .insert(path.to_path_buf(), VerificationState::None);
+    }
+
+    fn start_job(
+        &self,
+        inner: &mut Inner,
+        kind: JobKind,
+        path: &Path,
+        duration: Duration,
+    ) -> JobId {
+        inner.next_job += 1;
+        let id = inner.next_job;
+        inner.jobs.insert(
+            id,
+            Job {
+                kind,
+                path: path.to_path_buf(),
+                started: Instant::now(),
+                duration,
+                done: false,
+                cancelled: false,
+            },
+        );
+        inner
+            .events
+            .push_back(BackendEvent::JobChanged { job: JobId(id) });
+        JobId(id)
+    }
+
+    fn find_recording<'a>(inner: &'a Inner, path: &Path) -> BackendResult<&'a FakeRecording> {
+        inner
+            .recordings
+            .iter()
+            .find(|r| r.path == path)
+            .ok_or_else(|| BackendError::NotFound(path.display().to_string()))
+    }
+
+    fn recording_state(inner: &Inner, rec: &FakeRecording) -> RecordingState {
+        if rec.is_writing {
+            RecordingState::Recording
+        } else if matches!(
+            rec.state,
+            RecordingState::Saved | RecordingState::Deleted | RecordingState::Failed
+        ) {
+            rec.state
+        } else if inner.current.as_deref() == Some(rec.path.as_path()) {
+            RecordingState::Editing
+        } else if inner.suggestion_ready.contains(&rec.path) {
+            RecordingState::Suggested
+        } else {
+            RecordingState::Unprocessed
+        }
+    }
+
+    fn to_item(inner: &Inner, rec: &FakeRecording) -> RecordingItem {
+        let duration = MediaTime::new(rec.duration_ticks, video_base());
+        RecordingItem {
+            path: rec.path.clone(),
+            file_name: rec.file_name.clone(),
+            size: rec.size,
+            last_write_time: rec.last_write,
+            is_writing: rec.is_writing,
+            state: Self::recording_state(inner, rec),
+            duration: Some(duration),
+            thumbnail: Some(fake_thumbnail(
+                rec.thumb_seed,
+                rec.duration_ticks - 5 * VIDEO_DEN,
+            )),
+            suggestion: if inner.suggestion_ready.contains(&rec.path) || !rec.is_writing {
+                rec.suggested_start_ticks.map(|start| SuggestedSummary {
+                    ranges: vec![TimeRange {
+                        start: MediaTime::new(start, video_base()),
+                        end: duration,
+                    }],
+                    label: "いつもの切り方に近い".to_string(),
+                })
+            } else {
+                None
+            },
+            saved_ranges: rec.saved_ranges.clone(),
+            verified: rec.verified,
+        }
+    }
+
+    fn build_index(&self, rec: &FakeRecording) -> PacketIndex {
+        let video = video_base();
+        let audio = audio_base();
+        let frames = rec.duration_ticks / FRAME_TICKS;
+        let mut packets = Vec::with_capacity(frames as usize);
+        let mut offset = 0i64;
+        for i in 0..frames {
+            let key = i % FPS == 0;
+            let size = if key { 140_000 } else { 55_000 };
+            packets.push(PacketEntry {
+                ordinal: i as i32,
+                pts: i * FRAME_TICKS,
+                dts: i * FRAME_TICKS,
+                duration: FRAME_TICKS,
+                file_offset: offset,
+                size,
+                flags: if key { PacketFlags::KEY.bits() } else { 0 },
+            });
+            offset += size as i64;
+        }
+        let video_track = PacketTrack::new(
+            StreamDescriptor {
+                index: 0,
+                kind: StreamKind::Video,
+                codec_name: "hevc".to_string(),
+                codec_tag: "hvc1".to_string(),
+                time_base: video,
+                duration_ticks: Some(rec.duration_ticks),
+                codec_config_hash: "fake".to_string(),
+                video: Some(VideoStreamInfo {
+                    width: 2560,
+                    height: 1440,
+                    coded_width: 2560,
+                    coded_height: 1440,
+                    pixel_format: "yuv420p".to_string(),
+                    profile: "Main".to_string(),
+                    level: Some(153),
+                    color_range: "limited".to_string(),
+                    color_space: "bt709".to_string(),
+                    color_transfer: "bt709".to_string(),
+                    color_primaries: "bt709".to_string(),
+                    sample_aspect_ratio: "1:1".to_string(),
+                    display_aspect_ratio: "16:9".to_string(),
+                    has_b_frames: true,
+                    average_frame_rate: "240/1".to_string(),
+                    extradata_size: 128,
+                }),
+                audio: None,
+                language: None,
+                handler_name: None,
+                is_default: true,
+            },
+            packets,
+        );
+        let audio_frames = rec.duration_ticks * AUDIO_DEN / VIDEO_DEN / AAC_FRAME_TICKS;
+        let audio_packets: Vec<PacketEntry> = (0..audio_frames)
+            .map(|i| PacketEntry {
+                ordinal: i as i32,
+                pts: i * AAC_FRAME_TICKS,
+                dts: i * AAC_FRAME_TICKS,
+                duration: AAC_FRAME_TICKS,
+                file_offset: offset + i * 480,
+                size: 480,
+                flags: PacketFlags::KEY.bits(),
+            })
+            .collect();
+        let audio_track = PacketTrack::new(
+            StreamDescriptor {
+                index: 1,
+                kind: StreamKind::Audio,
+                codec_name: "aac".to_string(),
+                codec_tag: "mp4a".to_string(),
+                time_base: audio,
+                duration_ticks: Some(rec.duration_ticks * AUDIO_DEN / VIDEO_DEN),
+                codec_config_hash: "fake".to_string(),
+                video: None,
+                audio: Some(AudioStreamInfo {
+                    sample_rate: 48000,
+                    channels: 2,
+                    channel_layout: "stereo".to_string(),
+                    profile: "LC".to_string(),
+                    initial_padding: Some(1024),
+                }),
+                language: None,
+                handler_name: None,
+                is_default: false,
+            },
+            audio_packets,
+        );
+        let safe: Vec<i64> = (0..frames)
+            .filter(|i| i % FPS == 0)
+            .map(|i| i * FRAME_TICKS)
+            .collect();
+        let identity = SourceIdentity::new(
+            rec.path.to_string_lossy(),
+            "FAKEVOL",
+            rec.thumb_seed.to_string(),
+            rec.size,
+            rec.last_write,
+            Timestamp::from_system_time(SystemTime::now()),
+            "",
+        );
+        PacketIndex::new(identity, vec![video_track, audio_track], safe, video)
+            .expect("fake index には必ず映像トラックがある")
+    }
+}
+
+/// 擬似的なフレーム画像（mock の drawFrame 相当。時刻とシードで決定的なグラデーション）。
+fn fake_thumbnail(seed: u32, ticks: i64) -> ThumbnailImage {
+    const W: usize = 160;
+    const H: usize = 90;
+    let t = (ticks.max(0) as f64 / VIDEO_DEN as f64) as u32;
+    let s = seed.wrapping_mul(31).wrapping_add(t / 22);
+    let mut px = vec![0u8; W * H * 4];
+    let palettes: [[u8; 3]; 4] = [
+        [0x86, 0xa7, 0xc8],
+        [0xc9, 0xb7, 0xd9],
+        [0x3f, 0x4a, 0x5a],
+        [0x94, 0xae, 0xc6],
+    ];
+    let top = palettes[(s as usize) % palettes.len()];
+    let bottom = [top[0] / 3, top[1] / 3, top[2] / 3];
+    for y in 0..H {
+        for x in 0..W {
+            let k = (y * 255 / H) as u32;
+            let i = (y * W + x) * 4;
+            px[i] = (top[0] as u32 * (255 - k) / 255 + bottom[0] as u32 * k / 255) as u8;
+            px[i + 1] = (top[1] as u32 * (255 - k) / 255 + bottom[1] as u32 * k / 255) as u8;
+            px[i + 2] = (top[2] as u32 * (255 - k) / 255 + bottom[2] as u32 * k / 255) as u8;
+            px[i + 3] = 255;
+        }
+    }
+    ThumbnailImage {
+        width: W as u32,
+        height: H as u32,
+        rgba: px.into(),
+    }
+}
+
+fn fake_waveform(duration_ticks: i64, suggested_start: i64, seed: u32) -> WaveformData {
+    const N: usize = 1200;
+    let mut peaks = Vec::with_capacity(N);
+    let mut s = seed.wrapping_mul(31) | 1;
+    let dur_s = duration_ticks as f64 / VIDEO_DEN as f64;
+    let sug_s = suggested_start as f64 / VIDEO_DEN as f64;
+    for i in 0..N {
+        let t = i as f64 / N as f64 * dur_s;
+        let act = 0.12f64
+            .max((-((t - sug_s - 18.0).powi(2)) / 60.0).exp())
+            .max((-((t - dur_s + 8.0).powi(2)) / 20.0).exp());
+        s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+        let r = (s >> 8) as f64 / 16_777_216.0;
+        peaks.push(((0.08 + act * 0.85) * (0.45 + r * 0.55)).min(1.0) as f32);
+    }
+    WaveformData {
+        peaks: peaks.into(),
+    }
+}
+
+impl Backend for FakeBackend {
+    fn recordings_dir(&self) -> Option<PathBuf> {
+        self.inner.lock().unwrap().dir.clone()
+    }
+
+    fn set_recordings_dir(&self, dir: PathBuf) -> BackendResult<()> {
+        let mut inner = self.inner.lock().unwrap();
+        if inner
+            .recordings
+            .iter()
+            .all(|r| r.path.parent() != Some(dir.as_path()))
+        {
+            // 初回: mock と同じ並びを合成する。
+            let now = Timestamp::from_system_time(SystemTime::now());
+            let mk = |name: &str,
+                      secs_ago: i64,
+                      dur_s: f64,
+                      sug_s: Option<f64>,
+                      size: i64,
+                      seed: u32,
+                      state: RecordingState,
+                      verified: bool|
+             -> FakeRecording {
+                let path = dir.join(name);
+                FakeRecording {
+                    path,
+                    file_name: name.to_string(),
+                    size,
+                    last_write: Timestamp::from_utc_ticks(now.utc_ticks() - secs_ago * 10_000_000),
+                    is_writing: state == RecordingState::Recording,
+                    state,
+                    duration_ticks: (dur_s * VIDEO_DEN as f64) as i64,
+                    suggested_start_ticks: sug_s.map(|s| (s * VIDEO_DEN as f64) as i64),
+                    saved_ranges: Vec::new(),
+                    verified,
+                    attention: Vec::new(),
+                    thumb_seed: seed,
+                }
+            };
+            let mut recs = vec![
+                mk(
+                    "Replay 2026-11-07 15-02-11.mp4",
+                    7000,
+                    179.1,
+                    None,
+                    2_310_000_000,
+                    1,
+                    RecordingState::Saved,
+                    true,
+                ),
+                mk(
+                    "Replay 2026-11-07 15-06-40.mp4",
+                    6500,
+                    179.0,
+                    None,
+                    2_360_000_000,
+                    2,
+                    RecordingState::Saved,
+                    true,
+                ),
+                mk(
+                    "Replay 2026-11-07 15-13-25.mp4",
+                    6000,
+                    179.1,
+                    None,
+                    2_380_000_000,
+                    3,
+                    RecordingState::Saved,
+                    false,
+                ),
+                mk(
+                    "Replay 2026-11-07 15-19-02.mp4",
+                    5500,
+                    179.0,
+                    Some(141.6),
+                    2_290_000_000,
+                    4,
+                    RecordingState::Unprocessed,
+                    false,
+                ),
+                mk(
+                    "Replay 2026-11-07 15-24-48.mp4",
+                    5000,
+                    179.1,
+                    Some(126.0),
+                    2_400_000_000,
+                    5,
+                    RecordingState::Unprocessed,
+                    false,
+                ),
+                mk(
+                    "Replay 2026-11-07 15-31-15.mp4",
+                    4500,
+                    179.0,
+                    Some(98.2),
+                    2_330_000_000,
+                    6,
+                    RecordingState::Unprocessed,
+                    false,
+                ),
+                mk(
+                    "Replay 2026-11-07 15-37-02.mp4",
+                    4000,
+                    179.1,
+                    Some(147.9),
+                    2_350_000_000,
+                    7,
+                    RecordingState::Unprocessed,
+                    false,
+                ),
+                mk(
+                    "Replay 2026-11-07 15-42-51.mp4",
+                    500,
+                    72.3,
+                    None,
+                    940_000_000,
+                    8,
+                    RecordingState::Recording,
+                    false,
+                ),
+            ];
+            // 保存済み 3 本に残した範囲を付ける（うち 1 本は枠外の盛り上がりあり）。
+            for (i, rec) in recs.iter_mut().enumerate().take(3) {
+                let keep_start =
+                    rec.duration_ticks - ((48.0 + i as f64 * 6.0) * VIDEO_DEN as f64) as i64;
+                rec.saved_ranges = vec![TimeRange {
+                    start: MediaTime::new(keep_start, video_base()),
+                    end: MediaTime::new(rec.duration_ticks, video_base()),
+                }];
+            }
+            recs[1].attention = vec![AttentionFlag {
+                at: MediaTime::new(62 * VIDEO_DEN, video_base()),
+                label: "銃声が続く".to_string(),
+                dismissed: false,
+            }];
+            inner.recordings = recs;
+        }
+        inner.dir = Some(dir);
+        inner.events.push_back(BackendEvent::RecordingsChanged);
+        Ok(())
+    }
+
+    fn list_recordings(&self) -> BackendResult<Vec<RecordingItem>> {
+        let mut inner = self.inner.lock().unwrap();
+        self.poll(&mut inner);
+        if inner.dir.is_none() {
+            return Err(BackendError::NoRecordingsDir);
+        }
+        Ok(inner
+            .recordings
+            .iter()
+            .map(|r| Self::to_item(&inner, r))
+            .collect())
+    }
+
+    fn open_recording(&self, path: &Path) -> BackendResult<RecordingSummary> {
+        let mut inner = self.inner.lock().unwrap();
+        self.poll(&mut inner);
+        let rec = Self::find_recording(&inner, path)?;
+        if rec.is_writing {
+            return Err(BackendError::StillWriting(path.display().to_string()));
+        }
+        let summary = RecordingSummary {
+            identity: SourceIdentity::new(
+                rec.path.to_string_lossy(),
+                "FAKEVOL",
+                rec.thumb_seed.to_string(),
+                rec.size,
+                rec.last_write,
+                Timestamp::from_system_time(SystemTime::now()),
+                "",
+            ),
+            duration: MediaTime::new(rec.duration_ticks, video_base()),
+            video: VideoSummary {
+                width: 2560,
+                height: 1440,
+                frame_rate_label: "240fps".to_string(),
+                codec_label: "HEVC".to_string(),
+            },
+            audio_track_count: 1,
+            eligibility: EligibilityResult::supported(vec![]),
+            is_writing: rec.is_writing,
+        };
+        inner.current = Some(path.to_path_buf());
+        inner.events.push_back(BackendEvent::RecordingsChanged);
+        Ok(summary)
+    }
+
+    fn start_index(&self, path: &Path) -> JobId {
+        let mut inner = self.inner.lock().unwrap();
+        self.start_job(&mut inner, JobKind::Index, path, self.durations.index)
+    }
+
+    fn index(&self, path: &Path) -> Option<Arc<PacketIndex>> {
+        let mut inner = self.inner.lock().unwrap();
+        self.poll(&mut inner);
+        if let Some(index) = inner.indexes.get(path) {
+            return Some(index.clone());
+        }
+        let done = inner
+            .jobs
+            .values()
+            .any(|j| matches!(j.kind, JobKind::Index) && j.path.as_path() == path && j.done);
+        if !done {
+            return None;
+        }
+        let rec = inner.recordings.iter().find(|r| r.path == path)?.clone();
+        let index = Arc::new(self.build_index(&rec));
+        inner.indexes.insert(path.to_path_buf(), index.clone());
+        Some(index)
+    }
+
+    fn start_thumbnails(&self, path: &Path) -> JobId {
+        let mut inner = self.inner.lock().unwrap();
+        self.start_job(
+            &mut inner,
+            JobKind::Thumbnails,
+            path,
+            self.durations.thumbnails,
+        )
+    }
+
+    fn thumbnails(&self, path: &Path) -> Vec<TimelineThumbnail> {
+        let mut inner = self.inner.lock().unwrap();
+        self.poll(&mut inner);
+        if !inner.thumbs_ready.contains(&path.to_path_buf()) {
+            return Vec::new();
+        }
+        let Some(rec) = inner.recordings.iter().find(|r| r.path == path) else {
+            return Vec::new();
+        };
+        (0..12)
+            .map(|i| {
+                let at = MediaTime::new(rec.duration_ticks * i / 12 + FRAME_TICKS, video_base());
+                TimelineThumbnail {
+                    at,
+                    image: fake_thumbnail(rec.thumb_seed, at.ticks()),
+                }
+            })
+            .collect()
+    }
+
+    fn thumbnail_at(&self, path: &Path, at: MediaTime) -> Option<ThumbnailImage> {
+        let mut inner = self.inner.lock().unwrap();
+        self.poll(&mut inner);
+        if !inner.thumbs_ready.contains(&path.to_path_buf()) {
+            return None;
+        }
+        let rec = inner.recordings.iter().find(|r| r.path == path)?;
+        Some(fake_thumbnail(rec.thumb_seed, at.ticks()))
+    }
+
+    fn start_waveform(&self, path: &Path) -> JobId {
+        let mut inner = self.inner.lock().unwrap();
+        self.start_job(&mut inner, JobKind::Waveform, path, self.durations.waveform)
+    }
+
+    fn waveform(&self, path: &Path) -> Option<WaveformData> {
+        let mut inner = self.inner.lock().unwrap();
+        self.poll(&mut inner);
+        if !inner.waveform_ready.contains(&path.to_path_buf()) {
+            return None;
+        }
+        let rec = inner.recordings.iter().find(|r| r.path == path)?;
+        Some(fake_waveform(
+            rec.duration_ticks,
+            rec.suggested_start_ticks.unwrap_or(rec.duration_ticks / 2),
+            rec.thumb_seed,
+        ))
+    }
+
+    fn start_suggestion(&self, path: &Path) -> JobId {
+        let mut inner = self.inner.lock().unwrap();
+        self.start_job(
+            &mut inner,
+            JobKind::Suggestion,
+            path,
+            self.durations.suggestion,
+        )
+    }
+
+    fn suggestion(&self, path: &Path) -> Option<SuggestionView> {
+        let mut inner = self.inner.lock().unwrap();
+        self.poll(&mut inner);
+        if !inner.suggestion_ready.contains(&path.to_path_buf()) {
+            return None;
+        }
+        let rec = inner.recordings.iter().find(|r| r.path == path)?;
+        let start = rec.suggested_start_ticks?;
+        Some(SuggestionView {
+            ranges: vec![SuggestedRangeView {
+                suggestion_id: uuid::Uuid::new_v4(),
+                range: TimeRange {
+                    start: MediaTime::new(start, video_base()),
+                    end: MediaTime::new(rec.duration_ticks, video_base()),
+                },
+                confidence: 0.86,
+                label: "いつもの切り方に近い".to_string(),
+            }],
+            level: AutomationLevel::Suggest,
+            model_id: Some("fake-model-v3".to_string()),
+            segment_scores: Vec::new(),
+        })
+    }
+
+    fn start_export(&self, request: &ExportRequest) -> BackendResult<JobId> {
+        let mut inner = self.inner.lock().unwrap();
+        self.poll(&mut inner);
+        let rec = Self::find_recording(&inner, &request.source)?;
+        if rec.is_writing {
+            return Err(BackendError::StillWriting(
+                request.source.display().to_string(),
+            ));
+        }
+        // 未確認の提案クリップは拒否（I2、fail-closed）。
+        if request
+            .clips
+            .iter()
+            .any(|c| c.origin == ClipOrigin::Suggested && c.review != ReviewState::Approved)
+        {
+            return Err(BackendError::ExportRejected(
+                "未確認の提案クリップがあります".to_string(),
+            ));
+        }
+        if request.clips.iter().all(|c| !c.is_complete()) {
+            return Err(BackendError::ExportRejected(
+                "保存対象の範囲がありません".to_string(),
+            ));
+        }
+        let clips: Vec<ExportedClip> = request
+            .clips
+            .iter()
+            .filter(|c| c.is_complete())
+            .enumerate()
+            .map(|(i, c)| ExportedClip {
+                range_id: c.id,
+                output_path: request.output_dir.join(format!(
+                    "{}-clip{:02}.mp4",
+                    rec.file_name.trim_end_matches(".mp4"),
+                    i + 1
+                )),
+                succeeded: true,
+                size: rec.size / 4,
+                error_code: None,
+                error_message: None,
+            })
+            .collect();
+        let kept: Vec<TimeRange> = request
+            .clips
+            .iter()
+            .filter(|c| c.is_complete())
+            .map(|c| TimeRange {
+                start: MediaTime::new(c.start_pts.unwrap(), video_base()),
+                end: MediaTime::new(c.end_pts.unwrap(), video_base()),
+            })
+            .collect();
+        if let Some(rec) = inner
+            .recordings
+            .iter_mut()
+            .find(|r| r.path == request.source)
+        {
+            rec.state = RecordingState::Exporting;
+            // 完了時に saved_ranges へ移すため先に控える。
+            rec.saved_ranges = kept;
+        }
+        inner.export.insert(
+            request.source.clone(),
+            ExportState {
+                running: true,
+                progress: ExportProgress::preparing(None),
+                result: Some(ExportOutcome {
+                    cancelled: false,
+                    clips,
+                }),
+            },
+        );
+        Ok(self.start_job(
+            &mut inner,
+            JobKind::Export,
+            &request.source,
+            self.durations.export,
+        ))
+    }
+
+    fn export_state(&self, path: &Path) -> ExportState {
+        let mut inner = self.inner.lock().unwrap();
+        self.poll(&mut inner);
+        let running = inner.jobs.values().any(|j| {
+            matches!(j.kind, JobKind::Export) && j.path.as_path() == path && !j.done && !j.cancelled
+        });
+        let mut state = inner.export.get(path).cloned().unwrap_or(ExportState {
+            running: false,
+            progress: ExportProgress::preparing(None),
+            result: None,
+        });
+        state.running = running;
+        state
+    }
+
+    fn start_verification(&self, path: &Path) -> JobId {
+        let mut inner = self.inner.lock().unwrap();
+        inner.verification.insert(
+            path.to_path_buf(),
+            VerificationState::Running {
+                fraction: Some(0.0),
+            },
+        );
+        self.start_job(
+            &mut inner,
+            JobKind::Verification,
+            path,
+            self.durations.verification,
+        )
+    }
+
+    fn verification(&self, path: &Path) -> VerificationState {
+        let mut inner = self.inner.lock().unwrap();
+        self.poll(&mut inner);
+        let running_fraction = inner
+            .jobs
+            .values()
+            .find(|j| {
+                matches!(j.kind, JobKind::Verification) && j.path.as_path() == path && !j.done
+            })
+            .map(|j| {
+                (Instant::now().duration_since(j.started).as_secs_f64()
+                    / j.duration.as_secs_f64().max(f64::EPSILON))
+                .min(0.99)
+            });
+        match inner.verification.get_mut(path) {
+            Some(state @ VerificationState::Running { .. }) => {
+                *state = VerificationState::Running {
+                    fraction: running_fraction,
+                };
+                state.clone()
+            }
+            Some(state) => state.clone(),
+            None => VerificationState::None,
+        }
+    }
+
+    fn deletable_recordings(&self) -> Vec<DeletableRecording> {
+        let mut inner = self.inner.lock().unwrap();
+        self.poll(&mut inner);
+        let mut out = Vec::new();
+        for rec in inner
+            .recordings
+            .iter()
+            .filter(|r| r.state == RecordingState::Saved)
+        {
+            let kept: i64 = rec
+                .saved_ranges
+                .iter()
+                .map(|r| r.end.ticks() - r.start.ticks())
+                .sum();
+            let freed =
+                rec.size - (rec.size as f64 * kept as f64 / rec.duration_ticks as f64) as i64;
+            let verification =
+                inner
+                    .verification
+                    .get(&rec.path)
+                    .cloned()
+                    .unwrap_or(if rec.verified {
+                        VerificationState::Ready
+                    } else {
+                        VerificationState::None
+                    });
+            out.push(DeletableRecording {
+                path: rec.path.clone(),
+                file_name: rec.file_name.clone(),
+                saved_ranges: rec.saved_ranges.clone(),
+                freed_bytes: freed,
+                verification,
+                attention: rec.attention.clone(),
+            });
+        }
+        out
+    }
+
+    fn delete_source(&self, path: &Path) -> BackendResult<JobId> {
+        let mut inner = self.inner.lock().unwrap();
+        self.poll(&mut inner);
+        let rec = Self::find_recording(&inner, path)?;
+        // fail-closed: 強検証 Ready と枠外の確認が揃っていなければ拒否。
+        let verified =
+            matches!(inner.verification.get(path), Some(VerificationState::Ready)) || rec.verified;
+        if !verified {
+            return Err(BackendError::RemovalRejected(
+                "強検証がまだ済んでいません".to_string(),
+            ));
+        }
+        if rec.attention.iter().any(|a| !a.dismissed) {
+            return Err(BackendError::RemovalRejected(
+                "枠の外の盛り上がりが未確認です".to_string(),
+            ));
+        }
+        Ok(self.start_job(&mut inner, JobKind::Delete, path, self.durations.delete))
+    }
+
+    fn learning(&self) -> LearningInfo {
+        let mut inner = self.inner.lock().unwrap();
+        self.poll(&mut inner);
+        inner.learning.clone().unwrap_or_else(|| LearningInfo {
+            status: LearningStatus {
+                level: AutomationLevel::Collecting,
+                example_count: 0,
+                required_example_count: 0,
+                model_id: None,
+                last_evaluated_at_utc_ticks: None,
+                summary: String::new(),
+            },
+            keep_length_histogram: Vec::new(),
+            accepted_ratio: None,
+        })
+    }
+
+    fn settings(&self) -> AppSettings {
+        self.inner.lock().unwrap().settings.clone()
+    }
+
+    fn set_preview_volume(&self, volume_percent: u8, muted: bool) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.settings.preview_volume_percent = volume_percent.min(100);
+        inner.settings.preview_muted = muted;
+        inner.events.push_back(BackendEvent::SettingsChanged);
+    }
+
+    fn set_keep_last_seconds(&self, seconds: u32) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.settings.keep_last_seconds = seconds;
+        inner.events.push_back(BackendEvent::SettingsChanged);
+    }
+
+    fn set_last_output_dir(&self, dir: Option<PathBuf>) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.settings.last_output_dir = dir;
+        inner.events.push_back(BackendEvent::SettingsChanged);
+    }
+
+    fn job_status(&self, job: JobId) -> JobStatus {
+        let mut inner = self.inner.lock().unwrap();
+        self.poll(&mut inner);
+        match inner.jobs.get(&job.0) {
+            None => JobStatus::Cancelled,
+            Some(j) if j.cancelled => JobStatus::Cancelled,
+            Some(j) if j.done => JobStatus::Completed,
+            Some(j) => JobStatus::Running {
+                fraction: Some(
+                    (Instant::now().duration_since(j.started).as_secs_f64()
+                        / j.duration.as_secs_f64().max(f64::EPSILON))
+                    .clamp(0.0, 0.99),
+                ),
+                message: None,
+            },
+        }
+    }
+
+    fn cancel_job(&self, job: JobId) {
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(j) = inner.jobs.get_mut(&job.0) {
+            j.cancelled = true;
+        }
+        inner.events.push_back(BackendEvent::JobChanged { job });
+    }
+
+    fn drain_events(&self) -> Vec<BackendEvent> {
+        let mut inner = self.inner.lock().unwrap();
+        self.poll(&mut inner);
+        inner.events.drain(..).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cliptrim_core::CutRange;
+
+    fn fake() -> FakeBackend {
+        let b = FakeBackend::instant();
+        b.set_recordings_dir(PathBuf::from(r"D:\obs")).unwrap();
+        b
+    }
+
+    #[test]
+    fn lists_recordings_like_the_mock() {
+        let b = fake();
+        let items = b.list_recordings().unwrap();
+        assert_eq!(items.len(), 8);
+        assert!(items.iter().any(|r| r.is_writing));
+        assert_eq!(
+            items
+                .iter()
+                .filter(|r| r.state == RecordingState::Saved)
+                .count(),
+            3
+        );
+        let todo: Vec<_> = items
+            .iter()
+            .filter(|r| r.state == RecordingState::Unprocessed)
+            .collect();
+        assert_eq!(todo.len(), 4);
+        assert!(todo.iter().all(|r| r.suggestion.is_some()));
+        assert!(
+            items
+                .iter()
+                .all(|r| r.thumbnail.is_some() && r.duration.is_some())
+        );
+    }
+
+    #[test]
+    fn open_rejects_recording_and_unknown() {
+        let b = fake();
+        let items = b.list_recordings().unwrap();
+        let live = items.iter().find(|r| r.is_writing).unwrap();
+        assert!(matches!(
+            b.open_recording(&live.path),
+            Err(BackendError::StillWriting(_))
+        ));
+        assert!(matches!(
+            b.open_recording(Path::new(r"D:\obs\none.mp4")),
+            Err(BackendError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn index_waveform_thumbnails_flow() {
+        let b = fake();
+        let path = b.list_recordings().unwrap()[3].path.clone();
+        b.open_recording(&path).unwrap();
+        let index_job = b.start_index(&path);
+        assert!(matches!(b.job_status(index_job), JobStatus::Completed));
+        let index = b.index(&path).expect("索引がある");
+        assert!(!index.safe_boundary_pts().is_empty());
+        b.start_waveform(&path);
+        b.start_thumbnails(&path);
+        assert!(b.waveform(&path).is_some());
+        assert_eq!(b.thumbnails(&path).len(), 12);
+        assert!(
+            b.thumbnail_at(&path, MediaTime::new(100, video_base()))
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn suggestion_is_fail_open() {
+        let b = fake();
+        let path = b.list_recordings().unwrap()[4].path.clone();
+        b.start_suggestion(&path);
+        let view = b.suggestion(&path).expect("提案がある");
+        assert_eq!(view.ranges.len(), 1);
+        // 保存済み（提案の無い）録画は提案なし。
+        let saved = b.list_recordings().unwrap();
+        let saved_path = saved[0].path.clone();
+        b.start_suggestion(&saved_path);
+        assert!(b.suggestion(&saved_path).is_none());
+    }
+
+    #[test]
+    fn export_marks_saved_and_rejects_unreviewed() {
+        let b = fake();
+        let path = b.list_recordings().unwrap()[3].path.clone();
+        b.open_recording(&path).unwrap();
+        let mut clip = CutRange::new_empty(video_base());
+        clip.start_pts = Some(1_000_000);
+        clip.end_pts = Some(2_000_000);
+        let req = ExportRequest {
+            source: path.clone(),
+            clips: vec![clip],
+            output_dir: PathBuf::from(r"D:\obs\Clips"),
+        };
+        let job = b.start_export(&req).unwrap();
+        assert!(matches!(b.job_status(job), JobStatus::Completed));
+        let state = b.export_state(&path);
+        assert!(!state.running);
+        assert!(state.result.as_ref().unwrap().all_succeeded());
+        assert_eq!(b.list_recordings().unwrap()[3].state, RecordingState::Saved);
+        // 提案由来で未確認のクリップは拒否。
+        let path2 = b.list_recordings().unwrap()[4].path.clone();
+        let mut pending = CutRange::new_empty(video_base());
+        pending.origin = ClipOrigin::Suggested;
+        pending.review = ReviewState::Pending;
+        pending.start_pts = Some(1);
+        pending.end_pts = Some(2);
+        assert!(matches!(
+            b.start_export(&ExportRequest {
+                source: path2,
+                clips: vec![pending],
+                output_dir: PathBuf::from(r"D:\obs\Clips"),
+            }),
+            Err(BackendError::ExportRejected(_))
+        ));
+    }
+
+    #[test]
+    fn delete_is_fail_closed() {
+        let b = fake();
+        let items = b.list_recordings().unwrap();
+        // 未検証の保存済み（15-13-25）は削除できない。
+        let unverified = items
+            .iter()
+            .find(|r| r.state == RecordingState::Saved && !r.verified)
+            .unwrap();
+        assert!(matches!(
+            b.delete_source(&unverified.path),
+            Err(BackendError::RemovalRejected(_))
+        ));
+        // 検証済みでも枠外の盛り上がりが未確認なら拒否（15-06-40）。
+        let with_flag = &items[1];
+        assert!(matches!(
+            b.delete_source(&with_flag.path),
+            Err(BackendError::RemovalRejected(_))
+        ));
+        // 確認済み・フラグ無しは削除できる（15-02-11）。
+        let ok = &items[0];
+        let job = b.delete_source(&ok.path).unwrap();
+        assert!(matches!(b.job_status(job), JobStatus::Completed));
+        assert_eq!(
+            b.list_recordings().unwrap()[0].state,
+            RecordingState::Deleted
+        );
+    }
+
+    #[test]
+    fn settings_roundtrip_and_events() {
+        let b = fake();
+        b.set_preview_volume(75, true);
+        assert_eq!(b.settings().preview_volume_percent, 75);
+        assert!(b.settings().preview_muted);
+        let events = b.drain_events();
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, BackendEvent::SettingsChanged))
+        );
+        assert!(b.drain_events().is_empty());
+    }
+}
