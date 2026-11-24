@@ -1939,3 +1939,74 @@ C# `cliptrim.dll` と Rust バイナリの出力 JSON をキー単位で比較�
   suggest は未対象。`CLIPTRIM_KEEP_DIFF=1` で突き合わせ後のディレクトリを
   残せる（models/generations の手検証用）。
 
+## 0af. Rust R4b: 統合試験の移植と組み立ての共通化（2026-11-25）
+
+0ad の残課題だった C# `tests/ClipTrim.IntegrationTests` の移植と、cli に
+閉じていた保存→検証→強検証→削除の組み立てを新 crate
+`crates/cliptrim-pipeline` へ移した。
+
+### cliptrim-pipeline（media と storage の両方に依存する glue crate）
+
+- `adapters.rs` — `TransactionFactoryAdapter`（storage
+  `StorageTransactionFactory` → media `ExportTransactionFactory`）と
+  `ReceiptSinkAdapter`（`OutputReceiptStore` → media `OutputReceiptSink`）。
+  cli `export_cmd.rs` にあった `TransactionAdapter` / `ReceiptSinkAdapter`
+  の移設で、backend（U2）からも同じものを使う。
+- `convert.rs` — core `ExportPlan`/`ExportClip`/`Timestamp` ⇔ storage
+  `domain::*` の変換。receipt の core `Timestamp` ⇔ domain
+  `DateTimeOffset`（Unix epoch ticks 基準のずれ）の橋渡しもここ。
+- `receipt_verification.rs` — C#
+  `ClipTrim.Desktop.Services.ReceiptVerificationService` の移植。
+  `StrongVerificationDriver` trait（内側の強検証実行体）を差せるので
+  試験では制御可能な実装を使う。`SpawnStrongVerification` が実体側。
+  receipt 永続化が終わるまで `ready` を出さない fail-closed は C# どおり。
+- `services.rs` — `ExportServices`（locator / exporter / verifier /
+  receipt store / removal / receipt verification を一括で組み立てる口）。
+- cli は `export_cmd.rs` からアダプタと receipt 記録を消し、
+  `ExportServices` を呼ぶだけにした。コマンド挙動と JSON は不変
+  （差分試験 7 件が一致）。
+
+### 移植した試験（cliptrim-pipeline/tests、52 件）
+
+- `export_contract_tests.rs`（7）— C# `ExportContractTests`。標準検証・
+  strong・receipt・partial 後始末・pre-cancel・実素材。
+- `export_failure_recovery_tests.rs`（13）— C# `ExportFailureRecoveryTests`。
+  `FailingBeginFactory` / `FailingCommitFactory`（InProcTransaction 相当
+  のフェイク、crash・disk full の注入）で Begin/Commit 失敗、出力先
+  塞がり、receipt 後 rename 前失敗、partial・入力消失、元差し替え、
+  partial+ジャーナル残骸からの再起動回復、長い日本語パス。
+- `verification_and_removal_tests.rs`（17）— C# `VerificationAndRemovalTests`。
+  サンプル表⇔ffprobe 一致・fast path 使用/不使用・標準/強検証・
+  audio priming・SourceRemovalService の全拒否理由・削除成功。
+- `verified_source_removal_tests.rs`（6）— C#
+  `VerifiedSourceRemovalServiceTests`。強検証失敗・元差し替え・元消失・
+  未確認・見逃し候補未処理・削除成功。
+- `receipt_verification_tests.rs`（9）— C#
+  `ReceiptVerificationServiceTests`（Theory 展開込み）。run_id/plan_id
+  照合・receipt 引き上げ・fail-closed・listener 差し替え。
+- 学習記録係の試験は R5b が並行移植のため対象外。実素材は読み取り
+  専用、削除は合成素材のコピーのみ（C# と同じ方針）。
+
+### 見つけた不具合と修正
+
+- `crates/cliptrim-media/src/export/sample_table.rs` の `read_moov` が
+  moov ボックスの payload だけを読んで `MoovBox::decode` に渡して
+  おり、先頭の `mvhd` で常にデコード失敗（`try_read` が `None`）して
+  いた。ヘッダー込みのボックス全体を渡すよう修正。これにより
+  サンプル表 fast path が実際に有効になり、標準検証で
+  `last_source_packet_source() == "mp4-sample-table"` になることを
+  試験で確認した（これまでは無条件に ffprobe へフォールバックして
+  おり、結果は同じだが packet 走査の高速化が効いていなかった）。
+  `native/mp4.rs` の `read_header` と同じ読み方に揃えた。
+
+### 検証
+
+- `powershell -File tools/rust-check.ps1` — build（警告 0）/ clippy
+  `-D warnings` / fmt / `cargo test --workspace` すべて合格。
+- 差分試験 `cargo test -p cliptrim-cli --test differential` を
+  `CLIPTRIM_DOTNET`（本チェックアウトの .dotnet）+
+  `CLIPTRIM_MEDIA_TESTS=1` で実走: 7 件すべて pass、SKIP なし。
+  並列実行では dotnet build が obj/DLL を掴み合って SKIP になる
+  ことがあるので `--test-threads 1` で確認した。
+- 実素材系の試験は `CLIPTRIM_MEDIA_TESTS=1` 必須（C# と同じゲート）。
+

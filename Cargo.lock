@@ -897,6 +897,7 @@ dependencies = [
  "cliptrim-core",
  "cliptrim-learn",
  "cliptrim-media",
+ "cliptrim-pipeline",
  "cliptrim-storage",
  "serde",
  "serde_json",
@@ -945,6 +946,16 @@ dependencies = [
  "thiserror 2.0.21",
  "uuid",
  "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "cliptrim-pipeline"
+version = "0.1.0"
+dependencies = [
+ "cliptrim-core",
+ "cliptrim-media",
+ "cliptrim-storage",
+ "uuid",
 ]
 
 [[package]]

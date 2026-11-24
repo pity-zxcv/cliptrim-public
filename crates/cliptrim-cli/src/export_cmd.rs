@@ -13,27 +13,18 @@ use uuid::Uuid;
 use cliptrim_core::capacity::{WORKING_MINIMUM, WORKING_RATIO};
 use cliptrim_core::{
     ClipOrigin, ClipSet, CutRange, EligibilitySeverity, ExportPlan, ExportPlanBuilder,
-    ExportPlanOptions, ExportRunResult, OutputReceipt, ReviewState, SourceIdentity, TimeBase,
-    Timestamp, VerificationLevel, VerificationReport,
+    ExportPlanOptions, ExportRunResult, ReviewState, SourceIdentity, TimeBase, Timestamp,
+    VerificationLevel, VerificationReport,
 };
 use cliptrim_media::cancel::CancelToken;
 use cliptrim_media::datetime::format_round_trip_utc;
-use cliptrim_media::export::contracts::{
-    CommittedOutput, ExportTransaction, ExportTransactionFactory, OutputReceiptSink, PersistRecord,
-};
-use cliptrim_media::export::{FfmpegExportService, OutputVerifier, error_codes};
+use cliptrim_media::export::{OutputVerifier, error_codes};
 use cliptrim_media::index::ffprobe_indexer::FfprobePacketIndexer;
 use cliptrim_media::probe::ffprobe::FfprobeProbe;
 use cliptrim_media::probe::fingerprint;
 use cliptrim_media::tools::MediaToolLocator;
-use cliptrim_media::win32::Win32FileIdentity;
-use cliptrim_storage::domain;
-use cliptrim_storage::dotnet_time::DateTimeOffset;
-use cliptrim_storage::inspector::StorageInspector;
-use cliptrim_storage::journal::ExportJournal;
+use cliptrim_pipeline::ExportServices;
 use cliptrim_storage::paths::ClipTrimPaths;
-use cliptrim_storage::receipts::OutputReceiptStore;
-use cliptrim_storage::transaction::ExportTransactionFactory as StorageTransactionFactory;
 
 use crate::{
     CommandLine, EXIT_ERROR, EXIT_SUCCESS, EXIT_VERIFICATION_FAILED, resolve_input_path, s,
@@ -401,110 +392,6 @@ fn plan_file_load(path: &str) -> Result<ExportPlan, String> {
     })
 }
 
-// ============================== storage アダプター ==============================
-
-/// storage の `ExportTransaction` を media の trait に合わせる。
-struct TransactionAdapter(cliptrim_storage::transaction::ExportTransaction);
-
-impl ExportTransaction for TransactionAdapter {
-    fn partial_path(&self) -> &str {
-        self.0.partial_path()
-    }
-
-    fn desired_file_name(&self) -> &str {
-        self.0.desired_file_name()
-    }
-
-    fn commit(
-        &mut self,
-        mut persist_record: Option<PersistRecord<'_>>,
-    ) -> std::io::Result<CommittedOutput> {
-        // storage 側の closure から media 側の型へ橋渡しする。
-        let mut bridge = |committed: &domain::CommittedOutput| -> std::io::Result<()> {
-            if let Some(record) = persist_record.as_deref_mut() {
-                let media_committed = CommittedOutput {
-                    path: committed.path.clone(),
-                    file_name: committed.file_name.clone(),
-                    identity: Win32FileIdentity {
-                        volume_serial: committed.identity.volume_serial.clone(),
-                        file_id: committed.identity.file_id.clone(),
-                        size: committed.identity.size,
-                        last_write_utc_ticks: committed.identity.last_write_utc_ticks,
-                        captured_at_utc_ticks: committed.identity.captured_at_utc_ticks,
-                    },
-                };
-                record(&media_committed)?;
-            }
-            Ok(())
-        };
-        let committed = self.0.commit(Some(&mut bridge))?;
-        Ok(CommittedOutput {
-            path: committed.path,
-            file_name: committed.file_name,
-            identity: Win32FileIdentity {
-                volume_serial: committed.identity.volume_serial,
-                file_id: committed.identity.file_id,
-                size: committed.identity.size,
-                last_write_utc_ticks: committed.identity.last_write_utc_ticks,
-                captured_at_utc_ticks: committed.identity.captured_at_utc_ticks,
-            },
-        })
-    }
-
-    fn abort(&mut self) -> std::io::Result<()> {
-        self.0.abort()
-    }
-}
-
-struct TransactionFactoryAdapter {
-    inner: StorageTransactionFactory,
-}
-
-impl ExportTransactionFactory for TransactionFactoryAdapter {
-    fn begin(
-        &self,
-        output_directory: &str,
-        plan_id: &str,
-        range_id: Uuid,
-        desired_file_name: &str,
-    ) -> std::io::Result<Box<dyn ExportTransaction>> {
-        self.inner
-            .begin(output_directory, plan_id, range_id, desired_file_name)
-            .map(|txn| Box::new(TransactionAdapter(txn)) as Box<dyn ExportTransaction>)
-    }
-}
-
-/// `OutputReceiptStore` を media の `OutputReceiptSink` に合わせる
-///（committed_at の型だけ変換。フィールドの意味は同じ）。
-struct ReceiptSinkAdapter {
-    inner: OutputReceiptStore,
-}
-
-impl OutputReceiptSink for ReceiptSinkAdapter {
-    fn save(&self, receipt: &OutputReceipt) -> std::io::Result<()> {
-        let committed_at = DateTimeOffset::from_unix_ms_utc(
-            (receipt.committed_at.utc_ticks() - Timestamp::UNIX_EPOCH_TICKS) / 10_000,
-        );
-        self.inner.save(&domain::OutputReceipt {
-            range_id: receipt.range_id,
-            output_path: receipt.output_path.clone(),
-            volume_serial: receipt.volume_serial.clone(),
-            file_id: receipt.file_id.clone(),
-            sha256: receipt.sha256.clone(),
-            size: receipt.size,
-            plan_id: receipt.plan_id.clone(),
-            edit_revision: receipt.edit_revision,
-            committed_at,
-            verified_level: match receipt.verified_level {
-                VerificationLevel::Standard => domain::VerificationLevel::Standard,
-                VerificationLevel::Strong => domain::VerificationLevel::Strong,
-            },
-            verified: receipt.verified,
-            source_sha256: receipt.source_sha256.clone(),
-        })
-    }
-}
-
 // ============================== export ==============================
 
 /// C# `ExportCommand.RunAsync`。
@@ -552,10 +439,15 @@ pub fn export_command(line: &CommandLine) -> Result<u8, String> {
         .total_estimated_bytes()
         .checked_add(estimate_working)
         .ok_or_else(|| "必要容量の見積もりが溢れました".to_string())?;
-    let journal = ExportJournal::new(paths.clone(), None).map_err(|e| e.to_string())?;
-    let inspector = StorageInspector::new(Some(Arc::new(journal)));
-    let status = inspector
-        .inspect(&plan.output_directory, required_bytes)
+    let services = ExportServices::with_parts(
+        paths,
+        locator,
+        Arc::new(OutputVerifier::new(MediaToolLocator::create_default())),
+        None,
+    )
+    .map_err(|e| e.to_string())?;
+    let status = services
+        .inspect_storage(&plan.output_directory, required_bytes)
         .map_err(|e| e.to_string())?;
     eprintln!(
         "保存先: {} 空き={} 必要={} 書込可否={}",
@@ -596,21 +488,9 @@ pub fn export_command(line: &CommandLine) -> Result<u8, String> {
         );
     }
 
-    let journal = ExportJournal::new(paths.clone(), None).map_err(|e| e.to_string())?;
-    let receipts = OutputReceiptStore::new(paths).map_err(|e| e.to_string())?;
-    let verifier = Arc::new(OutputVerifier::new(MediaToolLocator::create_default()));
-    let exporter = FfmpegExportService::new(
-        locator,
-        verifier.clone(),
-        Arc::new(TransactionFactoryAdapter {
-            inner: StorageTransactionFactory::new(Some(Arc::new(journal))),
-        }),
-        Some(Arc::new(ReceiptSinkAdapter { inner: receipts })),
-        None,
-    );
     let cancel = CancelToken::new();
     let timer = Instant::now();
-    let run = exporter.run(&plan, None, &cancel);
+    let run = services.exporter().run(&plan, None, &cancel);
     let elapsed_ms = timer.elapsed().as_millis() as i64;
 
     let mut strong_reports: HashMap<Uuid, VerificationReport> = HashMap::new();
@@ -624,7 +504,7 @@ pub fn export_command(line: &CommandLine) -> Result<u8, String> {
                 continue;
             };
             eprintln!("[強検証] {}", clip.output_file_name);
-            match verifier.verify(
+            match services.verifier().verify(
                 &plan,
                 clip,
                 &clip_result.output_path,

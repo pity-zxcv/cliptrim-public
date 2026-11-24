@@ -1,0 +1,14 @@
+[package]
+name = "cliptrim-pipeline"
+version.workspace = true
+edition.workspace = true
+publish = false
+description = "ClipTrim pipeline: 保存→検証→強検証→receipt→元動画削除の組み立て（media と storage の接着）"
+
+[dependencies]
+cliptrim-core = { workspace = true }
+cliptrim-media = { workspace = true }
+cliptrim-storage = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]

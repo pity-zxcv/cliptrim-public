@@ -14,6 +14,7 @@ cliptrim-core = { workspace = true }
 cliptrim-media = { workspace = true }
 cliptrim-storage = { workspace = true }
 cliptrim-learn = { workspace = true }
+cliptrim-pipeline = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 uuid = { workspace = true }
