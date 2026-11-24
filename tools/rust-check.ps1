@@ -4,7 +4,7 @@
 #
 # Runs: build (0 warnings, RUSTFLAGS=-D warnings) -> clippy (-D warnings)
 # -> fmt --check -> test.
-# If CARGO_TARGET_DIR is unset, uses %LOCALAPPDATA%\cliptrim-target so the
+# If CARGO_TARGET_DIR is unset, uses %LOCALAPPDATA%\cliptrim-target\<checkout hash> so the
 # target dir stays outside OneDrive.
 # Exits non-zero on failure.
 #
@@ -15,7 +15,11 @@ $ErrorActionPreference = "Stop"
 Set-Location (Split-Path $PSScriptRoot -Parent)
 
 if (-not $env:CARGO_TARGET_DIR) {
-    $env:CARGO_TARGET_DIR = Join-Path $env:LOCALAPPDATA "cliptrim-target"
+    # One target dir per checkout (worktrees build in parallel and must not overwrite each other).
+    $root = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path.ToLowerInvariant()
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    $hash = -join ($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($root))[0..5] | ForEach-Object { $_.ToString("x2") })
+    $env:CARGO_TARGET_DIR = Join-Path $env:LOCALAPPDATA ("cliptrim-target\" + $hash)
     Write-Host "CARGO_TARGET_DIR is unset; using $env:CARGO_TARGET_DIR"
 }
 
