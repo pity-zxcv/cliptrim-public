@@ -169,6 +169,7 @@ impl FakeBackend {
                 },
                 keep_length_histogram: vec![0, 1, 2, 3, 6, 9, 7, 4, 2, 1, 1, 0],
                 accepted_ratio: Some(0.82),
+                typical_keep_seconds: Some((40, 55)),
             }),
             ..Inner::default()
         };
@@ -1000,6 +1001,18 @@ impl Backend for FakeBackend {
         Ok(self.start_job(&mut inner, JobKind::Delete, path, self.durations.delete))
     }
 
+    fn dismiss_attention(&self, path: &Path, at: MediaTime) {
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(rec) = inner.recordings.iter_mut().find(|r| r.path == path) {
+            for flag in rec.attention.iter_mut() {
+                if (flag.at.seconds() - at.seconds()).abs() < 1e-6 {
+                    flag.dismissed = true;
+                }
+            }
+            inner.events.push_back(BackendEvent::RecordingsChanged);
+        }
+    }
+
     fn learning(&self) -> LearningInfo {
         let mut inner = self.inner.lock().unwrap();
         self.poll(&mut inner);
@@ -1014,6 +1027,7 @@ impl Backend for FakeBackend {
             },
             keep_length_histogram: Vec::new(),
             accepted_ratio: None,
+            typical_keep_seconds: None,
         })
     }
 
@@ -1170,6 +1184,7 @@ mod tests {
             source: path.clone(),
             clips: vec![clip],
             output_dir: PathBuf::from(r"D:\obs\Clips"),
+            use_for_learning: true,
         };
         let job = b.start_export(&req).unwrap();
         assert!(matches!(b.job_status(job), JobStatus::Completed));
@@ -1189,6 +1204,7 @@ mod tests {
                 source: path2,
                 clips: vec![pending],
                 output_dir: PathBuf::from(r"D:\obs\Clips"),
+                use_for_learning: true,
             }),
             Err(BackendError::ExportRejected(_))
         ));
@@ -1213,6 +1229,12 @@ mod tests {
             b.delete_source(&with_flag.path),
             Err(BackendError::RemovalRejected(_))
         ));
+        // 「不要」にすれば削除できる。
+        b.dismiss_attention(
+            &with_flag.path,
+            MediaTime::new(62 * VIDEO_DEN, video_base()),
+        );
+        assert!(b.delete_source(&with_flag.path).is_ok());
         // 確認済み・フラグ無しは削除できる（15-02-11）。
         let ok = &items[0];
         let job = b.delete_source(&ok.path).unwrap();

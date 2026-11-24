@@ -1290,3 +1290,76 @@ R1a（編集・保存計画）は別ワークストリーム。C# 側は無変�
 - `tools\rust-check.ps1` 全合格: build 警告 0・clippy `-D warnings` ・`fmt --check`・
   test 全成功（cliptrim-core 99 件）。
 
+
+## 0y. Rust U1: 画面（モック v3）を GPUI で FakeBackend につなぐ（2026-11-24）
+
+design/mock/index.html（v3）の全画面を `crates/cliptrim-app` に GPUI で実装した。Backend は
+`FakeBackend`（U2 で本物へ）。core / storage / media には手を入れていない。
+
+### 構成（状態と描画を分けた）
+
+- `model.rs`: 画面の状態と更新（mock の `st` / `RECS` と操作関数）。GPUI にも Backend にも依存しない
+  純粋な構造体。外への作用は `Effect`（Open / Export / Volume / Seek / Play / EnterTidy /
+  DismissAttention / Delete）として積むだけ。UiHarness 相当の状態遷移試験はここに置いた
+  （確認前は保存不可・範囲を変えたら確認し直し・吸着・最短 3 秒・範囲の重なり禁止・3px しきい値・
+  Tab/Delete/+・プリセットの押下状態・I/O・音量キー・削除ゲート・録画中は開けない など）。
+- `controller.rs`: Model ⇄ Backend。作用を Backend へ渡し、`drain_events` で一覧・索引（安全境界）・
+  サムネイル・波形・提案・検証を取り込む。保存が終わったら強検証を始める。FakeBackend::instant() で
+  画面全体の流れ（保存→検証→片付け→削除）を試験。
+- `ui/`: GPUI の描画と入力だけ。`mod.rs`（ルート・ツールバー・空の状態・通知・ポップオーバー・キー）、
+  `side.rs`（サイドバー）、`review.rs`（映像・判定行・タイムライン・操作行・計測）、`tidy.rs`（片付け）、
+  `paint.rs`（合成の映像・角の覆い・アイコン・サムネイルの画像化）、`fx.rs`（ホバーの 150ms の色の移り変わり）、
+  `perf.rs`（計測）。
+- `player/`: mpv を子 HWND に埋め込む（prototypes/gpui から移植）。実ファイルがあれば mpv、無ければ
+  画面が合成のプレースホルダー（mock の drawFrame を移植）を描く。
+- `theme.rs`: mock の CSS 変数をダーク / ライトとも同じ名前で `Palette` に写した（`--label-2` → `label_2`）。
+  mock の CSS に直書きされていた色（映像の黒・閉じるボタンの赤・範囲の白枠など）も名前を付けて置いた。
+  `cubic-bezier(.22,1,.36,1)` は Newton 法で解く。システムのライト / ダークに従い、変わったら追従する。
+
+### 決めたこと・モックとの差（意図的）
+
+- **確認は「範囲に紐づく」**: mock は再生（Space）で確認が消えたが、確認した範囲を控え、いまの範囲と
+  同じ間だけ保存できる形にした。再生・シークでは消えず、範囲を変えると必ず確認し直し。
+  確認前の再生ボタンは「確認再生のやり直し」、確認再生中の Space は停止（表示は一時停止アイコン）。
+- **範囲が 2 つ以上なら確認再生は全範囲を順に見る**（mock は選んでいる範囲だけ）。全件確認が済むまで保存は開かない。
+- **吸着は索引の安全境界**（FakeBackend は 1 秒ごと）。索引ができるまでは mock と同じ 1 秒刻み。
+  枠本体の移動では終わりも境界へ吸着する（mock は長さ保持で端数の終わりになりえた）。
+- 「もう一度保存し直す」は保存した範囲から始める（mock は提案へ戻した。保存済みの録画は提案を持たない）。
+- 保存中の行は「保存中」と出す（mock は即「保存済み」）。保存前に確認が済んでいない Enter は
+  「確かめ終わると保存できます」と通知する。片付けで削除したら「N 本を削除しました・X 空きました」。
+- ホバーの色の移り変わり（150ms）と、通知・ポップオーバーの出入り（180ms、8px）は実装。押下の 0.98 縮小は
+  GPUI の div に変形が無いので省いた。`--btn-hi` の内側のハイライトも省いた（ダークで 6% の 1px 線）。
+- 角丸の切り抜き: GPUI の content mask は矩形だけなので、サムネイル帯・映像・ミニタイムラインの角は
+  下地の色の「角の覆い」を重ねて丸く見せる。
+- 空域: mpv の子 HWND は GPUI より手前に出るため、映像に重なるホバーのサムネイルとポップオーバーの矩形を
+  `SetWindowRgn` で子 HWND から抜いた（映像の角丸 12px も領域で切る）。溜まったシークは IPC スレッドで最後の 1 つにまとめる。
+- 学習パネルの棒は「最頻の 6 割以上」を黄色にする（mock の 4〜6 本目と一致）。
+
+### Backend 口への追加（app 内に仮置き。U2 で本物が実装する）
+
+- `Backend::dismiss_attention(path, at)`: 片付けの「不要」を Backend に記録する口が無かった
+  （FakeBackend は未確認の盛り上がりがあると削除を拒否するため必須）。
+- `ExportRequest::use_for_learning`: 範囲が 2 つ以上の録画を学習から外す指示。
+- `LearningInfo::typical_keep_seconds`: 学習パネルの「たいてい 40〜55 秒」。
+- 要望（未追加）: `thumbnail_at` の結果のキャッシュ方針（画面側は 0.5 秒刻みで 96 枚まで持つ）、
+  強検証の進み具合のイベント、`export_state` の完了を示すイベント（いまは ExportChanged で再取得）。
+
+### 検証
+
+- `tools\rust-check.ps1` 全合格（build 警告 0・clippy `-D warnings`・fmt・test）。試験は app 50 件 + core 25 件
+  （app: model 31・controller 7・fake 7・theme 4・mpv 1）。test の段で sccache 経由の rustc が gpui-component
+  のコンパイルで 0xc0000005 で 1 度落ちた（R0 と同じフレーク。再実行で通過）。
+- スクリーンショット（1440×900、`crates/cliptrim-app/screenshots/`）: 確認中・確認済み・複数範囲・片付け・空 ×
+  ダーク / ライト、学習 / キーのポップオーバー、ホバー、実ファイル（mpv）+ 空域の穴あけ。撮影は
+  `crates/cliptrim-app/tools/shot.ps1`（wincap = prototypes/gpui/tools/wincap.rs を単独 crate で build）。
+- 性能（release、`--bench`、端のドラッグ 180 フレーム + ホバー 180 フレーム、3 回、前面）:
+  1 フレームの作業時間 p50 0.9–1.5 ms / p95 1.2–4.0 ms、フレーム間隔 p50 3.5–3.9 ms / p95 5.2–8.0 ms
+  （60fps の 16.7 ms に十分収まる）。最初の描画はプロセス生成から 289–348 ms。結果は `screenshots/bench-*.json`。
+
+### ハマり
+
+- 共有の `CARGO_TARGET_DIR`（`%LOCALAPPDATA%\cliptrim-target`）は並行する他の worktree と exe を
+  上書きし合う（撮影したら別ブランチの R0 の画面だった）。worktree ごとに別の target を使う。
+- Rust 2024 の `impl Trait` は `&mut self` の借用を捕まえるので、描画の部分関数は `-> impl IntoElement + use<>`。
+- 位置を測るための `absolute().size_full()` の canvas は `top_0().left_0()` を付けないと、静的位置（内容の後ろ）に置かれる。
+- `prototypes/gpui` はルートの workspace の下にあるため単独で build できない（wincap は scratch に複製して build）。

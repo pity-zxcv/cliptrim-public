@@ -259,6 +259,9 @@ pub struct ExportRequest {
     /// 保存する範囲（`ClipSet` の完成したクリップ）。
     pub clips: Vec<CutRange>,
     pub output_dir: PathBuf,
+    /// 学習の記録に使ってよいか。範囲が 2 つ以上の録画は切り方がふだんと違うので false
+    /// （docs/rust-rewrite-plan.md §1。U1 で追加）。
+    pub use_for_learning: bool,
 }
 
 /// 保存実行の状態（`export_state` の戻り値）。
@@ -342,6 +345,9 @@ pub struct LearningInfo {
     pub keep_length_histogram: Vec<u32>,
     /// 提案をそのまま保存した割合（0.0〜1.0）。分からなければ None。
     pub accepted_ratio: Option<f64>,
+    /// 残す長さの「たいてい」の幅（秒。学習パネルの「たいてい 40〜55 秒」）。
+    /// 分からなければ None（U1 で追加）。
+    pub typical_keep_seconds: Option<(u32, u32)>,
 }
 
 /// 端末内に保存する小さな設定。録画をまたいで覚える（mock の `cliptrim.volume`）。
@@ -452,6 +458,10 @@ pub trait Backend {
     /// 元動画を削除する。強検証 `Ready` と利用者の確認が揃っていなければ
     /// `RemovalRejected` で即拒否する（不変条件 I1/I4、fail-closed）。
     fn delete_source(&self, path: &Path) -> BackendResult<JobId>;
+
+    /// 枠の外の盛り上がりを「不要」と記録する（片付け画面の確認ゲート。U1 で追加）。
+    /// `at` が一致する `AttentionFlag` の `dismissed` を立てる。知らない録画・時刻は無視。
+    fn dismiss_attention(&self, path: &Path, at: MediaTime);
 
     // ---- 学習 ----
 
