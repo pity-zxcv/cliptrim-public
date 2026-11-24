@@ -13,9 +13,10 @@ path = "src/main.rs"
 cliptrim-core = { workspace = true }
 cliptrim-media = { workspace = true }
 cliptrim-storage = { workspace = true }
+cliptrim-learn = { workspace = true }
 serde = { workspace = true }
-uuid = { workspace = true }
 serde_json = { workspace = true }
+uuid = { workspace = true }
 
 [dev-dependencies]
-# export/verify/learn は R4〜R5 で cliptrim-storage を使う（その時に依存へ戻す）
+

@@ -123,9 +123,35 @@ pub fn read<T: DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
     Ok(Some(value))
 }
 
+/// System.Text.Json は整数値の浮動小数を `0` / `1` のように小数点無しで書く。
+/// serde_json は `0.0` と書くので、ファイルの形を C# と揃えるため
+/// 整数の浮動小数は整数として出す。
+fn normalize_numbers(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Number(number) => {
+            let Some(float) = number.as_f64() else {
+                return;
+            };
+            if float.is_finite() && float.fract() == 0.0 && float.abs() < 9_007_199_254_740_992.0 {
+                *value = serde_json::Value::from(float as i64);
+            }
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(normalize_numbers),
+        serde_json::Value::Object(map) => map.values_mut().for_each(normalize_numbers),
+        _ => {}
+    }
+}
+
 /// JSON をシリアライズする（`AtomicJsonFile.Serialize` 相当。診断・試験用）。
+/// System.Text.Json（WriteIndented）は改行に CRLF を使うので、serde_json の
+/// 構造上の改行（LF）を CRLF に揃える。文字列値中の `\n` はバックスラッシュ
+/// エスケープなので実改行としては現れず、置換の対象にならない。
 pub fn serialize<T: Serialize>(value: &T) -> String {
-    serde_json::to_string_pretty(value).expect("serialize")
+    let mut value = serde_json::to_value(value).expect("serialize");
+    normalize_numbers(&mut value);
+    serde_json::to_string_pretty(&value)
+        .expect("serialize")
+        .replace('\n', "\r\n")
 }
 
 /// 一時ファイル → flush → 置換で JSON を書く。
