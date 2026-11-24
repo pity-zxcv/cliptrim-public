@@ -896,7 +896,10 @@ version = "0.1.0"
 dependencies = [
  "cliptrim-core",
  "cliptrim-media",
+ "cliptrim-storage",
+ "serde",
  "serde_json",
+ "uuid",
 ]
 
 [[package]]
@@ -927,6 +930,7 @@ dependencies = [
  "shiguredo_mp4",
  "symphonia",
  "thiserror 2.0.21",
+ "uuid",
  "windows-sys 0.59.0",
 ]
 

@@ -433,3 +433,252 @@ fn usage_error_引数不正は同じ終了コード() {
         assert_eq!(1, rs_code, "usage error は 1（C# と同じ）");
     }
 }
+
+// ============================== export / verify ==============================
+// 差分規則（tests/differential/README.md）: 出力 MP4 のバイト一致ではなく、
+// 検証レポート内容（チェック列・判定・不一致数）の一致を見る。
+// planId / rangeId / パス / 時刻 / 経過時間は毎回変わるので比較しない。
+
+/// 検証レポートから比較対象を抜き出す: (passed, level, [(code, passed, mismatchCount)])。
+fn verification_digest(report: &serde_json::Value) -> Option<String> {
+    let mut digest = String::new();
+    digest.push_str(&format!(
+        "passed={} level={} tool={}\n",
+        report.get("passed")?,
+        report.get("level")?,
+        report.get("tool")?
+    ));
+    for check in report.get("checks")?.as_array()? {
+        digest.push_str(&format!(
+            "  {} passed={} mismatches={}\n",
+            check.get("code")?,
+            check.get("passed")?,
+            check.get("mismatchCount")?
+        ));
+    }
+    Some(digest)
+}
+
+/// 同素材・同範囲で C# / Rust 両 CLI の export を実行し、export JSON の
+/// 検証レポート部分と、その後の verify verdict を突き合わせる。
+fn export_verify_case(label: &str, source: &Path, range: &str, extra: &[&str]) -> Vec<String> {
+    let mut diffs = Vec::new();
+    let stamp = std::process::id();
+    let dir_cs = std::env::temp_dir().join(format!("cliptrim-diff-exp-cs-{stamp}"));
+    let dir_rs = std::env::temp_dir().join(format!("cliptrim-diff-exp-rs-{stamp}"));
+    let _ = std::fs::remove_dir_all(&dir_cs);
+    let _ = std::fs::remove_dir_all(&dir_rs);
+
+    let mut arguments = vec![
+        "export".to_string(),
+        "--source".to_string(),
+        source.to_string_lossy().into_owned(),
+        "--range".to_string(),
+        range.to_string(),
+    ];
+    for item in extra {
+        arguments.push(item.to_string());
+    }
+
+    let (cs_code, cs_out) = {
+        let mut a = arguments.clone();
+        a.push("--out".to_string());
+        a.push(dir_cs.to_string_lossy().into_owned());
+        // plan を保存先に出して verify <dir> が plan 経路を通るようにする。
+        a.push("--plan-out".to_string());
+        a.push(
+            dir_cs
+                .join("x.cliptrim-plan.json")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        run_csharp(&a).expect("run C# export")
+    };
+    let (rs_code, rs_out) = {
+        let mut a = arguments.clone();
+        a.push("--out".to_string());
+        a.push(dir_rs.to_string_lossy().into_owned());
+        a.push("--plan-out".to_string());
+        a.push(
+            dir_rs
+                .join("x.cliptrim-plan.json")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        run_rust(&a).expect("run Rust export")
+    };
+
+    if cs_code != rs_code {
+        diffs.push(format!("export exit code: C#={cs_code} / Rust={rs_code}"));
+    }
+
+    match (
+        serde_json::from_str::<serde_json::Value>(&cs_out),
+        serde_json::from_str::<serde_json::Value>(&rs_out),
+    ) {
+        (Ok(expected), Ok(actual)) => {
+            for key in ["ok", "cancelled", "verifyLevel"] {
+                if expected.get(key) != actual.get(key) {
+                    diffs.push(format!(
+                        "export.{key}: C#={} / Rust={}",
+                        expected[key], actual[key]
+                    ));
+                }
+            }
+            if expected.get("totals") != actual.get("totals") {
+                diffs.push(format!(
+                    "export.totals: C#={} / Rust={}",
+                    expected["totals"], actual["totals"]
+                ));
+            }
+            let cs_clips = expected["clips"].as_array().cloned().unwrap_or_default();
+            let rs_clips = actual["clips"].as_array().cloned().unwrap_or_default();
+            if cs_clips.len() != rs_clips.len() {
+                diffs.push(format!(
+                    "export.clips: 件数が違う C#={} / Rust={}",
+                    cs_clips.len(),
+                    rs_clips.len()
+                ));
+            }
+            for (i, (c, r)) in cs_clips.iter().zip(rs_clips.iter()).enumerate() {
+                for key in ["succeeded", "errorCode", "audioPrimingMode"] {
+                    if c.get(key) != r.get(key) {
+                        diffs.push(format!(
+                            "export.clips[{i}].{key}: C#={} / Rust={}",
+                            c[key], r[key]
+                        ));
+                    }
+                }
+                // 検証レポートの内容一致（本差分の中身）。
+                match (
+                    c.get("verification").and_then(verification_digest),
+                    r.get("verification").and_then(verification_digest),
+                ) {
+                    (Some(c_digest), Some(r_digest)) => {
+                        if c_digest != r_digest {
+                            diffs.push(format!(
+                                "export.clips[{i}].verification:\nC#:\n{c_digest}Rust:\n{r_digest}"
+                            ));
+                        }
+                    }
+                    (a, b) if a.is_some() != b.is_some() => {
+                        diffs.push(format!("export.clips[{i}].verification: 片方だけある"));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => diffs.push("export stdout が JSON ではない".to_string()),
+    }
+
+    // verify <dir>: 双方とも plan 経路で再検証し、verdict と checks を比較。
+    let (vcs_code, vcs_out) =
+        run_csharp(&["verify".to_string(), dir_cs.to_string_lossy().into_owned()])
+            .expect("run C# verify");
+    let (vrs_code, vrs_out) =
+        run_rust(&["verify".to_string(), dir_rs.to_string_lossy().into_owned()])
+            .expect("run Rust verify");
+
+    if vcs_code != vrs_code {
+        diffs.push(format!("verify exit code: C#={vcs_code} / Rust={vrs_code}"));
+    }
+    match (
+        serde_json::from_str::<serde_json::Value>(&vcs_out),
+        serde_json::from_str::<serde_json::Value>(&vrs_out),
+    ) {
+        (Ok(expected), Ok(actual)) => {
+            if expected.get("passed") != actual.get("passed") {
+                diffs.push(format!(
+                    "verify.passed: C#={} / Rust={}",
+                    expected["passed"], actual["passed"]
+                ));
+            }
+            let cs_clips = expected["clips"].as_array().cloned().unwrap_or_default();
+            let rs_clips = actual["clips"].as_array().cloned().unwrap_or_default();
+            if cs_clips.len() != rs_clips.len() {
+                diffs.push(format!(
+                    "verify.clips: 件数が違う C#={} / Rust={}",
+                    cs_clips.len(),
+                    rs_clips.len()
+                ));
+            }
+            for (i, (c, r)) in cs_clips.iter().zip(rs_clips.iter()).enumerate() {
+                match (
+                    c.get("verification").and_then(verification_digest),
+                    r.get("verification").and_then(verification_digest),
+                ) {
+                    (Some(c_digest), Some(r_digest)) => {
+                        if c_digest != r_digest {
+                            diffs.push(format!(
+                                "verify.clips[{i}].verification:\nC#:\n{c_digest}Rust:\n{r_digest}"
+                            ));
+                        }
+                    }
+                    (a, b) if a.is_some() != b.is_some() => {
+                        diffs.push(format!("verify.clips[{i}].verification: 片方だけある"));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => diffs.push("verify stdout が JSON ではない".to_string()),
+    }
+
+    let _ = std::fs::remove_dir_all(&dir_cs);
+    let _ = std::fs::remove_dir_all(&dir_rs);
+
+    for diff in &diffs {
+        eprintln!("[{label}] {diff}");
+    }
+    diffs
+}
+
+#[test]
+fn export_verify_fixture_report_matches() {
+    if ensure_csharp_cli().is_err() {
+        eprintln!("SKIP: C# CLI が使えません");
+        return;
+    }
+    let Some(path) = fixture() else {
+        eprintln!("SKIP: 合成素材が作れません");
+        return;
+    };
+
+    let mut diffs = Vec::new();
+    diffs.extend(export_verify_case("export standard", path, "1.0-3.0", &[]));
+    diffs.extend(export_verify_case(
+        "export strong",
+        path,
+        "1.0-3.0",
+        &["--verify", "strong"],
+    ));
+    assert!(diffs.is_empty(), "{} 件の差分", diffs.len());
+}
+
+#[test]
+fn export_verify_real_sample_report_matches() {
+    let samples = real_samples();
+    if samples.is_empty() {
+        eprintln!("SKIP: {ENABLE_VARIABLE}=1 ではない、または実素材がありません");
+        return;
+    }
+    if ensure_csharp_cli().is_err() {
+        eprintln!("SKIP: C# CLI が使えません");
+        return;
+    }
+
+    let mut diffs = Vec::new();
+    for path in &samples {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        diffs.extend(export_verify_case(
+            &format!("export standard {name}"),
+            path,
+            "1.0-3.0",
+            &[],
+        ));
+    }
+    assert!(diffs.is_empty(), "{} 件の差分", diffs.len());
+}

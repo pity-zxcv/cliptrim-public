@@ -1694,3 +1694,122 @@ R5 のブランチは R1b・R2・R3 より前から分かれていたため、�
   R5 の偽パイプサーバー・プロセス制御・`with_watchdog`）。
 - `MediaToolKind::Mpv` を列挙に追加（R5 由来）。
 
+
+## 0ad. Rust R4: ClipTrim.Media の書き出し側と CLI export/verify（2026-11-25）
+
+`src/ClipTrim.Media/Export` 全体と `ClipTrim.Cli` の `export`/`verify` を
+`crates/cliptrim-media/src/export/` と `crates/cliptrim-cli` へ移植した。
+
+### 構成（media::export）
+
+- `contracts.rs` — 保存の抽象 `ExportTransaction` / `ExportTransactionFactory` /
+  `OutputReceiptSink`（trait）。`CommittedOutput`・`AudioPrimingRoute`・
+  `error_codes`（C# `ExportErrorCodes`）。media は storage に依存せず、
+  呼び出し側（cli/backend）が組み立てて trait object で渡す。
+- `packets.rs` — `ExportPackets`（ffprobe の `-show_packets` 行パーサ、
+  `packet|pts|dts|duration|pos|flags|size` 形式）。
+- `timings.rs` — `VerificationTimings`（フェーズ計測）と `VerificationPhaseTiming`。
+- `priming.rs` — `PrimingAudioWindow`（AAC 直前 access unit の窓計算）。
+- `process.rs` — `ExportProcess`（ffmpeg 子プロセスの進捗解析・殺し・待機）。
+- `ffprobe.rs` — `ExportFfprobe`（packets/stream probe。locator は `Arc` 共有）。
+- `payload.rs` — `PayloadHashing`（payload バイト列の照合・並列 worker 集約）。
+- `sample_table.rs` — `Mp4SampleTableReader` を shiguredo_mp4 ネイティブで
+  実装（C# の fail-closed チェックはそのまま）。
+- `codec_config.rs` — `Mp4CodecConfigReader` 同様にネイティブで。
+  `SampleEntry::Unknown` は hvcC スキャンでフォールバック。
+- `verifier.rs` — `OutputVerifier`（標準/強検証の全チェック、フェーズ並列、
+  ソース・出力キャッシュ）。`verify`（plan 照合）と `verify_structure`
+  （plan なし構造検証）の 2 口。
+- `exporter.rs` — `FfmpegExportService`（ffmpeg `-c copy`。priming 2 入力 →
+  失敗時は単一入力フォールバック、partial + ジャーナル + receipt は
+  `ExportTransactionFactory`/`OutputReceiptSink` 経由で storage へ）。
+- `strong_verification.rs` — `StrongVerificationService`（全復号照合、
+  `OutputVerifier` を `Arc` 共有）。
+
+### storage::verified_removal（削除ゲート、fail-closed）
+
+`VerifiedSourceRemovalService::remove_source` は以下をすべて満たさないと
+拒否する（1 つでも欠ければ `succeeded=false` + errorCode）:
+
+1. `user_confirmed` — 利用者の確認を引数で受け取る（ui-spec v4 §12）。
+   未確認は `not-confirmed`。
+2. `attention_candidates_dismissed` — 枠の外の見逃し候補がすべて「不要」
+   済み。未消化は拒否。
+3. receipt は保存済み域（`receipts/`）から自分で読む。UI から渡された
+   値は使わない。対象 range の receipt が無い/未照合/強検証未通過なら
+   `receipt-missing`。
+4. 削除直前に実体を取り直して receipt の file id と再照合。
+5. 範囲が 2 つ以上の保存は学習対象外（除外理由 `MultipleRanges` を
+   使える形。学習側の除外は fail-open で潰さない）。
+
+本体の削除（实体削除・残り処理）は R2 の `SourceRemovalService` が担う。
+確認条件の中身が本体より先に立ち、満たさなければ本体を呼ばない。
+
+### cli `export` / `verify`（`export_cmd.rs`）
+
+- 引数・終了コード・JSON の形は C# `ExportCommand`/`VerifyCommand` と同じ。
+  64bit 整数は文字列、null は省略、時刻は "O" 形式。
+- `export` は `--source/--out/--range/--name/--verify/--plan/--plan-out/
+  --data-dir` を受理。`--plan` は C# `PlanFile` と同じ PascalCase JSON で、
+  Rust 側も `PlanDto` を serde で同形に読み書きする（schemaVersion=1、
+  64bit は文字列、"O" 時刻は自前の roundtrip パーサ）。
+- 計画は `FfprobePacketIndexer` → `CutPlanner::snap_*` → `ExportPlanBuilder`。
+  `ReviewState::Pending` のクリップは builder が計画から除外し、件数が
+  減れば CLI がエラーで止まる（確認済みフラグの強制、I2）。
+- 容量見積もりは `CapacityEstimator` の `WORKING_*`、保存先の健全性は
+  `StorageInspector`、transaction は `StorageTransactionFactory` を
+  `TransactionAdapter` で media trait へ適合させて渡す。
+  receipt は `ReceiptSinkAdapter` が core `OutputReceipt`（`Timestamp`）→
+  storage `domain::OutputReceipt`（`DateTimeOffset`）に橋渡しする。
+- `verify` は plan.json / `*.cliptrim-plan.json` 入りフォルダ / 裸 MP4
+  フォルダ（構造検証のみ・合格にしない）の 3 経路を C# どおりに。
+
+### 差分試験（crates/cliptrim-cli/tests/differential.rs）
+
+- `export_verify_fixture_report_matches`: 合成素材を両 CLI で `--range
+  1.0-3.0` に保存し、export JSON の `ok`/`totals`/`clips[].succeeded`/
+  `errorCode`/`audioPrimingMode` と **検証レポートのダイジェスト**
+  （check の code/passed/mismatchCount の列）を比較。その後
+  `verify <dir>`（plan 経路）の verdict と checks も比較。
+  standard と strong の 2 ケース。
+- `export_verify_real_sample_report_matches`: 同じ比較を実素材に対して
+  （`CLIPTRIM_MEDIA_TESTS=1` のときだけ。実素材は読み取り専用）。
+- この worktree には .NET SDK が無く C# CLI が build できないため、
+  本環境では SKIP になる（harness の既存仕様どおり）。比較自体は
+  SDK のある環境で動く。
+
+### 試験数・検証
+
+- `powershell -File tools/rust-check.ps1` 相当: build（警告 0）/ clippy
+  `-D warnings` / fmt / `cargo test --workspace` すべて合格
+  （全テスト ok、0 失敗）。
+- 実素材の export/verify 試験は `CLIPTRIM_MEDIA_TESTS=1` が必要。
+  削除の試験は合成素材のコピーでのみ行う方針は C# と同じ。
+- C# 側は未変更。
+
+### 残課題・U2 への申し送り
+
+- **C# 統合テスト 13 件（ExportFailureRecoveryTests）等の 1:1 移植は
+  未着手**。differential.rs の export/verify ケースで同等の検証を
+  差分でカバーしているが、復旧系の単体移植は別途。
+- Backend（U2/アプリ）に必要な口:
+  - `FfmpegExportService::run(plan, progress, cancel)` — plan は
+    `ExportPlanBuilder::build` で作る。`ReviewState::Pending` は
+    builder が落とすので、未確認拒否は呼び出し側の件数照合か
+    clip 抽出時に行うこと。
+  - `OutputVerifier::{verify, verify_structure}` — verify は plan 必須。
+  - `VerifiedSourceRemovalService::remove_source(plan, report, source_path,
+    user_confirmed, attention_candidates_dismissed, cancel)` —
+    `user_confirmed` と `attention_candidates_dismissed` を UI から
+    明示的に渡す口。確認ダイアログの結果をそのまま渡せばよい。
+  - storage の具象 `ExportTransactionFactory` / `OutputReceiptStore` を
+    media trait に適合させるアダプタは cli の `export_cmd.rs` に
+    `TransactionAdapter` / `ReceiptSinkAdapter` としてある。
+    backend でも同じ 2 つが必要（共通化するなら storage 側か
+    別 glue crate へ出す）。
+- `MediaToolLocator` は `Clone` ではないので `Arc` で共有する
+  （`FfmpegExportService::new` / `OutputVerifier` も `Arc`）。
+- `export` コマンドの `--data-dir` 既定は `ClipTrimPaths::from_base` で、
+  `--plan` 読み込み後の `--out` 上書きは C# どおり plan の
+  outputDirectory を差し替える。
+

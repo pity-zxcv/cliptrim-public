@@ -19,6 +19,7 @@ anyhow = { workspace = true }
 shiguredo_mp4 = { workspace = true }
 sha2 = { workspace = true }
 symphonia = { workspace = true, default-features = false, features = ["aac", "isomp4"] }
+uuid = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [
