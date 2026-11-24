@@ -1,0 +1,263 @@
+﻿# ClipTrim Rust版の自己完結 x64 配布物を作る（docs/rust-rewrite-plan.md の R6a）。
+# cargo build --release で cliptrim-app / cliptrim-cli をビルドし、
+# tools\fetch-media-tools.ps1 が固定バージョン・SHA-256 検証済みで取得した
+# FFmpeg / mpv を、cliptrim-media のツール解決順で見つかる tools\ 配置で同梱する。
+# C# 版の publish-app.ps1 に対応する Rust 版。
+#
+# CARGO_TARGET_DIR と sccache の扱いは tools\rust-check.ps1 と同じ
+# （target は OneDrive の外、sccache は既定オフ）。
+#
+# 使い方:
+#   .\tools\publish-rust.ps1
+#   .\tools\publish-rust.ps1 -InstallDirectory out\dist-rust\ClipTrim `
+#       -ZipPath out\dist-rust\ClipTrim-rust-win-x64.zip
+[CmdletBinding()]
+param(
+    [string]$InstallDirectory,
+    [string]$FfmpegPath,
+    [string]$FfprobePath,
+    [string]$MpvPath,
+    [string]$ZipPath
+)
+
+$ErrorActionPreference = 'Stop'
+$projectRoot = Split-Path -Parent $PSScriptRoot
+# $PSScriptRoot は param の既定値式では空になる（PowerShell 5.1）ため本文で決める。
+if (-not $InstallDirectory) { $InstallDirectory = Join-Path $projectRoot 'out\dist-rust\ClipTrim' }
+$installPath = [IO.Path]::GetFullPath($InstallDirectory)
+$appExePath = Join-Path $installPath 'cliptrim-app.exe'
+$cliExePath = Join-Path $installPath 'cliptrim.exe'
+$pinnedRoot = Join-Path $projectRoot 'third_party\media-tools\extracted'
+
+# sccache 経由の rustc が不安定（0xc0000005 / 0xc0000374）なため既定では外す。
+# CLIPTRIM_USE_SCCACHE=1 で有効にできる（rust-check.ps1 と同じ方針）。
+if ($env:CLIPTRIM_USE_SCCACHE -ne '1') {
+    $env:RUSTC_WRAPPER = ''
+    $env:CARGO_BUILD_RUSTC_WRAPPER = ''
+}
+
+# target は OneDrive の外に置く。チェックアウトごとに分ける
+# （worktree の並列ビルドで上書きし合わないようパスのハッシュを付ける）。
+if (-not $env:CARGO_TARGET_DIR) {
+    $root = (Resolve-Path $projectRoot).Path.ToLowerInvariant()
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    $hash = -join ($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($root))[0..5] | ForEach-Object { $_.ToString('x2') })
+    $env:CARGO_TARGET_DIR = Join-Path $env:LOCALAPPDATA ("cliptrim-target\" + $hash)
+    Write-Host "CARGO_TARGET_DIR is unset; using $env:CARGO_TARGET_DIR"
+}
+$releaseDir = Join-Path $env:CARGO_TARGET_DIR 'release'
+
+function Resolve-Tool([string]$ExplicitPath, [string]$Name, [string]$PinnedFilter) {
+    if ($ExplicitPath) {
+        $resolved = (Resolve-Path -LiteralPath $ExplicitPath).Path
+        if (-not (Test-Path -LiteralPath $resolved -PathType Leaf)) { throw "実行ファイルではありません: $resolved" }
+        return $resolved
+    }
+    # 既定は固定バージョンの同梱物。無ければ取得スクリプトを実行する。
+    $extractedDir = Join-Path $pinnedRoot $Name
+    if (-not (Test-Path -LiteralPath $extractedDir -PathType Container)) {
+        & (Join-Path $PSScriptRoot 'fetch-media-tools.ps1')
+    }
+    $candidate = Get-ChildItem -LiteralPath $extractedDir -Recurse -File -Filter $PinnedFilter |
+        Select-Object -First 1
+    if (-not $candidate) {
+        throw "固定バージョンの $PinnedFilter が $extractedDir にありません。tools\fetch-media-tools.ps1 の結果を確認してください。"
+    }
+    return $candidate.FullName
+}
+
+function Copy-Tool([string]$Source, [string]$Destination) {
+    New-Item -ItemType Directory -Path $Destination -Force | Out-Null
+    Copy-Item -LiteralPath $Source -Destination $Destination -Force
+    # shared buildの依存DLLと、mpvのD3Dコンパイラーも同梱する。
+    Get-ChildItem -LiteralPath (Split-Path -Parent $Source) -Filter '*.dll' -File |
+        ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination $Destination -Force }
+}
+
+$ffmpeg = Resolve-Tool $FfmpegPath 'ffmpeg' 'ffmpeg.exe'
+$ffprobe = Resolve-Tool $FfprobePath 'ffmpeg' 'ffprobe.exe'
+$mpv = Resolve-Tool $MpvPath 'mpv' 'mpv.exe'
+$pinnedTools = -not ($FfmpegPath -or $FfprobePath -or $MpvPath)
+
+Push-Location $projectRoot
+try {
+    Write-Host 'cargo build --release（cliptrim-app / cliptrim-cli）を実行しています...'
+    & cargo build --release --locked -p cliptrim-cli -p cliptrim-app
+    if ($LASTEXITCODE -ne 0) { throw "cargo build に失敗しました（終了コード $LASTEXITCODE）。" }
+    foreach ($exe in @('cliptrim-app.exe', 'cliptrim.exe')) {
+        if (-not (Test-Path -LiteralPath (Join-Path $releaseDir $exe) -PathType Leaf)) {
+            throw "release 出力がありません: $releaseDir\$exe"
+        }
+    }
+
+    # 配置先は必ずこのスクリプトの出力だけで構成する。前回の出力か空の場所以外には
+    # 中身を消して配置しない（誤って別フォルダーを指したときに残存物を消さないため）。
+    if (Test-Path -LiteralPath $installPath -PathType Container) {
+        $previousOutput = Test-Path -LiteralPath (Join-Path $installPath 'build-info.json') -PathType Leaf
+        $isEmpty = -not (Get-ChildItem -LiteralPath $installPath -Force | Select-Object -First 1)
+        if (-not ($previousOutput -or $isEmpty)) {
+            throw "配置先が空でなく、このスクリプトの出力でもありません（build-info.json なし）: $installPath"
+        }
+        Remove-Item -LiteralPath $installPath -Recurse -Force
+    }
+    New-Item -ItemType Directory -Path $installPath -Force | Out-Null
+    Copy-Item -LiteralPath (Join-Path $releaseDir 'cliptrim-app.exe') -Destination $installPath -Force
+    Copy-Item -LiteralPath (Join-Path $releaseDir 'cliptrim.exe') -Destination $installPath -Force
+
+    Write-Host '再生・保存ツールを同梱しています...'
+    # cliptrim-media の解決順（tools.rs: tools\ffmpeg\bin / tools\mpv）に合わせる。
+    $ffmpegDestination = Join-Path $installPath 'tools\ffmpeg\bin'
+    $mpvDestination = Join-Path $installPath 'tools\mpv'
+    Copy-Tool $ffmpeg $ffmpegDestination
+    Copy-Tool $ffprobe $ffmpegDestination
+    Copy-Tool $mpv $mpvDestination
+    # mpv.com はコンソール出力用の伴走EXE。あれば同梱してバージョン確認に使う。
+    $mpvCom = Join-Path (Split-Path -Parent $mpv) 'mpv.com'
+    if (Test-Path -LiteralPath $mpvCom -PathType Leaf) {
+        Copy-Item -LiteralPath $mpvCom -Destination $mpvDestination -Force
+    }
+
+    Write-Host 'ライセンス文書を配置しています...'
+    $licenseDirectory = Join-Path $installPath 'licenses'
+    New-Item -ItemType Directory -Path $licenseDirectory -Force | Out-Null
+    $ffmpegRoot = Split-Path -Parent (Split-Path -Parent $ffmpeg)
+    foreach ($name in @('LICENSE', 'LICENSE.txt')) {
+        $ffmpegLicense = Join-Path $ffmpegRoot $name
+        if (Test-Path -LiteralPath $ffmpegLicense -PathType Leaf) {
+            Copy-Item -LiteralPath $ffmpegLicense -Destination (Join-Path $licenseDirectory 'FFmpeg-LICENSE-GPLv3.txt') -Force
+        }
+    }
+    $ffmpegReadme = Join-Path $ffmpegRoot 'README.txt'
+    if (Test-Path -LiteralPath $ffmpegReadme -PathType Leaf) {
+        Copy-Item -LiteralPath $ffmpegReadme -Destination (Join-Path $licenseDirectory 'FFmpeg-README.txt') -Force
+    }
+    $mpvLicenseCandidates = @(
+        (Join-Path (Split-Path -Parent $mpv) 'LICENSE.GPL'),
+        (Join-Path (Split-Path -Parent $mpv) 'LICENSE')
+    )
+    foreach ($mpvLicense in $mpvLicenseCandidates) {
+        if (Test-Path -LiteralPath $mpvLicense -PathType Leaf) {
+            Copy-Item -LiteralPath $mpvLicense -Destination (Join-Path $licenseDirectory 'mpv-LICENSE-GPL.txt') -Force
+            break
+        }
+    }
+    $mpvDocumentation = Join-Path (Split-Path -Parent $mpv) 'doc'
+    if (Test-Path -LiteralPath $mpvDocumentation -PathType Container) {
+        $mpvLicenseDirectory = Join-Path $licenseDirectory 'mpv'
+        New-Item -ItemType Directory -Path $mpvLicenseDirectory -Force | Out-Null
+        Get-ChildItem -LiteralPath $mpvDocumentation -File |
+            ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination $mpvLicenseDirectory -Force }
+    }
+
+    # Rust 依存の一覧。cargo-about があればそちら、無ければ cargo metadata の
+    # （名前・解決版・license フィールド）を列挙する簡易版を出す。
+    $rustNoticesPath = Join-Path $licenseDirectory 'RUST-THIRD-PARTY.txt'
+    $usedCargoAbout = $false
+    # cargo サブコマンドの有無は cargo-about.exe の存在で判定する（未導入時に
+    # `cargo about` を実行すると stderr → NativeCommandError で止まるため）。
+    $hasCargoAbout = [bool](Get-Command 'cargo-about.exe' -ErrorAction SilentlyContinue)
+    if ($hasCargoAbout -and (Test-Path -LiteralPath (Join-Path $projectRoot 'about.toml') -PathType Leaf)) {
+        & cargo about generate (Join-Path $projectRoot 'about.toml') --output-file $rustNoticesPath
+        $usedCargoAbout = ($LASTEXITCODE -eq 0)
+    }
+    if (-not $usedCargoAbout) {
+        $metadataJson = (& cargo metadata --format-version 1 --locked --offline) -join "`n"
+        if ($LASTEXITCODE -ne 0) { throw 'cargo metadata に失敗しました。' }
+        # ConvertFrom-Json は PS 5.1 では大きな JSON（依存数百件）で数分かかるため、
+        # パッケージ先頭の固定キー順（name, version, id, license）を正規表現で拾う。
+        # id が path+ 始まりでないものだけが外部依存（registry / git）。
+        $packagePattern = '"name":"(?<name>[^"]+)","version":"(?<version>[^"]+)","id":"(?<id>[^"]+)","license":("(?<license>(?:[^"\\]|\\.)*)"|null)'
+        $dependencyLines = [regex]::Matches($metadataJson, $packagePattern) |
+            Where-Object { $_.Groups['id'].Value -notlike 'path+*' } |
+            ForEach-Object {
+                $license = $_.Groups['license'].Value
+                if (-not $license) { $license = '(license field not set)' }
+                '{0} {1}  {2}' -f $_.Groups['name'].Value, $_.Groups['version'].Value, $license
+            } |
+            Sort-Object
+        @(
+            'ClipTrim (Rust) third-party Rust crates',
+            '',
+            'Cargo.lock で解決した全依存の一覧（name version  license）。'
+            'license フィールドは各クレートのマニフェストの記載どおり。'
+            'workspace 内クレート（cliptrim-*）と dev/build 以外の target 固有依存も含む網羅版。'
+            ''
+        ) + $dependencyLines | Set-Content -LiteralPath $rustNoticesPath -Encoding UTF8
+    }
+
+    @"
+ClipTrim（Rust 版）に同梱している第三者ソフトウェア
+
+同梱物: tools\ffmpeg\bin\ffmpeg.exe, tools\ffmpeg\bin\ffprobe.exe, tools\mpv\mpv.exe
+
+- FFmpeg 8.1.1（ffmpeg / ffprobe）
+  - 配布元: https://github.com/GyanD/codexffmpeg/releases/tag/8.1.1
+    （gyan.dev の 64bit static essentials ビルド）
+  - ライセンス: GNU General Public License v3（FFmpeg-LICENSE-GPLv3.txt）
+  - ソース: https://github.com/FFmpeg/FFmpeg（リリースノート記載のコミット）
+- mpv 0.42.0
+  - 配布元: https://github.com/mpv-player/mpv/releases/tag/v0.42.0
+    （mpv 公式 CI の x86_64-w64-mingw32-full ビルド）
+  - ライセンス: GNU General Public License v3（mpv-LICENSE-GPL.txt）
+  - ソース: https://github.com/mpv-player/mpv
+- Rust クレート（cargo で解決した依存、Rust 1.98.1 でビルド）
+  - 一覧と各ライセンス: RUST-THIRD-PARTY.txt
+"@ | Set-Content -LiteralPath (Join-Path $licenseDirectory 'THIRD-PARTY-NOTICES.txt') -Encoding UTF8
+
+    @'
+ClipTrim - 無劣化クリップ編集（Rust 版）
+
+cliptrim-app.exe をダブルクリックして起動してください。
+初回のアカウント登録・コマンド入力・SDKのインストールは不要です。
+
+cliptrim.exe はコマンドライン版です（probe/index/export/verify/learn）。
+「cliptrim --help」で使い方を表示します。
+
+このフォルダーにはFFmpeg、ffprobe、mpvを同梱しています。
+EXEと同じフォルダーのtoolsも必要なので、移動する場合はフォルダーごと移動してください。
+'@ | Set-Content -LiteralPath (Join-Path $installPath 'はじめに.txt') -Encoding UTF8
+
+    # バージョン確認は配置先の同梱物を実行する（ダウンロード領域からは何も実行しない）。
+    $ffmpegVersion = (& (Join-Path $ffmpegDestination 'ffmpeg.exe') -hide_banner -version 2>$null |
+        Select-Object -First 1) -replace '^ffmpeg version\s+', ''
+    $ffprobeVersion = (& (Join-Path $ffmpegDestination 'ffprobe.exe') -hide_banner -version 2>$null |
+        Select-Object -First 1) -replace '^ffprobe version\s+', ''
+    $mpvConsole = Join-Path $mpvDestination 'mpv.com'
+    if (-not (Test-Path -LiteralPath $mpvConsole -PathType Leaf)) { $mpvConsole = Join-Path $mpvDestination 'mpv.exe' }
+    $mpvVersion = (& $mpvConsole --version 2>$null |
+        Select-Object -First 1) -replace '^mpv\s+v?', ''
+    $workspaceVersion = ([regex]::Match(
+        (Get-Content -LiteralPath (Join-Path $projectRoot 'Cargo.toml') -Raw),
+        '(?m)^version\s*=\s*"([^"]+)"')).Groups[1].Value
+    $manifest = [ordered]@{
+        CreatedAt = (Get-Date).ToString('o')
+        Architecture = 'win-x64'
+        Flavor = 'rust'
+        Profile = 'release'
+        RustcVersion = (& rustc --version 2>$null)
+        WorkspaceVersion = $workspaceVersion
+        Executable = $appExePath
+        CliExecutable = $cliExePath
+        BundledTools = @('tools\ffmpeg\bin\ffmpeg.exe', 'tools\ffmpeg\bin\ffprobe.exe', 'tools\mpv\mpv.exe')
+        ToolVersions = [ordered]@{ Ffmpeg = $ffmpegVersion; Ffprobe = $ffprobeVersion; Mpv = $mpvVersion }
+        PinnedTools = $pinnedTools
+        SourceRevision = (& git rev-parse HEAD 2>$null)
+        SourceTreeDirty = [bool](& git status --porcelain 2>$null)
+    }
+    $manifest | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $installPath 'build-info.json') -Encoding UTF8
+
+    if ($ZipPath) {
+        $zipFullPath = [IO.Path]::GetFullPath($ZipPath)
+        New-Item -ItemType Directory -Path (Split-Path -Parent $zipFullPath) -Force | Out-Null
+        if (Test-Path -LiteralPath $zipFullPath) { Remove-Item -LiteralPath $zipFullPath -Force }
+        Write-Host '配布用 zip を作成しています...'
+        Compress-Archive -LiteralPath $installPath -DestinationPath $zipFullPath -CompressionLevel Optimal
+        Write-Host "zip を作成しました: $zipFullPath"
+    }
+
+    $files = Get-ChildItem -LiteralPath $installPath -Recurse -File
+    $totalBytes = ($files | Measure-Object -Property Length -Sum).Sum
+    Write-Host ("配布物: {0} ファイル / {1:N1} MB" -f $files.Count, ($totalBytes / 1MB))
+    Write-Host "作成しました: $appExePath"
+}
+finally { Pop-Location }

@@ -2010,3 +2010,93 @@ C# `cliptrim.dll` と Rust バイナリの出力 JSON をキー単位で比較�
   ことがあるので `--test-threads 1` で確認した。
 - 実素材系の試験は `CLIPTRIM_MEDIA_TESTS=1` 必須（C# と同じゲート）。
 
+## 0ah. Rust R6a: Rust 版の配布物（2026-11-25）
+
+計画 §5 R6 のうち、配布物スクリプト部分。C# 版 `tools/publish-app.ps1`
+（0t 節）に対応する `tools/publish-rust.ps1` を作った。画面
+（cliptrim-app）は U2 が並行作業中のためコードは触らず、ビルドして
+入れるだけ。
+
+### 作ったもの（tools/publish-rust.ps1）
+
+手順は publish-app.ps1 と同じ流れ:
+
+1. `cargo build --release --locked -p cliptrim-cli -p cliptrim-app`。
+   `CARGO_TARGET_DIR` と sccache の扱いは rust-check.ps1 と同じ
+   （未設定なら `%LOCALAPPDATA%\cliptrim-target\<checkout hash>`、
+   sccache は `CLIPTRIM_USE_SCCACHE=1` 以外では外す）。
+2. 配置フォルダー（既定 `out\dist-rust\ClipTrim`、`-InstallDirectory`
+   で変更）へ `cliptrim-app.exe`・`cliptrim.exe` を置く。
+   配置先が空でも前回の出力（build-info.json あり）でもなければ、
+   誤指定として中断して中身を消さない。
+3. `tools/fetch-media-tools.ps1` の固定版（展開物が無ければ自動取得、
+   SHA-256 検証は fetch 側）から ffmpeg/ffprobe を `tools\ffmpeg\bin`、
+   mpv（+mpv.com）を `tools\mpv` へ同梱。cliptrim-media
+   `tools.rs` の解決候補（`tools\ffmpeg\bin`、`tools\mpv`）と同じ配置。
+   `-FfmpegPath` 等で個別差し替えも可（その場合 PinnedTools=false）。
+4. `licenses\` に FFmpeg LICENSE/README・mpv LICENSE.GPL・
+   `THIRD-PARTY-NOTICES.txt`・`RUST-THIRD-PARTY.txt`（後述）を置く。
+5. `build-info.json`（作成時刻・win-x64・release・rustc 版・workspace
+   版・ツール版・PinnedTools・git rev・SourceTreeDirty）を書く。
+6. `-ZipPath` で `Compress-Archive` の zip を出す。最後に
+   ファイル数と合計サイズを表示する。
+
+### RUST-THIRD-PARTY.txt
+
+cargo-about は未導入・about.toml も無いため、簡易版を生成する:
+`cargo metadata --format-version 1 --locked --offline` の出力から、
+パッケージ先頭の固定キー順（name/version/id/license）を正規表現で拾い、
+`id` が `path+` 始まりでないもの（= registry/git の外部依存）を
+`name version  license` で列挙（全 target・dev 含む網羅版、今回 818 件）。
+cargo-about と about.toml が揃えばそちらで生成する経路も残してある。
+
+### はまった点（PowerShell 5.1）
+
+- `param()` の既定値式では `$PSScriptRoot` が空になる。既定の配置先は
+  本文で決める（publish-app.ps1 は既定値に LOCALAPPDATA しか使わず
+  この問題に当たっていない）。
+- `$ErrorActionPreference='Stop'` 下で外部コマンドの stderr を
+  `2>$null` にリダイレクトすると、stderr の各行が ErrorRecord 化して
+  NativeCommandError でスクリプトごと落ちる。`cargo about` 未導入の
+  検出に実行するとこれで止まった。サブコマンドの有無は
+  `Get-Command cargo-about.exe` で判定する形にした
+  （リダイレクトしない stderr は落ちない。cargo build の "Compiling" が
+  通ったのはこのため）。
+- `ConvertFrom-Json` は依存数百件の cargo metadata（数 MB）で数分かかる
+  ため、上記の正規表現方式にした。
+- 日本語を含むので UTF-8 BOM 付きで保存（publish-app.ps1 と同じ。
+  rust-check.ps1 の注記参照）。
+
+### 配布物の実測（2026-11-25）
+
+- `out\dist-rust\ClipTrim\`: **13 ファイル・368.7 MB**
+  （cliptrim-app.exe 19.8・cliptrim.exe 3.1・mpv.exe 152.3・
+  ffmpeg.exe 96.8・ffprobe.exe 96.6・licenses\・はじめに.txt・
+  build-info.json）
+- `out\dist-rust\ClipTrim-rust-win-x64.zip`: **139.5 MB**
+- C# 版（0t.3）は 527 ファイル・561.8 MB / zip 215.5 MB。
+  ツール 3 本（約 346 MB）が共通で、差は .NET 10 + Windows App SDK の
+  同梱分（約 216 MB）と同程度。
+
+### 自己完結の確認（最小環境）
+
+`PATH=C:\Windows\System32` のみ・`CLIPTRIM_TOOLS_DIR`/`CLIPTRIM_MPV` 無し・
+`CLIPTRIM_DATA_DIR` を一時フォルダーに隔離して、配置フォルダーの exe を実行:
+
+- `cliptrim.exe probe D:\obs\2026-11-04 17-54-47.mp4 --no-sha256` →
+  ffmpeg/ffprobe **8.1.1-essentials_build**（同梱物、stderr の版表示で確認）
+  を解決し、JSON 出力・exit 0。開発環境のツールには依存しない。
+- `cliptrim-app.exe --bench <tmp>\bench.json --exit-after-bench` →
+  合成シーンを 360 フレーム駆動して JSON を書き exit 0
+  （first_paint 665ms・work p50 1.08ms）。`mpv_active=false` — 現在の
+  FakeBackend 経路では mpv 埋め込み自体は起きない。
+
+### 検証・残課題
+
+- `powershell -File tools/rust-check.ps1` 全合格。
+- 残課題: app が U2 で本物 Backend につながったあと、mpv 埋め込み・
+  ffmpeg 書き出しを含む実経路で配布物を再確認すること。
+  真のクリーン環境（別 PC・VM）での確認は C# 版と同様に未実施。
+  vcruntime 等の VC 再頒布は Windows 標準搭載に依存している
+  （必要になったら同梱を検討）。
+
