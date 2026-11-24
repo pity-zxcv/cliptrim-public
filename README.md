@@ -217,6 +217,19 @@ cargo run -p cliptrim-cli -- --help
 リポジトリは OneDrive 配下にあるため、`CARGO_TARGET_DIR` が未設定なら
 `tools\rust-check.ps1` は `%LOCALAPPDATA%\cliptrim-target` を使う。
 
+### 配布物（Rust 版・R6a）
+
+```powershell
+.\tools\fetch-media-tools.ps1   # 固定版 FFmpeg/mpv の取得（初回のみ・SHA-256 検証済み）
+.\tools\publish-rust.ps1 -ZipPath out\dist-rust\ClipTrim-rust-win-x64.zip
+```
+
+`out\dist-rust\ClipTrim\` に `cliptrim-app.exe`・`cliptrim.exe`（ヘッドレス CLI）・
+`tools\`（固定版 ffmpeg/ffprobe/mpv、cliptrim-media の解決順で見つかる配置）・
+`licenses\`・`build-info.json`・`はじめに.txt` を配置する。
+`CARGO_TARGET_DIR` と sccache の扱いは `tools\rust-check.ps1` と同じ。
+C# 版の `publish-app.ps1` に相当し、.NET や SDK が無い環境でも動く自己完結の構成になる。
+
 ## 開発の原則
 
 - 見た目は [unslop](https://github.com/heydamir/unslop)（Damir Sokolovsky, CC BY 4.0）の監査手法で点検する（[docs/unslop-audit.md](docs/unslop-audit.md)）。
