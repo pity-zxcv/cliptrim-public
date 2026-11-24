@@ -33,6 +33,11 @@ impl Timestamp {
     /// .NET epoch → Win32 FILETIME epoch（1601-01-01）の差。504911232000000000。
     pub const FILETIME_EPOCH_TICKS: i64 = 504_911_232_000_000_000;
 
+    /// 現在時刻（C# `DateTimeOffset.Now` に対応。UTC tick）。
+    pub fn now() -> Self {
+        Self::from_system_time(std::time::SystemTime::now())
+    }
+
     /// `SystemTime` から変換（unix epoch 基準）。epoch 前は saturating で 0。
     pub fn from_system_time(time: std::time::SystemTime) -> Self {
         let ticks = match time.duration_since(std::time::UNIX_EPOCH) {

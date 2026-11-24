@@ -1151,3 +1151,70 @@ Rust + GPUI への全面移行の第 1 段階（docs/rust-rewrite-plan.md）。C
 - `tools\rust-check.ps1` 全合格: build 警告 0（`-D warnings`）・clippy `-D warnings` ・
   `fmt --check` ・test 32 件全成功（core 25 + app 7）。
 
+## 0w. Rust R1a: ClipTrim.Core（学習以外）の移植（2026-11-24）
+
+`src/ClipTrim.Core` のうち Learning 以外を `crates/cliptrim-core` へ 1:1 移植した。
+学習（AutomationPolicy/BoostedTrees/Trainer ほか）は R1b の範囲で未着手。
+C# 側は無変更。
+
+### 追加したモジュール
+
+- `planning`: `CutPlanner`（Sin 床吸着・Sout 天井吸着＋映像終端・境界移動候補・
+  `count_frames`・`normalize`）と `packet_selection`（映像の [start,end) 選択・
+  音声の重なり unit 選択・priming・`sum_bytes`。映像↔音声の比較は i128 交差乗算で、
+  1001/30000 のような分子 1 以外の time_base でも精度を落とさない）。
+- `editor`: `ClipListEditor`（ui-spec §4.1 の I/O 4行・§4.2 ドラッグ・§4.3 ◀▶・
+  分割・名前変更・削除・Undo/Redo 100件・保存前検査）。対象の切り替えは履歴に
+  残さない。提案クリップの範囲が変わる編集は `Pending` へ戻す（不変条件 I2）。
+- `export_plan`: `ExportPlanBuilder`（保存計画の固定）。`plan_id` は C# と同じ
+  文字列を SHA-256 し先頭16バイトを `Uuid::from_bytes_le` で "D" 形式にする
+  （.NET `new Guid(byte[])` の混在エンディアンに一致）。
+- `selector`: `ExportableClipSelector`（保存対象の列挙と妨げる理由。未完成・空・
+  逆転・境界外・完全重複・未確認提案を外す）。
+- `capacity`: `CapacityEstimator`（sample bytes + max(2%,4MiB) + max(256MiB,5%)）。
+- `naming`: `ClipNaming`（`元_clipNN.mp4`、禁止文字→`_`、予約名、UTF-16 単位で
+  255/100 文字上限、衝突時 `_2` 連番、`read_existing_names`）。
+- `verification`: `VerificationLevel`/`VerificationCheck`/`VerificationReport`/
+  `OutputReceipt`。
+- `abstractions`: core に属する record 型だけ（ProbeResult・Playback*・Thumbnail*・
+  WaveformData ほか）。`IMediaProbe`/`IExportService`/`ISessionStore` 等の
+  インターフェイスは R3/R4 で trait 化するため未移植。
+- `editing` に `CutRange::new`/`ClipSet::new`（C# レコード ctor 対応）と
+  `ClipSet::is_learning_eligible`（完成範囲が 1 以下=学習対象。v3: 複数範囲は
+  「何を残したか」が一意でないため除外）。
+- `progress` に `ExportClipResult`/`ExportRunResult`/`EditingSessionState`、
+  `identity` に `Timestamp::now` を追加。
+
+### 依存
+
+- `sha2 0.11.1`（plan_id の SHA-256）、`proptest 1.12.0`（dev: 不変条件検査）。
+
+### 試験（C# → Rust の 1:1 移植 + proptest）
+
+- `tests/common/mod.rs` に C# `TestMedia` を移植（実素材の合成索引:
+  映像 1/15360・64tick/f・境界 16000、音声 48kHz/1024sample、movie 1/384000）。
+- 移植件数: MediaTime 6/6・CutPlanner 16/16・Capacity 9/10（throws を独立化で +1）・
+  ClipNaming 18/18・ExportPlanBuilder 24/24・ClipListEditor 52/52・
+  SuggestionReviewGate 35/35。対応表は `crates/cliptrim-core/tests/README.md`。
+- `invariants.rs`（proptest 7件）: 吸着は必ず安全境界・希望位置を覆う、
+  count_frames＝範囲内フレーム数、計画は境界外/重複/未確認を含まない、
+  make_unique は必ず衝突回避、見積もりは sample を下回らない、
+  I/O ランダム列でも完成範囲は境界上。
+
+### 決めたこと・意図的な差異
+
+- C# の `checked(...)`/`ArgumentException`/`ArgumentOutOfRangeException` は
+  panic（`assert!`/`checked_*.expect()`）で再現。戻り値にしないのは呼び出し契約を
+  写すため（lib.rs 頭に明記）。
+- `PacketIndex::audio_end` は C# `MaxBy(Seconds)`（f64）ではなく MediaTime の
+  有理数比較で max を取る。f64 に丸めて順序が入れ替わる余地をなくす厳密化。
+- `Timestamp` は .NET UtcTicks（0001 起点 100ns）の i64。`ClipRangeSnapshot` の
+  wire 形式は C# と同一（PascalCase・i64 文字列・GUID "D"・既定値は省略）。
+
+### 検証
+
+- `tools\rust-check.ps1` 全合格: build 警告 0・clippy `-D warnings`・`fmt --check`・
+  test 全成功（core 199 件 + app 7 件。内訳: lib 25 + 移植試験 167 + proptest 7）。
+- 作業中に sccache 経由 rustc が 0xc0000005 で散発的に落ちた（再実行で通過、R0 と
+  同じフレーク）。ビルド中の cliptrim-app.exe 実行によるロックも一度観測。
+
