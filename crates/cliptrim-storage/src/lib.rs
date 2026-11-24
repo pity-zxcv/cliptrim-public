@@ -40,6 +40,7 @@ pub mod scanner;
 pub mod session;
 pub mod settings;
 pub mod transaction;
+pub mod verified_removal;
 pub mod win32;
 
 pub use pathutil::guid_n;

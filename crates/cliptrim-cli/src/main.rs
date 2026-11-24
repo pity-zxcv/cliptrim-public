@@ -16,9 +16,10 @@ use cliptrim_media::probe::fingerprint;
 use cliptrim_media::tools::{MediaToolKind, MediaToolLocator};
 use serde_json::{Map, Value};
 
+mod export_cmd;
+
 const EXIT_SUCCESS: u8 = 0;
 const EXIT_ERROR: u8 = 1;
-#[allow(dead_code)]
 const EXIT_VERIFICATION_FAILED: u8 = 2;
 
 fn main() -> ExitCode {
@@ -61,8 +62,22 @@ fn run(args: &[String]) -> u8 {
                 EXIT_ERROR
             }
         },
-        "export" | "verify" | "learn" => {
-            eprintln!("エラー: このコマンドはまだ実装されていません（R4〜R5 で実装予定）");
+        "export" => match export_cmd::export_command(&line) {
+            Ok(code) => code,
+            Err(error) => {
+                eprintln!("エラー: {error}");
+                EXIT_ERROR
+            }
+        },
+        "verify" => match export_cmd::verify_command(&line) {
+            Ok(code) => code,
+            Err(error) => {
+                eprintln!("エラー: {error}");
+                EXIT_ERROR
+            }
+        },
+        "learn" => {
+            eprintln!("エラー: このコマンドはまだ実装されていません（R5 で実装予定）");
             EXIT_ERROR
         }
         _ => {
@@ -159,6 +174,11 @@ impl CommandLine {
     #[allow(dead_code)]
     fn value(&self, name: &str) -> Option<&str> {
         self.values.get(name)?.last().map(String::as_str)
+    }
+
+    /// C# `line.Values(name)`。繰り返し指定を出現順に返す。
+    fn values(&self, name: &str) -> Vec<String> {
+        self.values.get(name).cloned().unwrap_or_default()
     }
 
     fn flag(&self, name: &str) -> bool {

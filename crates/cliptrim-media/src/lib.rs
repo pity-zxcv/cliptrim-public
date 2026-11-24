@@ -27,6 +27,7 @@ pub mod cache;
 pub mod cancel;
 pub mod datetime;
 pub mod error;
+pub mod export;
 pub mod imaging;
 pub mod index;
 pub mod library;

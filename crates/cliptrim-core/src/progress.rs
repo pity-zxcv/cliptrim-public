@@ -1,4 +1,4 @@
-//! 保存・検証・削除の進行と結果の共有型（C# `ClipTrim.Core.Abstractions` の型部分）。
+﻿//! 保存・検証・削除の進行と結果の共有型（C# `ClipTrim.Core.Abstractions` の型部分）。
 //! 実行ロジック（IExportService 等）は R4 の仕事。ここには型だけを置く。
 
 use serde::{Deserialize, Serialize};
@@ -94,7 +94,7 @@ impl ExportRunResult {
 
 /// 保存成功後の強検証と、元動画の削除可否の管理（technical-spec §9、ui-spec §7）。
 /// C# `StrongVerificationState`。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct StrongVerificationState {
     pub running: bool,
     pub ready: bool,
