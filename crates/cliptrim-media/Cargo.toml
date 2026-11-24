@@ -5,9 +5,28 @@ edition.workspace = true
 publish = false
 description = "ClipTrim media: MP4 読み取り・索引・適格性・書き出し（ffmpeg.exe）・検証・mpv IPC・サムネイル・波形・音声特徴"
 
+[features]
+# ffmpeg/ffprobe/mpv を子プロセスで使う経路（既定。tools-cli の予約は lib.rs 参照）。
+default = ["tools-cli"]
+tools-cli = []
+
 [dependencies]
 cliptrim-core = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 anyhow = { workspace = true }
+sha2 = { workspace = true }
+symphonia = { workspace = true, default-features = false, features = ["aac", "isomp4"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_JobObjects",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }
