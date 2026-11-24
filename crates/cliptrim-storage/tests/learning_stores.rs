@@ -3,6 +3,10 @@
 
 mod common;
 
+use cliptrim_core::learning::{
+    BaseSignalAudio, BaseSignalHeader, BaseSignalVideo, BaseSignals,
+    DateTimeOffset as SignalDateTime, SegmentGrid,
+};
 use cliptrim_storage::dotnet_time::DateTimeOffset;
 use cliptrim_storage::feature_store::FeatureStore;
 use cliptrim_storage::learning_domain::{
@@ -14,9 +18,6 @@ use cliptrim_storage::model::{
 };
 use cliptrim_storage::model_store::{self, ModelStore};
 use cliptrim_storage::paths::ClipTrimPaths;
-use cliptrim_storage::signals::{
-    BaseSignalAudio, BaseSignalHeader, BaseSignalVideo, BaseSignals, SegmentGrid,
-};
 use common::TempRoot;
 
 fn sha(fill: char) -> String {
@@ -27,7 +28,7 @@ fn signals(segments: i32, audio_tracks: usize) -> BaseSignals {
     let boundaries: Vec<i64> = (1..segments).map(|i| i as i64 * 16_000).collect();
     let grid = SegmentGrid::new(&boundaries, 0, segments as i64 * 16_000);
     let video = BaseSignalVideo {
-        segment_count: segments,
+        segment_count: segments as usize,
         total_bytes: (0..segments).map(|i| 1000 + i as i64).collect(),
         key_frame_bytes: (0..segments).map(|i| 100 * i as i64).collect(),
         max_frame_bytes: (0..segments).map(|i| 500 + i).collect(),
@@ -37,14 +38,14 @@ fn signals(segments: i32, audio_tracks: usize) -> BaseSignals {
         .map(|_| {
             let frames = 8;
             BaseSignalAudio {
-                segment_count: segments,
+                segment_count: segments as usize,
                 packet_bytes: (0..segments).map(|i| 400 + i as i64).collect(),
                 frame_start_pts: (0..frames).map(|i| i as i64 * 768).collect(),
                 frame_length_pts: 768,
                 rms_db: (0..frames).map(|i| -30f32 + i as f32).collect(),
                 peak: (0..frames).map(|i| 0.1f32 * i as f32).collect(),
                 zero_crossing_rate: (0..frames).map(|_| 0.05f32).collect(),
-                band_energy_db: (0..frames * BaseSignalAudio::BAND_COUNT as i32)
+                band_energy_db: (0..frames as usize * BaseSignalAudio::BAND_COUNT)
                     .map(|i| -40f32 + (i % 7) as f32)
                     .collect(),
                 spectral_flux: (0..frames).map(|i| 0.01f32 * i as f32).collect(),
@@ -61,9 +62,9 @@ fn signals(segments: i32, audio_tracks: usize) -> BaseSignals {
         height: 1440,
         frame_rate_numerator: 240,
         frame_rate_denominator: 1,
-        captured_at: DateTimeOffset::from_unix_ms_utc(1_762_536_943_000),
+        captured_at: SignalDateTime::from_unix_ms_utc(1_762_536_943_000),
     };
-    BaseSignals::new_unchecked(grid, header, video, audio)
+    BaseSignals::new(grid, header, video, audio).unwrap()
 }
 
 fn example(sha256: &str, name: &str) -> LearningExample {

@@ -3,14 +3,15 @@
 
 use std::path::{Path, PathBuf};
 
+use cliptrim_core::learning::{
+    BaseSignalAudio, BaseSignalHeader, BaseSignalVideo, BaseSignals,
+    DateTimeOffset as SignalDateTime, SegmentGrid,
+};
 use cliptrim_core::{ClipRangeSnapshot, SourceIdentity, Timestamp};
 use cliptrim_storage::domain::{EditingSessionState, OutputReceipt, VerificationLevel};
 use cliptrim_storage::dotnet_time::DateTimeOffset;
 use cliptrim_storage::learning_domain::{LearningExample, LearningRange};
 use cliptrim_storage::paths::ClipTrimPaths;
-use cliptrim_storage::signals::{
-    BaseSignalAudio, BaseSignalHeader, BaseSignalVideo, BaseSignals, SegmentGrid,
-};
 
 pub struct TempRoot(pub PathBuf);
 
@@ -145,9 +146,9 @@ pub fn signals() -> BaseSignals {
         height: 1440,
         frame_rate_numerator: 240,
         frame_rate_denominator: 1,
-        captured_at: DateTimeOffset::from_unix_ms_utc(1_762_536_943_000),
+        captured_at: SignalDateTime::from_unix_ms_utc(1_762_536_943_000),
     };
-    BaseSignals::new_unchecked(grid, header, video, audio)
+    BaseSignals::new(grid, header, video, audio).unwrap()
 }
 
 pub fn receipt(output_path: &str, committed_at: DateTimeOffset) -> OutputReceipt {

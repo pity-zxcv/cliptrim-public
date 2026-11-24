@@ -215,7 +215,9 @@ fn fixture() -> Option<&'static Path> {
 
 fn create_fixture() -> Option<PathBuf> {
     let locator = MediaToolLocator::create_default();
-    let ffmpeg = locator.resolve(MediaToolKind::Ffmpeg).ok()?;
+    let ffmpeg = locator
+        .resolve(MediaToolKind::Ffmpeg, cliptrim_media::CancelToken::none())
+        .ok()?;
     let directory =
         std::env::temp_dir().join(format!("cliptrim-diff-fixtures-{}", std::process::id()));
     std::fs::create_dir_all(&directory).ok()?;

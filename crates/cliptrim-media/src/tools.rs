@@ -10,8 +10,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 
+use crate::cancel::CancelToken;
 use crate::error::{MediaError, MediaResult};
-use crate::process;
+use crate::process::{self, ProcessPriority};
 
 /// 解決するツールの種類（C# `MediaToolKind`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -22,7 +23,7 @@ pub enum MediaToolKind {
 }
 
 /// ツールをどの探索段階で見つけたか（C# `MediaToolSource`）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MediaToolSource {
     /// 環境変数 CLIPTRIM_TOOLS_DIR で明示されたディレクトリー。
     EnvironmentOverride = 0,
@@ -37,7 +38,7 @@ pub enum MediaToolSource {
 }
 
 /// 解決したツールの実体とバージョン（C# `MediaTool`）。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MediaTool {
     pub name: String,
     pub executable_path: String,
@@ -72,7 +73,7 @@ impl MediaToolLocator {
     /// 開発時・テスト時に同梱ツールの置き場所を差し替える環境変数。
     pub const TOOLS_DIRECTORY_ENVIRONMENT_VARIABLE: &'static str = "CLIPTRIM_TOOLS_DIR";
 
-    /// 全環境から作る。テストでは [`Self::for_test`] で探索元を差し替えられる。
+    /// 全環境から作る。テストでは `new` で探索元を差し替えられる。
     pub fn create_default() -> Self {
         Self::new(None, None, None, None)
     }
@@ -136,8 +137,9 @@ impl MediaToolLocator {
     }
 
     /// 解決してバージョン文字列まで取得する。見つからなければ日本語メッセージのエラー。
-    /// C# の非同期版に対応する同期版（呼び出し側がスレッドで使う）。
-    pub fn resolve(&self, kind: MediaToolKind) -> MediaResult<MediaTool> {
+    /// C# `ResolveAsync(kind, cancellationToken)` に対応する同期版
+    /// （呼び出し側がスレッドで使う）。
+    pub fn resolve(&self, kind: MediaToolKind, cancel: &CancelToken) -> MediaResult<MediaTool> {
         if let Some(cached) = self
             .resolved
             .lock()
@@ -151,7 +153,7 @@ impl MediaToolLocator {
         let (path, source) = self
             .resolve_path_with_source(kind)
             .ok_or_else(|| create_not_found(kind))?;
-        let version = self.query_version(kind, &path)?;
+        let version = self.query_version(kind, &path, cancel)?;
         let tool = MediaTool {
             name: Self::tool_name(kind).to_string(),
             executable_path: path.to_string_lossy().into_owned(),
@@ -166,13 +168,9 @@ impl MediaToolLocator {
     }
 
     /// 解決できた場合だけ返す。
-    pub fn try_resolve(&self, kind: MediaToolKind) -> Option<MediaTool> {
+    pub fn try_resolve(&self, kind: MediaToolKind, cancel: &CancelToken) -> Option<MediaTool> {
         self.find_executable(kind)?;
-        match self.resolve(kind) {
-            Ok(tool) => Some(tool),
-            Err(MediaError::Tool(_)) => None,
-            Err(_) => None,
-        }
+        self.resolve(kind, cancel).ok()
     }
 
     /// バージョン取得をスキップしてパスだけを返す。
@@ -188,6 +186,7 @@ impl MediaToolLocator {
         })
     }
 
+    /// ツールの表示名。
     pub fn tool_name(kind: MediaToolKind) -> &'static str {
         match kind {
             MediaToolKind::Ffmpeg => "ffmpeg",
@@ -280,13 +279,23 @@ impl MediaToolLocator {
         }
     }
 
-    fn query_version(&self, kind: MediaToolKind, executable_path: &Path) -> MediaResult<String> {
+    fn query_version(
+        &self,
+        kind: MediaToolKind,
+        executable_path: &Path,
+        cancel: &CancelToken,
+    ) -> MediaResult<String> {
         let arguments: Vec<String> = match kind {
             MediaToolKind::Mpv => vec!["--version".to_string()],
             _ => vec!["-hide_banner".to_string(), "-version".to_string()],
         };
-        let command = process::create_command(&executable_path.to_string_lossy(), &arguments)?;
-        let capture = process::run_to_end(command, VERSION_QUERY_TIMEOUT)?;
+        let mut command = process::create_command(&executable_path.to_string_lossy(), &arguments)?;
+        let capture = process::run_to_end(
+            &mut command,
+            VERSION_QUERY_TIMEOUT,
+            Some(ProcessPriority::BelowNormal),
+            cancel,
+        )?;
         let text = if capture.standard_output.trim().is_empty() {
             capture.standard_error
         } else {

@@ -21,6 +21,9 @@ pub struct DateTimeOffset {
 }
 
 impl DateTimeOffset {
+    /// .NET `DateTimeOffset.MinValue`（0001-01-01T00:00:00+00:00）。読み取れない記録の既定値。
+    pub const MIN: Self = Self::from_utc_ticks(0);
+
     /// UTC tick から作る（オフセット +00:00）。
     pub const fn from_utc_ticks(utc_ticks: i64) -> Self {
         Self {
@@ -54,6 +57,16 @@ impl DateTimeOffset {
             utc_ticks: local_ticks - i64::from(offset_minutes) * TICKS_PER_MINUTE,
             offset_minutes,
         }
+    }
+
+    /// 現在時刻（C# `DateTimeOffset.UtcNow`。オフセット +00:00）。
+    pub fn utc_now() -> Self {
+        Self::from_system_time(std::time::SystemTime::now())
+    }
+
+    /// Unix epoch からのミリ秒（UTC、オフセット +00:00）から作る。
+    pub const fn from_unix_ms_utc(unix_ms: i64) -> Self {
+        Self::from_utc_ticks(crate::identity::Timestamp::UNIX_EPOCH_TICKS + unix_ms * 10_000)
     }
 
     /// `SystemTime` から作る（オフセット +00:00）。

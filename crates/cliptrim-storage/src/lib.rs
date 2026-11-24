@@ -39,7 +39,6 @@ pub mod removal;
 pub mod scanner;
 pub mod session;
 pub mod settings;
-pub mod signals;
 pub mod transaction;
 pub mod win32;
 

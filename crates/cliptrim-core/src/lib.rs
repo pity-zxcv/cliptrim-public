@@ -56,7 +56,10 @@ pub use export_plan::{
 };
 pub use identity::{SourceIdentity, Timestamp};
 pub use index::PacketIndex;
-pub use learning::{AutomationLevel, LearningStatus, SuggestedRange, SuggestionSet};
+pub use learning::{
+    AutomationLevel, BaseSignalAudio, BaseSignalHeader, BaseSignalVideo, BaseSignals,
+    LearningStatus, SegmentGrid, SuggestedRange, SuggestionSet,
+};
 pub use naming::{ClipNaming, MAX_CLIP_NAME_LENGTH, MAX_FILE_NAME_LENGTH};
 pub use packets::{PacketEntry, PacketFlags, PacketTrack};
 pub use planning::CutPlanner;

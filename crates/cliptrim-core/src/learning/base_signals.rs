@@ -33,6 +33,15 @@ pub struct BaseSignals {
 }
 
 impl BaseSignals {
+    /// この記録の形式（`FEATURE_SCHEMA_VERSION` とは別。保存形式と特徴量定義の版）。
+    pub const SCHEMA_VERSION: i32 = self::SCHEMA_VERSION;
+
+    /// 特徴量の定義の版（`self::FEATURE_SCHEMA_VERSION` と同じ。C# の静的プロパティと揃える）。
+    pub const FEATURE_SCHEMA_VERSION: i32 = self::FEATURE_SCHEMA_VERSION;
+
+    /// 音声トラックの上限（`self::MAXIMUM_AUDIO_TRACKS` と同じ）。
+    pub const MAXIMUM_AUDIO_TRACKS: usize = self::MAXIMUM_AUDIO_TRACKS;
+
     /// セグメント数が `grid.count()` と一致しない信号は「壊れた記録」として拒否する
     /// （C# は ArgumentException。学習は fail-open なので呼び出し側は無視してよい）。
     pub fn new(
