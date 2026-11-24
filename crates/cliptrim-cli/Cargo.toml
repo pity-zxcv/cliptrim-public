@@ -13,6 +13,7 @@ path = "src/main.rs"
 cliptrim-core = { workspace = true }
 cliptrim-media = { workspace = true }
 cliptrim-storage = { workspace = true }
+cliptrim-pipeline = { workspace = true }
 serde = { workspace = true }
 uuid = { workspace = true }
 serde_json = { workspace = true }
