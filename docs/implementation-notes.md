@@ -2228,5 +2228,87 @@ cargo-about と about.toml が揃えばそちらで生成する経路も残し�
   いない（モデルが育てば同じ口で出る）
 - 「準備中」（`RecordingState::Preparing`）の行の文言「提案を計算中」は未表示（Rec に状態が無い）
 - 待機中 CPU の基礎分 1.3%（100ms の見回り）は U1 から。イベント駆動の起こし方にすれば下げられる
-- storage の設定読み込みは BOM 付き UTF-8 の settings.json を読めず既定値で開く（実機確認の準備で
-  気づいた。C# は BOM なしで書くので実害は小さい）
+- ~~storage の設定読み込みは BOM 付き UTF-8 の settings.json を読めず既定値で開く~~ → 0aj で解消
+
+## 0aj. Rust R6b: BOM 許容と VC ランタイムの同梱（2026-11-25）
+
+0ag・0ah の残課題を片付ける回。画面側（cliptrim-app の ui/・model.rs・controller.rs）は
+別作業なので触っていない。
+
+### UTF-8 BOM の許容
+
+settings.json の先頭に BOM（EF BB BF）があると serde_json が弾いて既定値に戻っていた。
+`cliptrim-core/src/serde_util.rs` に `strip_utf8_bom` / `strip_utf8_bom_bytes` を置き、
+ファイル由来の JSON 読み込みへ一括で適用した:
+
+- storage `atomic_json::read`（sessions・receipts・saved.json など全ての原子的 JSON が対象）
+- storage `settings::load_file`（settings.json）
+- pipeline `plan_file::load`（plan.json / `--plan-out`）
+- media `cache.rs` の `parse_probe_cache` / `parse_index_cache`（probe/index キャッシュ）
+
+書き込み側は C# と同じく BOM なしのまま。ツール stdout 由来の `from_str` / `from_slice`
+（ffprobe・ffmpeg の出力）は BOM が付かないので対象外、`feature_store`・`thumbnail` の読み込みは
+バイナリで対象外、と横断で確認した。試験は storage（atomic_json・settings）・pipeline
+（plan_file）・media（cache）に BOM 付きで読める・BOM 無しと同じ値になるケースを追加。
+
+### VC ランタイム: 静的 CRT を試して却下し、app-local 同梱にした
+
+dumpbin で release exe を見ると `vcruntime140.dll` への依存があった（msvcp140 系は無し。
+`api-ms-win-crt-*` は Windows 同梱の UCRT フォワーダで配布不要）。
+
+まず指示どおり静的 CRT（x86_64-pc-windows-msvc に `-C target-feature=+crt-static`、
+`.cargo/config.toml` で target 限定）を試したが、**却下した**。理由: 静的リンクの UCRT
+（libucrt）の数学関数は `ucrtbase.dll` と結果が 1 ulp 以上ずれることがあり、cliptrim-core の
+differential tests（C# との一致を EPS=1e-9 で見る 4 件中 3 件）が小さな浮動小数点差で落ちた。
+同じ試験は動的 CRT に戻すと全合格する。C# と同一の CRT（= OS の ucrtbase.dll）を使うのが
+数値一致の前提なので、静的 CRT はこの製品では使えない。
+
+代わりに Visual Studio の再頒布可能 DLL を exe と同じフォルダーへ置く app-local 方式を
+`tools/publish-rust.ps1` に入れた。`Resolve-VcRuntimeDirectory` が vswhere →
+`VC\Redist\MSVC\<最新ver>\x64\Microsoft.VC*.CRT` を探し（見つからなければ System32）、
+`vcruntime140*.dll`・`msvcp140*.dll`・`concrt140.dll`・`vccorlib140.dll` を配布物へ写す。
+`vcruntime140.dll` が無ければ publish を失敗させる。バージョンとファイル一覧は
+build-info.json の `VcRuntimeVersion` / `VcRuntimeFiles` に残し、THIRD-PARTY-NOTICES にも記載。
+再頒布自体は VS の redist 規約どおり（そのままコピー・署名は Microsoft のもの）。
+
+### 配布物の再確認（最小環境）
+
+`out\dist-rust\ClipTrim`（23 ファイル・374.4 MB）を `PATH=C:\Windows\System32` のみ・
+`CLIPTRIM_DATA_DIR`=一時フォルダーで動かした。素材は D:\obs の小さい 2 本（23 MB / 43 MB）
+を一時フォルダーへコピーしたもの（実素材は削除していない）。
+
+- `cliptrim probe` / `index`: 同梱 ffprobe が exe 隣の tools から解決され、HEVC 2560x1440
+  240fps・AAC 48k の解析と 20500 パケットの索引が通る
+- `cliptrim export --range 0-8 --verify strong`: **14 チェック全合格**（plan も保存）
+- `cliptrim verify <plan.json> --verify strong`: 単体でも Strong 合格
+- `cliptrim export --range 10-20 --verify strong`（途中からの切り出し）: 保存は成功・
+  Standard は 13 項目合格だが、in-export の Strong で AudioPayload が 470 件不一致。
+  これは**仕様どおり**: この素材は音声トラックの編集情報（elst）が提示範囲を変えているため
+  `describe_priming_unavailable` が AAC priming の物理保持を諦めて `fallback-single-input`
+  へ戻す。計画が priming を要求して出力に無い場合は不合格にする、というテスト固定の判定
+  （0t 節・C# の FfmpegExportService と同じ判定・同じ文言）。つまり C# と同じ結果
+- `cliptrim-app.exe --dir <素材dir> --open 0 --auto-save 1`（--bench なしで保存まで待つ）:
+  索引・サムネイル・波形を生成し、mpv が実際に映像を出し（下記 bench の mpv_active=true）、
+  確認再生の完了後に自動で保存。`Clips\sample1_clip01.mp4`（6.45 MB）が作られ、receipt は
+  **`VerifiedLevel=Strong`・`Verified=true`**。app の強検証は ReceiptVerificationService が
+  実際に書かれた内容（fallback 後の effective clip）を照合するため、fallback-single-input の
+  出力でも合格する（保存したものが正しいかの検証で、C# と同じ）
+
+### サイズ・起動時間
+
+- cliptrim-app.exe 23.8 MB / cliptrim.exe 3.11 MB（R6a 時は 19.8 MB / 3.1 MB。app が育った分）
+- VC ランタイム DLL 10 本で約 1.75 MB（vcruntime140.dll 他、14.50.35710.0）
+- 配布フォルダー合計 374.4 MB・23 ファイル（ffmpeg 約 190 MB・mpv 約 152 MB・licenses 込み）
+- 起動（release・最小環境・`--bench` 計測）: main まで 55 ms・最初の描画 381 ms・
+  最初の mpv 映像 793 ms・mpv_active=true（`--bench` ではタイムライン端ドラッグ・ホバーの
+  フレームも p50 作業 1.6 ms・p95 3.1 ms で、U2 と同程度）
+
+### 残課題
+
+- BOM 許容は読み込み側のみ。書き込みは C# どおり BOM なし（意図どおり）
+- 静的 CRT は使えないので `vcruntime140*.dll` の同梱をやめる口は今のところ無い
+  （UCRT は OS 同梱、vcruntime は必須。再頒布 DLL 経由が正解）
+- AAC priming の fallback-single-input 自体は素材（elst 付き）由来の既知動作で、
+  in-export `--verify strong` では AudioPayload が落ちる（仕様）。app 経路の receipt 検証は
+  effective clip 基準で合格する
+- 0ag の残課題（確認再生の実再生化・Preparing 行の文言・待機 CPU 1.3%・学習例 1 本）は未対応のまま

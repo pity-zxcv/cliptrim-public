@@ -2,6 +2,10 @@
 # cargo build --release で cliptrim-app / cliptrim-cli をビルドし、
 # tools\fetch-media-tools.ps1 が固定バージョン・SHA-256 検証済みで取得した
 # FFmpeg / mpv を、cliptrim-media のツール解決順で見つかる tools\ 配置で同梱する。
+# Visual C++ ランタイム（vcruntime140*.dll）は再頒布パッケージの導入に頼らないよう
+# VC\Redist の DLL を exe と同じフォルダーに app-local 同梱する（R6b）。
+# （静的 CRT = -C target-feature=+crt-static は、libucrt の数学関数が
+#   ucrtbase.dll と 1ulp を超えてずれ、C# 版との差分試験を壊すため使わない。）
 # C# 版の publish-app.ps1 に対応する Rust 版。
 #
 # CARGO_TARGET_DIR と sccache の扱いは tools\rust-check.ps1 と同じ
@@ -74,6 +78,36 @@ function Copy-Tool([string]$Source, [string]$Destination) {
         ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination $Destination -Force }
 }
 
+# exe のインポートにある VC++ ランタイム DLL（vcruntime140*.dll / msvcp140*.dll）を
+# exe と同じフォルダーへ app-local 配置するための、再頒布可能 DLL の置き場所を探す。
+# 見つからなければ空文字列（同梱は VC 再頒布の導入に依存したまま＝自己完結でないので
+# その場合はスクリプトを止める）。
+function Resolve-VcRuntimeDirectory {
+    $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+    if (Test-Path -LiteralPath $vswhere -PathType Leaf) {
+        $install = & $vswhere -latest -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+        if ($install) {
+            $redist = Join-Path $install 'VC\Redist\MSVC'
+            if (Test-Path -LiteralPath $redist -PathType Container) {
+                $latest = Get-ChildItem -LiteralPath $redist -Directory |
+                    Sort-Object { try { [version]$_.Name } catch { [version]'0.0' } } -Descending |
+                    Select-Object -First 1
+                if ($latest) {
+                    $crt = Get-ChildItem -LiteralPath (Join-Path $latest.FullName 'x64') -Directory |
+                        Where-Object { $_.Name -like 'Microsoft.VC*.CRT' } |
+                        Select-Object -First 1
+                    if ($crt) { return $crt.FullName }
+                }
+            }
+        }
+    }
+    # フォールバック: 既に導入済みの VC 再頒布（同一バイナリ）。
+    if (Test-Path -LiteralPath "$env:windir\System32\vcruntime140.dll" -PathType Leaf) {
+        return "$env:windir\System32"
+    }
+    return ''
+}
+
 $ffmpeg = Resolve-Tool $FfmpegPath 'ffmpeg' 'ffmpeg.exe'
 $ffprobe = Resolve-Tool $FfprobePath 'ffmpeg' 'ffprobe.exe'
 $mpv = Resolve-Tool $MpvPath 'mpv' 'mpv.exe'
@@ -103,6 +137,33 @@ try {
     New-Item -ItemType Directory -Path $installPath -Force | Out-Null
     Copy-Item -LiteralPath (Join-Path $releaseDir 'cliptrim-app.exe') -Destination $installPath -Force
     Copy-Item -LiteralPath (Join-Path $releaseDir 'cliptrim.exe') -Destination $installPath -Force
+
+    Write-Host 'Visual C++ ランタイムを同梱しています...'
+    # exe と同じフォルダーの app-local 配置。VC 再頒布パッケージの導入に頼らずに済む。
+    # （静的 CRT は libucrt の数学関数が ucrtbase.dll とずれ、C# 版との差分試験を
+    #   壊すため使わない。debug 版（*d.dll）は再頒布不可なので対象外。）
+    $vcRuntimeDirectory = Resolve-VcRuntimeDirectory
+    if (-not $vcRuntimeDirectory) {
+        throw 'Visual C++ ランタイムの再頒布 DLL（vcruntime140.dll）が見つかりません。Visual Studio の VC ツールまたは VC 再頒布パッケージを確認してください。'
+    }
+    $vcRuntimeNames = @(
+        'vcruntime140.dll', 'vcruntime140_1.dll', 'vcruntime140_threads.dll',
+        'msvcp140.dll', 'msvcp140_1.dll', 'msvcp140_2.dll',
+        'msvcp140_atomic_wait.dll', 'msvcp140_codecvt_ids.dll',
+        'concrt140.dll', 'vccorlib140.dll'
+    )
+    $vcRuntimeFiles = @()
+    foreach ($name in $vcRuntimeNames) {
+        $source = Join-Path $vcRuntimeDirectory $name
+        if (Test-Path -LiteralPath $source -PathType Leaf) {
+            Copy-Item -LiteralPath $source -Destination $installPath -Force
+            $vcRuntimeFiles += $name
+        }
+    }
+    if (-not ($vcRuntimeFiles -contains 'vcruntime140.dll')) {
+        throw "vcruntime140.dll が $vcRuntimeDirectory にありません。"
+    }
+    $vcRuntimeVersion = (Get-Item -LiteralPath (Join-Path $installPath 'vcruntime140.dll')).VersionInfo.ProductVersion
 
     Write-Host '再生・保存ツールを同梱しています...'
     # cliptrim-media の解決順（tools.rs: tools\ffmpeg\bin / tools\mpv）に合わせる。
@@ -188,7 +249,8 @@ try {
     @"
 ClipTrim（Rust 版）に同梱している第三者ソフトウェア
 
-同梱物: tools\ffmpeg\bin\ffmpeg.exe, tools\ffmpeg\bin\ffprobe.exe, tools\mpv\mpv.exe
+同梱物: tools\ffmpeg\bin\ffmpeg.exe, tools\ffmpeg\bin\ffprobe.exe, tools\mpv\mpv.exe,
+        vcruntime140*.dll など Visual C++ ランタイム DLL（exe と同じフォルダー）
 
 - FFmpeg 8.1.1（ffmpeg / ffprobe）
   - 配布元: https://github.com/GyanD/codexffmpeg/releases/tag/8.1.1
@@ -200,6 +262,9 @@ ClipTrim（Rust 版）に同梱している第三者ソフトウェア
     （mpv 公式 CI の x86_64-w64-mingw32-full ビルド）
   - ライセンス: GNU General Public License v3（mpv-LICENSE-GPL.txt）
   - ソース: https://github.com/mpv-player/mpv
+- Microsoft Visual C++ ランタイム（vcruntime140*.dll / msvcp140*.dll ほか）
+  - Visual Studio の再頒布可能ファイル（VC\Redist\MSVC）をそのまま同梱
+  - © Microsoft Corporation
 - Rust クレート（cargo で解決した依存、Rust 1.98.1 でビルド）
   - 一覧と各ライセンス: RUST-THIRD-PARTY.txt
 "@ | Set-Content -LiteralPath (Join-Path $licenseDirectory 'THIRD-PARTY-NOTICES.txt') -Encoding UTF8
@@ -240,6 +305,8 @@ EXEと同じフォルダーのtoolsも必要なので、移動する場合はフ
         CliExecutable = $cliExePath
         BundledTools = @('tools\ffmpeg\bin\ffmpeg.exe', 'tools\ffmpeg\bin\ffprobe.exe', 'tools\mpv\mpv.exe')
         ToolVersions = [ordered]@{ Ffmpeg = $ffmpegVersion; Ffprobe = $ffprobeVersion; Mpv = $mpvVersion }
+        VcRuntimeVersion = $vcRuntimeVersion
+        VcRuntimeFiles = $vcRuntimeFiles
         PinnedTools = $pinnedTools
         SourceRevision = (& git rev-parse HEAD 2>$null)
         SourceTreeDirty = [bool](& git status --porcelain 2>$null)
