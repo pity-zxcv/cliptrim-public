@@ -5,7 +5,8 @@
 //!
 //! `Backend` の口はすべてブロックしない（`start_*` は JobId を即返す）。時間のかかる処理は
 //! 専用スレッドで動かし、結果は共有の状態（[`State`]）に置いて [`BackendEvent`] を積む。
-//! 画面は 100ms ごとに `drain_events` で受け取る。
+//! 通知を積むたびに画面の起こし口（`set_waker`）を呼び、画面はそれで起きて `drain_events` で
+//! 受け取る（待機中は見回らない）。
 //!
 //! - 開いた録画: 索引（ネイティブ → だめなら ffprobe）・帯のサムネイル（キーフレームだけを
 //!   1 回の ffmpeg で）・吹き出しのサムネイル（安全境界すべて）・波形（symphonia）・提案（学習）
@@ -179,6 +180,8 @@ pub(crate) struct Shared {
     pub ledger: Ledger,
     pub st: Mutex<State>,
     events: Mutex<VecDeque<BackendEvent>>,
+    /// 通知を積んだら呼ぶ画面の起こし口。
+    waker: Mutex<Option<Waker>>,
     next_job: AtomicU64,
     pub shutdown: AtomicBool,
     /// 裏の作業を起こす（フォルダーが変わった・一覧が変わった）。
@@ -191,6 +194,10 @@ pub(crate) struct Shared {
 impl Shared {
     pub fn emit(&self, e: BackendEvent) {
         self.events.lock().unwrap().push_back(e);
+        let waker = self.waker.lock().unwrap().clone();
+        if let Some(w) = waker {
+            w();
+        }
     }
 
     pub fn new_job(&self, cancel: Option<CancelToken>) -> JobId {
@@ -334,6 +341,7 @@ impl RealBackend {
             ledger,
             st: Mutex::new(State::default()),
             events: Mutex::new(VecDeque::new()),
+            waker: Mutex::new(None),
             next_job: AtomicU64::new(0),
             shutdown: AtomicBool::new(false),
             wake: (Mutex::new(false), Condvar::new()),
@@ -712,6 +720,14 @@ impl Backend for RealBackend {
         }
         drop(st);
         self.s.emit(BackendEvent::JobChanged { job });
+    }
+
+    fn set_waker(&self, waker: Waker) {
+        let pending = !self.s.events.lock().unwrap().is_empty();
+        *self.s.waker.lock().unwrap() = Some(waker.clone());
+        if pending {
+            waker();
+        }
     }
 
     fn drain_events(&self) -> Vec<BackendEvent> {

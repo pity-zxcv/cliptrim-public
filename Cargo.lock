@@ -879,6 +879,7 @@ name = "cliptrim-app"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-channel",
  "cliptrim-core",
  "cliptrim-learn",
  "cliptrim-media",

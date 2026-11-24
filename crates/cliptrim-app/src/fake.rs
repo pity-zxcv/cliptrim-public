@@ -96,7 +96,7 @@ struct FakeRecording {
     generation: u64,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum JobKind {
     Index,
     Thumbnails,
@@ -341,6 +341,12 @@ impl FakeBackend {
             RecordingState::Editing
         } else if inner.suggestion_ready.contains(&rec.path) {
             RecordingState::Suggested
+        } else if inner
+            .jobs
+            .values()
+            .any(|j| j.kind == JobKind::Suggestion && j.path == rec.path && !j.done && !j.cancelled)
+        {
+            RecordingState::Preparing
         } else {
             RecordingState::Unprocessed
         }
@@ -1171,6 +1177,22 @@ impl Backend for FakeBackend {
         self.poll(&mut inner);
         inner.events.drain(..).collect()
     }
+
+    /// ジョブは時間で終わる（スレッドを持たない）ので、次に終わる時刻を知らせる。
+    fn next_poll(&self) -> Option<Duration> {
+        let mut inner = self.inner.lock().unwrap();
+        self.poll(&mut inner);
+        if !inner.events.is_empty() {
+            return Some(Duration::ZERO);
+        }
+        let now = Instant::now();
+        inner
+            .jobs
+            .values()
+            .filter(|j| !j.done && !j.cancelled)
+            .map(|j| (j.started + j.duration).saturating_duration_since(now))
+            .min()
+    }
 }
 
 #[cfg(test)]
@@ -1389,5 +1411,40 @@ mod tests {
                 .any(|e| matches!(e, BackendEvent::SettingsChanged))
         );
         assert!(b.drain_events().is_empty());
+    }
+
+    #[test]
+    fn next_poll_tells_when_jobs_finish_and_preparing_shows() {
+        let b = FakeBackend::with_durations(FakeJobDurations {
+            suggestion: Duration::from_millis(300),
+            ..FakeJobDurations::instant()
+        });
+        b.set_recordings_dir(PathBuf::from(r"D:\obs")).unwrap();
+        b.drain_events();
+        assert_eq!(b.next_poll(), None, "何も動いていなければ起こさなくてよい");
+        let path = b.list_recordings().unwrap()[4].path.clone();
+        b.start_suggestion(&path);
+        // 積んだ通知（JobChanged）はすぐ。
+        assert_eq!(b.next_poll(), Some(Duration::ZERO));
+        b.drain_events();
+        let wait = b.next_poll().expect("提案のジョブが終わる時刻");
+        assert!(wait > Duration::ZERO && wait <= Duration::from_millis(300));
+        let row = |b: &FakeBackend| {
+            b.list_recordings()
+                .unwrap()
+                .into_iter()
+                .find(|r| r.path == path)
+                .unwrap()
+                .state
+        };
+        assert_eq!(row(&b), RecordingState::Preparing);
+        std::thread::sleep(wait + Duration::from_millis(5));
+        assert_eq!(b.next_poll(), Some(Duration::ZERO), "終わったら通知がある");
+        assert!(
+            b.drain_events()
+                .iter()
+                .any(|e| matches!(e, BackendEvent::SuggestionChanged { .. }))
+        );
+        assert_eq!(row(&b), RecordingState::Suggested);
     }
 }

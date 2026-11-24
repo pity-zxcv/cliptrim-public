@@ -28,13 +28,18 @@ pub struct PlayerState {
     pub time_pos: f64,
     pub paused: bool,
     pub error: Option<String>,
+    /// 済んだシークの番号（`Cmd::Seek` の 2 つ目）。送った番号に届くまでの位置は古い
+    /// （シークの前の位置）ので、画面は読まない。まとめて捨てたシークも、後のシークが済めば済み。
+    pub seek_done: u64,
 }
 
 #[derive(Debug, Clone)]
 pub enum Cmd {
     Load(PathBuf, f64),
     SetPause(bool),
-    Seek(f64),
+    /// 位置と番号（番号は送る側が 1 ずつ増やす）。
+    Seek(f64, u64),
+    Speed(f64),
     Volume(u8),
     Mute(bool),
     Unload,
@@ -116,11 +121,11 @@ impl Drop for Mpv {
 pub fn coalesce(batch: Vec<Cmd>) -> Vec<Cmd> {
     let mut out: Vec<Cmd> = Vec::with_capacity(batch.len());
     for (i, c) in batch.iter().enumerate() {
-        if let Cmd::Seek(_) = c {
+        if let Cmd::Seek(..) = c {
             let later_seek = batch[i + 1..]
                 .iter()
                 .take_while(|n| !matches!(n, Cmd::Load(..) | Cmd::Unload))
-                .any(|n| matches!(n, Cmd::Seek(_)));
+                .any(|n| matches!(n, Cmd::Seek(..)));
             if later_seek {
                 continue;
             }
@@ -169,11 +174,21 @@ fn worker(controller: MpvPlaybackController, rx: Receiver<Cmd>, state: Arc<Mutex
                         controller.play(cancel)
                     }
                 }
-                Cmd::Seek(t) => {
+                Cmd::Seek(t, id) => {
+                    if !state.lock().unwrap().loaded {
+                        state.lock().unwrap().seek_done = id;
+                        continue;
+                    }
+                    let r = controller.seek(pts(t), cancel);
+                    // 失敗しても「済み」にする（古い位置を読まない間が終わらなくなるので）。
+                    state.lock().unwrap().seek_done = id;
+                    r
+                }
+                Cmd::Speed(v) => {
                     if !state.lock().unwrap().loaded {
                         continue;
                     }
-                    controller.seek(pts(t), cancel)
+                    controller.set_speed(v, cancel)
                 }
                 Cmd::Volume(v) => {
                     volume.0 = v;
@@ -209,21 +224,22 @@ mod tests {
     fn seeks_coalesce_but_not_across_load() {
         let p = PathBuf::from("a.mp4");
         let out = coalesce(vec![
-            Cmd::Seek(1.0),
-            Cmd::Seek(2.0),
+            Cmd::Seek(1.0, 1),
+            Cmd::Seek(2.0, 2),
             Cmd::SetPause(true),
-            Cmd::Seek(3.0),
+            Cmd::Seek(3.0, 3),
             Cmd::Load(p.clone(), 0.0),
-            Cmd::Seek(4.0),
+            Cmd::Seek(4.0, 4),
         ]);
-        let seeks: Vec<f64> = out
+        let seeks: Vec<(f64, u64)> = out
             .iter()
             .filter_map(|c| match c {
-                Cmd::Seek(t) => Some(*t),
+                Cmd::Seek(t, id) => Some((*t, *id)),
                 _ => None,
             })
             .collect();
-        assert_eq!(seeks, vec![3.0, 4.0]);
+        // 残るのは番号のいちばん大きいシーク（済めば捨てた分も済み）。
+        assert_eq!(seeks, vec![(3.0, 3), (4.0, 4)]);
         assert!(matches!(out[0], Cmd::SetPause(true)));
     }
 }

@@ -18,6 +18,7 @@ pub mod fake;
 pub mod model;
 pub mod player;
 pub mod real;
+pub mod review;
 pub mod theme;
 pub mod ui;
 

@@ -14,6 +14,7 @@ mod tidy;
 use std::cell::Cell;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::component::{h_flex, v_flex};
@@ -121,6 +122,12 @@ pub struct AppView {
     perf: Rc<std::cell::RefCell<Perf>>,
     bench: Option<Bench>,
     opts: Options,
+    /// 画面を起こす（Backend の通知・時刻の予約）。受け手は前景のタスク 1 つ。
+    wake_tx: async_channel::Sender<()>,
+    /// 予約してある起こしの時刻（ms）。それより早い予約が要るときだけ足す。
+    wake_at: Option<f64>,
+    /// `CLIPTRIM_DEBUG_REVIEW=1`: 確認再生の段の移り変わりを標準エラーへ（実機確認用）。
+    review_log: Option<ReviewLog>,
     _tasks: Vec<Task<()>>,
     _subs: Vec<Subscription>,
 }
@@ -140,6 +147,12 @@ impl AppView {
         };
         theme::apply(&pal, cx);
         let mut ctl = Controller::boxed(backend);
+        // 通知が積まれたら起こす（溜まった合図は 1 つにまとまる）。
+        let (wake_tx, wake_rx) = async_channel::bounded::<()>(1);
+        let tx = wake_tx.clone();
+        ctl.backend.set_waker(Arc::new(move || {
+            let _ = tx.try_send(());
+        }));
         let mut m = Model::new();
         m.preview_frozen_at = opts.preview_at;
         let mut player = Player::new(hwnd_of(window), opts.no_mpv);
@@ -169,6 +182,14 @@ impl AppView {
                 .map(|out| Bench::new(out, opts.exit_after_bench)),
             perf,
             opts: opts.clone(),
+            wake_tx,
+            wake_at: None,
+            review_log: std::env::var("CLIPTRIM_DEBUG_REVIEW")
+                .ok()
+                .map(|v| ReviewLog {
+                    all: v == "all",
+                    ..ReviewLog::default()
+                }),
             _tasks: Vec::new(),
             _subs: Vec::new(),
         };
@@ -185,7 +206,8 @@ impl AppView {
                     cx.notify();
                 }));
         }
-        this.start_polling(cx);
+        this.start_listening(wake_rx, cx);
+        this.schedule_wake(cx);
         this
     }
 
@@ -213,18 +235,49 @@ impl AppView {
         self.ctl.now_ms()
     }
 
-    /// Backend の通知を拾う（100ms ごと）。
-    fn start_polling(&mut self, cx: &mut Context<Self>) {
+    /// 起こされたときだけ Backend の通知を拾う（U1・U2 の 100ms ごとの見回りをやめた）。
+    /// 起こすのは Backend の起こし口（裏のスレッドが通知を積んだ）と、[`Self::schedule_wake`] が
+    /// 予約した時刻（通知の期限・時間で進む FakeBackend のジョブ）。再生中・確認再生中は
+    /// 毎フレーム描くので、mpv の位置はそこで読む。
+    fn start_listening(&mut self, rx: async_channel::Receiver<()>, cx: &mut Context<Self>) {
         self._tasks.push(cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(100))
-                    .await;
+            while rx.recv().await.is_ok() {
                 if this.update(cx, |v, cx| v.poll(cx)).is_err() {
                     break;
                 }
             }
         }));
+    }
+
+    /// 次に起きる必要がある時刻を予約する（予約済みより早いときだけ）。
+    pub(crate) fn schedule_wake(&mut self, cx: &mut Context<Self>) {
+        let now = self.now();
+        let mut due: Option<f64> = None;
+        let mut want = |t: f64| due = Some(due.map_or(t, |d: f64| d.min(t)));
+        if !self.m.is_animating()
+            && let Some(t) = self.m.next_deadline_ms()
+        {
+            want(t);
+        }
+        if let Some(d) = self.ctl.backend.next_poll() {
+            want(now + d.as_secs_f64() * 1000.0);
+        }
+        if self.opts.auto_save.is_some_and(|n| n > 0) || self.opts.auto_delete {
+            // 実機確認の自動操作だけは見回る。
+            want(now + 100.0);
+        }
+        let Some(due) = due else { return };
+        if self.wake_at.is_some_and(|w| w <= due + 1.0) {
+            return;
+        }
+        self.wake_at = Some(due);
+        let delay = Duration::from_secs_f64(((due - now).max(0.0) + 1.0) / 1000.0);
+        let tx = self.wake_tx.clone();
+        cx.spawn(async move |_, cx| {
+            cx.background_executor().timer(delay).await;
+            let _ = tx.try_send(());
+        })
+        .detach();
     }
 
     /// `--auto-save` / `--auto-delete`（実機確認用。押すボタンは利用者と同じ）。
@@ -261,6 +314,9 @@ impl AppView {
     }
 
     fn poll(&mut self, cx: &mut Context<Self>) {
+        if self.wake_at.is_some_and(|w| self.now() >= w) {
+            self.wake_at = None;
+        }
         let auto = self.drive_auto();
         let changed = self.ctl.pump(&mut self.m) || auto;
         let had_toast = self.m.toast.is_some();
@@ -272,6 +328,7 @@ impl AppView {
         if changed || had_toast != self.m.toast.is_some() {
             cx.notify();
         }
+        self.schedule_wake(cx);
     }
 
     /// Model の作用を Backend・プレーヤーへ流す。
@@ -291,6 +348,7 @@ impl AppView {
     pub(crate) fn after(&mut self, cx: &mut Context<Self>) {
         self.flush();
         cx.notify();
+        self.schedule_wake(cx);
     }
 
     fn on_key(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
@@ -1074,17 +1132,66 @@ impl AppView {
     }
 }
 
+/// 確認再生の段の移り変わりの記録（`CLIPTRIM_DEBUG_REVIEW=1`）。段が変わるたびに 1 行:
+/// 経過 ms・文言・再生位置（プレーヤーの報告）・範囲。実機で 3 段の長さと速度を数値で確かめる。
+#[derive(Default)]
+struct ReviewLog {
+    last: Option<(String, Option<(u64, usize)>)>,
+    started: Option<f64>,
+    /// `=all`: 確認再生中は毎フレームの位置も出す。
+    all: bool,
+}
+
+impl ReviewLog {
+    fn observe(&mut self, m: &Model, now: f64) {
+        let run = m.preview.as_ref();
+        let key = (
+            m.status_text().to_string(),
+            run.map(|r| (r.plan.range.s.to_bits(), r.span)),
+        );
+        if self.last.as_ref() == Some(&key) && !(self.all && run.is_some()) {
+            return;
+        }
+        if run.is_some() && self.started.is_none() {
+            self.started = Some(now);
+        }
+        let since = self.started.map(|s| now - s).unwrap_or(0.0);
+        let range = run
+            .map(|r| {
+                format!(
+                    "{:.3}-{:.3} speed={}",
+                    r.plan.range.s,
+                    r.plan.range.e,
+                    r.current().speed
+                )
+            })
+            .unwrap_or_default();
+        eprintln!(
+            "[review] +{since:>7.0} ms  {:<12} t={:.3}  {range}",
+            key.0, m.t
+        );
+        if run.is_none() {
+            self.started = None;
+        }
+        self.last = Some(key);
+    }
+}
+
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.perf.borrow_mut().on_render_start();
         let now = self.now();
         self.images.flush(window);
-        let pt = if self.m.playing {
+        // 確認再生も通常再生も、プレーヤー（mpv の time-pos の通知・無ければ模擬の再生）の位置で進む。
+        let pt = if self.m.playing || self.m.preview.is_some() {
             self.player.time()
         } else {
             None
         };
         self.m.tick(now, pt);
+        if let Some(log) = self.review_log.as_mut() {
+            log.observe(&self.m, now);
+        }
         if self.bench.is_some() {
             self.drive_bench(window);
         }
@@ -1100,6 +1207,7 @@ impl Render for AppView {
         if self.m.is_animating() || self.anim_running(now) || self.vol_drag {
             window.request_animation_frame();
         }
+        self.schedule_wake(cx);
 
         let p = self.pal;
         let window_w = f32::from(window.viewport_size().width);

@@ -90,6 +90,9 @@ impl AppView {
                 .child(div().text_color(p.label_2).child("スキップ"))
                 .into_any_element(),
             _ if r.dur <= 0.0 => div().child("準備しています").into_any_element(),
+            _ if self.m.row_preparing(i) => div()
+                .child(format!("{}・提案を計算中", fmt_time(r.dur, false)))
+                .into_any_element(),
             _ => div()
                 .child(match r.sug {
                     Some(s) => format!(
