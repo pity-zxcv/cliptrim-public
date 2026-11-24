@@ -30,7 +30,20 @@ powershell -File tools/lint-grid.ps1
 - **学習は fail-open**。特徴抽出・学習・提案・除外メタの失敗で編集・保存を止めない
 - 録画の実体キー = パス + サイズ + 更新時刻（`LearningSignalCache.KeyOf`）。SHA-256 は保存時点で未確定のことがあるため、保存前に効く仕組み（学習の記録対象外など）に SHA は使わない
 
-## UI 変更時の合格条件（unslop 手法）
+## Rust 版（移行中・こちらが本流）
+
+計画の正本は `docs/rust-rewrite-plan.md`、画面の正本は `design/mock/index.html`（モック v3）と `docs/ui-spec.md` v4。
+製品の思想: リプレイ末尾の自動トリム専用。範囲は基本 1 つ、2 つ以上の録画は学習に使わない。汎用の編集機能は作らない。
+
+```powershell
+# build（警告 0）・clippy -D warnings・fmt・test を一括で。target は OneDrive の外に出る
+powershell -File tools/rust-check.ps1
+```
+
+- 画面（`crates/cliptrim-app`）の規則は ui-spec v4 §9（トークン）・§10（余白・角丸・文字・色・動き・コピー）に従う。下の「UI 変更時の合格条件」は C# 版のもので、Rust 版の画面には使わない
+- C# 版（下記）は差分試験の正解として残す。変更しない
+
+## UI 変更時の合格条件（C# 版・unslop 手法）
 
 正本は `docs/unslop-audit.md`（9 パス適用済みの記録）と `src/ClipTrim.WinUI/Themes/ClipTrimTheme.xaml`。UI を足す・変えるとき:
 
