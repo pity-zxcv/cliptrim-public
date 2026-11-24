@@ -519,6 +519,9 @@ impl Controller {
     /// Backend の通知を取り込む。描き直しが要るなら true。
     pub fn pump(&mut self, model: &mut Model) -> bool {
         let events = self.backend.drain_events();
+        if std::env::var_os("CLIPTRIM_DEBUG_EVENTS").is_some() && !events.is_empty() {
+            eprintln!("events: {events:?}");
+        }
         if events.is_empty() {
             return false;
         }

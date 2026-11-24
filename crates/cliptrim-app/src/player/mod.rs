@@ -55,9 +55,10 @@ impl Player {
             return false;
         }
         let locator = Arc::new(MediaToolLocator::create_default());
+        // try_resolve は既定の場所（Program Files\MPV Player など）を見ないので resolve を使う。
         if locator
-            .try_resolve(MediaToolKind::Mpv, CancelToken::none())
-            .is_none()
+            .resolve(MediaToolKind::Mpv, CancelToken::none())
+            .is_err()
         {
             self.error = Some("再生に使うツールが見つかりません".into());
             return false;

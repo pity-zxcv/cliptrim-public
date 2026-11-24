@@ -905,7 +905,7 @@ impl AppView {
                     .gap(px(2.))
                     .children(hist.iter().enumerate().map(|(i, &v)| {
                         // 「たいてい」の帯に入る棒を黄色にする。
-                        let on = in_band(i, v);
+                        let on = v > 0 && in_band(i, v);
                         div()
                             .flex_1()
                             .h(px(8.0 + v as f32 * 4.0))

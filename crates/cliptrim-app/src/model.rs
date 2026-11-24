@@ -1137,7 +1137,11 @@ impl Model {
         let Some(x) = r.selected() else { return false };
         let tail = (x.e - r.dur).abs() < 0.01;
         match p {
-            Preset::Last(v) => (x.len() - v as f64).abs() < 1.5 && tail,
+            // その秒数を押したときに吸着する位置と同じ（キーフレームが粗い素材でも押下が出る）。
+            Preset::Last(v) => {
+                tail && ((x.s - self.snap_in(r.dur - v as f64)).abs() < 0.01
+                    || (x.len() - v as f64).abs() < 1.5)
+            }
             Preset::Suggestion => {
                 !self.manual && r.sug.is_some_and(|s| (x.s - s.s).abs() < 0.01) && tail
             }
@@ -2466,6 +2470,18 @@ pub(crate) mod tests {
         let r = m.rec().unwrap().ranges[0];
         assert_eq!(r.s, 178.0, "終わり（録画の末尾 179）の手前の境界");
         assert!(r.len() > 0.0);
+    }
+
+    #[test]
+    fn preset_pressed_with_coarse_keyframes() {
+        let mut m = opened();
+        // OBS の 2 秒ごとのキーフレーム: 「最後の 30 秒」は 32 秒前（147 が無いので 146）に吸着する。
+        m.boundaries = (0..90).map(|s| s as f64 * 2.0).collect();
+        m.preset(Preset::Last(30));
+        let r = m.rec().unwrap().ranges[0];
+        assert_eq!(r.s, 148.0);
+        assert!(m.preset_on(Preset::Last(30)), "吸着しても押下に見える");
+        assert!(!m.preset_on(Preset::Last(60)));
     }
 
     #[test]

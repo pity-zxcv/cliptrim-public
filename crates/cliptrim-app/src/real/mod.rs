@@ -124,6 +124,8 @@ pub(crate) struct VerifyEntry {
 pub(crate) struct State {
     pub dir: Option<PathBuf>,
     pub listing: Vec<Listed>,
+    /// 一覧を読んだときのフォルダーの軽い指紋。
+    pub listing_sig: u64,
     pub media: HashMap<PathBuf, MediaEntry>,
     pub current: Option<PathBuf>,
     pub skipped: HashSet<PathBuf>,

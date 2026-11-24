@@ -92,7 +92,9 @@ fn parse_args() -> (Options, Launch) {
 fn main() {
     let perf = Rc::new(RefCell::new(Perf::new(ms_since_process_start())));
     let (opts, launch) = parse_args();
-    let backend: Box<dyn Backend> = if launch.fake || opts.scene != Scene::Review {
+    // 場面づくり（確認済み・複数範囲・空）は合成データで。片付けは本物でも開ける。
+    let fake = launch.fake || matches!(opts.scene, Scene::Ready | Scene::Multi | Scene::Empty);
+    let backend: Box<dyn Backend> = if fake {
         let backend = FakeBackend::new();
         if opts.scene != Scene::Empty {
             // 合成データのフォルダー（空の状態からは「フォルダーを選ぶ」で選ぶ）。

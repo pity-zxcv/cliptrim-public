@@ -1,0 +1,54 @@
+{
+  "scale_factor": 1.0,
+  "viewport": [
+    1440.0,
+    900.0
+  ],
+  "drag": {
+    "work_ms": {
+      "n": 180,
+      "p50": 2.5971,
+      "p95": 3.8111,
+      "max": 4.821899999999999
+    },
+    "interval_ms": {
+      "n": 180,
+      "p50": 3.5555,
+      "p95": 4.9896,
+      "max": 6.888
+    }
+  },
+  "hover": {
+    "work_ms": {
+      "n": 180,
+      "p50": 2.8833,
+      "p95": 4.104,
+      "max": 4.8696
+    },
+    "interval_ms": {
+      "n": 180,
+      "p50": 3.6337,
+      "p95": 5.1822,
+      "max": 5.8719
+    }
+  },
+  "all": {
+    "work_ms": {
+      "n": 360,
+      "p50": 2.6785,
+      "p95": 3.8758,
+      "max": 4.8696
+    },
+    "interval_ms": {
+      "n": 360,
+      "p50": 3.5837,
+      "p95": 5.0969,
+      "max": 6.888
+    }
+  },
+  "main_ms_since_process": 12.0124,
+  "first_paint_ms_since_process": 271.0293,
+  "first_video_frame_ms_since_process": 596.2455999999997,
+  "mpv_active": true,
+  "video_host_moves": 2
+}

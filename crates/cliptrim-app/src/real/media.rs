@@ -60,12 +60,46 @@ fn read_dir(dir: &Path) -> Vec<Listed> {
     }
 }
 
+/// フォルダーの軽い指紋（名前・大きさ・更新時刻）。録画中かどうかの判定（ファイルを開く）は
+/// これが変わったとき・録画中のものがあるときだけにする（待機中の負荷を下げる）。
+fn quick_signature(dir: &Path) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        let mut v: Vec<(String, u64, u128)> = entries
+            .flatten()
+            .filter_map(|e| {
+                let m = e.metadata().ok()?;
+                let t = m
+                    .modified()
+                    .ok()?
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .ok()?
+                    .as_nanos();
+                Some((e.file_name().to_string_lossy().into_owned(), m.len(), t))
+            })
+            .collect();
+        v.sort();
+        v.hash(&mut h);
+    }
+    h.finish()
+}
+
 /// 一覧を読み直す。変わったら true。
 pub(super) fn refresh_listing(s: &Arc<Shared>) -> bool {
     let Some(dir) = s.st.lock().unwrap().dir.clone() else {
         return false;
     };
+    let sig = quick_signature(&dir);
+    {
+        let st = s.st.lock().unwrap();
+        let writing = st.listing.iter().any(|l| l.is_writing);
+        if !st.listing.is_empty() && !writing && st.listing_sig == sig {
+            return false;
+        }
+    }
     let listing = read_dir(&dir);
+    s.st.lock().unwrap().listing_sig = sig;
     let mut st = s.st.lock().unwrap();
     if st.dir.as_deref() != Some(dir.as_path()) || st.listing == listing {
         return false;
