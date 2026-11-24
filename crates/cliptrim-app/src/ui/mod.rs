@@ -1,0 +1,1049 @@
+//! GPUI の画面（design/mock/index.html v3）。状態は [`Model`]、Backend との受け渡しは
+//! [`Controller`] が持ち、ここは描画と入力だけを扱う。
+//!
+//! 構成: ツールバー（自前キャプション）/ サイドバー（`side`）/ 中央（`review` か `tidy`、
+//! 空の状態）/ 浮く部品（通知・ポップオーバー。この file）。
+
+mod fx;
+mod paint;
+mod perf;
+mod review;
+mod side;
+mod tidy;
+
+use std::cell::Cell;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::time::Duration;
+
+use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+use crate::controller::Controller;
+use crate::fake::FakeBackend;
+use crate::model::{Key, Model, Pop, Screen, Toast};
+use crate::player::{PhysRect, Player};
+use crate::theme::{self, Palette};
+use fx::HoverFx;
+use paint::{Icon, ImageCache};
+use perf::Bench;
+pub use perf::Perf;
+
+pub use perf::ms_since_process_start;
+
+/// U1 の Backend は偽物。U2 で本物に差し替える。
+pub type AppBackend = FakeBackend;
+
+/// 起動時の場面（スクリーンショット・計測用）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Scene {
+    /// 提案を確かめる（確認再生が自動で始まる）。
+    #[default]
+    Review,
+    /// 確認済み。
+    Ready,
+    /// 範囲 2 つ（確認済み）。
+    Multi,
+    /// 片付け。
+    Tidy,
+    /// フォルダー未選択。
+    Empty,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Options {
+    /// Some(true) でダーク、Some(false) でライトに固定。None はシステムに従う。
+    pub dark: Option<bool>,
+    pub scene: Scene,
+    pub background: bool,
+    pub size: (f32, f32),
+    pub pos: Option<(f32, f32)>,
+    pub bench: Option<PathBuf>,
+    pub exit_after_bench: bool,
+    /// 確認再生の進みを止める（スクリーンショット用）。
+    pub preview_at: Option<f64>,
+    /// mpv を使わず合成の映像だけにする。
+    pub no_mpv: bool,
+    /// タイムラインのこの割合の位置にポインタがあるものとする（ホバーの確認用）。
+    pub hover: Option<f32>,
+    pub pop: Option<Pop>,
+    /// 起動後にこの番号の録画を開く（mpv の確認用）。
+    pub open: Option<usize>,
+}
+
+pub(crate) const SIDEBAR_W: f32 = 280.0;
+pub(crate) const TOOLBAR_H: f32 = 52.0;
+
+fn hwnd_of(window: &Window) -> isize {
+    match HasWindowHandle::window_handle(window).map(|h| h.as_raw()) {
+        Ok(RawWindowHandle::Win32(h)) => h.hwnd.get(),
+        _ => 0,
+    }
+}
+
+/// 浮く部品の出入り（opacity と 8px の移動）。
+#[derive(Default)]
+struct PopAnim {
+    shown: Option<Pop>,
+    since: f64,
+    closing: bool,
+}
+
+pub struct AppView {
+    pub(crate) ctl: Controller<AppBackend>,
+    pub(crate) m: Model,
+    pub(crate) pal: Palette,
+    focus: FocusHandle,
+    pub(crate) player: Player,
+    pub(crate) images: ImageCache,
+    pub(crate) fx: HoverFx,
+    /// タイムライン（`.tl`）の位置と大きさ（前のフレーム）。
+    pub(crate) tl_bounds: Rc<Cell<Bounds<Pixels>>>,
+    /// 映像に重なりうる部品の位置（空域の穴あけに使う。前のフレーム）。
+    pub(crate) tip_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    pub(crate) pop_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// 音量スライダー。
+    pub(crate) vol_bounds: Rc<Cell<Bounds<Pixels>>>,
+    pub(crate) vol_drag: bool,
+    /// ホバーのサムネイル（秒の 1/2 刻み）。
+    pub(crate) hover_thumbs: fx::HoverThumbs,
+    pop_anim: PopAnim,
+    toast_last: Option<Toast>,
+    toast_gone_at: Option<f64>,
+    perf: Rc<std::cell::RefCell<Perf>>,
+    bench: Option<Bench>,
+    opts: Options,
+    _tasks: Vec<Task<()>>,
+    _subs: Vec<Subscription>,
+}
+
+impl AppView {
+    pub fn new(
+        backend: AppBackend,
+        opts: Options,
+        perf: Rc<std::cell::RefCell<Perf>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let pal = match opts.dark {
+            Some(true) => Palette::dark(),
+            Some(false) => Palette::light(),
+            None => Palette::for_appearance(window.appearance()),
+        };
+        theme::apply(&pal, cx);
+        let mut ctl = Controller::new(backend);
+        let mut m = Model::new();
+        m.preview_frozen_at = opts.preview_at;
+        let mut player = Player::new(hwnd_of(window), opts.no_mpv);
+        for c in ctl.init(&mut m) {
+            player.handle(c);
+        }
+        let mut this = Self {
+            ctl,
+            m,
+            pal,
+            focus: cx.focus_handle(),
+            player,
+            images: ImageCache::default(),
+            fx: HoverFx::default(),
+            tl_bounds: Rc::new(Cell::new(Bounds::default())),
+            tip_bounds: Rc::new(Cell::new(None)),
+            pop_bounds: Rc::new(Cell::new(None)),
+            vol_bounds: Rc::new(Cell::new(Bounds::default())),
+            vol_drag: false,
+            hover_thumbs: fx::HoverThumbs::default(),
+            pop_anim: PopAnim::default(),
+            toast_last: None,
+            toast_gone_at: None,
+            bench: opts
+                .bench
+                .clone()
+                .map(|out| Bench::new(out, opts.exit_after_bench)),
+            perf,
+            opts: opts.clone(),
+            _tasks: Vec::new(),
+            _subs: Vec::new(),
+        };
+        this.m.now_ms = this.ctl.now_ms();
+        this.apply_scene();
+        if !opts.background {
+            this.focus.focus(window, cx);
+        }
+        if opts.dark.is_none() {
+            this._subs
+                .push(cx.observe_window_appearance(window, |this, window, cx| {
+                    this.pal = Palette::for_appearance(window.appearance());
+                    theme::apply(&this.pal, cx);
+                    cx.notify();
+                }));
+        }
+        this.start_polling(cx);
+        this
+    }
+
+    /// 起動時の場面を作る（`--scene`）。
+    fn apply_scene(&mut self) {
+        self.m.pop = self.opts.pop;
+        match self.opts.scene {
+            Scene::Review | Scene::Empty => {}
+            Scene::Ready => self.m.finish_preview_now(),
+            Scene::Multi => {
+                self.m.seek(40.0);
+                self.m.add_range();
+                self.m.finish_preview_now();
+                self.m.toast = None;
+            }
+            Scene::Tidy => self.m.enter_tidy(),
+        }
+        if let Some(i) = self.opts.open {
+            self.m.open(i);
+        }
+        self.flush();
+    }
+
+    pub(crate) fn now(&self) -> f64 {
+        self.ctl.now_ms()
+    }
+
+    /// Backend の通知を拾う（100ms ごと）。
+    fn start_polling(&mut self, cx: &mut Context<Self>) {
+        self._tasks.push(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+                if this.update(cx, |v, cx| v.poll(cx)).is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn poll(&mut self, cx: &mut Context<Self>) {
+        let changed = self.ctl.pump(&mut self.m);
+        let had_toast = self.m.toast.is_some();
+        let now = self.now();
+        if had_toast && !self.m.is_animating() {
+            self.m.tick(now, self.player.time());
+        }
+        self.flush();
+        if changed || had_toast != self.m.toast.is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Model の作用を Backend・プレーヤーへ流す。
+    pub(crate) fn flush(&mut self) {
+        for _ in 0..4 {
+            let fx = self.m.take_effects();
+            if fx.is_empty() {
+                break;
+            }
+            for c in self.ctl.apply(&mut self.m, fx) {
+                self.player.handle(c);
+            }
+        }
+    }
+
+    /// 入力で Model を変えたあと。
+    pub(crate) fn after(&mut self, cx: &mut Context<Self>) {
+        self.flush();
+        cx.notify();
+    }
+
+    fn on_key(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let k = &ev.keystroke;
+        if k.modifiers.control || k.modifiers.alt || k.modifiers.platform {
+            return;
+        }
+        let shift = k.modifiers.shift;
+        let ch = k.key_char.as_deref();
+        let key = match (k.key.as_str(), ch) {
+            ("space", _) => Key::Space,
+            ("enter", _) => Key::Enter,
+            ("i", _) => Key::I,
+            ("o", _) => Key::O,
+            ("left", _) => Key::Left { shift },
+            ("right", _) => Key::Right { shift },
+            ("n", _) => Key::N,
+            ("+", _) | ("insert", _) | (_, Some("+")) => Key::Plus,
+            ("delete", _) => Key::Delete,
+            ("tab", _) => Key::Tab { shift },
+            ("m", _) => Key::M,
+            ("up", _) => Key::Up,
+            ("down", _) => Key::Down,
+            ("?", _) | (_, Some("?")) => Key::Question,
+            ("escape", _) => Key::Escape,
+            _ => return,
+        };
+        self.m.key(key);
+        cx.stop_propagation();
+        self.after(cx);
+    }
+
+    pub(crate) fn pick_folder(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("フォルダーを選ぶ".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            let Some(dir) = paths.into_iter().next() else {
+                return;
+            };
+            let _ = this.update(cx, |v, cx| {
+                for c in v.ctl.pick_folder(&mut v.m, dir) {
+                    v.player.handle(c);
+                }
+                v.after(cx);
+            });
+        })
+        .detach();
+    }
+
+    /// 映像に重なる部品の矩形（物理 px）。mpv の子 HWND から抜く。
+    pub(crate) fn overlay_cutouts(&self, scale: f32) -> Vec<PhysRect> {
+        let to_phys = |b: Bounds<Pixels>| PhysRect {
+            x: (f32::from(b.origin.x) * scale).floor() as i32,
+            y: (f32::from(b.origin.y) * scale).floor() as i32,
+            w: (f32::from(b.size.width) * scale).ceil() as i32 + 1,
+            h: (f32::from(b.size.height) * scale).ceil() as i32 + 1,
+        };
+        let mut v = Vec::new();
+        if self.m.hover.is_some()
+            && let Some(b) = self.tip_bounds.get()
+        {
+            v.push(to_phys(b));
+        }
+        if self.pop_anim.shown.is_some()
+            && let Some(b) = self.pop_bounds.get()
+        {
+            v.push(to_phys(b));
+        }
+        v
+    }
+}
+
+// ───────────────────────── 共通の部品 ─────────────────────────
+
+/// ボタンの種類（`.btn` / `.primary` / `.danger` / `.plain`）。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Btn {
+    Normal,
+    Primary,
+    Danger,
+    Plain,
+}
+
+/// ボタンの大きさ（`.btn` 32 / `.lg` 44 / 片付けの行の 28）。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BtnSize {
+    Sm,
+    Md,
+    Lg,
+}
+
+impl AppView {
+    /// `.btn`。ホバーの色は 150ms で移る。無効は不透明度 .4 で押せない。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn button(
+        &self,
+        id: &'static str,
+        kind: Btn,
+        size: BtnSize,
+        label: impl Into<SharedString>,
+        hint: Option<&'static str>,
+        enabled: bool,
+        cx: &mut Context<Self>,
+        on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> Stateful<Div> {
+        let p = &self.pal;
+        let k = if enabled { self.fx.k(id) } else { 0.0 };
+        let (bg, bg_h, fg, fg_h, weight) = match kind {
+            Btn::Normal => (p.fill_2, p.fill_3, p.label, p.label, theme::W500),
+            Btn::Primary => (
+                p.primary_bg,
+                p.primary_hover,
+                p.primary_fg,
+                p.primary_fg,
+                theme::W500,
+            ),
+            Btn::Danger => (
+                p.red,
+                theme::mix(p.red, theme::hex(0x000000), 0.06),
+                p.on_color,
+                p.on_color,
+                theme::W500,
+            ),
+            Btn::Plain => (
+                theme::alpha(p.fill_2, 0.0),
+                p.fill_2,
+                p.label_2,
+                p.label,
+                theme::W400,
+            ),
+        };
+        let (h, r, pad, ts) = match size {
+            BtnSize::Sm => (28.0, theme::R8, 12.0, theme::T12),
+            BtnSize::Md => (32.0, theme::R8, 16.0, theme::T13),
+            BtnSize::Lg => (44.0, theme::R10, 20.0, theme::T14),
+        };
+        let fg_now = theme::mix(fg, fg_h, k);
+        let mut el = div()
+            .id(id)
+            .h(px(h))
+            .px(px(pad))
+            .rounded(r)
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(px(8.))
+            .flex_shrink_0()
+            .bg(theme::mix(bg, bg_h, k))
+            .text_color(fg_now)
+            .text_size(ts)
+            .font_weight(weight)
+            .whitespace_nowrap()
+            .child(label.into())
+            .when_some(hint, |d, hint| {
+                d.child(
+                    div()
+                        .font_family(theme::MONO)
+                        .text_size(theme::T12)
+                        .font_weight(theme::W400)
+                        .text_color(theme::alpha(fg_now, 0.6))
+                        .child(hint),
+                )
+            });
+        if enabled {
+            el = el
+                .cursor_pointer()
+                .on_hover(cx.listener(move |this, h: &bool, _, cx| {
+                    this.fx.set(id, *h);
+                    cx.notify();
+                }))
+                .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)));
+        } else {
+            el = el.opacity(0.4);
+        }
+        el
+    }
+
+    /// ツールバーの小さな丸ボタン（`.pill`）。押してもポップオーバーを閉じない。
+    fn pill(
+        &self,
+        id: &'static str,
+        content: impl IntoElement,
+        cx: &mut Context<Self>,
+        on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> Stateful<Div> {
+        let p = &self.pal;
+        let k = self.fx.k(id);
+        div()
+            .id(id)
+            .h(px(28.))
+            .px(px(8.))
+            .rounded(theme::R8)
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .text_size(theme::T12)
+            .text_color(theme::mix(p.label_2, p.label, k))
+            .bg(theme::mix(theme::alpha(p.fill_2, 0.0), p.fill_2, k))
+            .cursor_pointer()
+            .child(content)
+            .on_hover(cx.listener(move |this, h: &bool, _, cx| {
+                this.fx.set(id, *h);
+                cx.notify();
+            }))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)))
+    }
+
+    /// 点（6px の丸）。
+    pub(crate) fn dot(color: Hsla) -> Div {
+        div()
+            .w(px(6.))
+            .h(px(6.))
+            .rounded(px(3.))
+            .bg(color)
+            .flex_shrink_0()
+    }
+
+    // ───────────────────────── ツールバー ─────────────────────────
+
+    fn render_toolbar(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let p = self.pal;
+        let title = match (self.m.screen, self.m.rec()) {
+            (Screen::Review, Some(r)) => Some((
+                r.title(),
+                format!(
+                    "{}・{}{}",
+                    crate::model::fmt_time(r.dur, false),
+                    crate::model::fmt_bytes(r.size as f64),
+                    self.m
+                        .video_label
+                        .as_ref()
+                        .map(|v| format!("・{v}"))
+                        .unwrap_or_default()
+                ),
+            )),
+            _ => None,
+        };
+        let learning = self
+            .ctl
+            .assets
+            .learning
+            .as_ref()
+            .map(|l| l.status.example_count)
+            .unwrap_or(0);
+        let caption = |id: &'static str, icon: Icon, area: WindowControlArea, close: bool| {
+            div()
+                .id(id)
+                .w(px(46.))
+                .h(px(TOOLBAR_H))
+                .flex()
+                .items_center()
+                .justify_center()
+                .window_control_area(area)
+                .hover(move |s| {
+                    if close {
+                        s.bg(p.close_hover)
+                    } else {
+                        s.bg(p.fill_2)
+                    }
+                })
+                .child(paint::icon(icon, 10.0, p.label_2))
+        };
+        h_flex()
+            .h(px(TOOLBAR_H))
+            .flex_shrink_0()
+            .border_b_1()
+            .border_color(p.separator)
+            .child(
+                div()
+                    .w(px(SIDEBAR_W))
+                    .h_full()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .pl(px(16.))
+                    .bg(p.sidebar)
+                    .border_r_1()
+                    .border_color(p.separator)
+                    .window_control_area(WindowControlArea::Drag)
+                    .child(
+                        div()
+                            .font_family(theme::FONT_DISPLAY)
+                            .text_size(theme::T14)
+                            .line_height(px(20.))
+                            .font_weight(theme::W500)
+                            .child("ClipTrim"),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .id("tb-mid")
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .px(px(32.))
+                    .gap(px(12.))
+                    .items_center()
+                    .window_control_area(WindowControlArea::Drag)
+                    .when_some(title, |d, (name, meta)| {
+                        d.child(
+                            div()
+                                .min_w_0()
+                                .font_weight(theme::W500)
+                                .whitespace_nowrap()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .child(name),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(theme::T12)
+                                .text_color(p.label_3)
+                                .whitespace_nowrap()
+                                .child(meta),
+                        )
+                    }),
+            )
+            .child(
+                h_flex()
+                    .h_full()
+                    .gap(px(4.))
+                    .flex_shrink_0()
+                    .child(
+                        self.pill(
+                            "pill-learn",
+                            h_flex()
+                                .gap(px(8.))
+                                .child(Self::dot(p.green))
+                                .child(format!("学習 {learning} 本")),
+                            cx,
+                            |this, _, cx| {
+                                this.m.toggle_pop(Pop::Learn);
+                                cx.notify();
+                            },
+                        ),
+                    )
+                    .child(self.pill("pill-keys", div().child("?"), cx, |this, _, cx| {
+                        this.m.toggle_pop(Pop::Keys);
+                        cx.notify();
+                    }))
+                    .child(
+                        h_flex()
+                            .ml(px(4.))
+                            .h_full()
+                            .child(caption(
+                                "cap-min",
+                                Icon::Minimize,
+                                WindowControlArea::Min,
+                                false,
+                            ))
+                            .child(caption(
+                                "cap-max",
+                                Icon::Maximize,
+                                WindowControlArea::Max,
+                                false,
+                            ))
+                            .child(caption(
+                                "cap-close",
+                                Icon::Close,
+                                WindowControlArea::Close,
+                                true,
+                            )),
+                    ),
+            )
+    }
+
+    // ───────────────────────── 空の状態 ─────────────────────────
+
+    fn render_empty(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let p = self.pal;
+        v_flex()
+            .flex_1()
+            .size_full()
+            .items_center()
+            .justify_center()
+            .gap(px(12.))
+            .child(
+                div()
+                    .w(px(64.))
+                    .h(px(64.))
+                    .mb(px(8.))
+                    .rounded(px(16.))
+                    .bg(p.fill)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(paint::icon(Icon::Film, 28.0, p.label_2)),
+            )
+            .child(
+                div()
+                    .font_family(theme::FONT_DISPLAY)
+                    .text_size(theme::T20)
+                    .line_height(px(28.))
+                    .font_weight(theme::W500)
+                    .child("リプレイのフォルダーを選ぶ"),
+            )
+            .child(
+                div()
+                    .max_w(px(400.))
+                    .text_color(p.label_2)
+                    .child("いつもの切り方を覚えて、最後の見どころだけを無劣化で残します"),
+            )
+            .child(div().mt(px(12.)).child(self.button(
+                "empty-pick",
+                Btn::Primary,
+                BtnSize::Lg,
+                "フォルダーを選ぶ",
+                None,
+                true,
+                cx,
+                |this, _, cx| this.pick_folder(cx),
+            )))
+    }
+
+    // ───────────────────────── 浮く部品 ─────────────────────────
+
+    /// 出入りの進み（0..1、ease 済み）。
+    fn pop_progress(&mut self, now: f64) -> Option<(Pop, f32)> {
+        let want = self.m.pop;
+        let a = &mut self.pop_anim;
+        if want != a.shown && !(a.closing && want.is_none()) {
+            match want {
+                Some(p) => {
+                    a.shown = Some(p);
+                    a.since = now;
+                    a.closing = false;
+                }
+                None => {
+                    a.closing = true;
+                    a.since = now;
+                }
+            }
+        }
+        let shown = a.shown?;
+        let k = ((now - a.since) / theme::T_POP_MS).clamp(0.0, 1.0);
+        let e = theme::ease(k) as f32;
+        if a.closing {
+            if k >= 1.0 {
+                a.shown = None;
+                a.closing = false;
+                return None;
+            }
+            Some((shown, 1.0 - e))
+        } else {
+            Some((shown, e))
+        }
+    }
+
+    fn render_pop(&mut self, now: f64, window_w: f32) -> Option<AnyElement> {
+        let (pop, e) = self.pop_progress(now)?;
+        let p = self.pal;
+        let (right, width) = match pop {
+            Pop::Learn => (160.0, 320.0),
+            Pop::Keys => (120.0, 280.0),
+        };
+        let bounds_cell = self.pop_bounds.clone();
+        let content = match pop {
+            Pop::Learn => self.learn_content().into_any_element(),
+            Pop::Keys => self.keys_content().into_any_element(),
+        };
+        let mut el = div()
+            .id("pop")
+            .absolute()
+            .left(px(window_w - right - width))
+            .top(px(TOOLBAR_H - 8.0 * (1.0 - e)))
+            .w(px(width))
+            .p(px(16.))
+            .rounded(theme::R12)
+            .bg(p.elevated)
+            .border_1()
+            .border_color(p.float_line)
+            .opacity(e)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(content)
+            .child(
+                canvas(move |b, _, _| bounds_cell.set(Some(b)), |_, _, _, _| {})
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full(),
+            );
+        if !p.dark {
+            el = el.shadow(vec![BoxShadow {
+                color: p.float_shadow,
+                offset: point(px(0.), px(8.)),
+                blur_radius: px(24.),
+                spread_radius: px(0.),
+                inset: false,
+            }]);
+        }
+        Some(el.into_any_element())
+    }
+
+    fn learn_content(&self) -> impl IntoElement + use<> {
+        let p = self.pal;
+        let info = self.ctl.assets.learning.clone();
+        let count = info.as_ref().map(|l| l.status.example_count).unwrap_or(0);
+        let hist = info
+            .as_ref()
+            .map(|l| l.keep_length_histogram.clone())
+            .unwrap_or_default();
+        let max = hist.iter().copied().max().unwrap_or(0).max(1);
+        let typical = info
+            .as_ref()
+            .and_then(|l| l.typical_keep_seconds)
+            .map(|(a, b)| format!("。残す長さはたいてい {a}〜{b} 秒です"))
+            .unwrap_or_default();
+        let ratio = info.as_ref().and_then(|l| l.accepted_ratio);
+        let small = |text: String| {
+            div()
+                .text_size(theme::T12)
+                .line_height(px(16.))
+                .text_color(p.label_2)
+                .child(text)
+        };
+        v_flex()
+            .child(
+                div()
+                    .font_family(theme::FONT_DISPLAY)
+                    .text_size(theme::T14)
+                    .line_height(px(20.))
+                    .font_weight(theme::W500)
+                    .child("あなたの切り方"),
+            )
+            .child(
+                small(format!(
+                    "保存した {count} 本から、どこを残すかを覚えています{typical}"
+                ))
+                .mt(px(4.)),
+            )
+            .child(
+                h_flex()
+                    .mt(px(12.))
+                    .h(px(48.))
+                    .items_end()
+                    .gap(px(2.))
+                    .children(hist.iter().map(|&v| {
+                        // 最頻の 6 割以上を「いつもの長さ」として黄色にする（モックの 4〜6 本目）。
+                        let on = v as f32 >= max as f32 * 0.6;
+                        div()
+                            .flex_1()
+                            .h(px(8.0 + v as f32 * 4.0))
+                            .rounded_tl(theme::R2)
+                            .rounded_tr(theme::R2)
+                            .bg(if on { p.trim } else { p.fill_3 })
+                    })),
+            )
+            .child(
+                h_flex()
+                    .mt(px(4.))
+                    .justify_between()
+                    .text_size(theme::T12)
+                    .line_height(px(16.))
+                    .text_color(p.label_3)
+                    .child("10 秒")
+                    .child("残す長さ")
+                    .child("2 分"),
+            )
+            .when_some(ratio, |d, r| {
+                d.child(
+                    small(format!(
+                        "提案をそのまま保存した割合 {}%",
+                        (r * 100.0).round() as i64
+                    ))
+                    .mt(px(12.)),
+                )
+            })
+            .child(
+                small("2 か所以上を残した録画は、ふだんと切り方が違うので学習に使いません".into())
+                    .mt(px(8.)),
+            )
+    }
+
+    fn keys_content(&self) -> impl IntoElement + use<> {
+        let p = self.pal;
+        const KEYS: [(&[&str], &str); 10] = [
+            (&["Enter"], "保存して次へ"),
+            (&["Space"], "再生 / 停止"),
+            (&["I", "O"], "始まり / 終わりをここに"),
+            (&["←", "→"], "1 コマ"),
+            (&["N"], "スキップ"),
+            (&["M"], "消音"),
+            (&["↑", "↓"], "音量"),
+            (&["+"], "範囲を足す"),
+            (&["Delete"], "範囲を外す"),
+            (&["Tab"], "次の範囲"),
+        ];
+        v_flex().gap(px(8.)).children(KEYS.iter().map(|(ks, d)| {
+            h_flex()
+                .gap(px(16.))
+                .child(
+                    h_flex()
+                        .w(px(56.))
+                        .flex_shrink_0()
+                        .children(ks.iter().map(|k| {
+                            div()
+                                .min_w(px(24.))
+                                .h(px(24.))
+                                .px(px(4.))
+                                .mr(px(4.))
+                                .rounded(theme::R4)
+                                .bg(p.fill_2)
+                                .border_b_1()
+                                .border_color(p.separator)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .font_family(theme::MONO)
+                                .text_size(theme::T12)
+                                .font_weight(theme::W500)
+                                .child(*k)
+                        })),
+                )
+                .child(div().text_color(p.label_2).child(*d))
+        }))
+    }
+
+    fn render_toast(&mut self, now: f64) -> Option<AnyElement> {
+        let p = self.pal;
+        // 出るときは 8px 上がって現れ、消えるときは逆。
+        let (toast, e) = match (&self.m.toast, &self.toast_last) {
+            (Some(t), _) => {
+                self.toast_last = Some(t.clone());
+                self.toast_gone_at = None;
+                let k = ((now - t.shown_ms) / theme::T_POP_MS).clamp(0.0, 1.0);
+                (t.clone(), theme::ease(k) as f32)
+            }
+            (None, Some(t)) => {
+                let gone = *self.toast_gone_at.get_or_insert(now);
+                let k = ((now - gone) / theme::T_POP_MS).clamp(0.0, 1.0);
+                if k >= 1.0 {
+                    self.toast_last = None;
+                    self.toast_gone_at = None;
+                    return None;
+                }
+                (t.clone(), 1.0 - theme::ease(k) as f32)
+            }
+            (None, None) => return None,
+        };
+        let mut card = h_flex()
+            .gap(px(8.))
+            .pl(px(12.))
+            .pr(px(16.))
+            .py(px(8.))
+            .rounded(theme::R12)
+            .bg(p.elevated)
+            .border_1()
+            .border_color(p.float_line)
+            .opacity(e)
+            .mb(px(-8.0 * (1.0 - e)))
+            .child(
+                div()
+                    .w(px(20.))
+                    .h(px(20.))
+                    .rounded(px(10.))
+                    .bg(p.green)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(paint::icon(Icon::Check, 12.0, p.on_color)),
+            )
+            .child(div().whitespace_nowrap().child(toast.text));
+        if !p.dark {
+            card = card.shadow(vec![BoxShadow {
+                color: p.float_shadow,
+                offset: point(px(0.), px(8.)),
+                blur_radius: px(24.),
+                spread_radius: px(0.),
+                inset: false,
+            }]);
+        }
+        Some(
+            h_flex()
+                .absolute()
+                .left(px(SIDEBAR_W))
+                .right_0()
+                .bottom(px(24.))
+                .justify_center()
+                .child(card)
+                .into_any_element(),
+        )
+    }
+
+    fn anim_running(&self, now: f64) -> bool {
+        let pop = self.pop_anim.shown.is_some() && now - self.pop_anim.since < theme::T_POP_MS;
+        let toast_in = self
+            .m
+            .toast
+            .as_ref()
+            .is_some_and(|t| now - t.shown_ms < theme::T_POP_MS);
+        let toast_out =
+            self.toast_gone_at.is_some() || (self.m.toast.is_none() && self.toast_last.is_some());
+        pop || toast_in || toast_out || self.fx.animating()
+    }
+}
+
+impl Render for AppView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.perf.borrow_mut().on_render_start();
+        let now = self.now();
+        self.images.flush(window);
+        let pt = if self.m.playing {
+            self.player.time()
+        } else {
+            None
+        };
+        self.m.tick(now, pt);
+        if self.bench.is_some() {
+            self.drive_bench(window);
+        }
+        if let Some(h) = self.opts.hover.take() {
+            let w = f32::from(self.tl_bounds.get().size.width);
+            if w > 0.0 {
+                self.m.set_hover(Some(w * h), w);
+            } else {
+                self.opts.hover = Some(h);
+            }
+        }
+        self.flush();
+        if self.m.is_animating() || self.anim_running(now) || self.vol_drag {
+            window.request_animation_frame();
+        }
+
+        let p = self.pal;
+        let window_w = f32::from(window.viewport_size().width);
+        let main: AnyElement = match self.m.screen {
+            Screen::Empty => self.render_empty(cx).into_any_element(),
+            Screen::Tidy => self.render_tidy(cx).into_any_element(),
+            Screen::Review => self.render_review(window, cx).into_any_element(),
+        };
+        if self.m.screen != Screen::Review {
+            self.player.place(None);
+        }
+        let pop = self.render_pop(now, window_w);
+        let toast = self.render_toast(now);
+        let perf = self.perf.clone();
+
+        div()
+            .id("root")
+            .relative()
+            .size_full()
+            .bg(p.window)
+            .text_color(p.label)
+            .font_family(theme::FONT)
+            .text_size(theme::T13)
+            .line_height(px(20.))
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::on_key))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.focus.focus(window, cx);
+                    if this.m.pop.is_some() {
+                        this.m.pop = None;
+                        cx.notify();
+                    }
+                }),
+            )
+            .child(
+                v_flex().size_full().child(self.render_toolbar(cx)).child(
+                    h_flex()
+                        .flex_1()
+                        .min_h_0()
+                        .items_start()
+                        .child(self.render_sidebar(cx))
+                        .child(div().flex_1().min_w_0().h_full().child(main)),
+                ),
+            )
+            .children(toast)
+            .children(pop)
+            .child(
+                // 最後に描かれる要素: ここでフレームの作業時間を締める。
+                canvas(
+                    |_, _, _| {},
+                    move |_, _, _, _| perf.borrow_mut().on_paint_end(),
+                )
+                .absolute()
+                .size_0(),
+            )
+    }
+}
+
+impl Focusable for AppView {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
