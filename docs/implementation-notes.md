@@ -1218,3 +1218,96 @@ C# 側は無変更。
 - 作業中に sccache 経由 rustc が 0xc0000005 で散発的に落ちた（再実行で通過、R0 と
   同じフレーク）。ビルド中の cliptrim-app.exe 実行によるロックも一度観測。
 
+## 0x. Rust R3: ClipTrim.Media の読み取り側と CLI probe/index（2026-11-25）
+
+`src/ClipTrim.Media` の読み取り側（probe・パケット索引・ツール解決・実体識別・
+索引キャッシュ・録画フォルダ一覧）と `cliptrim-cli` の `probe`/`index` を移植した。
+C# 側は無変更。索引の書き込み側（エクスポート・検証）は R4 の範囲。
+
+### 作ったもの
+
+- `cliptrim-media`:
+  - `error`（`MediaError`）、`process`（子プロセス起動・stderr/stdout 収集・
+    `SetPriorityClass(BELOW_NORMAL)` 相当を `OpenProcess` 経由で）、`tools`
+    （`MediaToolLocator` の解決順と `MediaToolIdentity` の実体鍵）、`win32`
+    （`Win32FileIdentity`＝FILETIME/サイズ/ボリューム/インデックス番号、
+    windows-sys）、`datetime`（`DateTimeOffset` "O" 形式の相互変換。
+    キャッシュ JSON の `capturedAt` を C# と同形にするため）。
+  - `probe`: `FfprobeProbe`（ffprobe.exe → `FfprobeDocument` → `ProbeOutcome`。
+    `movie_time_base`・`codec_config_hash`・適格性は `probe/ffprobe.rs` の
+    自由関数に集約し、ネイティブ経路と同じコードで組み立てる）と `NativeProbe`
+    （shiguredo_mp4 で moov を直接読み、同じ `FfprobeDocument` 形を作る）。
+  - `index`: `FfprobePacketIndexer`（`-show_packets` の CSV(p=0) / JSON 両読み
+    `csv_reader`/`json_reader`、長い入力の並行分割と併合検査、メモリ内再利用）、
+    `NativePacketIndexer`（サンプル表を直接展開。bitstream::h265 で IDR/IRAP の
+    NAL を実バイト列から検証）、`packet`（CSV ドラフトと flags 解析:
+    `K`=KEY、`D`=DISCARD）。
+  - `native/mp4`: stsz/stsc/stts/stss/ctts/stco(co64)/stsd/elst の展開と
+    fail-closed 判定（`elst_shift`・`expand_samples`・hvcC/avcC/esds 読み取り）。
+  - `cache`: `MediaIndexCache`（`%LOCALAPPDATA%\ClipTrim\cache\index\*.index.json`
+    /`*.probe.json`。**C# と同じファイルを読み書きする**。鍵=ファイル実体+
+    ツール実体、原子的置き換え）、`library`: `RecordingFolderService`
+    （対応拡張子列挙・`FILE_SHARE_READ` での書き込み中検出・更新時刻の閾値）、
+    `fingerprint`（SHA-256）、`document`/`eligibility`（適格性ルールの移植）、
+    `traits`（`MediaProbe`/`PacketIndexer`。C# IMediaProbe/IPacketIndexer 相当）。
+- `cliptrim-cli`: `probe`/`index` を C# と同じ引数・同じ JSON で実装
+  （`CommandLine` 相当の手書き解析、`CliJson` で i64→文字列・null キー省略・
+  camelCase・"O" 形式時刻、終了コード 0/1/2、進行表示も C# と同じ stdout 行）。
+
+### 差分試験の結果
+
+- 実素材 `D:\obs` の OBS 録画（23MB, HEVC+AAC, 20500 パケット）で両 CLI を
+  同一引数実行し JSON をキー単位で比較:
+  - `probe`: 全キー一致。差異は `capturedAt`（実行時刻）のみ。
+  - `index`: 全キー一致。差異は `elapsedMs`（実行時間）のみ。
+  - 両者とも同じディスクキャッシュを読み書きすることを確認（片方が温めた
+    キャッシュをもう片方がヒットする）。
+- ネイティブ経路 vs ffprobe 経路（同一プロセス内）: 合成素材
+  （ffmpeg 生成 HEVC+AAC、音声 elst `media_time=1024` 付き）で probe 文書の
+  構造・索引の全パケット（pts/dts/duration/offset/size/flags）が一致。
+  実素材でも適格性・パケット数一致。
+- `tests/differential`（cli）5 件: C#/Rust 両 CLI の probe・index 差分、
+  日本語・絵文字パス、引数不正の終了コード。
+- `ClipTrim.Media.Tests` 対象部分の 1:1 移植 54 件
+  （document 7・eligibility 18・index_contract 9・locator 5・long_path 4・
+  native_mp4 7・recording_folder 4）。実素材系は `CLIPTRIM_MEDIA_TESTS=1`
+  でのみ実行（既定の素材は `D:\obs\Replay 2026-11-07 15-13-25.mp4`、
+  `CLIPTRIM_MEDIA_SAMPLE` で上書き可）。素材パス・内容はコミットしない。
+- 索引時間（同 23MB 素材、キャッシュ冷）: C# CLI `elapsedMs=235` vs
+  Rust CLI `175`。ライブラリ内では ffprobe 経路 105ms に対し
+  ネイティブ経路 3.2ms（外部プロセスを起こさないため約 33 倍）。
+
+### 決めたこと・意図的な差異（fail-closed の境界）
+
+- **elst（edit list）**: C# は `HasNoOpEditList` で `media_time==0` の no-op のみ
+  受理して他は ffprobe へフォールバックしていた。Rust 版は
+  「1 件・media_rate=1.0・`media_time>=0`・全パケットのシフト後開始が編集範囲内」
+  まで受理し、`-media_time` の一様シフトとして pts/dts に適用する
+  （ffprobe の振る舞いと一致。AAC priming の `media_time=1024` を含む）。
+  空編集（`media_time<0`）・複数件・レート変換・範囲外パケットが生じる編集は
+  fail-closed のまま。
+- **flags**: ffprobe は stss 不在トラック（音声）の全パケットに `K`、elst の
+  priming 領域に完全に入るパケットに `D`（discard）を付ける。ネイティブ側も
+  「stss 不在=全 sync」「`shifted_dts + duration <= 0` = DISCARD」で一致させた。
+- **fail-closed（ffprobe 経路へ落とす想定）**: ctts v1 の負オフセット、複数の
+  サンプル記述（stsc の description index が 1 以外）、stsz/stsc/stco の件数不整合、
+  壊れた stsz（巨大アロケーション防止: 50M サンプル超・ファイルサイズ超・
+  推定バイト超の 3 条件は C# と同じ）、サンプル位置が EOF 超過（書き込み中）、
+  stco/co64 不在。
+- `full_path` は .NET `Path.GetFullPath` 相当の字句正規化（`\\?\`・UNC・
+  末尾区切り・`.`/`..` 除去）を自前実装。長いパス試験で `\\?\` 前置を確認。
+- `ProbeOutcome`/`PacketIndex` など共有型は `cliptrim-core`（R0/R1a）のものを
+  そのまま使い、media は「取り出し」と「整形」だけを担う形にした
+  （`build_outcome` は ffprobe 経路とネイティブ経路で共有）。
+
+### 検証
+
+- `powershell -File tools\rust-check.ps1` 全合格: build 警告 0（`-D warnings`）・
+  clippy `-D warnings`・`fmt --check`・test 全成功
+  （media lib 2 + 移植試験 54 + cli 差分 5。core/app/storage も含め全緑）。
+  `CLIPTRIM_MEDIA_TESTS=1` でも全成功。
+- R4/R5 への申し送り: `NativePacketIndexer` はプローブ実体を `build_document` 経由で
+  共有しているが CLI はまだ ffprobe 経路のみ（差分試験の正解を残すため）。
+  ネイティブへ切り替える際は適格性側の fail-closed 条件を再確認すること。
+  `examples/dump_elst.rs`・`bench_index.rs` は検証用に残してある。
+
