@@ -408,7 +408,11 @@ impl AppSettingsStore {
             return AppSettingsFile::default();
         }
         match fs::read_to_string(&path) {
-            Ok(json) => serde_json::from_str::<AppSettingsFile>(&json).unwrap_or_default(),
+            // C# の File.ReadAllText 相当: UTF-8 BOM 付きでも読む（書き込みは BOM なし）。
+            Ok(json) => serde_json::from_str::<AppSettingsFile>(
+                cliptrim_core::serde_util::strip_utf8_bom(&json),
+            )
+            .unwrap_or_default(),
             Err(_) => AppSettingsFile::default(),
         }
     }

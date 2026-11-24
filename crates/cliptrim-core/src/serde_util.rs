@@ -70,6 +70,20 @@ pub mod i64_as_string_opt {
     }
 }
 
+/// 先頭の UTF-8 BOM（U+FEFF）を外す。
+/// C# の `File.ReadAllText` は BOM を自動で外すが、Rust の `read_to_string` は
+/// `\u{FEFF}` として残す。serde_json は BOM を空白と認めないため、
+/// BOM 付き UTF-8 で保存された JSON（メモ帳や他ツールで編集されたもの）を
+/// 読めるよう、ファイルから読んだ文字列に適用する。書き込みは BOM なしのまま。
+pub fn strip_utf8_bom(text: &str) -> &str {
+    text.strip_prefix('\u{feff}').unwrap_or(text)
+}
+
+/// `strip_utf8_bom` のバイト列版（`serde_json::from_slice` の前に使う）。
+pub fn strip_utf8_bom_bytes(bytes: &[u8]) -> &[u8] {
+    bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes)
+}
+
 /// `#[serde(with = "u64_as_string")]` — u64 ⇔ `"12345"`。
 pub mod u64_as_string {
     use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
