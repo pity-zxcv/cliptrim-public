@@ -39,6 +39,19 @@ fn write_then_read_round_trips() {
 }
 
 #[test]
+fn read_accepts_utf8_bom() {
+    // BOM 付き UTF-8 で保存された JSON も読める（C# File.ReadAllText と同じ扱い）。
+    let root = TempRoot::new("atomic");
+    let path = root.join("bom.json");
+    std::fs::write(&path, "\u{feff}{\"Value\":\"b\",\"Number\":7}").unwrap();
+
+    let read: Option<Payload> = atomic_json::read(&path).unwrap();
+    let read = read.unwrap();
+    assert_eq!("b", read.value);
+    assert_eq!(7, read.number);
+}
+
+#[test]
 fn write_leaves_no_temp_files() {
     let root = TempRoot::new("atomic");
     atomic_json::write(&root.join("b.json"), &payload("x", 1)).unwrap();

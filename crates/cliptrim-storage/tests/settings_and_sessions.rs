@@ -303,6 +303,23 @@ fn load_corrupt_or_unexpected_json_falls_back_to_defaults() {
 }
 
 #[test]
+fn load_accepts_utf8_bom_settings() {
+    // BOM 付き UTF-8 の settings.json は既定値ではなく内容を読む
+    // （C# File.ReadAllText と同じ扱い。他ツールで編集された場合に起きる）。
+    let root = TempRoot::new("settings");
+    let paths = create_paths(&root, "bom");
+    fs::write(
+        settings_path(&paths),
+        "\u{feff}{ \"SchemaVersion\": 1, \"KeepLastSeconds\": 45, \"LastOutputDirectory\": \"D:\\\\out\" }",
+    )
+    .unwrap();
+
+    let store = AppSettingsStore::new(paths);
+    assert_eq!(45, store.keep_last_seconds());
+    assert_eq!(Some("D:\\out".to_string()), store.last_output_directory());
+}
+
+#[test]
 fn load_missing_file_uses_defaults() {
     let root = TempRoot::new("settings");
     let paths = create_paths(&root, "missing");

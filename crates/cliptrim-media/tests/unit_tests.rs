@@ -2,6 +2,8 @@
 //! C# 版 `AudioFrameAnalyzerTests` / `WaveformUnitTests` /
 //! `ThumbnailParsingTests`（showinfo 解析）/ `MediaToolLocatorTests.ParseVersion` の移植。
 
+mod common;
+
 use cliptrim_media::analysis::audio_frame::{
     BAND_COUNT, FFT_SIZE, FLOOR_DB, HOP_SAMPLES, SAMPLE_RATE, WINDOW_SAMPLES, analyze, forward,
 };
@@ -359,4 +361,42 @@ fn 期限切れメッセージは段階名を日本語で含む() {
     );
     assert!(message.contains("mpv"), "message={message}");
     assert!(message.starts_with("mpv が "), "message={message}");
+}
+
+// ---- MediaIndexCache（BOM 付き UTF-8 の読み取り）----
+
+#[test]
+fn probe_cache_with_utf8_bom_still_reads() {
+    // BOM 付き UTF-8 で書き換えられたキャッシュも読める（C# File.ReadAllText と同じ扱い）。
+    use cliptrim_media::cache::{MediaIndexCache, MediaToolIdentity, PROBE_SCHEMA};
+    use cliptrim_media::win32;
+
+    let dir = common::TempDir::new("cache-bom");
+    let source_path = dir.combine("source.bin");
+    std::fs::write(&source_path, vec![0x5au8; 64]).unwrap();
+    let identity = win32::read(&source_path.to_string_lossy()).unwrap();
+    let tool = MediaToolIdentity {
+        path: r"C:\tools\ffprobe.exe".to_string(),
+        size: 123,
+        last_write_utc_ticks: 456,
+    };
+    let cache =
+        MediaIndexCache::create_default(Some(&dir.combine("cache").to_string_lossy())).unwrap();
+    cache.try_write_probe(
+        &identity,
+        &tool,
+        "{\"format\":{},\"streams\":[]}",
+        "ffprobe",
+        "8.1.1",
+        None,
+    );
+
+    let key = MediaIndexCache::compute_key(&identity, &tool, PROBE_SCHEMA);
+    let cache_path = cache.directory().join(format!("{key}.probe.json"));
+    let mut bytes = std::fs::read(&cache_path).unwrap();
+    bytes.splice(0..0, [0xEF, 0xBB, 0xBF]);
+    std::fs::write(&cache_path, &bytes).unwrap();
+
+    let (document, reason) = cache.try_read_probe(&identity, &tool);
+    assert!(document.is_some(), "reason={reason:?}");
 }

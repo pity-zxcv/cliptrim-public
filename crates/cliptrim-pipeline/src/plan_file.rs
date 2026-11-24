@@ -238,7 +238,8 @@ pub fn load(path: &str) -> Result<ExportPlan, String> {
         return Err(format!("plan ファイルが見つかりません: {path}"));
     }
     let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
-    let dto: PlanDto = serde_json::from_str(&text)
+    // C# の File.ReadAllText 相当: UTF-8 BOM 付きでも読む（書き込みは BOM なし）。
+    let dto: PlanDto = serde_json::from_str(cliptrim_core::serde_util::strip_utf8_bom(&text))
         .map_err(|e| format!("plan ファイルを JSON として読めません: {path} / {e}"))?;
     if dto.schema_version != PLAN_SCHEMA_VERSION {
         return Err(format!(

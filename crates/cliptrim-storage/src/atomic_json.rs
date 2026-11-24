@@ -115,10 +115,12 @@ pub fn read<T: DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
     }
     let mut text = String::new();
     File::open(path)?.read_to_string(&mut text)?;
+    // C# の File.ReadAllText 相当: UTF-8 BOM を外してから JSON として読む。
+    let text = cliptrim_core::serde_util::strip_utf8_bom(&text);
     if text.trim().is_empty() {
         return Ok(None);
     }
-    let value = serde_json::from_str::<T>(&text)
+    let value = serde_json::from_str::<T>(text)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
     Ok(Some(value))
 }

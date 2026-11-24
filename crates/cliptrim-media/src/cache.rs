@@ -489,8 +489,9 @@ fn parse_probe_cache(
     identity: &Win32FileIdentity,
     tool: &MediaToolIdentity,
 ) -> Result<(String, String), String> {
-    let root: serde_json::Value = serde_json::from_slice(bytes)
-        .map_err(|_| "probe キャッシュの形式が不正です".to_string())?;
+    let root: serde_json::Value =
+        serde_json::from_slice(cliptrim_core::serde_util::strip_utf8_bom_bytes(bytes))
+            .map_err(|_| "probe キャッシュの形式が不正です".to_string())?;
     if !root.is_object() {
         return Err("probe キャッシュの先頭が JSON オブジェクトではありません".to_string());
     }
@@ -559,7 +560,8 @@ fn parse_index_cache(
     probe: &ProbeOutcome,
 ) -> Result<PacketIndexBuildResult, String> {
     let root: serde_json::Value =
-        serde_json::from_slice(bytes).map_err(|_| "索引キャッシュの形式が不正です".to_string())?;
+        serde_json::from_slice(cliptrim_core::serde_util::strip_utf8_bom_bytes(bytes))
+            .map_err(|_| "索引キャッシュの形式が不正です".to_string())?;
     if !root.is_object() {
         return Err("索引キャッシュの形式が不正です".to_string());
     }
