@@ -4,8 +4,11 @@
 #
 # Runs: build (0 warnings, RUSTFLAGS=-D warnings) -> clippy (-D warnings)
 # -> fmt --check -> test.
-# If CARGO_TARGET_DIR is unset, uses %LOCALAPPDATA%\cliptrim-target\<checkout hash> so the
-# target dir stays outside OneDrive.
+# If CARGO_TARGET_DIR is unset, uses %LOCALAPPDATA%\cliptrim-target\<repo hash> so the
+# target dir stays outside OneDrive. The hash is of the git common dir, so every
+# worktree of the same repository shares ONE target dir: cargo dedupes dependency
+# artifacts across worktrees and serializes concurrent builds with its own lock.
+# (Per-checkout hashing cost 200+ GB when many Orca worktrees were active.)
 # Exits non-zero on failure.
 #
 # NOTE: keep this file ASCII-only (or save as UTF-8 with BOM); Windows
@@ -22,8 +25,17 @@ if ($env:CLIPTRIM_USE_SCCACHE -ne "1") {
 }
 
 if (-not $env:CARGO_TARGET_DIR) {
-    # One target dir per checkout (worktrees build in parallel and must not overwrite each other).
+    # Share one target dir across all worktrees of this repository: key by the git
+    # common dir (same for every worktree, different across clones). Cargo's own
+    # file lock keeps concurrent builds correct; artifacts are content-keyed and reused.
     $root = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path.ToLowerInvariant()
+    $common = (& git rev-parse --git-common-dir 2>$null)
+    if ($LASTEXITCODE -eq 0 -and $common) {
+        # --git-common-dir is relative to the cwd (the repo root we cd'ed into) or absolute.
+        $commonPath = if ([System.IO.Path]::IsPathRooted($common)) { $common } else { Join-Path $root $common }
+        $resolved = Resolve-Path $commonPath -ErrorAction SilentlyContinue
+        if ($resolved) { $root = $resolved.Path.ToLowerInvariant() }
+    }
     $sha = [System.Security.Cryptography.SHA256]::Create()
     $hash = -join ($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($root))[0..5] | ForEach-Object { $_.ToString("x2") })
     $env:CARGO_TARGET_DIR = Join-Path $env:LOCALAPPDATA ("cliptrim-target\" + $hash)

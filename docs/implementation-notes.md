@@ -3018,3 +3018,24 @@ symphonia 経路へ切り替えた。ffmpeg 経路は `with_ffmpeg` として残
 - リサンプラの係数差（自前の窓付き sinc vs swresample）由来の誤差で、
   学習の特徴としては無視できる水準と判断。キャッシュ混在（旧 ffmpeg 抽出と
   新 symphonia 抽出）もこの桁なら実害なし
+
+## ビルド基盤: cliptrim-target の肥大化対策（2026-11-25）
+
+%LOCALAPPDATA%\cliptrim-target が 247GB に膨らんでいた。rust-check.ps1 が
+チェックアウトごとのハッシュで target を分けていたため、Orca の worktree
+（33 個）それぞれに全依存の成果物が複製されていた（内訳: rlib 72.6GB・
+pdb 71.1GB・rmeta 27.9GB）。
+
+対策:
+- rust-check.ps1 の target 決定を git common dir のハッシュに変更。
+  同じリポジトリの全 worktree で 1 つの target を共有する。cargo の
+  ファイルロックで並行ビルドは直列化されるため破壊は起きず、依存成果物は
+  content-keyed で全 worktree から再利用される
+- Cargo.toml の dev プロファイルに debug = "line-tables-only"。
+  フルの debuginfo（pdb）がサイズの 3 割を占めていた。panic の
+  file:line は残る
+- 既存のハッシュ dir と実験用の cliptrim-target-u1/-p1 は全削除（247GB 解放）
+
+運用メモ: 複数 worktree で同時に rust-check を回すとビルドロックで待ちが
+発生しうるが、2 回目以降は依存がキャッシュ済みで軽い。総量は 1 コピー +
+ブランチ差分に留まる。

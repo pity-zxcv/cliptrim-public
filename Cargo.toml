@@ -73,6 +73,9 @@ debug = false
 
 [profile.dev]
 opt-level = 1
+# 行番号だけ残す。フルの debuginfo は worktree 並行運用で target が数百 GB に
+# 膨らむ主因だった（pdb が全体の 3 割）。panic の file:line は残る。
+debug = "line-tables-only"
 
 [profile.dev.package."*"]
 opt-level = 2
