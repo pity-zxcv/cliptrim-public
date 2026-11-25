@@ -3081,3 +3081,48 @@ BT.709 limited としてバイリニア輝度+最寄り色差で BGRA にスケ�
   戻る（fail-closed は維持。非対応入力・デコーダ無し環境は ffmpeg に落ちる）
 - PTS キーは sample_table の pts（ffmpeg の showinfo pts と一致することは
   output_packets の差分試験で確認済み）
+
+## N6: ffprobe/ffmpeg を配布物から除去（2026-11-25）
+
+保存・検証・probe/index・サムネイル・波形のすべてがネイティブ実装になったので、
+配布物から ffmpeg/ffprobe を外した。残る同梱ツールは mpv（再生専用）だけ。
+
+### 経路ごとの最終状態
+
+| 経路 | ネイティブ実装 | ffmpeg/ffprobe |
+| --- | --- | --- |
+| probe / index | shiguredo_mp4 | 失敗時フォールバック |
+| 保存 mux | ボックス直接構築（N1） | 前提不適合時フォールバック |
+| 検証パケット読み取り | sample_table（N2） | 同上 |
+| 検証復号 | rust_h265（N3） | 非対応ストリーム時フォールバック |
+| 検証 document | shiguredo_mp4 | 同上 |
+| サムネイル | Media Foundation（N4） | MF 失敗時フォールバック |
+| 波形・学習音声特徴 | symphonia（N5） | 差分試験用に残存 |
+
+フォールバック経路はコードに残し、実行ファイルが無い環境では必要になった
+時点でだけエラーになる（事前の一括解決は廃止）。ffmpeg の入った環境では
+自動的にそちらが使われる。
+
+### 作業の要点
+
+- verifier の document 読み取り（出力・元動画）を NativeProbe 優先に
+- CLI の probe/index/export/learn を NativePacketIndexer 優先に。
+  probe CLI だけは C# 差分試験の対象なので ffprobe 優先を維持
+  （情報フィールド — colorRange・SAR/DAR・averageFrameRate など —
+  はネイティブと ffprobe で値が違う。本番利用フィールドは一致済み）
+- **ネイティブ mux を既定に翻転**（`CLIPTRIM_EXPORT_WRITE=ffmpeg` で従来経路）
+- exporter の ffmpeg 解決を upfront から遅延に。`validate_source` と
+  priming 検証の document をネイティブ優先に — ここが ffprobe 直叩きの
+  最後の残存で、除染環境での検証失敗の真因だった
+- verifier の ensure_tools は ffmpeg/ffprobe 不在でも検証を開始する
+
+### 検証（PATH・tools のどこにも ffmpeg/ffprobe が無い除染環境）
+
+- 配布 CLI で probe/index/export が動作、export は検証 pass（13 checks, Standard）
+- **強検証（全復号）も合格** — rust_h265 の全フレーム復号が ffmpeg 無しで通る
+- publish 後の配布物: 19 ファイル 184MB（ffmpeg/ffprobe 完全に不在）
+
+### 残る ffmpeg 依存（いずれも開発時のみ）
+
+- パイプライン試験の合成 fixture 生成と diff 試験の正解側 — 開発環境の話なので残置
+- mpv は再生エンジンとして引き続き同梱（ffmpeg とは別物）

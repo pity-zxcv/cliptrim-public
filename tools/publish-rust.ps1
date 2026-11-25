@@ -1,7 +1,10 @@
 ﻿# ClipTrim Rust版の自己完結 x64 配布物を作る（docs/rust-rewrite-plan.md の R6a）。
 # cargo build --release で cliptrim-app / cliptrim-cli をビルドし、
 # tools\fetch-media-tools.ps1 が固定バージョン・SHA-256 検証済みで取得した
-# FFmpeg / mpv を、cliptrim-media のツール解決順で見つかる tools\ 配置で同梱する。
+# mpv を、cliptrim-media のツール解決順で見つかる tools\ 配置で同梱する。
+# ffmpeg/ffprobe は同梱しない（N6: 保存・検証・probe/index・サムネイル・波形は
+# すべてネイティブ実装。フォールバック経路だけが ffmpeg を使うため、入った
+# 環境ではそちらが自動で使われる）。
 # Visual C++ ランタイム（vcruntime140*.dll）は再頒布パッケージの導入に頼らないよう
 # VC\Redist の DLL を exe と同じフォルダーに app-local 同梱する（R6b）。
 # （静的 CRT = -C target-feature=+crt-static は、libucrt の数学関数が
@@ -18,8 +21,6 @@
 [CmdletBinding()]
 param(
     [string]$InstallDirectory,
-    [string]$FfmpegPath,
-    [string]$FfprobePath,
     [string]$MpvPath,
     [string]$ZipPath
 )
@@ -40,10 +41,12 @@ if ($env:CLIPTRIM_USE_SCCACHE -ne '1') {
     $env:CARGO_BUILD_RUSTC_WRAPPER = ''
 }
 
-# target は OneDrive の外に置く。チェックアウトごとに分ける
-# （worktree の並列ビルドで上書きし合わないようパスのハッシュを付ける）。
+# target は OneDrive の外に置く。同じリポジトリの worktree すべてで 1 つを
+# 共有する（git common dir のハッシュ。rust-check.ps1 と同じ決め方）。
 if (-not $env:CARGO_TARGET_DIR) {
-    $root = (Resolve-Path $projectRoot).Path.ToLowerInvariant()
+    $commonDir = (& git -C $projectRoot rev-parse --git-common-dir 2>$null)
+    if (-not $commonDir) { $commonDir = $projectRoot }
+    $root = ([IO.Path]::GetFullPath((Join-Path $projectRoot $commonDir))).ToLowerInvariant()
     $sha = [System.Security.Cryptography.SHA256]::Create()
     $hash = -join ($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($root))[0..5] | ForEach-Object { $_.ToString('x2') })
     $env:CARGO_TARGET_DIR = Join-Path $env:LOCALAPPDATA ("cliptrim-target\" + $hash)
@@ -108,10 +111,8 @@ function Resolve-VcRuntimeDirectory {
     return ''
 }
 
-$ffmpeg = Resolve-Tool $FfmpegPath 'ffmpeg' 'ffmpeg.exe'
-$ffprobe = Resolve-Tool $FfprobePath 'ffmpeg' 'ffprobe.exe'
 $mpv = Resolve-Tool $MpvPath 'mpv' 'mpv.exe'
-$pinnedTools = -not ($FfmpegPath -or $FfprobePath -or $MpvPath)
+$pinnedTools = -not $MpvPath
 
 Push-Location $projectRoot
 try {
@@ -165,12 +166,9 @@ try {
     }
     $vcRuntimeVersion = (Get-Item -LiteralPath (Join-Path $installPath 'vcruntime140.dll')).VersionInfo.ProductVersion
 
-    Write-Host '再生・保存ツールを同梱しています...'
-    # cliptrim-media の解決順（tools.rs: tools\ffmpeg\bin / tools\mpv）に合わせる。
-    $ffmpegDestination = Join-Path $installPath 'tools\ffmpeg\bin'
+    Write-Host '再生ツールを同梱しています...'
+    # cliptrim-media の解決順（tools.rs: tools\mpv）に合わせる。
     $mpvDestination = Join-Path $installPath 'tools\mpv'
-    Copy-Tool $ffmpeg $ffmpegDestination
-    Copy-Tool $ffprobe $ffmpegDestination
     Copy-Tool $mpv $mpvDestination
     # mpv.com はコンソール出力用の伴走EXE。あれば同梱してバージョン確認に使う。
     $mpvCom = Join-Path (Split-Path -Parent $mpv) 'mpv.com'
@@ -181,17 +179,6 @@ try {
     Write-Host 'ライセンス文書を配置しています...'
     $licenseDirectory = Join-Path $installPath 'licenses'
     New-Item -ItemType Directory -Path $licenseDirectory -Force | Out-Null
-    $ffmpegRoot = Split-Path -Parent (Split-Path -Parent $ffmpeg)
-    foreach ($name in @('LICENSE', 'LICENSE.txt')) {
-        $ffmpegLicense = Join-Path $ffmpegRoot $name
-        if (Test-Path -LiteralPath $ffmpegLicense -PathType Leaf) {
-            Copy-Item -LiteralPath $ffmpegLicense -Destination (Join-Path $licenseDirectory 'FFmpeg-LICENSE-GPLv3.txt') -Force
-        }
-    }
-    $ffmpegReadme = Join-Path $ffmpegRoot 'README.txt'
-    if (Test-Path -LiteralPath $ffmpegReadme -PathType Leaf) {
-        Copy-Item -LiteralPath $ffmpegReadme -Destination (Join-Path $licenseDirectory 'FFmpeg-README.txt') -Force
-    }
     $mpvLicenseCandidates = @(
         (Join-Path (Split-Path -Parent $mpv) 'LICENSE.GPL'),
         (Join-Path (Split-Path -Parent $mpv) 'LICENSE')
@@ -249,14 +236,9 @@ try {
     @"
 ClipTrim（Rust 版）に同梱している第三者ソフトウェア
 
-同梱物: tools\ffmpeg\bin\ffmpeg.exe, tools\ffmpeg\bin\ffprobe.exe, tools\mpv\mpv.exe,
+同梱物: tools\mpv\mpv.exe,
         vcruntime140*.dll など Visual C++ ランタイム DLL（exe と同じフォルダー）
 
-- FFmpeg 8.1.1（ffmpeg / ffprobe）
-  - 配布元: https://github.com/GyanD/codexffmpeg/releases/tag/8.1.1
-    （gyan.dev の 64bit static essentials ビルド）
-  - ライセンス: GNU General Public License v3（FFmpeg-LICENSE-GPLv3.txt）
-  - ソース: https://github.com/FFmpeg/FFmpeg（リリースノート記載のコミット）
 - mpv 0.42.0
   - 配布元: https://github.com/mpv-player/mpv/releases/tag/v0.42.0
     （mpv 公式 CI の x86_64-w64-mingw32-full ビルド）
@@ -278,15 +260,11 @@ cliptrim-app.exe をダブルクリックして起動してください。
 cliptrim.exe はコマンドライン版です（probe/index/export/verify/learn）。
 「cliptrim --help」で使い方を表示します。
 
-このフォルダーにはFFmpeg、ffprobe、mpvを同梱しています。
+このフォルダーにはmpvを同梱しています。
 EXEと同じフォルダーのtoolsも必要なので、移動する場合はフォルダーごと移動してください。
 '@ | Set-Content -LiteralPath (Join-Path $installPath 'はじめに.txt') -Encoding UTF8
 
     # バージョン確認は配置先の同梱物を実行する（ダウンロード領域からは何も実行しない）。
-    $ffmpegVersion = (& (Join-Path $ffmpegDestination 'ffmpeg.exe') -hide_banner -version 2>$null |
-        Select-Object -First 1) -replace '^ffmpeg version\s+', ''
-    $ffprobeVersion = (& (Join-Path $ffmpegDestination 'ffprobe.exe') -hide_banner -version 2>$null |
-        Select-Object -First 1) -replace '^ffprobe version\s+', ''
     $mpvConsole = Join-Path $mpvDestination 'mpv.com'
     if (-not (Test-Path -LiteralPath $mpvConsole -PathType Leaf)) { $mpvConsole = Join-Path $mpvDestination 'mpv.exe' }
     $mpvVersion = (& $mpvConsole --version 2>$null |
@@ -303,8 +281,8 @@ EXEと同じフォルダーのtoolsも必要なので、移動する場合はフ
         WorkspaceVersion = $workspaceVersion
         Executable = $appExePath
         CliExecutable = $cliExePath
-        BundledTools = @('tools\ffmpeg\bin\ffmpeg.exe', 'tools\ffmpeg\bin\ffprobe.exe', 'tools\mpv\mpv.exe')
-        ToolVersions = [ordered]@{ Ffmpeg = $ffmpegVersion; Ffprobe = $ffprobeVersion; Mpv = $mpvVersion }
+        BundledTools = @('tools\mpv\mpv.exe')
+        ToolVersions = [ordered]@{ Mpv = $mpvVersion }
         VcRuntimeVersion = $vcRuntimeVersion
         VcRuntimeFiles = $vcRuntimeFiles
         PinnedTools = $pinnedTools
