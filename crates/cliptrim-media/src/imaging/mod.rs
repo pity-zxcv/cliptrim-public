@@ -24,3 +24,6 @@ pub use thumbnail::{
 #[cfg(feature = "tools-cli")]
 pub use waveform::FfmpegWaveformService;
 pub use waveform_native::SymphoniaWaveformService;
+
+#[cfg(test)]
+mod keyframe_bench;
