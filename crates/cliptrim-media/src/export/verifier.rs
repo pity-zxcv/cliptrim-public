@@ -28,6 +28,7 @@ use crate::export::payload::{self, PayloadRange};
 use crate::export::process::{DEFAULT_VERIFY_TIMEOUT, ExportProcessResult};
 use crate::export::sample_table::{self, Mp4SampleTable, Mp4SampleTrack};
 use crate::export::timings::{VerificationPhaseTiming, VerificationTimings};
+use crate::native::NativeProbe;
 use crate::probe::document::{FfprobeDocument, FfprobeStreamInfo};
 use crate::tools::{MediaTool, MediaToolKind, MediaToolLocator, full_path};
 use crate::win32::{self, Win32FileIdentity};
@@ -208,7 +209,7 @@ impl OutputVerifier {
             });
             let output_task = scope.spawn(|| -> MediaResult<OutputOut> {
                 let probe = timings.measure("出力の解析", || {
-                    self.ffprobe.get_document(output_path, cancel)
+                    self.read_document(output_path, cancel)
                 })?;
                 let physical = timings.measure("出力の物理パケット", || {
                     self.read_output_packets(output_path, true, cancel)
@@ -416,7 +417,7 @@ impl OutputVerifier {
         }
 
         let (output_probe, physical_packets, presented_packets) = match (|| -> MediaResult<_> {
-            let probe = self.ffprobe.get_document(output_path, cancel)?;
+            let probe = self.read_document(output_path, cancel)?;
             let physical = self.read_output_packets(output_path, true, cancel)?;
             let presented = self.read_output_packets(output_path, false, cancel)?;
             Ok((probe, physical, presented))
@@ -531,6 +532,19 @@ impl OutputVerifier {
         Ok(tool)
     }
 
+    /// mp4 の document を読む。ネイティブ probe を先に試し、扱えない
+    /// 入力だけ ffprobe へ戻す（ffprobe 実行ファイルが無ければネイティブの
+    /// エラーがそのまま返る）。
+    fn read_document(&self, path: &str, cancel: &CancelToken) -> MediaResult<FfprobeDocument> {
+        match NativeProbe::new().probe_document(path) {
+            Ok(outcome) => Ok(outcome.document),
+            Err(native_error) => match self.ffprobe.get_document(path, cancel) {
+                Ok(document) => Ok(document),
+                Err(_) => Err(native_error),
+            },
+        }
+    }
+
     fn get_source_probe(
         &self,
         source_path: &str,
@@ -545,7 +559,7 @@ impl OutputVerifier {
                 return Ok(cached);
             }
         }
-        match self.ffprobe.get_document(source_path, cancel) {
+        match self.read_document(source_path, cancel) {
             Ok(document) => {
                 let mut cache = self.source_probe_cache.lock().unwrap();
                 if let Some(identity) = &identity {
