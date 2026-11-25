@@ -20,6 +20,7 @@ shiguredo_mp4 = { workspace = true }
 sha2 = { workspace = true }
 symphonia = { workspace = true, default-features = false, features = ["aac", "isomp4"] }
 uuid = { workspace = true }
+rust_h265 = "0.4.1"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [

@@ -943,6 +943,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "cliptrim-core",
+ "rust_h265",
  "serde",
  "serde_json",
  "sha2 0.11.1",
@@ -5553,6 +5554,12 @@ dependencies = [
  "toml 0.8.23",
  "triomphe",
 ]
+
+[[package]]
+name = "rust_h265"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "673f6ab280648836c8a4b2bdaf4877532b2715e3fdcf6e37a2f46ebed41c8cfd"
 
 [[package]]
 name = "rustc-demangle"

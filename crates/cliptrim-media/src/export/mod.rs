@@ -8,6 +8,7 @@ pub mod codec_config;
 pub mod contracts;
 pub mod exporter;
 pub mod ffprobe;
+pub mod hevc_decode;
 pub mod native_mux;
 pub mod output_packets;
 pub mod packets;
