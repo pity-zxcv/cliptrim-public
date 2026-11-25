@@ -91,12 +91,12 @@ pub enum ExportWriteMode {
 }
 
 impl ExportWriteMode {
-    /// `CLIPTRIM_EXPORT_WRITE` 環境変数（`native` でネイティブ mux。既定は ffmpeg）。
+    /// `CLIPTRIM_EXPORT_WRITE` 環境変数（`ffmpeg` で従来経路。既定はネイティブ mux）。
     /// 差分試験で同じシナリオを両経路で走らせるための切り替え口。
     pub fn from_env() -> Self {
         match std::env::var("CLIPTRIM_EXPORT_WRITE").as_deref() {
-            Ok("native") => Self::NativeMux,
-            _ => Self::Ffmpeg,
+            Ok("ffmpeg") => Self::Ffmpeg,
+            _ => Self::NativeMux,
         }
     }
 }
@@ -110,6 +110,7 @@ pub struct FfmpegExportService {
     receipts: Option<Arc<dyn OutputReceiptSink>>,
     priming_temp_directory: String,
     audio_priming_routes: Mutex<HashMap<Uuid, AudioPrimingRoute>>,
+    ffmpeg_tool: Mutex<Option<MediaTool>>,
 }
 
 impl FfmpegExportService {
@@ -136,7 +137,7 @@ impl FfmpegExportService {
                     .to_string()
             });
         Self {
-            write_mode: ExportWriteMode::Ffmpeg,
+            write_mode: ExportWriteMode::NativeMux,
             ffprobe: ExportFfprobe::new(locator.clone(), None),
             locator,
             verifier,
@@ -144,7 +145,31 @@ impl FfmpegExportService {
             receipts,
             priming_temp_directory,
             audio_priming_routes: Mutex::new(HashMap::new()),
+            ffmpeg_tool: Mutex::new(None),
         }
+    }
+
+    /// mp4 の document を読む。ネイティブ probe を先に試し、扱えない入力だけ
+    /// ffprobe へ戻す（実行ファイルが無ければネイティブのエラーがそのまま返る）。
+    fn read_document(&self, path: &str, cancel: &CancelToken) -> MediaResult<FfprobeDocument> {
+        match crate::native::NativeProbe::new().probe_document(path) {
+            Ok(outcome) => Ok(outcome.document),
+            Err(native_error) => match self.ffprobe.get_document(path, cancel) {
+                Ok(document) => Ok(document),
+                Err(_) => Err(native_error),
+            },
+        }
+    }
+
+    /// ffmpeg はネイティブ mux・ネイティブ復号で扱えない入力のフォールバックに
+    /// だけ使う。必要になった時点で解決し、見つからなければその経路のエラーにする。
+    fn resolve_ffmpeg(&self, cancel: &CancelToken) -> MediaResult<MediaTool> {
+        if let Some(tool) = self.ffmpeg_tool.lock().unwrap().clone() {
+            return Ok(tool);
+        }
+        let tool = self.locator.resolve(MediaToolKind::Ffmpeg, cancel)?;
+        *self.ffmpeg_tool.lock().unwrap() = Some(tool.clone());
+        Ok(tool)
     }
 
     /// 書き出し実装を切り替える（`rust-mux` の段階的導入）。
@@ -168,45 +193,40 @@ impl FfmpegExportService {
         let total = plan.clips.len();
         let mut cancelled = false;
 
-        let (ffmpeg, source_probe) =
-            match (|| -> Result<(MediaTool, FfprobeDocument), ClipStepError> {
-                if let Some(progress) = progress {
-                    progress(ExportProgress::preparing(Some(
-                        "元動画の同一性と入力仕様を確認しています".to_string(),
-                    )));
+        let source_probe = match (|| -> Result<FfprobeDocument, ClipStepError> {
+            if let Some(progress) = progress {
+                progress(ExportProgress::preparing(Some(
+                    "元動画の同一性と入力仕様を確認しています".to_string(),
+                )));
+            }
+            let source_probe = self.validate_source(plan, cancel)?;
+            std::fs::create_dir_all(&plan.output_directory)
+                .map_err(|e| ClipStepError::Io(e.to_string()))?;
+            Ok(source_probe)
+        })() {
+            Ok(pair) => pair,
+            Err(ClipStepError::Cancelled) => {
+                return ExportRunResult {
+                    plan_id: plan.plan_id.clone(),
+                    clips: self.with_priming_modes(mark_all_cancelled(plan)),
+                    cancelled: true,
+                    completed_at: Timestamp::now(),
+                };
+            }
+            Err(error) => {
+                let code = error.code();
+                let message = error.message();
+                for clip in &plan.clips {
+                    results.push(failed(clip, code, &message));
                 }
-                let ffmpeg = self
-                    .locator
-                    .resolve(MediaToolKind::Ffmpeg, cancel)
-                    .map_err(ClipStepError::from)?;
-                let source_probe = self.validate_source(plan, cancel)?;
-                std::fs::create_dir_all(&plan.output_directory)
-                    .map_err(|e| ClipStepError::Io(e.to_string()))?;
-                Ok((ffmpeg, source_probe))
-            })() {
-                Ok(pair) => pair,
-                Err(ClipStepError::Cancelled) => {
-                    return ExportRunResult {
-                        plan_id: plan.plan_id.clone(),
-                        clips: self.with_priming_modes(mark_all_cancelled(plan)),
-                        cancelled: true,
-                        completed_at: Timestamp::now(),
-                    };
-                }
-                Err(error) => {
-                    let code = error.code();
-                    let message = error.message();
-                    for clip in &plan.clips {
-                        results.push(failed(clip, code, &message));
-                    }
-                    return ExportRunResult {
-                        plan_id: plan.plan_id.clone(),
-                        clips: self.with_priming_modes(results),
-                        cancelled: false,
-                        completed_at: Timestamp::now(),
-                    };
-                }
-            };
+                return ExportRunResult {
+                    plan_id: plan.plan_id.clone(),
+                    clips: self.with_priming_modes(results),
+                    cancelled: false,
+                    completed_at: Timestamp::now(),
+                };
+            }
+        };
 
         // AAC の直前 access unit を物理保持する計画では、音声だけを事前に
         // 音声のみの MP4 へ複製し、2 本目の入力として時間を正確に置く。
@@ -227,6 +247,7 @@ impl FfmpegExportService {
                         )));
                     }
                     self.clean_stale_priming_audio(progress);
+                    let ffmpeg = self.resolve_ffmpeg(cancel).map_err(ClipStepError::from)?;
                     for stream_index in plan_priming_streams(plan) {
                         let source = self.extract_priming_audio(
                             plan,
@@ -285,7 +306,6 @@ impl FfmpegExportService {
             let result = self.export_clip_with_priming_fallback(
                 plan,
                 clip,
-                &ffmpeg,
                 &source_probe,
                 &priming_audio,
                 priming_unavailable.as_deref(),
@@ -586,7 +606,7 @@ impl FfmpegExportService {
         }
 
         // 切り出したファイルの実際の開始 PTS を読み、必要な区間を含んでいるか確認する。
-        let extracted = match self.ffprobe.get_document(&path, cancel) {
+        let extracted = match self.read_document(&path, cancel) {
             Ok(document) => document,
             Err(error) => {
                 if error.is_cancelled() {
@@ -786,8 +806,7 @@ impl FfmpegExportService {
         }
 
         let probe = self
-            .ffprobe
-            .get_document(source_path, cancel)
+            .read_document(source_path, cancel)
             .map_err(ClipStepError::from)?;
         if probe.primary_video().is_none() {
             return Err(source_changed("元動画に映像ストリームがありません。"));
@@ -814,7 +833,6 @@ impl FfmpegExportService {
         &self,
         plan: &ExportPlan,
         clip: &ExportClip,
-        ffmpeg: &MediaTool,
         source_probe: &FfprobeDocument,
         priming_audio: &HashMap<i32, PrimingAudioSource>,
         index: usize,
@@ -854,7 +872,6 @@ impl FfmpegExportService {
         self.export_clip_inner(
             plan,
             clip,
-            ffmpeg,
             source_probe,
             priming_audio,
             index,
@@ -871,7 +888,6 @@ impl FfmpegExportService {
         &self,
         plan: &ExportPlan,
         clip: &ExportClip,
-        ffmpeg: &MediaTool,
         source_probe: &FfprobeDocument,
         priming_audio: &HashMap<i32, PrimingAudioSource>,
         index: usize,
@@ -992,6 +1008,21 @@ impl FfmpegExportService {
                     Some(0.0),
                 ));
             }
+            let ffmpeg = match self.resolve_ffmpeg(cancel) {
+                Ok(tool) => tool,
+                Err(error) => {
+                    return abort_and_return(
+                        transaction,
+                        failed(
+                            clip,
+                            error_codes::FFMPEG_FAILED,
+                            truncate(&format!(
+                                "ネイティブ mux で扱えず ffmpeg も見つかりません: {error}"
+                            )),
+                        ),
+                    );
+                }
+            };
             let mut stderr = String::new();
             let run = match export_process::run(
                 &ffmpeg.executable_path,
@@ -1235,7 +1266,6 @@ impl FfmpegExportService {
         &self,
         plan: &ExportPlan,
         clip: &ExportClip,
-        ffmpeg: &MediaTool,
         source_probe: &FfprobeDocument,
         priming_audio: &HashMap<i32, PrimingAudioSource>,
         priming_unavailable: Option<&str>,
@@ -1253,7 +1283,6 @@ impl FfmpegExportService {
             return self.export_clip(
                 plan,
                 clip,
-                ffmpeg,
                 source_probe,
                 &empty,
                 index,
@@ -1287,7 +1316,6 @@ impl FfmpegExportService {
             let mut fallback = self.export_clip(
                 plan,
                 &single_input_clip,
-                ffmpeg,
                 source_probe,
                 &empty,
                 index,
@@ -1308,7 +1336,6 @@ impl FfmpegExportService {
         let primed = self.export_clip(
             plan,
             clip,
-            ffmpeg,
             source_probe,
             priming_audio,
             index,
@@ -1343,7 +1370,6 @@ impl FfmpegExportService {
         let mut retried = self.export_clip(
             plan,
             &single_input_clip,
-            ffmpeg,
             source_probe,
             &empty,
             index,

@@ -498,28 +498,25 @@ impl OutputVerifier {
         Ok(self.build_report(level, checks))
     }
 
+    /// ツールの版をレポート用に控える。ffmpeg/ffprobe はフォールバック経路で
+    /// だけ使うので、見つからなくても検証自体は始められる（必要になった時点で
+    /// 解決に失敗した場合はその経路のエラーになる）。
     fn ensure_tools(&self, cancel: &CancelToken) -> MediaResult<()> {
         if !self.tool.lock().unwrap().tool_version.is_empty() {
             return Ok(());
         }
-        let ffmpeg = self
-            .locator
-            .resolve(MediaToolKind::Ffmpeg, cancel)
-            .map_err(|error| match error {
-                MediaError::Cancelled => error,
-                other => {
-                    verification_tool_error(format!("ffmpeg/ffprobe を解決できません: {other}"), "")
-                }
-            })?;
-        let ffprobe = self.ffprobe.resolve(cancel).map_err(|error| match error {
-            MediaError::Cancelled => error,
-            other => {
-                verification_tool_error(format!("ffmpeg/ffprobe を解決できません: {other}"), "")
-            }
-        })?;
+        let ffmpeg = self.locator.resolve(MediaToolKind::Ffmpeg, cancel).ok();
+        let ffprobe = self.ffprobe.resolve(cancel).ok();
         let mut tool = self.tool.lock().unwrap();
-        tool.ffmpeg_tool = Some(ffmpeg.clone());
-        tool.tool_version = format!("ffmpeg {} / ffprobe {}", ffmpeg.version, ffprobe.version);
+        tool.ffmpeg_tool = ffmpeg.clone();
+        tool.tool_version = match (ffmpeg, ffprobe) {
+            (Some(ffmpeg), Some(ffprobe)) => {
+                format!("ffmpeg {} / ffprobe {}", ffmpeg.version, ffprobe.version)
+            }
+            (Some(ffmpeg), None) => format!("ffmpeg {}", ffmpeg.version),
+            (None, Some(ffprobe)) => format!("ffprobe {}", ffprobe.version),
+            (None, None) => "native".to_string(),
+        };
         Ok(())
     }
 
