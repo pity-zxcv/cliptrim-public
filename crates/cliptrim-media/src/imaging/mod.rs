@@ -27,3 +27,12 @@ pub use waveform_native::SymphoniaWaveformService;
 
 #[cfg(test)]
 mod keyframe_bench;
+
+#[cfg(all(test, windows))]
+mod mf_spike;
+
+#[cfg(all(test, windows))]
+mod mf_enum_probe;
+
+#[cfg(all(test, windows))]
+mod mft_spike;

@@ -951,6 +951,7 @@ dependencies = [
  "symphonia",
  "thiserror 2.0.21",
  "uuid",
+ "windows 0.62.2",
  "windows-sys 0.59.0",
 ]
 

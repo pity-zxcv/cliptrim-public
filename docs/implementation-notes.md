@@ -3039,3 +3039,30 @@ pdb 71.1GB・rmeta 27.9GB）。
 運用メモ: 複数 worktree で同時に rust-check を回すとビルドロックで待ちが
 発生しうるが、2 回目以降は依存がキャッシュ済みで軽い。総量は 1 コピー +
 ブランチ差分に留まる。
+
+## N4 調査続き: Media Foundation スパイクで方式が成立（2026-11-25）
+
+HEVC Video Extension 2.5.48.0 がインストール済みで、HEVC デコーダ MFT は
+MFTEnumEx で 1 件登録されている。検証の経緯:
+
+- IMFSourceReader は属性なしでは圧縮サンプルをパススルーし、
+  RGB32 への出力タイプ設定は MF_E_INVALIDMEDIATYPE で失敗する。
+  MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING=1 を属性に付けると復号が動く
+- ただしシーク+1 フレーム読みの方式は 65ms〜1s と不安定（デコーダの
+  追いつき復号が入る）で、サムネイル用途には向かない
+- 正しい方式: sample_table でキーフレームを引き、Annex B に変換して
+  手動でデコーダ MFT に連続投入する（ffmpeg の -skip_frame nokey と同じ
+  コストモデル）。VPS/SPS/PPS は hvcC から各キーフレームの前に付ける
+- このデコーダ MFT は出力バッファを自分で確保しない
+  （MFT_OUTPUT_STREAM_PROVIDES_SAMPLES 無し。NV12 サイズのバッファを
+  こちらで確保して ProcessOutput に渡す）
+
+実測（実素材 1440p・30 キーフレーム）:
+- MFT 手動投入: **9.23ms/キーフレーム**（NV12 復号のみ。変換・スケール無し）
+- 現行本番 ffmpeg+d3d11va: 24.8ms（プロセス起動・スケール・パイプ込みの実測）
+- ffmpeg ソフトウェア: 42.7ms
+
+MFT 方式は変換コストを足しても現行より速い見通し。キーフレームは独立なので
+複数デコーダインスタンスで並列化も効く。これで N4 を MF で実装する根拠が
+揃った（残りの最適化: 出力バッファ使い回し・D3D11 デバイスマネージャ接続で
+ハードウェア直通化の検討）。
