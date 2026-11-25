@@ -858,7 +858,7 @@ impl<'a> PacketAccumulator<'a> {
         let document = &probe.document;
         let mut tracks: Vec<PacketTrack> = Vec::new();
         for stream in &document.streams {
-            let packets = match self.tracks.get(&stream.index) {
+            let packets = match self.tracks.remove(&stream.index) {
                 Some(packets) if !packets.is_empty() => packets,
                 _ => {
                     self.diagnostics.push(format!(
@@ -876,7 +876,7 @@ impl<'a> PacketAccumulator<'a> {
                 .find(|s| s.index == stream.index)
                 .cloned()
                 .unwrap_or_else(|| map_stream(stream));
-            tracks.push(PacketTrack::new(descriptor, packets.clone()));
+            tracks.push(PacketTrack::new(descriptor, packets));
         }
 
         for stream_index in self.tracks.keys() {
