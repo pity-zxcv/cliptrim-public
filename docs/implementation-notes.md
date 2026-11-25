@@ -2931,3 +2931,35 @@ ffmpeg `-c copy` の代替として、shiguredo_mp4 のボックス群を直接�
 - ffmpeg 既定化は差分試験の蓄積後。N2（検証読み取りのネイティブ化）で ffprobe
   依存を減らしてから配布物に反映する
 
+## N2: 検証の出力読み取りをネイティブ化（2026-11-25）
+
+verifier が出力ファイルを読む ffprobe `-show_packets` の 2 経路
+（物理格納 `-ignore_editlist 1` / 提示内容）を、moov のサンプル表から組み立てる
+ネイティブ読み取りに置き換えた（`crates/cliptrim-media/src/export/output_packets.rs`）。
+
+### ffprobe（mov.c）の提示セマンティクス（実測で特定）
+
+- 提示 pts/dts = 物理 - elst の media_time
+- 先頭パケットに skip_samples = media_time - 先頭の物理 pts（正のときだけ。
+  compact 出力では side data として現れる）
+- 終端が media_time 以下のパケットは discard（flags の D。priming パケットがこれ。
+  落ちるのではなく残る。AAC は roll 依存で復号に必要なため）
+- このセマンティクスは ffmpeg 出力・ネイティブ mux 出力のどちらのファイルにも
+  ffprobe が同じように適用する（native 出力で pts=-1488/skip=1488/KD_ を実測確認）
+
+### 検証
+
+- 差分試験 `output_packets_tests.rs`: ffmpeg 書き出し・ネイティブ書き出しの両方で、
+  物理/提示のパケット列（pts/dts/duration/pos/size/flags/skip_samples）が
+  ffprobe 経路と全件一致。前提が合わなければ ffprobe 経路へ戻る fail-safe つき
+- pipeline 統合試験は両書き出しモードで 57 件全件合格
+  （検証自体がネイティブ読み取りを使う状態で通っている）
+- verification_and_removal スイート 5.68s → 4.41s（パケット列挙が ffprobe 2 パス
+  から moov 1 読みに）
+- `powershell -File tools/rust-check.ps1` 合格
+
+### 残っている ffprobe 依存
+
+- 出力の document（ストリームのメタデータ。codec config・geometry 照合用）
+- 元動画の document と差分試験用フォールバック、強検証・境界復号の ffmpeg 実行
+

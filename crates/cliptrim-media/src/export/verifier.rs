@@ -22,6 +22,7 @@ use crate::cancel::CancelToken;
 use crate::error::{MediaError, MediaResult};
 use crate::export::codec_config::{self, Mp4CodecConfig};
 use crate::export::ffprobe::{ExportFfprobe, verification_tool_error};
+use crate::export::output_packets;
 use crate::export::packets::{ExportPacket, SourcePacketTable};
 use crate::export::payload::{self, PayloadRange};
 use crate::export::process::{DEFAULT_VERIFY_TIMEOUT, ExportProcessResult};
@@ -210,10 +211,10 @@ impl OutputVerifier {
                     self.ffprobe.get_document(output_path, cancel)
                 })?;
                 let physical = timings.measure("出力の物理パケット", || {
-                    self.ffprobe.read_packets(output_path, false, true, cancel)
+                    self.read_output_packets(output_path, true, cancel)
                 })?;
                 let presented = timings.measure("出力の提示パケット", || {
-                    self.ffprobe.read_packets(output_path, false, false, cancel)
+                    self.read_output_packets(output_path, false, cancel)
                 })?;
                 Ok(OutputOut {
                     probe,
@@ -433,12 +434,8 @@ impl OutputVerifier {
 
         let (output_probe, physical_packets, presented_packets) = match (|| -> MediaResult<_> {
             let probe = self.ffprobe.get_document(output_path, cancel)?;
-            let physical = self
-                .ffprobe
-                .read_packets(output_path, false, true, cancel)?;
-            let presented = self
-                .ffprobe
-                .read_packets(output_path, false, false, cancel)?;
+            let physical = self.read_output_packets(output_path, true, cancel)?;
+            let presented = self.read_output_packets(output_path, false, cancel)?;
             Ok((probe, physical, presented))
         })() {
             Ok((probe, physical, presented)) => (probe, physical, presented),
@@ -616,6 +613,23 @@ impl OutputVerifier {
     }
 
     /// 元動画のパケット列。MP4 は moov のサンプル表から直接読む
+    /// 出力のパケット列を読む。moov のサンプル表からネイティブに組み立て、
+    /// 前提が合わなければ ffprobe -show_packets へ戻す。
+    fn read_output_packets(
+        &self,
+        output_path: &str,
+        ignore_edit_list: bool,
+        cancel: &CancelToken,
+    ) -> MediaResult<Vec<ExportPacket>> {
+        if !self.force_ffprobe_packet_read
+            && let Some(packets) = output_packets::try_read_packets(output_path, ignore_edit_list)
+        {
+            return Ok(packets);
+        }
+        self.ffprobe
+            .read_packets(output_path, false, ignore_edit_list, cancel)
+    }
+
     /// （ffprobe -show_packets は全 payload を read するため遅い）。
     /// サンプル表を使えない・probe と整合しない場合は ffprobe 経路へ戻す。
     fn read_source_packets(
