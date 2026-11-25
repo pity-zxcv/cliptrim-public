@@ -64,3 +64,73 @@ fn native_keyframe_thumbnails_are_valid() {
     }
     eprintln!("全フレーム健全（寸法・分散）");
 }
+
+/// 10-bit（P010 出力）入力でもサムネイルが健全に生成されること。
+/// 素材は開発用 ffmpeg でその場生成する（配布物には ffmpeg は無いが試験は開発用）。
+#[test]
+fn native_keyframe_thumbnails_support_10bit() {
+    if !enabled() {
+        return;
+    }
+    let dir = std::env::temp_dir().join("cliptrim-mf-10bit");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("test10bit.mp4");
+    if !path.is_file() {
+        let status = std::process::Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=1280x720:rate=60:duration=3",
+                "-c:v",
+                "libx265",
+                "-pix_fmt",
+                "yuv420p10le",
+                "-x265-params",
+                "keyint=30:min-keyint=30",
+                "-tag:v",
+                "hvc1",
+                "-y",
+            ])
+            .arg(&path)
+            .status();
+        if !matches!(status, Ok(s) if s.success()) {
+            eprintln!("ffmpeg が無いので 10-bit 試験を飛ばす（開発環境依存）");
+            return;
+        }
+    }
+    let result = mf_thumbnail::decode_keyframes_native(
+        path.to_str().unwrap(),
+        320,
+        0.0,
+        10.0,
+        &CancelToken::new(),
+    );
+    let frames = result.expect("10-bit 入力で MF 復号の前提が合いません（P010 経路が壊れている）");
+    assert!(!frames.is_empty(), "10-bit でフレームが取れない");
+    for (pts, frame) in &frames {
+        assert_eq!(320, frame.width, "pts={pts}");
+        assert_eq!(180, frame.height, "pts={pts}");
+        // testsrc2 はカラフルなので、壊れた画像でなければ分散が十分ある
+        let mean = frame.bgra_pixels.iter().map(|&b| b as f64).sum::<f64>()
+            / frame.bgra_pixels.len() as f64;
+        let variance = frame
+            .bgra_pixels
+            .iter()
+            .map(|&b| (b as f64 - mean).powi(2))
+            .sum::<f64>()
+            / frame.bgra_pixels.len() as f64;
+        assert!(
+            variance > 100.0,
+            "pts={pts} 分散が低すぎる（壊れた画像の可能性）: {variance}"
+        );
+        assert!(
+            mean > 20.0 && mean < 235.0,
+            "pts={pts} 平均輝度が異常: {mean}"
+        );
+    }
+    eprintln!("10-bit: {} フレーム健全", frames.len());
+}

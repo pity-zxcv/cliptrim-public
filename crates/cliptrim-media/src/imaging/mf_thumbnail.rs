@@ -18,6 +18,14 @@ use cliptrim_core::abstractions::ThumbnailResult;
 use crate::cancel::CancelToken;
 use crate::export::{codec_config, sample_table};
 
+macro_rules! mf_dbg {
+    ($($arg:tt)*) => {
+        if std::env::var("CLIPTRIM_MF_DEBUG").is_ok() {
+            eprintln!($($arg)*);
+        }
+    };
+}
+
 /// 入力タイプに使う HEVC subtype（FourCC "HEVC"）。
 fn hevc_guid() -> windows::core::GUID {
     windows::core::GUID::from_u128(0x43564548_0000_0010_8000_00aa00389b71)
@@ -162,15 +170,45 @@ unsafe fn activate_decoder() -> Option<(IMFTransform, DecoderGuard)> {
     }
 }
 
-/// 出力フレーム。サンプル時刻と NV12 バイト列。
-struct Nv12Frame {
-    data: Vec<u8>,
+/// 出力フレームの画素フォーマット。8-bit 入力は NV12、10-bit 入力は P010。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FrameFormat {
+    Nv12,
+    P010,
 }
 
-/// 出力を引けるだけ引く。ストリーム変更では出力タイプを再設定する。
-unsafe fn drain_output(mft: &IMFTransform, frames: &mut Vec<Nv12Frame>, buffer_size: u32) {
+impl FrameFormat {
+    /// 1 フレームのバイト数。
+    fn buffer_size(&self, width: u64, height: u64) -> u32 {
+        match self {
+            // NV12: Y 1 バイト + UV 合わせて 0.5 バイト/画素
+            FrameFormat::Nv12 => (width * height * 3 / 2) as u32,
+            // P010: 16bit なので NV12 の 2 倍
+            FrameFormat::P010 => (width * height * 3) as u32,
+        }
+    }
+}
+
+/// 出力フレーム。フォーマットとバイト列。フォーマットはストリーム変更で
+/// 途中に変わりうる（10bit 入力は最初 NV12 に見えて drain 時に P010 へ
+/// 切り替わる）のでフレームごとに持つ。
+struct Nv12Frame {
+    data: Vec<u8>,
+    format: FrameFormat,
+}
+
+/// 出力を引けるだけ引く。ストリーム変更では出力タイプを再設定し、
+/// フォーマットを更新する（バッファサイズはフォーマットからその都度計算）。
+unsafe fn drain_output(
+    mft: &IMFTransform,
+    frames: &mut Vec<Nv12Frame>,
+    format: &mut FrameFormat,
+    width: u64,
+    height: u64,
+) {
     unsafe {
         loop {
+            let buffer_size = format.buffer_size(width, height);
             let sample = match MFCreateSample() {
                 Ok(s) => s,
                 Err(_) => break,
@@ -198,7 +236,10 @@ unsafe fn drain_output(mft: &IMFTransform, frames: &mut Vec<Nv12Frame>, buffer_s
                         if buffer.Lock(&mut ptr, None, Some(&mut cur_len)).is_ok() {
                             let data = std::slice::from_raw_parts(ptr, cur_len as usize).to_vec();
                             let _ = buffer.Unlock();
-                            frames.push(Nv12Frame { data });
+                            frames.push(Nv12Frame {
+                                data,
+                                format: *format,
+                            });
                         }
                     }
                 }
@@ -206,15 +247,39 @@ unsafe fn drain_output(mft: &IMFTransform, frames: &mut Vec<Nv12Frame>, buffer_s
                     // ストリーム変更: 出力タイプを選び直す
                     if e.code() == MF_E_TRANSFORM_STREAM_CHANGE {
                         if let Ok(out_type) = mft.GetOutputAvailableType(0, 0) {
+                            if let Ok(sub) = out_type.GetGUID(&MF_MT_SUBTYPE) {
+                                mf_dbg!("mf: stream change -> subtype {sub:?}");
+                                *format = if sub == MFVideoFormat_P010 {
+                                    FrameFormat::P010
+                                } else {
+                                    FrameFormat::Nv12
+                                };
+                            }
                             let _ = mft.SetOutputType(0, &out_type, 0);
                         }
                         continue;
                     }
+                    mf_dbg!("mf: ProcessOutput 終了 code={:?}", e.code());
                     break;
                 }
             }
         }
     }
+}
+
+/// P010（16bit 容器に 10bit が上位詰め）を NV12 レイアウトの 8bit に落とす。
+/// インタリーブ構造は同じなので画素ごとの位落としだけでよい。
+/// sample8 = (raw + 128) >> 8（raw = value10 << 6 なので (value10+2) >> 2 に相当）。
+fn p010_to_nv12(p010: &[u8]) -> Option<Vec<u8>> {
+    if !p010.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(p010.len() / 2);
+    for pair in p010.as_chunks::<2>().0 {
+        let raw = u16::from_le_bytes(*pair) as u32;
+        out.push(((raw + 128) >> 8).min(255) as u8);
+    }
+    Some(out)
 }
 
 /// NV12 を BT.709 limited として BGRA に変換しつつスケールする。
@@ -228,6 +293,8 @@ fn nv12_to_bgra_scaled(
     width: usize,
     height: usize,
     max_width: i32,
+    inner_parallel: bool,
+    bt2020: bool,
 ) -> Option<(Vec<u8>, i32, i32)> {
     if width == 0 || height == 0 || nv12.len() < width * height * 3 / 2 {
         return None;
@@ -252,7 +319,15 @@ fn nv12_to_bgra_scaled(
     let uv_height = height / 2;
 
     // 輝度を出力解像度に面積平均する
-    let luma = box_downscale(y_plane, width, height, width, out_width, out_height)?;
+    let luma = box_downscale(
+        y_plane,
+        width,
+        height,
+        width,
+        out_width,
+        out_height,
+        inner_parallel,
+    )?;
     // 色差は半解像度の平面を、出力の半解像度に面積平均する（U/V インタリーブ）
     let uv_out_width = out_width / 2;
     let uv_out_height = out_height / 2;
@@ -273,6 +348,7 @@ fn nv12_to_bgra_scaled(
             uv_width,
             uv_out_width,
             uv_out_height,
+            inner_parallel,
         )?;
         let v = box_downscale(
             &v_plane,
@@ -281,6 +357,7 @@ fn nv12_to_bgra_scaled(
             uv_width,
             uv_out_width,
             uv_out_height,
+            inner_parallel,
         )?;
         (u, v)
     } else {
@@ -304,13 +381,21 @@ fn nv12_to_bgra_scaled(
                 (0.0, 0.0)
             };
 
-            // BT.709 limited range（Kr=0.2126 Kb=0.0722 の正しい係数。
+            // limited range の係数。BT.709 は Kr=0.2126 Kb=0.0722、
+            // BT.2020 は Kr=0.2627 Kb=0.0593（10-bit HDR 入力で使う）。
             // フルレンジ用の 1.5748/1.8556 とは違う — 色差も 255/224 で
-            // 伸長される）。四捨五入して丸め誤差の偏りを避ける
+            // 伸長される。四捨五入して丸め誤差の偏りを避ける。
+            // 注意: HDR の伝達関数（PQ/HLG）のトーンマッピングはしていない。
+            // 10-bit HDR は構造的には正しいがやや暗く出る（implementation-notes）。
+            let (cr_r, cb_b, cb_g, cr_g) = if bt2020 {
+                (1.6785, 2.1418, 0.1874, 0.6504)
+            } else {
+                (1.7927, 2.1124, 0.2132, 0.5329)
+            };
             let y = (luma - 16.0) * (255.0 / 219.0);
-            let r = y + 1.7927 * v + 0.5;
-            let g = y - 0.2132 * u - 0.5329 * v + 0.5;
-            let b = y + 2.1124 * u + 0.5;
+            let r = y + cr_r * v + 0.5;
+            let g = y - cb_g * u - cr_g * v + 0.5;
+            let b = y + cb_b * u + 0.5;
 
             let base = (oy * out_width + ox) * 4;
             out[base] = b.clamp(0.0, 255.0) as u8;
@@ -332,6 +417,7 @@ fn box_downscale(
     stride: usize,
     out_width: usize,
     out_height: usize,
+    parallel: bool,
 ) -> Option<Vec<u8>> {
     if out_width == 0 || out_height == 0 || width == 0 || height == 0 {
         return None;
@@ -343,43 +429,101 @@ fn box_downscale(
     let y_ratio = height as f64 / out_height as f64;
     let mut out = vec![0u8; out_width * out_height];
 
-    for oy in 0..out_height {
-        let sy_start = oy as f64 * y_ratio;
-        let sy_end = ((oy + 1) as f64 * y_ratio).min(height as f64);
-        let y0 = sy_start.floor() as usize;
-        let y1 = (sy_end.ceil() as usize).min(height);
-        for ox in 0..out_width {
-            let sx_start = ox as f64 * x_ratio;
-            let sx_end = ((ox + 1) as f64 * x_ratio).min(width as f64);
-            let x0 = sx_start.floor() as usize;
-            let x1 = (sx_end.ceil() as usize).min(width);
+    // 出力行は互いに素なので、大きな平面では行バンドで並列化する。
+    // 1440p 輝度の面積平均は画素あたりの読み出しが支配的で、コア数にほぼ比例して縮む。
+    let big_enough = parallel && width * height >= 1_000_000 && out_height >= 16;
+    if !big_enough {
+        for oy in 0..out_height {
+            box_downscale_row(
+                plane,
+                width,
+                height,
+                stride,
+                out_width,
+                x_ratio,
+                y_ratio,
+                oy,
+                &mut out[oy * out_width..(oy + 1) * out_width],
+            );
+        }
+        return Some(out);
+    }
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(8)
+        .min(out_height);
+    let band_rows = out_height.div_ceil(workers);
+    std::thread::scope(|scope| {
+        for (band, chunk) in out.chunks_mut(band_rows * out_width).enumerate() {
+            let row_start = band * band_rows;
+            scope.spawn(move || {
+                for (local_y, row) in chunk.chunks_exact_mut(out_width).enumerate() {
+                    box_downscale_row(
+                        plane,
+                        width,
+                        height,
+                        stride,
+                        out_width,
+                        x_ratio,
+                        y_ratio,
+                        row_start + local_y,
+                        row,
+                    );
+                }
+            });
+        }
+    });
+    Some(out)
+}
 
-            let mut acc = 0.0f64;
-            let mut weight_sum = 0.0f64;
-            for sy in y0..y1 {
-                let wy = (sy_end.min(sy as f64 + 1.0) - sy_start.max(sy as f64)).max(0.0);
-                if wy <= 0.0 {
+/// 面積平均縮小の 1 行分。出力行は独立なので並列化の単位になる。
+#[allow(clippy::too_many_arguments)]
+fn box_downscale_row(
+    plane: &[u8],
+    width: usize,
+    height: usize,
+    stride: usize,
+    out_width: usize,
+    x_ratio: f64,
+    y_ratio: f64,
+    oy: usize,
+    row: &mut [u8],
+) {
+    let sy_start = oy as f64 * y_ratio;
+    let sy_end = ((oy + 1) as f64 * y_ratio).min(height as f64);
+    let y0 = sy_start.floor() as usize;
+    let y1 = (sy_end.ceil() as usize).min(height);
+    for (ox, cell) in row.iter_mut().enumerate().take(out_width) {
+        let sx_start = ox as f64 * x_ratio;
+        let sx_end = ((ox + 1) as f64 * x_ratio).min(width as f64);
+        let x0 = sx_start.floor() as usize;
+        let x1 = (sx_end.ceil() as usize).min(width);
+
+        let mut acc = 0.0f64;
+        let mut weight_sum = 0.0f64;
+        for sy in y0..y1 {
+            let wy = (sy_end.min(sy as f64 + 1.0) - sy_start.max(sy as f64)).max(0.0);
+            if wy <= 0.0 {
+                continue;
+            }
+            for sx in x0..x1 {
+                let wx = (sx_end.min(sx as f64 + 1.0) - sx_start.max(sx as f64)).max(0.0);
+                if wx <= 0.0 {
                     continue;
                 }
-                for sx in x0..x1 {
-                    let wx = (sx_end.min(sx as f64 + 1.0) - sx_start.max(sx as f64)).max(0.0);
-                    if wx <= 0.0 {
-                        continue;
-                    }
-                    let w = wx * wy;
-                    acc += plane[sy * stride + sx] as f64 * w;
-                    weight_sum += w;
-                }
+                let w = wx * wy;
+                acc += plane[sy * stride + sx] as f64 * w;
+                weight_sum += w;
             }
-            let value = if weight_sum > 0.0 {
-                acc / weight_sum + 0.5
-            } else {
-                0.0
-            };
-            out[oy * out_width + ox] = value.clamp(0.0, 255.0) as u8;
         }
+        let value = if weight_sum > 0.0 {
+            acc / weight_sum + 0.5
+        } else {
+            0.0
+        };
+        *cell = value.clamp(0.0, 255.0) as u8;
     }
-    Some(out)
 }
 
 /// 範囲内のキーフレームを MF で復号し、PTS ごとの BGRA サムネイルを返す。
@@ -416,6 +560,7 @@ pub fn decode_keyframes_native(
     let snapshot = codec_config::try_read(path)?;
     let video = snapshot.videos.first()?;
     if !video.parsed || !(video.format == "hev1" || video.format == "hvc1") {
+        mf_dbg!("mf: codec_config 不合 format={}", video.format);
         return None;
     }
     let parameter_sets = extract_parameter_sets(&video.config_bytes);
@@ -435,7 +580,10 @@ pub fn decode_keyframes_native(
 
         // 寸法は hvcC の SPS から読む。デコーダは入力タイプのフレームサイズが
         // 無いと出力タイプを確定できない（MF_E_ATTRIBUTENOTFOUND）。
-        let (w32, h32) = sps_dimensions(&video.config_bytes)?;
+        let Some((w32, h32)) = sps_dimensions(&video.config_bytes) else {
+            mf_dbg!("mf: sps_dimensions が読めない");
+            return None;
+        };
         let input_type = MFCreateMediaType().ok()?;
         input_type
             .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
@@ -447,12 +595,25 @@ pub fn decode_keyframes_native(
         mft.SetInputType(0, &input_type, 0).ok()?;
         let out_type = mft.GetOutputAvailableType(0, 0).ok()?;
         mft.SetOutputType(0, &out_type, 0).ok()?;
+        // 出力フォーマットを subtype で判別する。NV12（8bit）と P010（10bit）
+        // 以外が来たら前提外なので ffmpeg 経路へ戻す。なお初回は入力処理前の
+        // 既定が返るだけで、10bit 入力は drain 時のストリーム変更で P010 に
+        // 切り替わる（drain_output が追跡する）
+        let subtype = out_type.GetGUID(&MF_MT_SUBTYPE).ok()?;
+        mf_dbg!("mf: output subtype = {subtype:?}");
+        let mut format = if subtype == MFVideoFormat_NV12 {
+            FrameFormat::Nv12
+        } else if subtype == MFVideoFormat_P010 {
+            FrameFormat::P010
+        } else {
+            mf_dbg!("mf: 未対応の subtype");
+            return None;
+        };
         let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
         let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
 
         let width = w32 as u64;
         let height = h32 as u64;
-        let nv12_size = (width * height * 3 / 2) as u32;
         let mut frames: Vec<Nv12Frame> = Vec::new();
         let mut file = std::fs::File::open(path).ok()?;
         let mut buffer = Vec::new();
@@ -496,17 +657,26 @@ pub fn decode_keyframes_native(
                 match mft.ProcessInput(0, &sample, 0) {
                     Ok(()) => break,
                     Err(e) if e.code() == MF_E_NOTACCEPTING => {
-                        drain_output(&mft, &mut frames, nv12_size);
+                        drain_output(&mft, &mut frames, &mut format, width, height);
                     }
-                    Err(_) => return None,
+                    Err(e) => {
+                        mf_dbg!("mf: ProcessInput 失敗 key={k} code={:?}", e.code());
+                        return None;
+                    }
                 }
             }
-            drain_output(&mft, &mut frames, nv12_size);
+            let before_drain = frames.len();
+            drain_output(&mft, &mut frames, &mut format, width, height);
+            mf_dbg!(
+                "mf: key={k} 投入後 frames {} -> {}",
+                before_drain,
+                frames.len()
+            );
         }
         let _ = mft.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0);
         for _ in 0..64 {
             let before = frames.len();
-            drain_output(&mft, &mut frames, nv12_size);
+            drain_output(&mft, &mut frames, &mut format, width, height);
             if frames.len() == before {
                 break;
             }
@@ -514,22 +684,75 @@ pub fn decode_keyframes_native(
 
         if frames.len() != keys.len() {
             // 数が合わないときは対応付けが危険なので ffmpeg 経路へ
+            mf_dbg!(
+                "mf: フレーム数不一致 {} vs keys {}",
+                frames.len(),
+                keys.len()
+            );
             return None;
         }
 
-        let mut results = HashMap::with_capacity(keys.len());
-        for (frame, &k) in frames.iter().zip(keys.iter()) {
-            let entry = track.sample_at(k);
-            let (bgra, w, h) =
-                nv12_to_bgra_scaled(&frame.data, width as usize, height as usize, max_width)?;
-            results.insert(
+        // 変換はフレーム間で独立。束があるときはフレーム横で並列化する
+        // （フレーム内の並列化はバッチが小さいときだけ有効化して過剰スレッドを避ける）。
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .min(8);
+        let frames_ref = &frames;
+        let convert_one = |index: usize| -> Option<(i64, ThumbnailResult)> {
+            let frame = &frames_ref[index];
+            let entry = track.sample_at(keys[index]);
+            let inner_parallel = frames_ref.len() < 4;
+            // P010（10-bit）は上位バイトが 10bit 値の上位 8bit に相当するので、
+            // 丸めつきで 8bit 化すればレイアウトは NV12 と同じ。色行列は
+            // HDR 収録の一般系である BT.2020 を使う（BT.709 の 10bit は稀）。
+            let (nv12, bt2020) = match frame.format {
+                FrameFormat::Nv12 => (std::borrow::Cow::Borrowed(&frame.data[..]), false),
+                FrameFormat::P010 => (std::borrow::Cow::Owned(p010_to_nv12(&frame.data)?), true),
+            };
+            let (bgra, w, h) = nv12_to_bgra_scaled(
+                &nv12,
+                width as usize,
+                height as usize,
+                max_width,
+                inner_parallel,
+                bt2020,
+            )?;
+            Some((
                 entry.pts,
                 ThumbnailResult {
                     bgra_pixels: bgra,
                     width: w,
                     height: h,
                 },
-            );
+            ))
+        };
+        let results_list: Vec<Option<(i64, ThumbnailResult)>> = if frames.len() >= 4 {
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let slots: Vec<std::sync::Mutex<Option<(i64, ThumbnailResult)>>> = (0..frames.len())
+                .map(|_| std::sync::Mutex::new(None))
+                .collect();
+            std::thread::scope(|scope| {
+                for _ in 0..workers.min(frames.len()) {
+                    scope.spawn(|| {
+                        loop {
+                            let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if index >= frames_ref.len() {
+                                return;
+                            }
+                            *slots[index].lock().unwrap() = convert_one(index);
+                        }
+                    });
+                }
+            });
+            slots.into_iter().map(|s| s.into_inner().unwrap()).collect()
+        } else {
+            (0..frames.len()).map(convert_one).collect()
+        };
+        let mut results = HashMap::with_capacity(keys.len());
+        for item in results_list {
+            let (pts, thumbnail) = item?;
+            results.insert(pts, thumbnail);
         }
         Some(results)
     }
