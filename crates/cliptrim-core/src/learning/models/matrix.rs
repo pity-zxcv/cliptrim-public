@@ -17,7 +17,8 @@ pub struct SegmentMatrix<'a> {
     features: &'a RecordingFeatures,
     /// 層 A の対数オッズ（`row_count` と同じ長さ）。
     prior_log_odds: Vec<f64>,
-    rows: Vec<Vec<f64>>,
+    values: Vec<f64>,
+    row_count: usize,
 }
 
 impl<'a> SegmentMatrix<'a> {
@@ -25,13 +26,18 @@ impl<'a> SegmentMatrix<'a> {
     pub fn create(features: &'a RecordingFeatures, prior_log_odds: Option<&[f64]>) -> Self {
         let row_count = features.segment_count();
         let column_count = features::feature_count() + 1;
-        let mut rows = Vec::with_capacity(row_count);
+        let mut values = Vec::with_capacity(row_count * column_count);
         let mut prior = vec![0.0; row_count];
 
-        for (row, source) in features.rows.iter().enumerate() {
-            let mut values = vec![0.0; column_count];
+        for (row, source) in features
+            .values
+            .chunks_exact(features.column_count)
+            .enumerate()
+        {
+            let start = values.len();
+            values.resize(start + column_count, 0.0);
             for (i, &value) in source.iter().enumerate() {
-                values[i] = f64::from(value);
+                values[start + i] = f64::from(value);
             }
 
             let mut log_odds = prior_log_odds
@@ -42,14 +48,14 @@ impl<'a> SegmentMatrix<'a> {
             }
 
             prior[row] = log_odds;
-            values[column_count - 1] = log_odds;
-            rows.push(values);
+            values[start + column_count - 1] = log_odds;
         }
 
         Self {
             features,
             prior_log_odds: prior,
-            rows,
+            values,
+            row_count,
         }
     }
 
@@ -65,7 +71,7 @@ impl<'a> SegmentMatrix<'a> {
 
     /// 行数（セグメント数）。
     pub fn row_count(&self) -> usize {
-        self.rows.len()
+        self.row_count
     }
 
     /// 列数（特徴量 ＋ 1）。
@@ -80,6 +86,8 @@ impl<'a> SegmentMatrix<'a> {
 
     /// `row` 行目の値（変更してはいけない）。
     pub fn row(&self, row: usize) -> &[f64] {
-        &self.rows[row]
+        let column_count = self.column_count();
+        let start = row * column_count;
+        &self.values[start..start + column_count]
     }
 }

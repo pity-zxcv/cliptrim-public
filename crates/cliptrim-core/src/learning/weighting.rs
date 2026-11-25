@@ -40,7 +40,16 @@ impl SegmentWeighting {
         recording_index: usize,
         total_recordings: usize,
     ) -> Vec<f64> {
-        let count = labels[recording_index].len();
+        self.build_recording(&labels[recording_index], recording_index, total_recordings)
+    }
+
+    pub(crate) fn build_recording(
+        &self,
+        recording_labels: &[bool],
+        recording_index: usize,
+        total_recordings: usize,
+    ) -> Vec<f64> {
+        let count = recording_labels.len();
         let mut result = vec![0.0; count];
         if count == 0 {
             return result;
@@ -48,7 +57,7 @@ impl SegmentWeighting {
 
         let mut positives = 0usize;
         let mut negatives = 0usize;
-        for &label in &labels[recording_index] {
+        for &label in recording_labels {
             if label {
                 positives += 1;
             } else {
@@ -80,7 +89,7 @@ impl SegmentWeighting {
 
         for (i, weight) in result.iter_mut().enumerate() {
             *weight = normalizer
-                * if labels[recording_index][i] {
+                * if recording_labels[i] {
                     positive_class_weight
                 } else {
                     negative_class_weight

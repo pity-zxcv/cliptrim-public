@@ -8,6 +8,7 @@
 //! - 採用したモデルは `ModelStore` の世代の鎖へ積む。CV のクリップ再現率が現行を
 //!   `REJECTION_MARGIN` 以上下回ったら採用しない（据え置き）。
 
+use std::fmt::Write as _;
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -184,8 +185,7 @@ impl LearningTrainer {
     /// 学習の中身。`Ok` は入力の印、`Err` は train_once が返す値（キャンセル・失敗=false）。
     fn train_core(&self, is_cancelled: &dyn Fn() -> bool) -> Result<String, bool> {
         let all = self.examples.load_all();
-        let examples: Vec<LearningExample> =
-            all.iter().filter(|e| e.is_trainable()).cloned().collect();
+        let examples: Vec<&LearningExample> = all.iter().filter(|e| e.is_trainable()).collect();
         if examples.len() < MINIMUM_EXAMPLES {
             self.write(&format!(
                 "train: 学習例が {} 本（最低 {} 本）なので学習しません",
@@ -196,8 +196,8 @@ impl LearningTrainer {
         }
 
         let mut signals: Vec<BaseSignals> = Vec::with_capacity(examples.len());
-        let mut used: Vec<LearningExample> = Vec::with_capacity(examples.len());
-        for example in &examples {
+        let mut used: Vec<&LearningExample> = Vec::with_capacity(examples.len());
+        for example in examples {
             if is_cancelled() {
                 return Err(false);
             }
@@ -211,7 +211,7 @@ impl LearningTrainer {
                     continue;
                 }
                 Some(signal) => {
-                    used.push(example.clone());
+                    used.push(example);
                     signals.push(signal);
                 }
             }
@@ -230,8 +230,10 @@ impl LearningTrainer {
             return Err(false);
         }
 
-        let core_examples: Vec<cliptrim_core::learning::LearningExample> =
-            used.iter().map(convert::to_core_example).collect();
+        let core_examples: Vec<cliptrim_core::learning::LearningExample> = used
+            .iter()
+            .map(|example| convert::to_core_example(example))
+            .collect();
         let input = TrainingInput::from(core_examples, signals);
         let current = self.load_current_model();
         let core_current = current.as_ref().map(convert::to_core_model);
@@ -303,7 +305,7 @@ impl LearningTrainer {
         for example in sorted {
             // C# は JsonSerializer.Serialize(example)。フィールドが同じ形なので
             // Debug 表現でも「変わったかどうか」の判定には十分安定する。
-            builder.push_str(&format!("{example:?}"));
+            write!(builder, "{example:?}").expect("String への書き込みは失敗しない");
             builder.push(if self.features.exists(&example.source_sha256) {
                 '1'
             } else {

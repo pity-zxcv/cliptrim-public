@@ -125,13 +125,9 @@ impl LogisticModel {
         }
 
         let dimension = features::feature_count() + 1;
-        let mut design: Vec<Vec<f64>> = Vec::with_capacity(2048);
+        let mut design: Vec<f64> = Vec::with_capacity(2048 * dimension);
         let mut targets: Vec<f64> = Vec::with_capacity(2048);
         let mut row_weights: Vec<f64> = Vec::with_capacity(2048);
-
-        let mut positives = 0.0;
-        let mut negatives = 0.0;
-        let mut total = 0.0;
 
         for recording in 0..matrices.len() {
             let matrix = &matrices[recording];
@@ -148,25 +144,59 @@ impl LogisticModel {
                     continue;
                 }
 
-                let mut values = vec![0.0; dimension];
                 let source = matrix.row(row);
                 let copy = dimension.min(source.len());
-                values[..copy].copy_from_slice(&source[..copy]);
+                let start = design.len();
+                design.resize(start + dimension, 0.0);
+                design[start..start + copy].copy_from_slice(&source[..copy]);
 
                 let target = if recording_labels[row] { 1.0 } else { 0.0 };
-                design.push(values);
                 targets.push(target);
                 row_weights.push(weight);
-                if target > 0.5 {
-                    positives += weight;
-                } else {
-                    negatives += weight;
-                }
-                total += weight;
             }
         }
 
-        if design.is_empty() || total <= 0.0 {
+        Self::train_flat(
+            &mut design,
+            &targets,
+            &row_weights,
+            l2,
+            minimum_examples,
+            matrices.len(),
+        )
+    }
+
+    pub(crate) fn train_flat(
+        design: &mut [f64],
+        targets: &[f64],
+        row_weights: &[f64],
+        l2: f64,
+        minimum_examples: usize,
+        recording_count: usize,
+    ) -> Option<Self> {
+        if recording_count < minimum_examples {
+            return None;
+        }
+        let dimension = features::feature_count() + 1;
+        if targets.len() != row_weights.len() || design.len() != targets.len() * dimension {
+            return None;
+        }
+
+        let mut positives = 0.0;
+        let mut negatives = 0.0;
+        let mut total = 0.0;
+        for row in 0..targets.len() {
+            let weight = row_weights[row];
+            let target = targets[row];
+            if target > 0.5 {
+                positives += weight;
+            } else {
+                negatives += weight;
+            }
+            total += weight;
+        }
+
+        if targets.is_empty() || total <= 0.0 {
             return None;
         }
         if !(positives > 0.0) || !(negatives > 0.0) {
@@ -177,7 +207,7 @@ impl LogisticModel {
         let mut mean = vec![0.0; dimension];
         let mut scale = vec![0.0; dimension];
         let mut weight_sum = 0.0;
-        for (row, values) in design.iter().enumerate() {
+        for (row, values) in design.chunks_exact(dimension).enumerate() {
             let weight = row_weights[row];
             weight_sum += weight;
             for i in 0..dimension {
@@ -190,7 +220,7 @@ impl LogisticModel {
         }
 
         let mut variance = vec![0.0; dimension];
-        for (row, values) in design.iter().enumerate() {
+        for (row, values) in design.chunks_exact(dimension).enumerate() {
             let weight = row_weights[row];
             for i in 0..dimension {
                 let delta = values[i] - mean[i];
@@ -204,7 +234,7 @@ impl LogisticModel {
         }
 
         // 標準化した値へ置き換える（IRLS で繰り返し使う）。
-        for values in design.iter_mut() {
+        for values in design.chunks_exact_mut(dimension) {
             for i in 0..dimension {
                 values[i] = (values[i] - mean[i]) / scale[i];
             }
@@ -229,7 +259,7 @@ impl LogisticModel {
             hessian.iter_mut().for_each(|v| *v = 0.0);
             gradient.iter_mut().for_each(|v| *v = 0.0);
 
-            for (row, values) in design.iter().enumerate() {
+            for (row, values) in design.chunks_exact(dimension).enumerate() {
                 let weight = row_weights[row];
                 if !(weight > 0.0) {
                     continue;
@@ -270,14 +300,8 @@ impl LogisticModel {
 
             // 行探索: 罰則つき対数尤度が増えるまで幅を半分にする。
             // direction は書き換えず、試行点は trial に作る。
-            let current = penalized_log_likelihood(
-                &design,
-                &targets,
-                &row_weights,
-                &parameters,
-                l2,
-                dimension,
-            );
+            let current =
+                penalized_log_likelihood(design, targets, row_weights, &parameters, l2, dimension);
             let mut step = 1.0;
             let mut improved = false;
             for _attempt in 0..MAXIMUM_LINE_SEARCH_STEPS {
@@ -290,14 +314,8 @@ impl LogisticModel {
                     };
                 }
 
-                let next = penalized_log_likelihood(
-                    &design,
-                    &targets,
-                    &row_weights,
-                    &trial,
-                    l2,
-                    dimension,
-                );
+                let next =
+                    penalized_log_likelihood(design, targets, row_weights, &trial, l2, dimension);
                 if next > current + 1e-12 {
                     parameters.copy_from_slice(&trial);
                     improved = true;
@@ -361,7 +379,7 @@ impl SegmentScorer for LogisticModel {
 
 /// L2 罰則つきの対数尤度。行探索の受理判定にだけ使う（勾配は別途計算する）。
 fn penalized_log_likelihood(
-    design: &[Vec<f64>],
+    design: &[f64],
     targets: &[f64],
     row_weights: &[f64],
     parameters: &[f64],
@@ -370,7 +388,7 @@ fn penalized_log_likelihood(
 ) -> f64 {
     let intercept = parameters[dimension];
     let mut result = 0.0;
-    for (row, values) in design.iter().enumerate() {
+    for (row, values) in design.chunks_exact(dimension).enumerate() {
         let weight = row_weights[row];
         if !(weight > 0.0) {
             continue;

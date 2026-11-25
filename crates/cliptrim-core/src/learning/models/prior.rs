@@ -120,6 +120,12 @@ impl PositionPrior {
     ///
     /// `examples` と `signals` は同じ並び。`is_trainable` が真のものだけが「層 A を作った例」に数えられる。
     pub fn train(examples: &[LearningExample], signals: &[BaseSignals]) -> Self {
+        let example_refs: Vec<&LearningExample> = examples.iter().collect();
+        let signal_refs: Vec<&BaseSignals> = signals.iter().collect();
+        Self::train_refs(&example_refs, &signal_refs)
+    }
+
+    pub(crate) fn train_refs(examples: &[&LearningExample], signals: &[&BaseSignals]) -> Self {
         let length = examples.len().min(signals.len());
         let mut from_end_keep: Vec<i64> = Vec::new();
         let mut from_end_total: Vec<i64> = Vec::new();

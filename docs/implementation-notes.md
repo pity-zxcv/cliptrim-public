@@ -2533,3 +2533,89 @@ mpv 子 HWND を動かすタイムライン描画が変わらず走っている�
 - 提案ありの経路は U3 と同じく実データでは未確認（学習例が少ない）
 
 D:\obs の実素材は読み取り専用で使い、削除・移動・上書き・保存はしていない。
+## 0al. Rust P1: core・learn の整理と高速化（2026-11-25）
+
+対象は `crates/cliptrim-core` と `crates/cliptrim-learn`。C# 側 `src/`・`tests/ClipTrim.*` と、担当外の Rust crate には触れていない。Cargo.lock も変えていない。
+
+### 計測方法
+
+`crates/cliptrim-core/benches/performance.rs` を足し、`harness = false` の手動ベンチにした。wall-clock と、global allocator を包んで数えた割り当て交通量（live bytes ではなく要求 bytes の合計）・割り当て回数を、通常は 3 round の中央値で出す。合成データなので入力は決定的。時間は同じマシン上で他の worktree の cargo build/test が動いていた影響を受けるが、割り当て bytes・回数は入力が同じなら決定的なので、主な判定材料にした。
+
+学習の既定条件は 30 本 × 120 秒、GBDT 200 本上限、復号パラメーター格子 108 点。scaling は 40 秒・GBDT 10 本・格子 1 点で 20/40/80/160 本、wide は GBDT 2 本・格子 1 点で 100/200/400/800 本。wide は 800 本が 152 秒掛かるため 1 round のみ。変更前は並列化が無かったので、変更前の train/scaling は逐次相当、変更後は既定（交差検証あり並列）である。逐次だけの比較は train-default の sequential 行に分けてある。
+
+### 学習時間と割り当て（変更前 → 変更後）
+
+`train_default_n30_s120`（時間 ms / 割り当て bytes / 割り当て回数、1 round あたり）:
+
+| 条件 | 変更前 | 変更後 | 変化 |
+| --- | ---: | ---: | ---: |
+| 既定（交差検証あり並列） | 8768.639 / 1,792,275,875 / 1,081,507（逐次相当） | 1202.308 / 228,654,647 / 217,984 | 時間 86.3% 減・bytes 87.2% 減・回数 79.8% 減 |
+| 逐次オプション | 同上 | 5912.970 / 116,387,461 / 217,584 | 時間 32.6% 減・bytes 93.5% 減 |
+
+`train_scaling_n{本数}_s40_t10`（GBDT 10 本、格子 1 点、変更後は既定の並列）:
+
+| 本数 | 変更前 ms / bytes / 回数 | 変更後 ms / bytes / 回数 | 時間 | bytes |
+| --- | ---: | ---: | ---: | ---: |
+| 20 | 710.936 / 228,268,940 / 204,295 | 102.774 / 37,136,440 / 21,418 | 85.5% 減 | 83.7% 減 |
+| 40 | 2878.749 / 886,005,448 / 667,849 | 389.797 / 84,073,444 / 56,379 | 86.5% 減 | 90.5% 減 |
+| 80 | 14481.107 / 3,517,033,168 / 2,371,829 | 1539.893 / 202,680,008 / 165,802 | 89.4% 減 | 94.2% 減 |
+| 160 | 67616.336 / 14,013,872,032 / 8,883,429 | 5900.650 / 515,465,712 / 540,609 | 91.3% 減 | 96.3% 減 |
+
+`train_scaling_wide_n{本数}_s40_t2`（変更後のみ、1 round）:
+
+| 本数 | ms | bytes | 割り当て回数 |
+| --- | ---: | ---: | ---: |
+| 100 | 2369.201 | 264,594,966 | 239,238 |
+| 200 | 8896.560 | 654,850,824 | 803,557 |
+| 400 | 36,291.328 | 1,672,586,416 | 2,898,483 |
+| 800 | 152,325.048 | 4,711,515,568 | 10,944,863 |
+
+本数を 2 倍にすると時間は 3.76×・4.08×・4.20×、割り当て回数は 3.36×・3.61×・3.78×だった。現在の交差検証は各録画を 1 本ずつ抜く leave-one-out で、折数 n × 各折の学習行数 n が効くため、計算量はほぼ O(n²) のままである。bytes の伸びが 2.5〜2.8×に留まるのは、大きな行バッファを worker 内で使い回しているためで、演算量自体が減ったわけではない。800 本でも GBDT 2 本・格子 1 点で 152 秒なので、数千本ではこのままでは実用的でない。グループ化 CV・近似・学習間引きなどは結果を変えるため今回の範囲外とし、残課題にする。
+
+### その他のホットパス（変更前 → 変更後）
+
+| ベンチ | 変更前 ms / bytes / 回数 | 変更後 ms / bytes / 回数 | 結果 |
+| --- | ---: | ---: | --- |
+| `feature_extract_s180` | 0.960083 / 1,449,712 / 464 | 0.570017 / 1,445,560 / 291 | 時間 40.6% 減・回数 37.3% 減 |
+| `position_prior_train_n200_s120` | 0.183050 / 119,904 / 460 | 0.107720 / 123,104 / 462 | 時間 41.2% 減。bytes は差ほど変わらない |
+| `proposal_open_warm_s120` | 0.750215 / 1,150,696 / 316 | 0.500495 / 1,150,696 / 316 | 時間 33.3% 減。割り当ては同じ |
+| `proposal_score_decode_s120` | 0.124089 / 182,448 / 25 | 0.137148 / 182,448 / 25 | 割り当て不変。時間は悪化幅が計測ばらつき程度なので効果なし |
+| `save_plan_static_with_index_clone` | 0.702117 / 4,940,089 / 93 | 0.285013 / 2,471,709 / 65 | 時間 59.4% 減・bytes 50.0% 減 |
+| `save_plan_reuse_builder` | 0.003188 / 1,953 / 36 | 0.003082 / 1,953 / 36 | 変化なし（既に十分小さい） |
+| `planner_snap_and_count` | 0.000053 / 0 / 0 | 0.000046 / 0 / 0 | 割り当ては元から 0 |
+
+### 変えたところ
+
+- 計測基盤: `performance.rs` を追加。依存は増やさず、global allocator を包んで bytes・回数を取る
+- 特徴量と行列: `RecordingFeatures` を `Vec<Vec<f32>>` から行優先の平坦な `Vec<f32>` に、`SegmentMatrix` も平坦な `Vec<f64>` にした。行アクセスは従来どおりスライスで、特徴量の計算式・順序は変えていない
+- logistic / GBDT: 学習入力を行ごとの `Vec` ではなく平坦な design matrix として受け取り、標準化を in-place にした。IRLS の行探索・勾配・ヘッセ行列の加算順は変えていない
+- GBDT: 残差・ヒストグラム bin・分割用の行 index/scratch・木ノード配列・bin 集計配列を再利用する。bin のメモリ配置だけ feature-major にして連続アクセスにしたが、分裂候補の走査順・加算順は変えていない。分割は安定分割で、従来の左右 Vec と同じ行順に保つ
+- 学習器: ラベル（keep mask）を学習全体で 1 回だけ作り、重み計算にも同じものを使う。`PositionPrior` 学習では `LearningExample` / `BaseSignals` を clone せず参照で渡す
+- 学習器: fold ごとの平坦な design/target/weight/bin を worker ごとに使い回す。復号格子の探索では `scale_to_unit` を候補ループの外に出し、actual ranges の clone もやめた
+- 交差検証: scoped thread と `AtomicUsize` で fold を動的に割り当て、結果は fold 番号の固定位置へ併合する。既定は並列、`TrainerOptions::parallelize_cross_validation = false` で逐次にできる
+- `ExportPlanBuilder`: `PacketIndex` を builder と planner で二重に持っていた clone をやめ、planner 側だけにした
+- `cliptrim-learn`: 学習に使う `LearningExample` の clone をやめ、入力 fingerprint では `format!` の一時文字列を避けた
+
+### 並列と bit 一致
+
+`trainer_tests` に `交差検証の並列と逐次はbit一致する` を 1 件足した（14 → 15 件）。既存の `直列の交差検証は何度走らせても完全に同じ結果になる` と併せて、直列実行の決定性と並列/逐次一致を固定する。
+
+追加した試験は評価指標だけでなく、採用モデルの係数・木・復号パラメーターまで f64 の bit を比べる。fold は独立に計算し、動的に取り出した順ではなく fold 番号順の固定位置へ書くので、worker 数や進行速度で結果が変わらない。release の `trainer_tests` は 15/15 pass。
+
+### 効果がなかった・採用しなかったもの
+
+- worker 数を 8 に上限設定する試み: n160/t10 で bytes は 515MB → 316MB に減ったが、時間は 5.90s → 7.03s に悪化した。メモリを優先する根拠だけでは一律に決められないので、今回は `available_parallelism` を上限なく使う形に留めた。並列時の割り当て traffic が逐次より多い主因は、worker ごとの design/bin scratch である
+- `proposal_score_decode` と `save_plan_reuse_builder` は既に割り当てが小さく、今回の変更で有意な差は出なかった
+- 時間の round には他 worktree の cargo によるばらつきがあった。例えば並列 train は 1.13〜1.33 秒程度で動くが、割り当て bytes/回数は round 間で一致したため、性能表では中央値を使った
+
+### 試験・差分試験
+
+`powershell -File tools/rust-check.ps1`: 合格。build 警告 0・clippy `-D warnings`・fmt・workspace test は 62 スイート 765 件すべて pass だった（合格条件の 764 件を下回らない）。release では `trainer_tests` 15/15、`differential_tests` 4/4 pass。
+
+`CLIPTRIM_MEDIA_TESTS=1` の `cargo test -p cliptrim-cli --test differential --release -- --nocapture` は 7 件とも exit 上は pass だが、実際の比較は全件 SKIP だった。この worktree には `.dotnet/dotnet.exe` と `src/ClipTrim.Cli/bin/Debug/net10.0/cliptrim.dll` が無く、system の `C:\Program Files\dotnet\dotnet.exe` には runtime だけで SDK が無い（global.json は 10.0.403 を要求、installed SDKs は 0）。ffmpeg と実素材 `D:\obs` はあるが、C# CLI を用意できないため差分は本体側で再実行が必要。
+
+### 残課題
+
+- leave-one-out CV の O(n²) は変えていない。800 本で GBDT 2 本・格子 1 点でも 152 秒なので、数百〜数千本では根本対応が必要。ただし CV の分割や近似を変えると学習結果が変わるため、今回の bit 一致の範囲では直せない
+- 並列時は worker ごとの scratch が効き、割り当て traffic と live memory が逐次より大きい。worker 数・アフォーダンスを入力規模で調整する余地がある
+- 学習本体以外では `proposal_score_decode` の割り当ては小さいが、まだ decode ごとに mask/backtracking Vec を作っている。録画を開いたときの待ち時間をさらに削るなら、decoder に再利用バッファを持たせる余地がある

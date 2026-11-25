@@ -313,11 +313,9 @@ impl BoostedTrees {
         }
 
         let dimension = features::feature_count() + 1;
-        let mut values: Vec<Vec<f64>> = Vec::with_capacity(2048);
+        let mut design: Vec<f64> = Vec::with_capacity(2048 * dimension);
         let mut targets: Vec<f64> = Vec::with_capacity(2048);
         let mut row_weights: Vec<f64> = Vec::with_capacity(2048);
-        let mut positives = 0.0;
-        let mut total = 0.0;
 
         for recording in 0..matrices.len() {
             let matrix = &matrices[recording];
@@ -334,21 +332,61 @@ impl BoostedTrees {
                     continue;
                 }
 
-                let mut vector = vec![0.0; dimension];
                 let source = matrix.row(row);
                 let copy = dimension.min(source.len());
-                vector[..copy].copy_from_slice(&source[..copy]);
+                let start = design.len();
+                design.resize(start + dimension, 0.0);
+                design[start..start + copy].copy_from_slice(&source[..copy]);
 
                 let target = if recording_labels[row] { 1.0 } else { 0.0 };
-                values.push(vector);
                 targets.push(target);
                 row_weights.push(weight);
-                positives += target * weight;
-                total += weight;
             }
         }
 
-        if values.is_empty() || total <= 0.0 {
+        let mut bins = Vec::new();
+        Self::train_flat(
+            &mut design,
+            &targets,
+            &row_weights,
+            &mut bins,
+            learning_rate,
+            maximum_trees,
+            maximum_depth,
+            minimum_examples,
+            matrices.len(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn train_flat(
+        design: &mut [f64],
+        targets: &[f64],
+        row_weights: &[f64],
+        bins: &mut Vec<i32>,
+        learning_rate: f64,
+        maximum_trees: usize,
+        maximum_depth: usize,
+        minimum_examples: usize,
+        recording_count: usize,
+    ) -> Option<Self> {
+        if recording_count < minimum_examples {
+            return None;
+        }
+        let dimension = features::feature_count() + 1;
+        if targets.len() != row_weights.len() || design.len() != targets.len() * dimension {
+            return None;
+        }
+
+        let mut positives = 0.0;
+        let mut total = 0.0;
+        for row in 0..targets.len() {
+            positives += targets[row] * row_weights[row];
+            total += row_weights[row];
+        }
+
+        let row_count = design.len() / dimension;
+        if row_count == 0 || total <= 0.0 {
             return None;
         }
         if !(positives > 0.0) || !(total - positives > 0.0) {
@@ -358,7 +396,7 @@ impl BoostedTrees {
         // ---- 標準化 ----
         let mut mean = vec![0.0; dimension];
         let mut scale = vec![0.0; dimension];
-        for (row, vector) in values.iter().enumerate() {
+        for (row, vector) in design.chunks_exact(dimension).enumerate() {
             let weight = row_weights[row];
             for i in 0..dimension {
                 mean[i] += vector[i] * weight;
@@ -370,7 +408,7 @@ impl BoostedTrees {
         }
 
         let mut variance = vec![0.0; dimension];
-        for (row, vector) in values.iter().enumerate() {
+        for (row, vector) in design.chunks_exact(dimension).enumerate() {
             let weight = row_weights[row];
             for i in 0..dimension {
                 let delta = vector[i] - mean[i];
@@ -383,23 +421,21 @@ impl BoostedTrees {
             scale[i] = if sigma > 1e-9 { sigma } else { 1.0 };
         }
 
-        let mut design: Vec<Vec<f64>> = Vec::with_capacity(values.len());
-        for vector in &values {
-            let mut standardized = vec![0.0; dimension];
+        for vector in design.chunks_exact_mut(dimension) {
             for i in 0..dimension {
-                standardized[i] = (vector[i] - mean[i]) / scale[i];
+                vector[i] = (vector[i] - mean[i]) / scale[i];
             }
-            design.push(standardized);
         }
 
         // ---- ヒストグラム用のビンを 1 回だけ作る（木ごとに最小・最大を走査しない）----
         let mut feature_min = vec![0.0; dimension];
         let mut feature_width = vec![0.0; dimension];
-        let mut bins = vec![0i32; design.len() * dimension];
+        bins.clear();
+        bins.resize(row_count * dimension, 0);
         for feature in 0..dimension {
             let mut minimum = f64::INFINITY;
             let mut maximum = f64::NEG_INFINITY;
-            for vector in &design {
+            for vector in design.chunks_exact(dimension) {
                 let value = vector[feature];
                 if value < minimum {
                     minimum = value;
@@ -418,8 +454,8 @@ impl BoostedTrees {
             let width = (maximum - minimum) / BINS as f64;
             feature_min[feature] = minimum;
             feature_width[feature] = width;
-            for (row, vector) in design.iter().enumerate() {
-                bins[(row * dimension) + feature] =
+            for (row, vector) in design.chunks_exact(dimension).enumerate() {
+                bins[(feature * row_count) + row] =
                     (((vector[feature] - minimum) / width) as i64).clamp(0, BINS as i64 - 1) as i32;
             }
         }
@@ -427,7 +463,7 @@ impl BoostedTrees {
         // ---- ブースティング ----
         let base_rate = (positives / total).clamp(0.01, 0.99);
         let initial_logit = (base_rate / (1.0 - base_rate)).ln();
-        let mut predictions = vec![initial_logit; design.len()];
+        let mut predictions = vec![initial_logit; row_count];
 
         let mut tree_weights: Vec<f64> = Vec::with_capacity(maximum_trees);
         let mut tree_feature: Vec<i32> = Vec::new();
@@ -438,25 +474,32 @@ impl BoostedTrees {
         let mut roots: Vec<i32> = Vec::with_capacity(maximum_trees);
         let mut best_loss = f64::INFINITY;
         let mut since_improvement = 0usize;
+        let mut residuals = vec![0.0; row_count];
+        let mut tree_indices = vec![0i32; row_count];
+        let mut tree_index_scratch = vec![0i32; row_count];
+        let mut tree_scratch = TreeScratch::new(BINS);
 
         for _iteration in 0..maximum_trees {
             // 残差（ロジスティック損失の負の勾配）。
-            let mut residuals = vec![0.0; design.len()];
-            for row in 0..design.len() {
+            for row in 0..row_count {
                 residuals[row] = targets[row] - sigmoid(predictions[row]);
             }
 
             let mut tree = TreeBuilder::new(
-                &bins,
+                bins.as_slice(),
                 &residuals,
-                &row_weights,
+                row_weights,
                 dimension,
                 BINS,
                 MINIMUM_LEAF_WEIGHT,
                 &feature_min,
                 &feature_width,
+                std::mem::take(&mut tree_scratch),
             );
-            let root = tree.build(maximum_depth);
+            for (position, index) in tree_indices.iter_mut().enumerate() {
+                *index = position as i32;
+            }
+            let root = tree.build(&mut tree_indices, &mut tree_index_scratch, maximum_depth);
             if root < 0 {
                 break;
             }
@@ -497,12 +540,13 @@ impl BoostedTrees {
 
             // 予測を更新して損失を見る。
             let mut loss = 0.0;
-            for (row, vector) in design.iter().enumerate() {
+            for (row, vector) in design.chunks_exact(dimension).enumerate() {
                 let delta = tree.evaluate(vector, root) * learning_rate;
                 predictions[row] += delta;
                 let probability = sigmoid(predictions[row]);
                 loss += row_weights[row] * log_loss(targets[row], probability);
             }
+            tree_scratch = tree.into_scratch();
 
             // 最初の 1 本は必ず「改善」とする（best_loss が無限大のとき inf - inf = NaN になり、
             // 比較が常に偽になって 15 本で打ち切られていた）。
@@ -579,6 +623,40 @@ fn standardized_threshold(
     (feature_min[feature] + ((bin + 1) as f64 * feature_width[feature])).next_down()
 }
 
+/// 木ごとに再利用する作業領域。中身は木の構築には影響しない。
+#[derive(Default)]
+struct TreeScratch {
+    feature: Vec<i32>,
+    threshold: Vec<i64>,
+    bin_sums: Vec<f64>,
+    bin_weights: Vec<f64>,
+    left: Vec<i32>,
+    right: Vec<i32>,
+    value: Vec<f64>,
+}
+
+impl TreeScratch {
+    fn new(bin_count: usize) -> Self {
+        Self {
+            feature: Vec::new(),
+            threshold: Vec::new(),
+            bin_sums: vec![0.0; bin_count],
+            bin_weights: vec![0.0; bin_count],
+            left: Vec::new(),
+            right: Vec::new(),
+            value: Vec::new(),
+        }
+    }
+
+    fn clear_nodes(&mut self) {
+        self.feature.clear();
+        self.threshold.clear();
+        self.left.clear();
+        self.right.clear();
+        self.value.clear();
+    }
+}
+
 /// 1 本の木を組み立てる。ノードは配列で持ち、葉は feature = -1 で表す。
 struct TreeBuilder<'a> {
     bins: &'a [i32],
@@ -593,6 +671,8 @@ struct TreeBuilder<'a> {
     feature: Vec<i32>,
     /// 学習中の分割はビン番号（i64 で `i32::MAX` 近くまで来ないが C# と同じ int 幅）。
     threshold: Vec<i64>,
+    bin_sums: Vec<f64>,
+    bin_weights: Vec<f64>,
     left: Vec<i32>,
     right: Vec<i32>,
     value: Vec<f64>,
@@ -609,6 +689,7 @@ impl<'a> TreeBuilder<'a> {
         minimum_leaf_weight: f64,
         feature_min: &'a [f64],
         feature_width: &'a [f64],
+        scratch: TreeScratch,
     ) -> Self {
         Self {
             bins,
@@ -619,17 +700,36 @@ impl<'a> TreeBuilder<'a> {
             minimum_leaf_weight,
             feature_min,
             feature_width,
-            feature: Vec::new(),
-            threshold: Vec::new(),
-            left: Vec::new(),
-            right: Vec::new(),
-            value: Vec::new(),
+            feature: scratch.feature,
+            threshold: scratch.threshold,
+            bin_sums: scratch.bin_sums,
+            bin_weights: scratch.bin_weights,
+            left: scratch.left,
+            right: scratch.right,
+            value: scratch.value,
         }
     }
 
-    fn build(&mut self, maximum_depth: usize) -> i32 {
-        let indices: Vec<i32> = (0..self.targets.len() as i32).collect();
-        self.build_node(&indices, 0, maximum_depth)
+    fn into_scratch(self) -> TreeScratch {
+        let mut scratch = TreeScratch {
+            feature: self.feature,
+            threshold: self.threshold,
+            bin_sums: self.bin_sums,
+            bin_weights: self.bin_weights,
+            left: self.left,
+            right: self.right,
+            value: self.value,
+        };
+        scratch.clear_nodes();
+        scratch
+    }
+
+    fn bin(&self, row: usize, feature: usize) -> i32 {
+        self.bins[(feature * self.targets.len()) + row]
+    }
+
+    fn build(&mut self, indices: &mut [i32], scratch: &mut [i32], maximum_depth: usize) -> i32 {
+        self.build_node(indices, scratch, 0, maximum_depth)
     }
 
     /// ノードの出力（葉の値＝残差の重み付き平均）。
@@ -653,10 +753,16 @@ impl<'a> TreeBuilder<'a> {
         self.value[node as usize]
     }
 
-    fn build_node(&mut self, indices: &[i32], depth: usize, maximum_depth: usize) -> i32 {
+    fn build_node(
+        &mut self,
+        indices: &mut [i32],
+        scratch: &mut [i32],
+        depth: usize,
+        maximum_depth: usize,
+    ) -> i32 {
         let mut sum = 0.0;
         let mut weight = 0.0;
-        for &index in indices {
+        for &index in indices.iter() {
             sum += self.weights[index as usize] * self.targets[index as usize];
             weight += self.weights[index as usize];
         }
@@ -667,29 +773,43 @@ impl<'a> TreeBuilder<'a> {
             return leaf;
         }
 
-        let (best_feature, best_bin, gain) = self.find_split(indices, sum, weight);
+        let mut bin_sums = std::mem::take(&mut self.bin_sums);
+        let mut bin_weights = std::mem::take(&mut self.bin_weights);
+        let (best_feature, best_bin, gain) =
+            self.find_split(indices, sum, weight, &mut bin_sums, &mut bin_weights);
+        self.bin_sums = bin_sums;
+        self.bin_weights = bin_weights;
         if best_feature < 0 || !(gain > 0.0) {
             return leaf;
         }
 
-        // 分割（同じ走査順で決まる。決定的）。
-        let mut left: Vec<i32> = Vec::with_capacity(indices.len());
-        let mut right: Vec<i32> = Vec::with_capacity(indices.len());
-        for &index in indices {
-            let bin = self.bins[(index as usize * self.dimension) + best_feature as usize];
+        // 分割（同じ走査順で決まる。決定的）。左→右の順に安定分割し、
+        // 再帰側が見る添字の並びを Vec を使った従来実装と同じに保つ。
+        let mut left_len = 0usize;
+        for &index in indices.iter() {
+            let bin = self.bin(index as usize, best_feature as usize);
             if bin <= best_bin as i32 {
-                left.push(index);
-            } else {
-                right.push(index);
+                scratch[left_len] = index;
+                left_len += 1;
             }
         }
+        let mut right_len = 0usize;
+        for &index in indices.iter() {
+            let bin = self.bin(index as usize, best_feature as usize);
+            if bin > best_bin as i32 {
+                scratch[left_len + right_len] = index;
+                right_len += 1;
+            }
+        }
+        indices.copy_from_slice(&scratch[..indices.len()]);
 
-        if left.is_empty() || right.is_empty() {
+        if left_len == 0 || right_len == 0 {
             return leaf;
         }
 
-        let left_node = self.build_node(&left, depth + 1, maximum_depth);
-        let right_node = self.build_node(&right, depth + 1, maximum_depth);
+        let (left, right) = indices.split_at_mut(left_len);
+        let left_node = self.build_node(left, scratch, depth + 1, maximum_depth);
+        let right_node = self.build_node(right, scratch, depth + 1, maximum_depth);
         self.new_node(
             best_feature,
             best_bin,
@@ -700,7 +820,14 @@ impl<'a> TreeBuilder<'a> {
     }
 
     /// ヒストグラム分割。二乗誤差の減少量が最大の分割を選ぶ（同点は列番号の小さい方）。
-    fn find_split(&self, indices: &[i32], total_sum: f64, total_weight: f64) -> (i32, i64, f64) {
+    fn find_split(
+        &self,
+        indices: &[i32],
+        total_sum: f64,
+        total_weight: f64,
+        bin_sums: &mut [f64],
+        bin_weights: &mut [f64],
+    ) -> (i32, i64, f64) {
         if total_weight <= 0.0 {
             return (-1, 0, 0.0);
         }
@@ -711,9 +838,6 @@ impl<'a> TreeBuilder<'a> {
         let parent_mean = total_sum / total_weight;
         let parent_gain = total_weight * parent_mean * parent_mean;
 
-        let mut bin_sums = vec![0.0; self.bin_count];
-        let mut bin_weights = vec![0.0; self.bin_count];
-
         for feature in 0..self.dimension {
             if !(self.feature_width[feature] > 0.0) {
                 continue;
@@ -722,7 +846,7 @@ impl<'a> TreeBuilder<'a> {
             bin_sums.iter_mut().for_each(|v| *v = 0.0);
             bin_weights.iter_mut().for_each(|v| *v = 0.0);
             for &index in indices {
-                let bin = self.bins[(index as usize * self.dimension) + feature] as usize;
+                let bin = self.bin(index as usize, feature) as usize;
                 bin_sums[bin] += self.weights[index as usize] * self.targets[index as usize];
                 bin_weights[bin] += self.weights[index as usize];
             }
