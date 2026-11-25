@@ -14,8 +14,7 @@ use std::sync::Once;
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    BLACK_BRUSH, CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, GetStockObject,
-    HBRUSH, RGN_DIFF, SetWindowRgn,
+    CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, RGN_DIFF, SetWindowRgn,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -47,7 +46,10 @@ fn register_class() {
             hInstance: GetModuleHandleW(std::ptr::null()),
             hIcon: std::ptr::null_mut(),
             hCursor: std::ptr::null_mut(),
-            hbrBackground: GetStockObject(BLACK_BRUSH) as HBRUSH,
+            // 背景ブラシは持たせない。あると Windows が移動・リサイズのたびに
+            // 黒で消去してから mpv の描画を待つので黒フラッシュ（ちらつき）が出る。
+            // 消去しないと前フレームが残り、mpv の再描画で自然に更新される。
+            hbrBackground: std::ptr::null_mut(),
             lpszMenuName: std::ptr::null(),
             lpszClassName: name.as_ptr(),
             hIconSm: std::ptr::null_mut(),
