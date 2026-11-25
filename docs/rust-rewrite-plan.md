@@ -47,14 +47,19 @@ tests/differential/  C# CLI と Rust CLI の突き合わせ
 
 ## 4. 外部ツールの扱い
 
-| 処理 | 当面 | 将来の候補 |
-| --- | --- | --- |
-| 索引・probe | **shiguredo_mp4 でネイティブ化**。ffprobe.exe は差分試験の正解として併用 | ffprobe を外す |
-| 無劣化書き出し | ffmpeg.exe（`-c copy`）| shiguredo_mp4 mux（feature `rust-mux`、差分試験で一致してから） |
-| 強検証（全復号） | ffmpeg.exe（hwaccel）| — |
-| サムネイル | ffmpeg.exe | rust_h265 / Media Foundation |
-| 波形・音声特徴 | symphonia-codec-aac | — |
-| 再生 | mpv.exe `--wid` + JSON IPC | libmpv render API |
+**2026-11-25 時点で ffmpeg/ffprobe は配布物から除去済み**（N1-N6 完了。経緯と検証は implementation-notes）。
+配布物に含まれる外部プロセスは mpv.exe だけ。コード内には ffmpeg への fallback 経路が残っており、
+ffmpeg のある環境では異種入力（4:2:2 HEVC 等）で自動的にそちらへ落ちる。
+
+| 処理 | 現在の実装 |
+| --- | --- |
+| 索引・probe | shiguredo_mp4 ネイティブ（probe CLI は差分診断用途のため ffprobe 優先・native fallback） |
+| 無劣化書き出し | ネイティブ mux（ボックス直接構築）が既定。ffmpeg は `CLIPTRIM_EXPORT_WRITE=ffmpeg` |
+| 検証のパケット読み取り | sample_table（ffprobe mov.c と同一の提示セマンティクス） |
+| 検証の復号 | rust_h265（強検証の全復号は GOP 並列） |
+| サムネイル | Media Foundation（NV12/P010）。色変換は BT.709/BT.2020 limited |
+| 波形・音声特徴 | symphonia-codec-aac |
+| 再生 | mpv.exe `--wid` + JSON IPC |
 
 GPUI の Windows 側（gpui-pre-windows）は、待機中の vsync を需要駆動にする最小パッチを
 `vendor/` に持つ（U4。差分と上流版を上げる手順は `vendor/README.md`）。
