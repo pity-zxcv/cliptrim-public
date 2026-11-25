@@ -1,0 +1,282 @@
+diff --git a/gpui-pre-windows/src/events.rs b/gpui-pre-windows/src/events.rs
+index 4dd0c38..169fa49 100644
+--- a/gpui-pre-windows/src/events.rs
++++ b/gpui-pre-windows/src/events.rs
+@@ -1358,11 +1358,10 @@ impl WindowsWindowInner {
+             }
+             // Validate the region so a nested message pump doesn't keep
+             // re-dispatching WM_PAINT for the still-invalid region in a busy
+-            // loop until the in-progress draw unwinds. The vsync thread
+-            // re-invalidates every window on each vsync (see
+-            // `begin_vsync_thread`), so the deferred frame still gets drawn,
+-            // at most one vsync late.
++            // loop until the in-progress draw unwinds, then re-arm the
++            // demand-driven frame source so the deferred frame still gets drawn.
+             unsafe { ValidateRect(Some(handle), None).ok().log_err() };
++            self.state.wake_frame_source();
+             return Some(0);
+         };
+         let mut request_frame = self.state.callbacks.request_frame.take()?;
+diff --git a/gpui-pre-windows/src/platform.rs b/gpui-pre-windows/src/platform.rs
+index 4cf4b6b..1e3f9f4 100644
+--- a/gpui-pre-windows/src/platform.rs
++++ b/gpui-pre-windows/src/platform.rs
+@@ -14,7 +14,7 @@ use anyhow::{Context as _, Result, anyhow};
+ use futures::channel::oneshot::Receiver;
+ use gpui_util::{ResultExt, get_powershell, new_std_command};
+ use itertools::Itertools;
+-use parking_lot::RwLock;
++use parking_lot::{Mutex, RwLock};
+ use smallvec::SmallVec;
+ use windows::{
+     UI::ViewManagement::UISettings,
+@@ -42,6 +42,8 @@ use gpui::*;
+ struct TrackedWindow {
+     handle: SafeHwnd,
+     frame_signal: Arc<PlatformFrameSignal>,
++    frame_demand: Arc<AtomicBool>,
++    frame_active: AtomicBool,
+ }
+ 
+ impl TrackedWindow {
+@@ -50,6 +52,33 @@ impl TrackedWindow {
+     }
+ }
+ 
++/// Wakes the vsync thread when a window acquires frame demand.
++///
++/// The thread parks while no window needs a frame. `thread::unpark` is
++/// race-free for this use: an unpark that arrives before the thread parks is
++/// remembered and makes the next park return immediately.
++pub(crate) struct VsyncWake {
++    thread: Mutex<Option<std::thread::Thread>>,
++}
++
++impl VsyncWake {
++    fn new() -> Self {
++        Self {
++            thread: Mutex::new(None),
++        }
++    }
++
++    fn register(&self) {
++        *self.thread.lock() = Some(std::thread::current());
++    }
++
++    pub(crate) fn wake(&self) {
++        if let Some(thread) = self.thread.lock().as_ref() {
++            thread.unpark();
++        }
++    }
++}
++
+ pub struct WindowsPlatform {
+     inner: Rc<WindowsPlatformInner>,
+     raw_window_handles: Arc<RwLock<SmallVec<[TrackedWindow; 4]>>>,
+@@ -57,6 +86,7 @@ pub struct WindowsPlatform {
+     initial_windowing: RefCell<Option<WindowingRequest>>,
+     /// Set to stop the current `VSyncProvider` thread, which runs while windowed.
+     vsync_stop: RefCell<Option<Arc<AtomicBool>>>,
++    vsync_wake: Arc<VsyncWake>,
+     // The below members will never change throughout the entire lifecycle of the app.
+     /// Created with `headless()`: never windowed, and without a real text system.
+     headless: bool,
+@@ -273,6 +303,7 @@ impl WindowsPlatform {
+             raw_window_handles,
+             initial_windowing: RefCell::new(None),
+             vsync_stop: RefCell::new(None),
++            vsync_wake: Arc::new(VsyncWake::new()),
+             headless,
+             icon,
+             background_executor,
+@@ -317,6 +348,7 @@ impl WindowsPlatform {
+             directx_devices: self.inner.state.directx_devices.borrow().clone().unwrap(),
+             invalidate_devices: self.invalidate_devices.clone(),
+             draw_coordinator: self.inner.state.draw_coordinator.clone(),
++            vsync_wake: self.vsync_wake.clone(),
+         }
+     }
+ 
+@@ -420,8 +452,9 @@ impl WindowsPlatform {
+     fn detach_gpu(&self) {
+         if let Some(stop) = self.vsync_stop.borrow_mut().take() {
+             // Not joined: the thread can be sending this thread a message. It exits after its
+-            // next vsync, and drops its reference to the devices then.
++            // next wakeup, and drops its reference to the devices then.
+             stop.store(true, Ordering::Release);
++            self.vsync_wake.wake();
+         }
+         self.inner.state.directx_devices.borrow_mut().take();
+     }
+@@ -437,12 +470,31 @@ impl WindowsPlatform {
+         let validation_number = self.inner.validation_number;
+         let all_windows = Arc::downgrade(&self.raw_window_handles);
+         let invalidate_devices = self.invalidate_devices.clone();
++        let vsync_wake = self.vsync_wake.clone();
+ 
+         std::thread::Builder::new()
+             .name("VSyncProvider".to_owned())
+             .spawn(move || {
+                 let vsync_provider = VSyncProvider::new();
++                vsync_wake.register();
+                 loop {
++                    if stop.load(Ordering::Acquire) {
++                        break;
++                    }
++                    let Some(windows) = all_windows.upgrade() else {
++                        break;
++                    };
++                    let work_pending = invalidate_devices.load(Ordering::Acquire)
++                        || windows.read().iter().any(|window| {
++                            window.frame_demand.load(Ordering::Acquire)
++                                || window.frame_active.load(Ordering::Acquire)
++                        });
++                    if !work_pending {
++                        drop(windows);
++                        std::thread::park();
++                        continue;
++                    }
++
+                     let signal_source = vsync_provider.wait_for_vsync();
+                     let signal_at = PlatformFrameSignal::capture(scheduler::Instant::now);
+                     if stop.load(Ordering::Acquire) {
+@@ -460,10 +512,12 @@ impl WindowsPlatform {
+                             panic!("Device lost: {err}");
+                         }
+                     }
+-                    let Some(all_windows) = all_windows.upgrade() else {
+-                        break;
+-                    };
+-                    for hwnd in all_windows.read().iter() {
++                    for hwnd in windows.read().iter() {
++                        if hwnd.frame_demand.swap(false, Ordering::AcqRel) {
++                            hwnd.frame_active.store(true, Ordering::Release);
++                        } else if !hwnd.frame_active.swap(false, Ordering::AcqRel) {
++                            continue;
++                        }
+                         unsafe {
+                             if let Some(signal_at) = signal_at {
+                                 if IsWindowVisible(hwnd.as_raw()).as_bool()
+@@ -752,6 +806,8 @@ impl Platform for WindowsPlatform {
+         self.raw_window_handles.write().push(TrackedWindow {
+             handle: handle.into(),
+             frame_signal: window.state.frame_signal.clone(),
++            frame_demand: window.state.frame_demand.clone(),
++            frame_active: AtomicBool::new(false),
+         });
+ 
+         Ok(Box::new(window))
+@@ -1488,6 +1544,7 @@ pub(crate) struct WindowCreationInfo {
+     pub(crate) invalidate_devices: Arc<AtomicBool>,
+     /// Shared with [`WindowsPlatformState::draw_coordinator`] and every other window.
+     pub(crate) draw_coordinator: Rc<DrawCoordinator>,
++    pub(crate) vsync_wake: Arc<VsyncWake>,
+ }
+ 
+ struct PlatformWindowCreateContext {
+diff --git a/gpui-pre-windows/src/window.rs b/gpui-pre-windows/src/window.rs
+index 5d8415a..e88994e 100644
+--- a/gpui-pre-windows/src/window.rs
++++ b/gpui-pre-windows/src/window.rs
+@@ -6,7 +6,10 @@ use std::{
+     path::PathBuf,
+     rc::{Rc, Weak},
+     str::FromStr,
+-    sync::{Arc, Once, atomic::AtomicBool},
++    sync::{
++        Arc, Once,
++        atomic::{AtomicBool, Ordering},
++    },
+     time::{Duration, Instant},
+ };
+ 
+@@ -55,6 +58,8 @@ pub struct WindowsWindowState {
+ 
+     pub callbacks: Callbacks,
+     pub frame_signal: Arc<PlatformFrameSignal>,
++    pub(crate) frame_demand: Arc<AtomicBool>,
++    pub(crate) vsync_wake: Arc<VsyncWake>,
+     pub input_handler: Cell<Option<PlatformInputHandler>>,
+     pub ime_enabled: Cell<bool>,
+     pub pending_surrogate: Cell<Option<u16>>,
+@@ -124,6 +129,7 @@ impl WindowsWindowState {
+         disable_direct_composition: bool,
+         invalidate_devices: Arc<AtomicBool>,
+         draw_coordinator: Rc<DrawCoordinator>,
++        vsync_wake: Arc<VsyncWake>,
+     ) -> Result<Self> {
+         let scale_factor = {
+             let monitor_dpi = unsafe { GetDpiForWindow(hwnd) } as f32;
+@@ -171,6 +177,8 @@ impl WindowsWindowState {
+             min_size,
+             callbacks,
+             frame_signal: Arc::new(PlatformFrameSignal::new()),
++            frame_demand: Arc::new(AtomicBool::new(false)),
++            vsync_wake,
+             input_handler: Cell::new(input_handler),
+             ime_enabled: Cell::new(true),
+             pending_surrogate: Cell::new(pending_surrogate),
+@@ -201,6 +209,11 @@ impl WindowsWindowState {
+         self.fullscreen.get().is_some()
+     }
+ 
++    pub(crate) fn wake_frame_source(&self) {
++        self.frame_demand.store(true, Ordering::Release);
++        self.vsync_wake.wake();
++    }
++
+     pub(crate) fn is_maximized(&self) -> bool {
+         !self.is_fullscreen() && unsafe { IsZoomed(self.hwnd) }.as_bool()
+     }
+@@ -282,6 +295,7 @@ impl WindowsWindowInner {
+             context.disable_direct_composition,
+             context.invalidate_devices.clone(),
+             context.draw_coordinator.clone(),
++            context.vsync_wake.clone(),
+         )?;
+ 
+         Ok(Rc::new(Self {
+@@ -433,6 +447,7 @@ struct WindowCreateContext {
+     directx_devices: DirectXDevices,
+     invalidate_devices: Arc<AtomicBool>,
+     draw_coordinator: Rc<DrawCoordinator>,
++    vsync_wake: Arc<VsyncWake>,
+     parent_hwnd: Option<HWND>,
+ }
+ 
+@@ -461,6 +476,7 @@ impl WindowsWindow {
+             directx_devices,
+             invalidate_devices,
+             draw_coordinator,
++            vsync_wake,
+         } = creation_info;
+         register_window_class(icon);
+         let parent_hwnd = if params.kind == WindowKind::Dialog {
+@@ -546,6 +562,7 @@ impl WindowsWindow {
+             directx_devices,
+             invalidate_devices,
+             draw_coordinator,
++            vsync_wake,
+             parent_hwnd,
+         };
+         let creation_result = unsafe {
+@@ -970,6 +987,19 @@ impl PlatformWindow for WindowsWindow {
+         self.state.is_fullscreen()
+     }
+ 
++    fn schedule_frame(&self) {
++        self.state.wake_frame_source();
++    }
++
++    fn frame_waker(&self) -> Option<Rc<dyn Fn()>> {
++        let frame_demand = self.state.frame_demand.clone();
++        let vsync_wake = self.state.vsync_wake.clone();
++        Some(Rc::new(move || {
++            frame_demand.store(true, Ordering::Release);
++            vsync_wake.wake();
++        }))
++    }
++
+     fn on_request_frame(&self, callback: Box<dyn FnMut(RequestFrameOptions)>) {
+         self.state.callbacks.request_frame.set(Some(callback));
+     }

@@ -2434,3 +2434,102 @@ build-info.json の `VcRuntimeVersion` / `VcRuntimeFiles` に残し、THIRD-PART
 
 `tools\rust-check.ps1` 全合格（build 警告 0・clippy `-D warnings`・fmt・workspace test）。
 D:\obs の実素材は 60 本のまま（削除・保存はしていない）。
+
+## 0ak. Rust U4: 待機中の CPU を下げる（GPUI の vsync）（2026-11-25）
+
+0ai（U3）で残った待機中 CPU の正体だった、gpui-pre-windows の `VSyncProvider` が毎 vsync
+全ウィンドウへ `RedrawWindow(RDW_INVALIDATE)` を送る動きを、需要があるときだけに変えた。
+C# 版と `crates/` のアプリ側コードは変えていない。
+
+### vendor パッチ
+
+- crates.io `gpui-pre-windows 0.3.12`（checksum `7201762420222d5b5ce5bdf0056996199212a3349bfb2457a3a0238c688681f3`）を
+  `vendor/gpui-pre-windows` に取り込み、ルート `Cargo.toml` の `[patch.crates-io]` で差し替えた。
+  取り込み元のライセンスを残し、手順は `vendor/README.md`、差分は
+  `vendor/patches/gpui-pre-windows-idle-vsync.patch` に残す
+- 変更は `platform.rs`・`window.rs`・`events.rs` の 3 ファイルだけ:
+  - ウィンドウごとに `frame_demand`（AtomicBool）を持つ。GPUI 本体側が用意している
+    `PlatformWindow::frame_waker` / `schedule_frame` を Windows でも実装し、dirty・
+    次フレーム要求・アニメーションで立てる
+  - vsync スレッドは、需要のあるウィンドウか GPU デバイス再作成の要求があるときだけ待ち、
+    需要のあるウィンドウだけを 1 回 invalidate する。直前の frame で需要があったウィンドウは
+    次の 1 vsync では需要がまだ見えなくても invalidate する。長めの描画の最中にも
+    invalid region が残り、従来どおり描画が終わり次第すぐ次の frame に入れる。
+    需要が無ければ `thread::park` で止まり、waker が `unpark` する
+    （park 前の unpark は次の park を即座に返すので取りこぼさない）
+  - `WM_PAINT` の最中に入れ子のメッセージポンプへ入って描画を延期したときは、region を
+    validate したうえで frame source を再度起こす（従来の「次の vsync でまた invalidate される」
+    振る舞いを需要駆動でも保つ）
+
+### 待機中 CPU（release・変更前後を交互に 3 回）
+
+U3 と同じ条件: 実録画 `D:\obs` は読み取り専用、`CLIPTRIM_DATA_DIR` は一時フォルダー、
+1440×900、背面、最初の録画の確認再生が済んで止まってから 30 秒、1 コア換算。
+`--fake` も同じ回数。プロセスの CPU 時間をスレッドごとに測った。
+
+| | 1 回目 | 2 回目 | 3 回目 | 平均 |
+| --- | --- | --- | --- | --- |
+| 変更前・実録画 | 2.917% | 2.708% | 1.771% | 2.465% |
+| 変更後・実録画 | 0.156% | 0.156% | 0.104% | 0.139% |
+| 変更前 `--fake` | 2.188% | 1.562% | 1.979% | 1.910% |
+| 変更後 `--fake` | 0.312% | 0.000% | 0.000% | 0.104% |
+
+スレッド別では、変更前の実録画は main が 1.146–2.135%・`VSyncProvider` が 0.521–0.781%。
+変更後の実録画では main も `VSyncProvider` も 0.000%（30 秒で計測できる CPU 時間なし）になった。
+残る 0.104–0.156% は `cliptrim-background` が 30 秒に 0.031–0.047 秒だけ動く分で、
+GPUI の frame ループではない。`--fake` の 1 回目は main が 0.0938 秒だけ動いて
+0.312% だったが、2・3 回目はプロセス全体が 0.000% だった。
+
+### 再生中・ドラッグ中の描画頻度
+
+再生中は `CLIPTRIM_DEBUG_REVIEW=all` の毎フレーム行を、確認再生の安定している
+3–12 秒で数えた。実録画ではウィンドウをクリックで前面にして順序も入れ替えたが、
+mpv の起動・キャッシュ・フォーカスの影響で run ごとの差が大きい。中央値では低下がない
+（変更前 98.83・変更後 201.29 frames/s。5 回ずつ、範囲は前 38.80–231.62・
+後 46.23–216.52）。背面（inactive throttle が効く状態）では変更前 29.75・
+変更後 29.76 frames/s だった。
+
+ドラッグとホバーは既存の `--bench`（端のドラッグ 180 フレーム + ホバー 180 フレーム、
+前面、3 回ずつ）のフレーム間隔 p50 から frames/s を出した。
+
+| | 変更前 | 変更後 |
+| --- | --- | --- |
+| 端のドラッグ中（`--fake`） | 280.33 / 282.34 / 281.55（平均 281.41）frames/s | 275.33 / 282.89 / 275.04（平均 277.75）frames/s |
+| ホバー中（`--fake`） | 平均 283.62 frames/s | 平均 282.26 frames/s |
+| 端のドラッグ中（実録画 + mpv） | 282.45 / 281.73 frames/s（起動直後の外れ値 32.39 を除く） | 279.76 / 282.97 / 279.56（平均 280.76）frames/s |
+| ホバー中（実録画 + mpv） | 278.09 / 282.97 frames/s（同じ外れ値の run は 239.12） | 285.39 / 279.49 / 283.53 frames/s |
+
+実録画 + mpv のドラッグでは、外れ値を除いた変更前と変更後がいずれも 280Hz 級だった。
+主スレッド仕事量 p50 は変更前 2.23–2.27ms・変更後 2.29–2.47ms、フレーム間隔 p95 は
+変更前 4.31–4.35ms・変更後 4.37–4.99ms。`video_host_moves` は全実行で前後とも 2 で、
+mpv 子 HWND を動かすタイムライン描画が変わらず走っている。
+
+### 動作確認
+
+- 実録画 `D:\obs` の最初の録画（47.917–79.350）で確認再生が「確かめました」まで完走
+  （12.98 秒。終わりの位置 79.350）
+- 変更後の exe で、最小化 → 復帰、1440×900 → 1000×700 へのリサイズ、別モニターへの移動を
+  順に行い、各後のウィンドウを撮影して映像領域・タイムライン・角丸の描画を確認
+- 上記の実録画 + mpv `--bench` で、ドラッグ中のフレーム間隔 p95 は変更前 4.31–4.35ms・
+  変更後 4.37–4.99ms（起動直後の外れ run を除く）。mpv 子 HWND の移動回数は
+  全実行で前後とも 2 回だった
+- IME は ClipTrim 側に文字入力欄が無いため実操作ではなく、IME イベントが従来どおり input
+  callback・input handler に入り、描画需要は GPUI 本体の invalidator 経路で起こることをコードで確認
+
+### 試験・配布
+
+- `powershell -File tools/rust-check.ps1`: 合格（build 警告 0・clippy `-D warnings`・fmt・
+  62 スイート 764 件すべて合格）
+- `powershell -File tools/publish-rust.ps1`: 合格。`cargo build --release --locked` が通り、
+  `out/dist-rust/ClipTrim/cliptrim-app.exe` ほか 23 ファイル（374.4MB）の配布物を作成
+
+### 残課題
+
+- この差分は上流に出していない。GPUI 本体には idle window の frame source を止められる設計
+  （`frame_waker` / `schedule_frame`）が既にあるので、Windows 実装として upstream へ出せる形に
+  なっているが、 upstream 側のテスト追加は未対応
+- 再生中の描画頻度は低下していないが、厳密には変更前より高い。空の paint が無くなった影響と
+  見ているが、再生中 CPU を最適化する段階では別途測る
+- 提案ありの経路は U3 と同じく実データでは未確認（学習例が少ない）
+
+D:\obs の実素材は読み取り専用で使い、削除・移動・上書き・保存はしていない。
