@@ -52,8 +52,7 @@ fn parse_hvcc_record(config: &[u8]) -> Option<(u8, Vec<u8>)> {
             if offset + 2 > config.len() {
                 return None;
             }
-            let nal_length =
-                u16::from_be_bytes([config[offset], config[offset + 1]]) as usize;
+            let nal_length = u16::from_be_bytes([config[offset], config[offset + 1]]) as usize;
             offset += 2;
             if offset + nal_length > config.len() {
                 return None;

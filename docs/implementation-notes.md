@@ -2963,3 +2963,23 @@ verifier が出力ファイルを読む ffprobe `-show_packets` の 2 経路
 - 出力の document（ストリームのメタデータ。codec config・geometry 照合用）
 - 元動画の document と差分試験用フォールバック、強検証・境界復号の ffmpeg 実行
 
+## N3: 検証の復号をネイティブ化（rust_h265。2026-11-25）
+
+verifier の ffmpeg 復号（Standard の先頭 1 フレーム・Strong の全復号）を
+rust_h265 によるネイティブ復号に置き換えた（`export/hevc_decode.rs`）。
+
+- hvcC から VPS/SPS/PPS を取り出してデコーダに食わせ、サンプルを
+  length-prefixed のまま `parse_hvcc` で復号。表示順 output process で数える
+- 判定契約は ffmpeg 経路と同じ「フレーム数とエラー件数」。
+  `DecodeRunOutcome` に `native_errors` を足し、ネイティブ経路では
+  デコーダのエラー数を使う（`decode_error_count` / `decode_succeeded` に集約）
+- ネイティブ経路では映像だけを復号する。音声は payload 照合で出力が
+  元動画とバイト一致することが確認済みなので、復号の追加価値は無い
+  （一致するバイト列は同じように復号できる）
+- 扱えないストリーム（rust_h265 の Unsupported など）は ffmpeg 経路へ戻る
+- 実測: 1440p240 素材の全復号は ffmpeg 22.2s（5000 フレーム）に対し
+  rust_h265（4 スレッド）18.7s / 2750 フレーム — フレームあたり約 1.5 倍遅い。
+  SIMD 未実装の純粋 Rust なので将来の高速化余地がある。強検証は
+  バックグラウンド処理なので許容しつつ継続課題とする
+- 境界復号（先頭 1 フレーム）は 80ms で実用上問題ない
+

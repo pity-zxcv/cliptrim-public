@@ -301,24 +301,7 @@ impl OutputVerifier {
                 } else {
                     "先頭単独復号"
                 };
-                let result = timings.measure(phase, || {
-                    if level == VerificationLevel::Strong {
-                        self.run_full_decode(output_path, cancel)
-                    } else {
-                        self.run_ffmpeg_raw(
-                            &[
-                                "-i".to_string(),
-                                output_path.to_string(),
-                                "-frames:v".to_string(),
-                                "1".to_string(),
-                                "-f".to_string(),
-                                "null".to_string(),
-                                "-".to_string(),
-                            ],
-                            cancel,
-                        )
-                    }
-                });
+                let result = timings.measure(phase, || self.run_decode(output_path, level, cancel));
                 *decode.lock().unwrap() = Some(result);
             });
             scope.spawn(|| {
@@ -693,6 +676,51 @@ impl OutputVerifier {
         Ok(result)
     }
 
+    /// 復号の入口。まずネイティブ復号（rust_h265）を試し、扱えない
+    /// ストリームなら ffmpeg 経路へ戻す（docs/rust-migration-research.md §2 段階 3）。
+    /// ネイティブ経路では映像だけを復号する。音声は payload 照合で
+    /// バイト一致が確認済みのため、復号の追加価値はほぼ無い（実装記録参照）。
+    fn run_decode(
+        &self,
+        output_path: &str,
+        level: VerificationLevel,
+        cancel: &CancelToken,
+    ) -> MediaResult<DecodeRunOutcome> {
+        let full = level == VerificationLevel::Strong;
+        let limit = if full { usize::MAX } else { 1 };
+        if let Some(outcome) =
+            crate::export::hevc_decode::decode_video_samples(output_path, 0, limit, cancel)
+        {
+            return Ok(DecodeRunOutcome {
+                result: None,
+                frame_count: outcome.frames as i64,
+                elapsed_ms: outcome.elapsed_ms,
+                error: None,
+                native_errors: Some(outcome.errors as i64),
+            });
+        }
+        if cancel.is_cancelled() {
+            return Err(MediaError::Cancelled);
+        }
+        // ネイティブで扱えないストリームは ffmpeg 経路へ。
+        if full {
+            self.run_full_decode(output_path, cancel)
+        } else {
+            self.run_ffmpeg_raw(
+                &[
+                    "-i".to_string(),
+                    output_path.to_string(),
+                    "-frames:v".to_string(),
+                    "1".to_string(),
+                    "-f".to_string(),
+                    "null".to_string(),
+                    "-".to_string(),
+                ],
+                cancel,
+            )
+        }
+    }
+
     /// 全復号。エラー行とフレーム数を 1 回の復号で同時に得る。
     /// 中止だけは `Err` で返し、それ以外の失敗は outcome の error に入れる
     /// （C# の OperationCanceledException だけ再スローするのと同じ）。
@@ -720,6 +748,7 @@ impl OutputVerifier {
                 frame_count: parse_progress_frame_count(&run.standard_output),
                 elapsed_ms: elapsed,
                 error: None,
+                native_errors: None,
                 result: Some(run),
             }),
             Err(error) if error.is_cancelled() => Err(error),
@@ -728,6 +757,7 @@ impl OutputVerifier {
                 frame_count: -1,
                 elapsed_ms: elapsed,
                 error: Some(error.to_string()),
+                native_errors: None,
             }),
         }
     }
@@ -747,6 +777,7 @@ impl OutputVerifier {
                 frame_count: -1,
                 elapsed_ms: elapsed,
                 error: None,
+                native_errors: None,
             }),
             Err(error) if error.is_cancelled() => Err(error),
             Err(error) => Ok(DecodeRunOutcome {
@@ -754,6 +785,7 @@ impl OutputVerifier {
                 frame_count: -1,
                 elapsed_ms: elapsed,
                 error: Some(error.to_string()),
+                native_errors: None,
             }),
         }
     }
@@ -2065,6 +2097,30 @@ struct DecodeRunOutcome {
     frame_count: i64,
     elapsed_ms: i64,
     error: Option<String>,
+    /// ネイティブ復号（rust_h265）で得たエラー数。Some なら ffmpeg の
+    /// stderr 行数の代わりにこちらを判定に使う。
+    native_errors: Option<i64>,
+}
+
+impl DecodeRunOutcome {
+    /// 復号が完走したか。ネイティブ経路は完走自体が成功、ffmpeg 経路はプロセスの終了を見る。
+    fn decode_succeeded(&self) -> bool {
+        if self.native_errors.is_some() {
+            return true;
+        }
+        self.result.as_ref().is_some_and(|r| r.succeeded())
+    }
+
+    /// 復号エラーの件数。ネイティブ経路はデコーダのエラー数、ffmpeg 経路は stderr の行数。
+    fn decode_error_count(&self) -> i64 {
+        if let Some(errors) = self.native_errors {
+            return errors;
+        }
+        self.result
+            .as_ref()
+            .map(|r| r.standard_error_lines().len() as i64)
+            .unwrap_or(1)
+    }
 }
 
 /// 境界復号の判定。Standard は先頭 1 フレームだけを復号した結果を、
@@ -2089,12 +2145,8 @@ fn build_boundary_decode_check(
         );
     }
 
-    let decode_errors = decode
-        .result
-        .as_ref()
-        .map(|r| r.standard_error_lines().len())
-        .unwrap_or(1);
-    let succeeded = decode.result.as_ref().is_some_and(|r| r.succeeded());
+    let decode_errors = decode.decode_error_count() as usize;
+    let succeeded = decode.decode_succeeded();
     let passed = first_key && succeeded && decode_errors == 0 && end_matches;
     let source = if level == VerificationLevel::Strong {
         "全復号の先頭フレーム"
@@ -2175,22 +2227,23 @@ fn build_full_decode_check(_clip: &ExportClip, decode: &DecodeRunOutcome) -> Ver
         );
     }
 
-    let result = decode.result.as_ref().expect("decode result");
-    let errors = result.standard_error_lines().len();
-    let passed = result.succeeded() && errors == 0;
+    let errors = decode.decode_error_count() as usize;
+    let passed = decode.decode_succeeded() && errors == 0;
     let detail = if passed {
         format!(
             "全復号 {} フレーム、エラー0（{:.2}秒）",
             decode.frame_count,
             decode.elapsed_ms as f64 / 1000.0
         )
-    } else {
+    } else if let Some(result) = decode.result.as_ref() {
         let head: Vec<_> = result.standard_error_lines().into_iter().take(3).collect();
         format!(
             "全復号エラー {errors}件 exit={}: {}",
             result.exit_code,
             truncate(&head.join(" / "))
         )
+    } else {
+        format!("全復号エラー {errors}件（ネイティブ復号）")
     };
     check(
         VerificationCheckCode::FullDecode,

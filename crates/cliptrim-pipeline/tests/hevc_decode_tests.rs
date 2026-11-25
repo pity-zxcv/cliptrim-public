@@ -20,7 +20,12 @@ fn hevc_full_decode_matches_expected_frame_count() {
         return;
     }
     let workspace = TestWorkspace::new();
-    let plan = build_plan_with_options(&source, &workspace.output_directory, &[(10.20, 20.10)], true);
+    let plan = build_plan_with_options(
+        &source,
+        &workspace.output_directory,
+        &[(10.20, 20.10)],
+        true,
+    );
     let clip = &plan.clips[0];
 
     let ffprobe = cliptrim_media::export::ffprobe::ExportFfprobe::new(
@@ -48,7 +53,10 @@ fn hevc_full_decode_matches_expected_frame_count() {
         "全復号: {}フレーム {}エラー {}ms",
         outcome.frames, outcome.errors, outcome.elapsed_ms
     );
-    assert_eq!(u64::try_from(clip.video_frame_count).unwrap(), outcome.frames);
+    assert_eq!(
+        u64::try_from(clip.video_frame_count).unwrap(),
+        outcome.frames
+    );
     assert_eq!(0, outcome.errors);
 
     // 境界復号: 先頭 1 サンプルで 1 フレーム・エラー 0。
