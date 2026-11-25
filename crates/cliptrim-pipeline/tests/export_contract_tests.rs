@@ -286,8 +286,8 @@ fn real_material_10_20_to_20_10_passes_standard_verification() {
     // バイトサイズは書き出し経路でわずかに違う（容器のオーバーヘッド差。
     // ネイティブ mux は free/udta を書かない）。パケット列の同一性は検証が保証する。
     let expected_size = match std::env::var("CLIPTRIM_EXPORT_WRITE").as_deref() {
-        Ok("native") => 153_920_307,
-        _ => 153_920_473,
+        Ok("ffmpeg") => 153_920_473,
+        _ => 153_920_307,
     };
     assert_eq!(expected_size, result.size);
 

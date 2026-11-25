@@ -219,6 +219,10 @@ unsafe fn drain_output(mft: &IMFTransform, frames: &mut Vec<Nv12Frame>, buffer_s
 
 /// NV12 を BT.709 limited として BGRA に変換しつつスケールする。
 /// 出力幅は max_width を超えない範囲で入力幅（ffmpeg の scale=w:h=-2 と同じ）。
+///
+/// 縮小は面積平均（box filter）。バイリニアの点采样は 1440p→320 のような
+/// 大きな縮小率でエイリアシングが出るため、正しい反撃ちとして各出力画素の
+/// フットプリントに重なるソース画素を重み付きで積分する。
 fn nv12_to_bgra_scaled(
     nv12: &[u8],
     width: usize,
@@ -245,41 +249,68 @@ fn nv12_to_bgra_scaled(
     let y_plane = &nv12[..width * height];
     let uv_plane = &nv12[width * height..];
     let uv_width = width / 2;
+    let uv_height = height / 2;
+
+    // 輝度を出力解像度に面積平均する
+    let luma = box_downscale(y_plane, width, height, width, out_width, out_height)?;
+    // 色差は半解像度の平面を、出力の半解像度に面積平均する（U/V インタリーブ）
+    let uv_out_width = out_width / 2;
+    let uv_out_height = out_height / 2;
+    let (chroma_u, chroma_v) = if uv_out_width > 0 && uv_out_height > 0 {
+        // U と V を分離して面積平均し直す（インタリーブのままだと重み計算が煩雑）
+        let mut u_plane = vec![0u8; uv_width * uv_height];
+        let mut v_plane = vec![0u8; uv_width * uv_height];
+        for cy in 0..uv_height {
+            for cx in 0..uv_width {
+                u_plane[cy * uv_width + cx] = uv_plane[cy * width + cx * 2];
+                v_plane[cy * uv_width + cx] = uv_plane[cy * width + cx * 2 + 1];
+            }
+        }
+        let u = box_downscale(
+            &u_plane,
+            uv_width,
+            uv_height,
+            uv_width,
+            uv_out_width,
+            uv_out_height,
+        )?;
+        let v = box_downscale(
+            &v_plane,
+            uv_width,
+            uv_height,
+            uv_width,
+            uv_out_width,
+            uv_out_height,
+        )?;
+        (u, v)
+    } else {
+        (Vec::new(), Vec::new())
+    };
 
     let mut out = vec![0u8; out_width * out_height * 4];
-    let x_ratio = width as f64 / out_width as f64;
-    let y_ratio = height as f64 / out_height as f64;
-
     for oy in 0..out_height {
-        let sy = ((oy as f64 + 0.5) * y_ratio - 0.5).clamp(0.0, (height - 1) as f64);
-        let y0 = sy.floor() as usize;
-        let y1 = (y0 + 1).min(height - 1);
-        let fy = sy - y0 as f64;
         for ox in 0..out_width {
-            let sx = ((ox as f64 + 0.5) * x_ratio - 0.5).clamp(0.0, (width - 1) as f64);
-            let x0 = sx.floor() as usize;
-            let x1 = (x0 + 1).min(width - 1);
-            let fx = sx - x0 as f64;
+            let luma = luma[oy * out_width + ox] as f64;
+            // 色差は出力の半解像度グリッドから最寄りで取る
+            // （面積平均済みで帯域が落ちているので補間の差は見えない）
+            let (u, v) = if !chroma_u.is_empty() {
+                let cx = (ox / 2).min(uv_out_width - 1);
+                let cy = (oy / 2).min(uv_out_height - 1);
+                (
+                    chroma_u[cy * uv_out_width + cx] as f64 - 128.0,
+                    chroma_v[cy * uv_out_width + cx] as f64 - 128.0,
+                )
+            } else {
+                (0.0, 0.0)
+            };
 
-            // 輝度（バイリニア）
-            let y00 = y_plane[y0 * width + x0] as f64;
-            let y01 = y_plane[y0 * width + x1] as f64;
-            let y10 = y_plane[y1 * width + x0] as f64;
-            let y11 = y_plane[y1 * width + x1] as f64;
-            let luma =
-                (y00 * (1.0 - fx) + y01 * fx) * (1.0 - fy) + (y10 * (1.0 - fx) + y11 * fx) * fy;
-
-            // 色差（半解像度。最寄りで十分 — 縮小出力では誤差が見えない）
-            let cx = ((sx / 2.0) as usize).min(uv_width.saturating_sub(1));
-            let cy = ((sy / 2.0) as usize).min((height / 2).saturating_sub(1));
-            let u = uv_plane[cy * width + cx * 2] as f64 - 128.0;
-            let v = uv_plane[cy * width + cx * 2 + 1] as f64 - 128.0;
-
-            // BT.709 limited range
+            // BT.709 limited range（Kr=0.2126 Kb=0.0722 の正しい係数。
+            // フルレンジ用の 1.5748/1.8556 とは違う — 色差も 255/224 で
+            // 伸長される）。四捨五入して丸め誤差の偏りを避ける
             let y = (luma - 16.0) * (255.0 / 219.0);
-            let r = y + 1.5748 * v;
-            let g = y - 0.1873 * u - 0.4681 * v;
-            let b = y + 1.8556 * u;
+            let r = y + 1.7927 * v + 0.5;
+            let g = y - 0.2132 * u - 0.5329 * v + 0.5;
+            let b = y + 2.1124 * u + 0.5;
 
             let base = (oy * out_width + ox) * 4;
             out[base] = b.clamp(0.0, 255.0) as u8;
@@ -289,6 +320,66 @@ fn nv12_to_bgra_scaled(
         }
     }
     Some((out, out_width as i32, out_height as i32))
+}
+
+/// 1 平面を面積平均で縮小する。各出力画素のフットプリント（src 座標での
+/// 矩形）に重なるソース画素を、重なり面積で重み付けして平均する。
+/// `stride` はソースの行ピッチ（幅と違う場合に備える）。
+fn box_downscale(
+    plane: &[u8],
+    width: usize,
+    height: usize,
+    stride: usize,
+    out_width: usize,
+    out_height: usize,
+) -> Option<Vec<u8>> {
+    if out_width == 0 || out_height == 0 || width == 0 || height == 0 {
+        return None;
+    }
+    if plane.len() < stride * (height - 1) + width {
+        return None;
+    }
+    let x_ratio = width as f64 / out_width as f64;
+    let y_ratio = height as f64 / out_height as f64;
+    let mut out = vec![0u8; out_width * out_height];
+
+    for oy in 0..out_height {
+        let sy_start = oy as f64 * y_ratio;
+        let sy_end = ((oy + 1) as f64 * y_ratio).min(height as f64);
+        let y0 = sy_start.floor() as usize;
+        let y1 = (sy_end.ceil() as usize).min(height);
+        for ox in 0..out_width {
+            let sx_start = ox as f64 * x_ratio;
+            let sx_end = ((ox + 1) as f64 * x_ratio).min(width as f64);
+            let x0 = sx_start.floor() as usize;
+            let x1 = (sx_end.ceil() as usize).min(width);
+
+            let mut acc = 0.0f64;
+            let mut weight_sum = 0.0f64;
+            for sy in y0..y1 {
+                let wy = (sy_end.min(sy as f64 + 1.0) - sy_start.max(sy as f64)).max(0.0);
+                if wy <= 0.0 {
+                    continue;
+                }
+                for sx in x0..x1 {
+                    let wx = (sx_end.min(sx as f64 + 1.0) - sx_start.max(sx as f64)).max(0.0);
+                    if wx <= 0.0 {
+                        continue;
+                    }
+                    let w = wx * wy;
+                    acc += plane[sy * stride + sx] as f64 * w;
+                    weight_sum += w;
+                }
+            }
+            let value = if weight_sum > 0.0 {
+                acc / weight_sum + 0.5
+            } else {
+                0.0
+            };
+            out[oy * out_width + ox] = value.clamp(0.0, 255.0) as u8;
+        }
+    }
+    Some(out)
 }
 
 /// 範囲内のキーフレームを MF で復号し、PTS ごとの BGRA サムネイルを返す。
