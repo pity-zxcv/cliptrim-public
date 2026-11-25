@@ -567,7 +567,42 @@ pub fn decode_keyframes_native(
     if parameter_sets.is_empty() {
         return None;
     }
+    let (w32, h32) = sps_dimensions(&video.config_bytes)?;
 
+    // 複数デコーダによるキーフレーム分散は実測で無効と判明した（2026-11-25）:
+    // MF の復号は GPU/デコーダエンジン律速で、4 キーのワーカー 8 並列が各々
+    // 直列 30 キーと同じ時間かかった（エンジンが共有されインスタンス間で
+    // 直列化する）。単一デコーダで直列に復号し、変換だけ並列化する。
+    let results = decode_keys_worker(
+        path,
+        &track,
+        &parameter_sets,
+        w32,
+        h32,
+        &keys,
+        max_width,
+        true,
+        cancel,
+    )?;
+    Some(results.into_iter().collect())
+}
+
+/// 1 ワーカー分のキーフレーム列を復号・変換する。ワーカーごとに独立した
+/// デコーダ MFT を立てる（キーフレームは IDR で独立なので正しい）。
+/// `inner_parallel` は単一ワーカーのときだけ true（変換のフレーム内並列化を使う）。
+#[allow(clippy::too_many_arguments)]
+fn decode_keys_worker(
+    path: &str,
+    track: &std::sync::Arc<sample_table::Mp4SampleTrack>,
+    parameter_sets: &[u8],
+    w32: u32,
+    h32: u32,
+    keys: &[usize],
+    max_width: i32,
+    inner_parallel: bool,
+    cancel: &CancelToken,
+) -> Option<Vec<(i64, ThumbnailResult)>> {
+    let timescale = track.time_scale as f64;
     unsafe {
         let _ = windows::Win32::System::Com::CoInitializeEx(
             None,
@@ -578,12 +613,6 @@ pub fn decode_keyframes_native(
         }
         let (mft, _guard) = activate_decoder()?;
 
-        // 寸法は hvcC の SPS から読む。デコーダは入力タイプのフレームサイズが
-        // 無いと出力タイプを確定できない（MF_E_ATTRIBUTENOTFOUND）。
-        let Some((w32, h32)) = sps_dimensions(&video.config_bytes) else {
-            mf_dbg!("mf: sps_dimensions が読めない");
-            return None;
-        };
         let input_type = MFCreateMediaType().ok()?;
         input_type
             .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
@@ -600,7 +629,6 @@ pub fn decode_keyframes_native(
         // 既定が返るだけで、10bit 入力は drain 時のストリーム変更で P010 に
         // 切り替わる（drain_output が追跡する）
         let subtype = out_type.GetGUID(&MF_MT_SUBTYPE).ok()?;
-        mf_dbg!("mf: output subtype = {subtype:?}");
         let mut format = if subtype == MFVideoFormat_NV12 {
             FrameFormat::Nv12
         } else if subtype == MFVideoFormat_P010 {
@@ -614,11 +642,12 @@ pub fn decode_keyframes_native(
 
         let width = w32 as u64;
         let height = h32 as u64;
+        let decode_started = std::time::Instant::now();
         let mut frames: Vec<Nv12Frame> = Vec::new();
         let mut file = std::fs::File::open(path).ok()?;
         let mut buffer = Vec::new();
 
-        for &k in &keys {
+        for &k in keys {
             if cancel.is_cancelled() {
                 return None;
             }
@@ -629,7 +658,7 @@ pub fn decode_keyframes_native(
             buffer.resize(entry.size as usize, 0);
             file.seek(SeekFrom::Start(entry.position as u64)).ok()?;
             file.read_exact(&mut buffer).ok()?;
-            let mut annex_b = parameter_sets.clone();
+            let mut annex_b = parameter_sets.to_vec();
             annex_b.extend_from_slice(&to_annex_b(&buffer, 4));
 
             let mb = MFCreateMemoryBuffer(annex_b.len() as u32).ok()?;
@@ -665,13 +694,7 @@ pub fn decode_keyframes_native(
                     }
                 }
             }
-            let before_drain = frames.len();
             drain_output(&mft, &mut frames, &mut format, width, height);
-            mf_dbg!(
-                "mf: key={k} 投入後 frames {} -> {}",
-                before_drain,
-                frames.len()
-            );
         }
         let _ = mft.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0);
         for _ in 0..64 {
@@ -691,18 +714,19 @@ pub fn decode_keyframes_native(
             );
             return None;
         }
+        if std::env::var("CLIPTRIM_MF_DEBUG").is_ok() {
+            eprintln!(
+                "mf: worker keys={} decode-phase {:?}",
+                keys.len(),
+                decode_started.elapsed()
+            );
+        }
 
-        // 変換はフレーム間で独立。束があるときはフレーム横で並列化する
-        // （フレーム内の並列化はバッチが小さいときだけ有効化して過剰スレッドを避ける）。
-        let workers = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
-            .min(8);
-        let frames_ref = &frames;
-        let convert_one = |index: usize| -> Option<(i64, ThumbnailResult)> {
-            let frame = &frames_ref[index];
-            let entry = track.sample_at(keys[index]);
-            let inner_parallel = frames_ref.len() < 4;
+        // 変換。ワーカー内では直列（並列化はワーカー分散が担う）。
+        // 単一ワーカーのときだけフレーム内並列化を有効にする。
+        let mut results = Vec::with_capacity(keys.len());
+        for (frame, &k) in frames.iter().zip(keys.iter()) {
+            let entry = track.sample_at(k);
             // P010（10-bit）は上位バイトが 10bit 値の上位 8bit に相当するので、
             // 丸めつきで 8bit 化すればレイアウトは NV12 と同じ。色行列は
             // HDR 収録の一般系である BT.2020 を使う（BT.709 の 10bit は稀）。
@@ -718,41 +742,14 @@ pub fn decode_keyframes_native(
                 inner_parallel,
                 bt2020,
             )?;
-            Some((
+            results.push((
                 entry.pts,
                 ThumbnailResult {
                     bgra_pixels: bgra,
                     width: w,
                     height: h,
                 },
-            ))
-        };
-        let results_list: Vec<Option<(i64, ThumbnailResult)>> = if frames.len() >= 4 {
-            let next = std::sync::atomic::AtomicUsize::new(0);
-            let slots: Vec<std::sync::Mutex<Option<(i64, ThumbnailResult)>>> = (0..frames.len())
-                .map(|_| std::sync::Mutex::new(None))
-                .collect();
-            std::thread::scope(|scope| {
-                for _ in 0..workers.min(frames.len()) {
-                    scope.spawn(|| {
-                        loop {
-                            let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            if index >= frames_ref.len() {
-                                return;
-                            }
-                            *slots[index].lock().unwrap() = convert_one(index);
-                        }
-                    });
-                }
-            });
-            slots.into_iter().map(|s| s.into_inner().unwrap()).collect()
-        } else {
-            (0..frames.len()).map(convert_one).collect()
-        };
-        let mut results = HashMap::with_capacity(keys.len());
-        for item in results_list {
-            let (pts, thumbnail) = item?;
-            results.insert(pts, thumbnail);
+            ));
         }
         Some(results)
     }
