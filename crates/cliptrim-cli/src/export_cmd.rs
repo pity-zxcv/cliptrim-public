@@ -18,8 +18,6 @@ use cliptrim_core::{
 use cliptrim_media::cancel::CancelToken;
 use cliptrim_media::datetime::format_round_trip_utc;
 use cliptrim_media::export::{OutputVerifier, error_codes};
-use cliptrim_media::index::ffprobe_indexer::FfprobePacketIndexer;
-use cliptrim_media::probe::ffprobe::FfprobeProbe;
 use cliptrim_media::probe::fingerprint;
 use cliptrim_media::tools::MediaToolLocator;
 use cliptrim_pipeline::ExportServices;
@@ -397,12 +395,8 @@ fn build_plan(line: &CommandLine) -> Result<ExportPlan, String> {
 
     let source_path = resolve_input_path(source_option)?;
     let output_directory = full_path(out_option);
-    let probe = FfprobeProbe::new(Some(MediaToolLocator::create_default()));
-    let indexer = FfprobePacketIndexer::new(Some(probe), None);
     eprintln!("入力の解析とパケット索引の構築をしています...");
-    let build = indexer
-        .build_detailed(&source_path, None)
-        .map_err(|e| e.to_string())?;
+    let build = crate::tooling::build_index_detailed(&source_path)?;
     let eligibility = build.eligibility();
     if !eligibility.is_supported {
         let issues = eligibility

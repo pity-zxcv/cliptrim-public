@@ -7,9 +7,6 @@ use cliptrim_core::learning::models::prior::{self, PositionPrior};
 use cliptrim_core::learning::{self, decoder, features};
 use cliptrim_media::CancelToken;
 use cliptrim_media::analysis::BaseSignalExtractor;
-use cliptrim_media::index::ffprobe_indexer::FfprobePacketIndexer;
-use cliptrim_media::probe::ffprobe::FfprobeProbe;
-use cliptrim_media::tools::MediaToolLocator;
 use cliptrim_storage::domain::VerificationLevel;
 use cliptrim_storage::dotnet_time::DateTimeOffset;
 use cliptrim_storage::feature_store::FeatureStore;
@@ -251,9 +248,6 @@ fn import(line: &CommandLine) -> Result<u8, String> {
         .map(|r| r.range_id)
         .collect();
 
-    let locator = MediaToolLocator::create_default();
-    let probe = FfprobeProbe::new(Some(locator));
-    let indexer = FfprobePacketIndexer::new(Some(probe), None);
     let extractor = BaseSignalExtractor::with_native();
 
     let mut imported = 0i64;
@@ -351,9 +345,7 @@ fn import(line: &CommandLine) -> Result<u8, String> {
                 .map_err(|e| e.to_string())?;
 
             if !features.exists(&sha256) {
-                let index = indexer
-                    .build(&source_path, None)
-                    .map_err(|e| e.to_string())?;
+                let index = crate::tooling::build_index(&source_path).map_err(|e| e.to_string())?;
                 let signals = extractor
                     .extract(&index, None, CancelToken::none())
                     .map_err(|e| e.to_string())?;
@@ -841,14 +833,9 @@ fn suggest(line: &CommandLine) -> Result<u8, String> {
     let features = FeatureStore::new(paths.clone()).map_err(|e| e.to_string())?;
     let models = ModelStore::new(paths.clone()).map_err(|e| e.to_string())?;
 
-    let locator = MediaToolLocator::create_default();
-    let probe = FfprobeProbe::new(Some(locator));
-    let indexer = FfprobePacketIndexer::new(Some(probe), None);
     let extractor = BaseSignalExtractor::with_native();
 
-    let index = indexer
-        .build(&source_path, None)
-        .map_err(|e| e.to_string())?;
+    let index = crate::tooling::build_index(&source_path).map_err(|e| e.to_string())?;
     let signals = extractor
         .extract(&index, None, CancelToken::none())
         .map_err(|e| e.to_string())?;

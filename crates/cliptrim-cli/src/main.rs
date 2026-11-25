@@ -6,14 +6,13 @@
 //! 使い方エラーも 1（C# は CliUsageException を 1 で返す）。
 
 mod learn;
+mod tooling;
 
 use std::collections::{HashMap, HashSet};
 use std::process::ExitCode;
 
 use cliptrim_media::datetime::format_round_trip_utc;
-use cliptrim_media::index::ffprobe_indexer::FfprobePacketIndexer;
 use cliptrim_media::probe::document::FfprobeStreamInfo;
-use cliptrim_media::probe::ffprobe::FfprobeProbe;
 use cliptrim_media::probe::fingerprint;
 use cliptrim_media::tools::{MediaToolKind, MediaToolLocator};
 use serde_json::{Map, Value};
@@ -334,20 +333,17 @@ fn probe_command(line: &CommandLine) -> Result<u8, String> {
     let locator = MediaToolLocator::create_default();
     let ffmpeg = locator
         .resolve(MediaToolKind::Ffmpeg, cliptrim_media::CancelToken::none())
-        .map_err(|e| e.to_string())?;
+        .ok();
     let ffprobe_tool = locator
         .resolve(MediaToolKind::Ffprobe, cliptrim_media::CancelToken::none())
-        .map_err(|e| e.to_string())?;
-    eprintln!(
-        "ffmpeg: {} / ffprobe: {}",
-        ffmpeg.version, ffprobe_tool.version
-    );
+        .ok();
 
-    let probe = FfprobeProbe::new(Some(locator));
-    eprintln!("ffprobe で解析しています...");
-    let outcome = probe
-        .probe_document(&source_path)
-        .map_err(|e| e.to_string())?;
+    eprintln!("解析しています...");
+    let outcome = tooling::probe_document(&source_path)?;
+    eprintln!(
+        "probe: {} {}",
+        outcome.result.tool_name, outcome.result.tool_version
+    );
 
     let mut sha256 = String::new();
     if !line.flag("no-sha256") {
@@ -390,11 +386,12 @@ fn probe_command(line: &CommandLine) -> Result<u8, String> {
     );
 
     let mut tools = Map::new();
-    tools.insert("ffmpeg".to_string(), Value::from(ffmpeg.version.clone()));
-    tools.insert(
-        "ffprobe".to_string(),
-        Value::from(ffprobe_tool.version.clone()),
-    );
+    if let Some(tool) = &ffmpeg {
+        tools.insert("ffmpeg".to_string(), Value::from(tool.version.clone()));
+    }
+    if let Some(tool) = &ffprobe_tool {
+        tools.insert("ffprobe".to_string(), Value::from(tool.version.clone()));
+    }
     object.insert("tools".to_string(), Value::Object(tools));
 
     object.insert(
@@ -427,13 +424,8 @@ fn index_command(line: &CommandLine) -> Result<u8, String> {
     }
 
     let source_path = resolve_input_path(&line.positionals[0])?;
-    let locator = MediaToolLocator::create_default();
-    let probe = FfprobeProbe::new(Some(locator));
-    let indexer = FfprobePacketIndexer::new(Some(probe), None);
     eprintln!("パケット索引を構築しています...");
-    let result = indexer
-        .build_detailed(&source_path, None)
-        .map_err(|e| e.to_string())?;
+    let result = tooling::build_index_detailed(&source_path)?;
     let index = &result.index;
 
     let mut sha256 = String::new();
