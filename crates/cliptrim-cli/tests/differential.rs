@@ -463,7 +463,10 @@ fn verification_digest(report: &serde_json::Value) -> Option<String> {
 /// 検証レポート部分と、その後の verify verdict を突き合わせる。
 fn export_verify_case(label: &str, source: &Path, range: &str, extra: &[&str]) -> Vec<String> {
     let mut diffs = Vec::new();
-    let stamp = std::process::id();
+    // 同じプロセス内で並列に走る試験どうしが同じフォルダーを消し合わないよう、連番も付ける。
+    static CASE_SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let seq = CASE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let stamp = format!("{}-{seq}", std::process::id());
     let dir_cs = std::env::temp_dir().join(format!("cliptrim-diff-exp-cs-{stamp}"));
     let dir_rs = std::env::temp_dir().join(format!("cliptrim-diff-exp-rs-{stamp}"));
     let _ = std::fs::remove_dir_all(&dir_cs);
