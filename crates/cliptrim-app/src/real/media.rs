@@ -18,7 +18,7 @@ use cliptrim_media::probe::ProbeOutcome;
 use cliptrim_media::probe::ffprobe::FfprobeProbe;
 use cliptrim_media::tools::MediaToolLocator;
 
-use super::{Listed, Probed, Shared, rgba_of};
+use super::{Listed, Probed, Shared, thumbnail_image_of};
 use crate::backend::*;
 
 /// 帯のサムネイルの枚数（タイムラインの幅に 16:9 で並ぶくらい）。
@@ -451,13 +451,13 @@ pub(super) fn start_thumbnails(s: &Arc<Shared>, path: &Path) -> JobId {
                 .filter_map(|it| {
                     Some(TimelineThumbnail {
                         at: MediaTime::new(it.actual_video_pts, tb),
-                        image: rgba_of(&it.result)?,
+                        image: thumbnail_image_of(&it.result)?,
                     })
                 })
                 .collect();
             s2.with_media(&p, |m| {
                 for it in &items {
-                    if let Some(img) = rgba_of(&it.result) {
+                    if let Some(img) = thumbnail_image_of(&it.result) {
                         m.hover.insert(it.request.video_pts, img);
                     }
                 }
@@ -482,7 +482,7 @@ pub(super) fn start_thumbnails(s: &Arc<Shared>, path: &Path) -> JobId {
         {
             s2.with_media(&p, |m| {
                 for it in &items {
-                    if let Some(img) = rgba_of(&it.result) {
+                    if let Some(img) = thumbnail_image_of(&it.result) {
                         m.hover.insert(it.request.video_pts, img);
                     }
                 }
@@ -720,7 +720,7 @@ fn background_pass(s: &Arc<Shared>) {
                 max_width: ROW_WIDTH,
             };
             if let Ok(r) = s.thumbs.get(&req, CancelToken::none()) {
-                let img = rgba_of(&r);
+                let img = thumbnail_image_of(&r);
                 s.with_media(&l.path, |m| m.row_thumb = img);
                 changed += 1;
             }

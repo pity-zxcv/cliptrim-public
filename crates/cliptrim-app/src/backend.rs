@@ -209,13 +209,13 @@ pub struct TimeRange {
     pub end: MediaTime,
 }
 
-/// サムネイル 1 枚。RGBA8 のピクセル列。
+/// サムネイル 1 枚。BGRA8 のピクセル列（GPUI の画像入力の並び）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct ThumbnailImage {
     pub width: u32,
     pub height: u32,
-    /// RGBA8（4 bytes/px、行はパディングなし）。
-    pub rgba: Arc<[u8]>,
+    /// BGRA8（4 bytes/px、行はパディングなし）。
+    pub bgra: Arc<[u8]>,
 }
 
 /// タイムラインのサムネイル帯の 1 枚（時刻つき）。

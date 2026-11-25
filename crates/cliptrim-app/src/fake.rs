@@ -508,16 +508,16 @@ fn fake_thumbnail(seed: u32, ticks: i64) -> ThumbnailImage {
         for x in 0..W {
             let k = (y * 255 / H) as u32;
             let i = (y * W + x) * 4;
-            px[i] = (top[0] as u32 * (255 - k) / 255 + bottom[0] as u32 * k / 255) as u8;
+            px[i] = (top[2] as u32 * (255 - k) / 255 + bottom[2] as u32 * k / 255) as u8;
             px[i + 1] = (top[1] as u32 * (255 - k) / 255 + bottom[1] as u32 * k / 255) as u8;
-            px[i + 2] = (top[2] as u32 * (255 - k) / 255 + bottom[2] as u32 * k / 255) as u8;
+            px[i + 2] = (top[0] as u32 * (255 - k) / 255 + bottom[0] as u32 * k / 255) as u8;
             px[i + 3] = 255;
         }
     }
     ThumbnailImage {
         width: W as u32,
         height: H as u32,
-        rgba: px.into(),
+        bgra: px.into(),
     }
 }
 

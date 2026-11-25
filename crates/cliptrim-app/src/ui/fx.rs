@@ -49,6 +49,15 @@ impl HoverFx {
     pub fn animating(&self) -> bool {
         crate::ui::perf::now_ms() - self.last_change < theme::T_FAST_MS + 20.0
     }
+
+    /// 画面外へ出た録画行のホバー状態を捨てる。行以外の部品の状態は残す。
+    pub fn retain_rows(&mut self, mut keep: impl FnMut(usize) -> bool) {
+        self.map.retain(|id, _| {
+            id.strip_prefix("rec-")
+                .and_then(|n| n.parse::<usize>().ok())
+                .is_none_or(&mut keep)
+        });
+    }
 }
 
 /// ホバーのサムネイル（録画・0.5 秒刻み）。Backend の `thumbnail_at` を毎回呼ばない。
