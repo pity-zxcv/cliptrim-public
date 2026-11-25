@@ -406,6 +406,28 @@ fn 本体の大きさが合わなければ無視する() {
 }
 
 #[test]
+fn countsの並びが足りないメタは無視する() {
+    let root = TempRoot::new("feature");
+    let paths = make_paths(&root);
+    let store = FeatureStore::new(paths.clone()).unwrap();
+    let key = sha('7');
+    store.save(&key, &signals(4, 1)).unwrap();
+
+    let meta = FeatureStore::meta_path_of(&paths, &key);
+    let mut json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&meta).unwrap()).unwrap();
+    let counts = json
+        .get_mut("Counts")
+        .and_then(serde_json::Value::as_array_mut)
+        .unwrap();
+    let last = counts.pop().unwrap().as_i64().unwrap();
+    counts[0] = serde_json::Value::from(counts[0].as_i64().unwrap() + last);
+    std::fs::write(&meta, serde_json::to_string(&json).unwrap()).unwrap();
+
+    assert!(store.try_load(&key).is_none());
+}
+
+#[test]
 fn 無いものはnoneを返す() {
     let root = TempRoot::new("feature");
     let store = FeatureStore::new(make_paths(&root)).unwrap();

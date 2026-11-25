@@ -2586,3 +2586,81 @@ D:\obs の実素材は読み取り専用で使い、削除・移動・上書き�
 - 音声特徴は learning の数値互換を守るため ffmpeg 経路のまま。symphonia 経路は波形だけに使い、学習用特徴へ置き換えていない。
 
 D:\obs の実素材は読み取り専用で使い、削除・移動・上書き・保存先にしていない。
+
+## 0an. Rust P3: storage・cli の整理と高速化（2026-11-25）
+
+`crates/cliptrim-storage` と `crates/cliptrim-cli` を対象に、実データの写しで起動時に効く読み込みと
+学習特徴量の書き込みを測って直した。実データは `%LOCALAPPDATA%\ClipTrim` ではなく、同内容の写し
+`%TEMP%\cliptrim-p3-data-67c55d9f`（cache 約 4,150 ファイル・219.8MB、receipts 111 ファイル）だけを使った。
+C# 版のソースと `D:\obs` には書き込んでいない。
+
+### 計測
+
+時間は release build、同一 harness（`crates/cliptrim-storage/examples/storage_perf.rs`）の中央値。
+Windows のファイルキャッシュとウイルス対策の影響で run ごとのばらつきが大きく、特に小さい JSON と
+多数ファイルの読み込みでは外れ値が出た。cache は 2 回以上の暖機後の値、`.f32` 配列と変換は
+同じ run に旧形プロトタイプと新形を並べた値。
+
+| 計測 | 変更前 | 変更後 | 効果 |
+| --- | ---: | ---: | --- |
+| 実データ cache `get_total_bytes` | 143.194ms | 2.961–5.237ms | 約 27–48 倍 |
+| 実データ cache `enforce_limit`（上限内） | 138.045ms | 2.870–5.318ms | 約 26–48 倍 |
+| 実データ cache `try_put` 128B | 150.002ms | 3.942–6.797ms | 約 22–38 倍 |
+| `.f32` 配列書き込み（旧形プロトタイプ / 新形） | 84.372ms | 5.667ms | 約 15 倍 |
+| `FeatureStore::save` 1 件 | 71.601ms | 8.965–10.277ms | 約 7–8 倍 |
+| `.f32` 配列変換 100 件（旧形プロトタイプ / 新形） | 8.844ms | 2.496ms | 約 3.5 倍 |
+| 学習例 100 件 `load_all` を 100 回 | 11.786ms | 3.101–7.575ms | 約 1.6–3.8 倍（ばらつき大） |
+| 実データ receipts 111 件 `load_all` | 8.643ms | 4.336–8.274ms | 効果は小さく、ばらつきと同程度の run もある |
+| eval 形の学習例 + 特徴量 100 件読み込み | 51.936ms | 15.111–65.462ms | 中央値は改善した run が多いが、I/O 待ちの外れ値が支配的 |
+
+CLI のプロセス起動自体は、変更前は `--help` 8.346ms・実データ写しでの `learn status` 8.420ms
+だった。今回の CLI 変更は SHA-256 進行表示コードの集約だけで起動時の仕事は増えていない。
+最終計測時は `cmd /c exit` だけでも約 1 秒かかるほどプロセス作成全体が遅く、Rust CLI も
+`--help` 約 184ms に見えたため、変更前後の同条件比較としては使わなかった。storage の読み込みが
+CLI 起動の主なボトルネックではないことは、空に近い実データ写しで起動が 10ms 前後だった事前計測で確かめた。
+
+### 変更
+
+- `cache.rs`: cache 列挙で `DirEntry::file_type` / `DirEntry::metadata` を使い、Windows で
+  1 ファイル余分に行っていた metadata 往復を省く。サイズと更新時刻は同じ metadata から取る。
+  symlink は従来どおり `fs::metadata` 側に倒し、metadata が読めない項目は合計 0 扱い・削除対象外の
+  従来の振る舞いを保つ。
+- `feature_store.rs`: `.f32` 保存で f32 ごとの `write_all` をやめ、little-endian 変換だけを行う
+  連続バッファを 1 回で書く。バイト列・temp ファイル・flush・置換の順序は変えない。
+  読み込みではゼロ初期化した全配列へ一度コピーしてから行ごとに複製していたのをやめ、
+  4 byte chunk から必要な行へ直接 `f32::from_le_bytes` する。負数 count とバイト数の検査は残し、
+  count 並びが足りない壊れたメタでも panic せず fail-open で無視する。
+- `atomic_json.rs`: JSON 読み込みを `read_to_string` + `from_str` から `fs::read` + BOM 除去 +
+  `from_slice` に変え、UTF-8 文字列の中間コピーを省く。BOM 付き UTF-8、空・空白だけのファイル、
+  書き込み側の System.Text.Json 互換整形、temp → flush → replace の耐久性は変えない。
+- CLI: `probe`・`index`・`learn import` に 3 箇所あった SHA-256 計算と進行表示の同一コードを
+  `compute_sha256_with_progress` に集約した。stdout JSON、stderr の文言、終了コードは変えない。
+- 計測用に `cliptrim-storage/examples/storage_perf.rs` を追加した。依存追加・`Cargo.lock` 変更はない。
+- 追加試験は 3 件: 空・空白 JSON、無効 UTF-8 JSON、count 並びが足りない特徴量メタ。
+
+### 効果がなかった・入れなかった試み
+
+- receipts / 学習例の逐次読み込みをスレッド並列化する試作は 111 件で 3.8ms → 2.0ms 程度だったが、
+  絶対値が小さく、ファイル順と学習への入力順を保つための結合処理が増える。今回は複雑さに見合わないので入れない。
+- atomic JSON の serializer 最適化は試した計測で 1000 回でも 1ms 未満で、実際の `write` は
+  flush + replace に支配されていた（小さいファイルで約 6–9ms）。耐久性を落とさず短縮できる余地は小さいため
+  fsync 回数は減らさなかった。
+- `feature try_load` 1 件と eval 形の多数読み込みは、変換自体は速くなったが、現在の実データ規模では
+  ディスク・ウイルス対策待ちの方が大きい。並列読み込みは上記の理由で残課題とする。
+
+### 検証
+
+- `powershell -File tools/rust-check.ps1`: 合格（build 警告 0・clippy `-D warnings`・fmt・62 スイート 767 件）。
+  既存 764 件から 3 件追加。途中で C ドライブの残量不足による LNK1201 / LNK1140 が出たが、
+  今回生成した PDB を消して空きを確保し、最終実行はすべて通った。
+- `CLIPTRIM_MEDIA_TESTS=1` と主チェックアウトの `CLIPTRIM_DOTNET` を付けた CLI 差分試験:
+  `differential` 7 件・`learn_differential` 4 件とも合格。実素材 `D:\obs` は読み取り専用。
+
+### 残課題
+
+- receipts / examples / features の多数読み込みは、順序を保ったまま並列化できる余地がある。
+  ただし現状の実データ規模では数 ms なので、効果を実データで確認しながら別段階で判断する。
+- `feature save` は `.f32` とメタ JSONで 2 回 flush する。ここを減らすには対になるファイル群の
+  クラッシュ時の意味づけを設計し直す必要があり、耐久性を落とす単純な削減はしない。
+- CLI 起動時間は今の計測環境ではプロセス作成コスト自体が大きくぶれる。別の安定した時間帯に、
+  同一バイナリで 10ms 前後へ戻ることを確認しておきたい。

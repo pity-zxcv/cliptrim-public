@@ -206,14 +206,17 @@ fn write_arrays(path: &Path, rows: &[Vec<f32>]) -> io::Result<()> {
         path.to_string_lossy(),
         crate::pathutil::guid_n()
     ));
+    let total_values = rows.iter().map(Vec::len).sum::<usize>();
+    let mut bytes = Vec::with_capacity(total_values.saturating_mul(4));
+    for row in rows {
+        for &value in row {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+    }
     let result = (|| {
         {
             let mut stream = atomic_json::open_temp_file_for_write(&temp_path)?;
-            for row in rows {
-                for &value in row {
-                    stream.write_all(&value.to_le_bytes())?;
-                }
-            }
+            stream.write_all(&bytes)?;
             stream.sync_disk()?;
         }
         // File.Move(overwrite: true) 相当（宛先があれば差し替え）。
@@ -223,6 +226,66 @@ fn write_arrays(path: &Path, rows: &[Vec<f32>]) -> io::Result<()> {
         let _ = fs::remove_file(&temp_path);
     }
     result
+}
+
+struct ArrayRows<'a> {
+    chunks: &'a [[u8; 4]],
+    counts: &'a [i32],
+    row: usize,
+    cursor: usize,
+}
+
+impl<'a> ArrayRows<'a> {
+    fn new(bytes: &'a [u8], counts: &'a [i32]) -> Option<Self> {
+        let mut total = 0usize;
+        for &count in counts {
+            if count < 0 {
+                return None;
+            }
+            total = total.checked_add(count as usize)?;
+        }
+        if bytes.len() != total.checked_mul(4)? {
+            return None;
+        }
+        Some(Self {
+            chunks: bytes.as_chunks::<4>().0,
+            counts,
+            row: 0,
+            cursor: 0,
+        })
+    }
+
+    fn take_f32(&mut self) -> Option<Vec<f32>> {
+        let count = *self.counts.get(self.row)? as usize;
+        let end = self.cursor.checked_add(count)?;
+        let row = self
+            .chunks
+            .get(self.cursor..end)?
+            .iter()
+            .map(|chunk| f32::from_le_bytes(*chunk))
+            .collect();
+        self.row += 1;
+        self.cursor = end;
+        Some(row)
+    }
+
+    fn take_i64(&mut self) -> Option<Vec<i64>> {
+        Some(
+            self.take_f32()?
+                .into_iter()
+                .map(|value| value as i64)
+                .collect(),
+        )
+    }
+
+    fn take_i32(&mut self) -> Option<Vec<i32>> {
+        Some(
+            self.take_f32()?
+                .into_iter()
+                .map(|value| value as i32)
+                .collect(),
+        )
+    }
 }
 
 fn to_file(signals: &BaseSignals, counts: &[i32]) -> BaseSignalsFile {
@@ -270,64 +333,28 @@ fn try_build(file: &BaseSignalsFile, array_path: &Path) -> Option<BaseSignals> {
     let header_file = file.header.as_ref()?;
     let video_file = file.video.as_ref()?;
 
-    let mut total: usize = 0;
-    for &count in counts {
-        if count < 0 {
-            return None;
-        }
-        total = total.checked_add(count as usize)?;
-    }
+    let bytes = fs::read(array_path).ok()?;
+    let mut rows = ArrayRows::new(&bytes, counts)?;
 
-    let mut all = vec![0f32; total];
-    {
-        let bytes = fs::read(array_path).ok()?;
-        if bytes.len() != total * 4 {
-            return None;
-        }
-        for (i, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
-            all[i] = f32::from_le_bytes(*chunk);
-        }
-    }
+    let points = rows.take_i64()?;
+    let video_total = rows.take_i64()?;
+    let video_key = rows.take_i64()?;
+    let video_max = rows.take_i32()?;
+    let video_frames = rows.take_i32()?;
 
-    let mut cursor = 0usize;
-    let mut offsets = Vec::with_capacity(counts.len());
-    for &count in counts {
-        offsets.push(cursor);
-        cursor += count as usize;
-    }
-    let mut index = 0usize;
-    let mut take = |counts: &[i32]| -> Vec<f32> {
-        let slice = all[offsets[index]..offsets[index] + counts[index] as usize].to_vec();
-        index += 1;
-        slice
-    };
-
-    let points: Vec<i64> = take(counts).iter().map(|&v| v as i64).collect();
-    let video_total: Vec<i64> = take(counts).iter().map(|&v| v as i64).collect();
-    let video_key: Vec<i64> = take(counts).iter().map(|&v| v as i64).collect();
-    let video_max: Vec<i32> = take(counts).iter().map(|&v| v as i32).collect();
-    let video_frames: Vec<i32> = take(counts).iter().map(|&v| v as i32).collect();
-
-    let audio_files = file.audio.clone().unwrap_or_default();
+    let audio_files = file.audio.as_deref().unwrap_or(&[]);
     let mut audio = Vec::with_capacity(audio_files.len());
-    for track in &audio_files {
-        let packet_bytes: Vec<i64> = take(counts).iter().map(|&v| v as i64).collect();
-        let frame_pts: Vec<i64> = take(counts).iter().map(|&v| v as i64).collect();
-        let rms = take(counts);
-        let peak = take(counts);
-        let zcr = take(counts);
-        let bands = take(counts);
-        let flux = take(counts);
+    for track in audio_files {
         audio.push(BaseSignalAudio {
             segment_count: track.segment_count.max(0) as usize,
-            packet_bytes,
-            frame_start_pts: frame_pts,
+            packet_bytes: rows.take_i64()?,
+            frame_start_pts: rows.take_i64()?,
             frame_length_pts: parse_long(Some(&track.frame_length_pts)),
-            rms_db: rms,
-            peak,
-            zero_crossing_rate: zcr,
-            band_energy_db: bands,
-            spectral_flux: flux,
+            rms_db: rows.take_f32()?,
+            peak: rows.take_f32()?,
+            zero_crossing_rate: rows.take_f32()?,
+            band_energy_db: rows.take_f32()?,
+            spectral_flux: rows.take_f32()?,
         });
     }
 
