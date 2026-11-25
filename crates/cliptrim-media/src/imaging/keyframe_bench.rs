@@ -3,7 +3,7 @@
 use std::io::{Read, Seek, SeekFrom};
 use std::time::Instant;
 
-use crate::export::{codec_config, sample_table};
+use crate::export::sample_table;
 
 /// 実素材のキーフレームを連続復号し 1 枚あたりのコストを測る。
 /// `CLIPTRIM_MEDIA_TESTS=1` と実素材があるときだけ走る。

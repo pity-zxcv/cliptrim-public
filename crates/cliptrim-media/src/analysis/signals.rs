@@ -100,6 +100,17 @@ impl BaseSignalExtractor {
         )
     }
 
+    /// ネイティブ（symphonia）実装で作る。ffmpeg 経路との数値差は
+    /// 実素材で rms 中央値 0.005dB・p99 0.468dB と学習へ無影響の水準
+    /// （audio_feature_parity_tests。docs/implementation-notes.md N5）。
+    #[cfg(feature = "tools-cli")]
+    pub fn with_native() -> Self {
+        Self::new(
+            Arc::new(crate::analysis::SymphoniaAudioFeatureExtractor::new()),
+            true,
+        )
+    }
+
     /// 索引から基礎信号を作る。音声の抽出に失敗しても映像統計だけで返す（I5）。
     pub fn extract(
         &self,

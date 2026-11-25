@@ -426,7 +426,7 @@ fn build_learning(
     let examples = Arc::new(LearningExampleStore::new(paths.clone()).ok()?);
     let features = Arc::new(FeatureStore::new(paths.clone()).ok()?);
     let models = Arc::new(ModelStore::new(paths.clone()).ok()?);
-    let extractor = Arc::new(BaseSignalExtractor::with_ffmpeg());
+    let extractor = Arc::new(BaseSignalExtractor::with_native());
     let signals = Arc::new(LearningSignalCache::new(Arc::new(move |index| {
         extractor
             .extract(index, None, CancelToken::none())

@@ -3004,3 +3004,17 @@ rust_h265 によるネイティブ復号に置き換えた（`export/hevc_decode
   3. ffmpeg をサムネイル用途だけ残す — 97MB 残る。除去の目標に反する
   4. キーフレームを間引いてソフトウェア復号 — 長時間録画で filmstrip が
      粗くなる UX 変更を伴う
+
+## N5: 学習用音声特徴をネイティブ化（symphonia。2026-11-25）
+
+`BaseSignalExtractor::with_native()` を追加し、CLI learn とアプリの両方を
+symphonia 経路へ切り替えた。ffmpeg 経路は `with_ffmpeg` として残す
+（差分試験の正解。N6 で配布物から外すまで検証用に使う）。
+
+数値互換（audio_feature_parity_tests・実素材 3580 フレーム）:
+- フレーム数は完全一致（3580 = 3580）
+- rms 差: 中央値 0.005dB / p99 0.468dB / 最大 2.0dB
+- peak 差: 中央値 0.0001 / 最大 0.035
+- リサンプラの係数差（自前の窓付き sinc vs swresample）由来の誤差で、
+  学習の特徴としては無視できる水準と判断。キャッシュ混在（旧 ffmpeg 抽出と
+  新 symphonia 抽出）もこの桁なら実害なし

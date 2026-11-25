@@ -254,7 +254,7 @@ fn import(line: &CommandLine) -> Result<u8, String> {
     let locator = MediaToolLocator::create_default();
     let probe = FfprobeProbe::new(Some(locator));
     let indexer = FfprobePacketIndexer::new(Some(probe), None);
-    let extractor = BaseSignalExtractor::with_ffmpeg();
+    let extractor = BaseSignalExtractor::with_native();
 
     let mut imported = 0i64;
     let mut skipped_no_source = 0i64;
@@ -844,7 +844,7 @@ fn suggest(line: &CommandLine) -> Result<u8, String> {
     let locator = MediaToolLocator::create_default();
     let probe = FfprobeProbe::new(Some(locator));
     let indexer = FfprobePacketIndexer::new(Some(probe), None);
-    let extractor = BaseSignalExtractor::with_ffmpeg();
+    let extractor = BaseSignalExtractor::with_native();
 
     let index = indexer
         .build(&source_path, None)
