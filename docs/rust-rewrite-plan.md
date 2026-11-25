@@ -56,6 +56,9 @@ tests/differential/  C# CLI と Rust CLI の突き合わせ
 | 波形・音声特徴 | symphonia-codec-aac | — |
 | 再生 | mpv.exe `--wid` + JSON IPC | libmpv render API |
 
+GPUI の Windows 側（gpui-pre-windows）は、待機中の vsync を需要駆動にする最小パッチを
+`vendor/` に持つ（U4。差分と上流版を上げる手順は `vendor/README.md`）。
+
 ## 5. 段階と担当
 
 担当: **画面（cliptrim-app）は Opus 5.5**、**それ以外の Rust（core・media・storage・cli・試験）は SWE-2**。
