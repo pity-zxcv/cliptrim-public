@@ -238,6 +238,40 @@ fn resample_sinc(input: &[f32], in_rate: u32, out_rate: u32) -> Vec<f32> {
 
     let out_len = ((input.len() as f64) / step) as usize;
     let mut output = Vec::with_capacity(out_len);
+
+    // 48 kHz → 16 kHz / 8 kHz のように整数比で間引く場合、各出力サンプルの
+    // 係数列はまったく同じになる。係数（窓付き sinc）の sin/cos 計算は復号より
+    // 高くつくため、この場合だけ先に 1 列だけ計算する。係数を乗せる順序と
+    // 加算順は元のループと同じなので、出力値は変わらない。
+    if in_rate.is_multiple_of(out_rate) {
+        let width = 2 * half_width + 1;
+        let coefficients: Vec<f64> = (0..width)
+            .map(|index| windowed_sinc(index as f64 - half_width as f64, cutoff, half_width))
+            .collect();
+        for n in 0..out_len {
+            let center = n as f64 * step;
+            let mut first = (center - half_width as f64).ceil() as isize;
+            let mut sum = 0.0f64;
+            let mut weight = 0.0f64;
+            for coefficient in &coefficients {
+                if first < 0 || first >= input.len() as isize {
+                    first += 1;
+                    continue;
+                }
+                sum += f64::from(input[first as usize]) * *coefficient;
+                weight += *coefficient;
+                first += 1;
+            }
+            let value = if weight.abs() > f64::EPSILON {
+                sum / weight
+            } else {
+                0.0
+            };
+            output.push(value as f32);
+        }
+        return output;
+    }
+
     for n in 0..out_len {
         let center = n as f64 * step;
         let first = (center - half_width as f64).ceil() as isize;
@@ -343,4 +377,63 @@ fn extract_track(
 ) -> MediaResult<Option<TrackFeatures>> {
     let pcm = decode_to_s16_mono(path, audio_ordinal, audio_frame::SAMPLE_RATE, cancel)?;
     super::signals::track_features_from_pcm(&pcm, stream_index, audio_time_base, video_time_base)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{resample_sinc, windowed_sinc};
+
+    fn resample_sinc_reference(input: &[f32], in_rate: u32, out_rate: u32) -> Vec<f32> {
+        if input.is_empty() {
+            return Vec::new();
+        }
+        let step = in_rate as f64 / out_rate as f64;
+        let cutoff = (0.5f64).min(0.5 / step) * 0.9;
+        let half_width = ((8.0 / (2.0 * cutoff)).ceil() as usize).max(8);
+        let out_len = ((input.len() as f64) / step) as usize;
+        let mut output = Vec::with_capacity(out_len);
+        for n in 0..out_len {
+            let center = n as f64 * step;
+            let first = (center - half_width as f64).ceil() as isize;
+            let last = (center + half_width as f64).floor() as isize;
+            let mut sum = 0.0f64;
+            let mut weight = 0.0f64;
+            for i in first..=last {
+                if i < 0 || i >= input.len() as isize {
+                    continue;
+                }
+                let t = i as f64 - center;
+                let coefficient = windowed_sinc(t, cutoff, half_width);
+                sum += f64::from(input[i as usize]) * coefficient;
+                weight += coefficient;
+            }
+            output.push(
+                (if weight.abs() > f64::EPSILON {
+                    sum / weight
+                } else {
+                    0.0
+                }) as f32,
+            );
+        }
+        output
+    }
+
+    #[test]
+    fn integer_ratio_resample_matches_reference_bitwise() {
+        let input: Vec<f32> = (0..20_000)
+            .map(|i| ((i * 37 % 1000) as f32 - 500.0) / 500.0)
+            .collect();
+        for out_rate in [8_000, 16_000] {
+            let expected = resample_sinc_reference(&input, 48_000, out_rate);
+            let actual = resample_sinc(&input, 48_000, out_rate);
+            assert_eq!(expected.len(), actual.len());
+            for (index, (&expected, &actual)) in expected.iter().zip(&actual).enumerate() {
+                assert_eq!(
+                    expected.to_bits(),
+                    actual.to_bits(),
+                    "rate={out_rate} index={index}"
+                );
+            }
+        }
+    }
 }

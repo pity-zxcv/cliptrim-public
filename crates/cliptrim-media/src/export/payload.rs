@@ -13,6 +13,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use sha2::{Digest, Sha256};
 
+use crate::probe::fingerprint::hex_lower;
+
 /// 読み出す payload の範囲（file offset と bytes。C# `PayloadRange`）。
 #[derive(Debug, Clone, Copy)]
 pub struct PayloadRange {
@@ -166,8 +168,7 @@ fn hash_chunk(
         }
         let digest = Sha256::digest(&buffer[offset..end]);
         // C# `Convert.ToHexString(...).ToLowerInvariant()` と同じ小文字 hex。
-        let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
-        found.push((index, hex));
+        found.push((index, hex_lower(&digest)));
     }
 }
 

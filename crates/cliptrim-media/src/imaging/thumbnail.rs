@@ -29,6 +29,7 @@ use sha2::{Digest, Sha256};
 
 use crate::cancel::CancelToken;
 use crate::error::{MediaError, MediaResult};
+use crate::probe::fingerprint::hex_lower;
 use crate::process;
 use crate::tools::{MediaTool, MediaToolKind, MediaToolLocator};
 
@@ -41,6 +42,9 @@ const MINIMUM_WIDTH: i32 = 8;
 
 /// 一括生成で範囲指定に足す余白（秒）。-t の切れ目で境界フレームを落とさないため。
 const BATCH_WINDOW_MARGIN_SECONDS: f64 = 2.0;
+/// バッチ復号の取りこぼしがこの件数以下なら、範囲全体をもう一度走査するより
+/// 1 枚経路の方が速い。
+const BATCH_DIRECT_FALLBACK_MAX: usize = 4;
 
 /// サムネイル 1 枚分の詳細。要求した PTS と実際に復号されたフレームの PTS を併記する。
 #[derive(Debug, Clone)]
@@ -280,7 +284,7 @@ impl FfmpegThumbnailService {
                 }
                 pending = still_pending;
 
-                if !pending.is_empty() {
+                if pending.len() > BATCH_DIRECT_FALLBACK_MAX {
                     let batch_stopwatch = Instant::now();
                     if let Some(decoded) =
                         self.generate_keyframes(&full_path, max_width, &pending, requests, cancel)?
@@ -292,6 +296,28 @@ impl FfmpegThumbnailService {
             }
 
             // 3) 復号できたものを要求へ割り当てる。
+            // キーフレーム限定の復号は範囲内の境界をすべて返す。要求に無かった
+            // 境界も同じ画素列として確定しているので cache に残し、続く吹き出し用
+            // バッチで同じ範囲をもう一度復号しないようにする（結果の画素は変えない）。
+            let uniform_time_base = pending
+                .first()
+                .map(|&first| requests[first].video_time_base)
+                .filter(|time_base| {
+                    pending
+                        .iter()
+                        .all(|&index| requests[index].video_time_base == *time_base)
+                });
+            let cached_decoded_frames = uniform_time_base.is_some();
+            if let Some(time_base) = uniform_time_base {
+                for (&pts, result) in &frames {
+                    if result.is_empty() {
+                        continue;
+                    }
+                    let cache_path = self.build_cache_path(&full_path, pts, time_base, max_width);
+                    try_write_cache(&cache_path, result, pts, time_base);
+                }
+            }
+
             let mut remaining: Vec<usize> = Vec::new();
             for &index in &pending {
                 let request = &requests[index];
@@ -303,12 +329,14 @@ impl FfmpegThumbnailService {
                             request.video_time_base,
                             max_width,
                         );
-                        try_write_cache(
-                            &cache_path,
-                            result,
-                            request.video_pts,
-                            request.video_time_base,
-                        );
+                        if !cached_decoded_frames {
+                            try_write_cache(
+                                &cache_path,
+                                result,
+                                request.video_pts,
+                                request.video_time_base,
+                            );
+                        }
                         items[index] = Some(ThumbnailBatchItem {
                             request: request.clone(),
                             result: result.clone(),
@@ -642,7 +670,7 @@ impl FfmpegThumbnailService {
             video_time_base.denominator()
         );
         let hash = Sha256::digest(material.as_bytes());
-        let hex: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+        let hex = hex_lower(&hash);
         self.cache_directory.join(format!("{}.thumb", &hex[..32]))
     }
 }

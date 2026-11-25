@@ -8,6 +8,7 @@
 //! 64bit 整数は JSON 文字列として保存する（technical-spec §4）。
 //! ファイル形式は C# と同一で、C# が書いたキャッシュを読める（その逆も同じ）。
 
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use cliptrim_core::{PacketEntry, PacketIndex, PacketTrack, TimeBase};
@@ -331,7 +332,7 @@ impl MediaIndexCache {
                 buffer.push_str("\",\"count\":\"");
                 buffer.push_str(&track.count().to_string());
                 buffer.push_str("\",\"packets\":\"");
-                buffer.push_str(&build_packet_content(track));
+                write_packet_content(&mut buffer, track);
                 buffer.push_str("\"}");
             }
             buffer.push_str("]}");
@@ -379,18 +380,19 @@ fn write_tool(buffer: &mut String, tool: &MediaToolIdentity, name: &str, version
 }
 
 /// 1 パケット 1 区切り（`;`）、6 列: pts,dts,duration,pos,size,flags。
-fn build_packet_content(track: &PacketTrack) -> String {
-    let mut content = String::with_capacity(track.count() * 32);
+/// パケットごとの一時 String を作らず、キャッシュ本文へ直接書く。
+fn write_packet_content(buffer: &mut String, track: &PacketTrack) {
     for (i, packet) in track.packets().iter().enumerate() {
         if i > 0 {
-            content.push(';');
+            buffer.push(';');
         }
-        content.push_str(&format!(
+        write!(
+            buffer,
             "{},{},{},{},{},{}",
             packet.pts, packet.dts, packet.duration, packet.file_offset, packet.size, packet.flags
-        ));
+        )
+        .expect("String への書き込みは失敗しない");
     }
-    content
 }
 
 fn push_json_string(buffer: &mut String, value: &str) {
