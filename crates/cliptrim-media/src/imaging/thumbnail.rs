@@ -504,6 +504,20 @@ impl FfmpegThumbnailService {
         let end_seconds = time_base.to_seconds(max_pts).max(start_seconds);
         let span_seconds = (end_seconds - start_seconds) + BATCH_WINDOW_MARGIN_SECONDS;
 
+        // まずネイティブ（Media Foundation）で試す。前提が合わなければ ffmpeg へ
+        // （docs/implementation-notes.md N4。HEVC デコーダの無い環境・非対応入力は None）。
+        #[cfg(windows)]
+        if let Some(frames) = crate::imaging::mf_thumbnail::decode_keyframes_native(
+            full_path,
+            max_width,
+            start_seconds,
+            span_seconds,
+            cancel,
+        ) && !frames.is_empty()
+        {
+            return Ok(Some(frames));
+        }
+
         let decode_mode = self.decode_mode();
         let use_hardware = match decode_mode {
             ThumbnailDecodeMode::Hardware => true,

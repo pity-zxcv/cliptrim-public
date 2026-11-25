@@ -3066,3 +3066,18 @@ MFT 方式は変換コストを足しても現行より速い見通し。キー�
 複数デコーダインスタンスで並列化も効く。これで N4 を MF で実装する根拠が
 揃った（残りの最適化: 出力バッファ使い回し・D3D11 デバイスマネージャ接続で
 ハードウェア直通化の検討）。
+
+## N4 実装: サムネイルを Media Foundation ネイティブ化（2026-11-25）
+
+`imaging/mf_thumbnail.rs`。sample_table でキーフレームを引き、Annex B 変換 +
+hvcC のパラメータセット前置で HEVC デコーダ MFT に連続投入。NV12 出力を
+BT.709 limited としてバイリニア輝度+最寄り色差で BGRA にスケール変換する。
+
+- 寸法は hvcC 内の SPS を shiguredo_mp4 の parse_sps で読む
+  （デコーダは入力タイプにフレームサイズが無いと出力タイプを確定できない）
+- 実測: 30 キーフレームの復号+変換+スケールで 10.4ms/枚（現行
+  ffmpeg+d3d11va の 24.8ms 比 2.4 倍速。変換は CPU・並列化は今後）
+- generate_keyframes でネイティブを先に試し、None または空なら ffmpeg 経路へ
+  戻る（fail-closed は維持。非対応入力・デコーダ無し環境は ffmpeg に落ちる）
+- PTS キーは sample_table の pts（ffmpeg の showinfo pts と一致することは
+  output_packets の差分試験で確認済み）
