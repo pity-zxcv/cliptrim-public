@@ -52,6 +52,27 @@ fn read_accepts_utf8_bom() {
 }
 
 #[test]
+fn read_empty_or_whitespace_returns_none() {
+    let root = TempRoot::new("atomic");
+    for (name, bytes) in [("empty.json", &b""[..]), ("space.json", &b" \r\n\t"[..])] {
+        let path = root.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        let read: Option<Payload> = atomic_json::read(&path).unwrap();
+        assert!(read.is_none());
+    }
+}
+
+#[test]
+fn read_invalid_utf8_is_invalid_data() {
+    let root = TempRoot::new("atomic");
+    let path = root.join("invalid.json");
+    std::fs::write(&path, [0xFF, 0xFE, 0x00]).unwrap();
+
+    let error = atomic_json::read::<Payload>(&path).unwrap_err();
+    assert_eq!(std::io::ErrorKind::InvalidData, error.kind());
+}
+
+#[test]
 fn write_leaves_no_temp_files() {
     let root = TempRoot::new("atomic");
     atomic_json::write(&root.join("b.json"), &payload("x", 1)).unwrap();

@@ -9,7 +9,6 @@ use cliptrim_media::CancelToken;
 use cliptrim_media::analysis::BaseSignalExtractor;
 use cliptrim_media::index::ffprobe_indexer::FfprobePacketIndexer;
 use cliptrim_media::probe::ffprobe::FfprobeProbe;
-use cliptrim_media::probe::fingerprint;
 use cliptrim_media::tools::MediaToolLocator;
 use cliptrim_storage::domain::VerificationLevel;
 use cliptrim_storage::dotnet_time::DateTimeOffset;
@@ -23,7 +22,7 @@ use cliptrim_storage::session::SessionStore;
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
-use crate::{CommandLine, EXIT_ERROR, EXIT_SUCCESS, s, write_json};
+use crate::{CommandLine, EXIT_ERROR, EXIT_SUCCESS, compute_sha256_with_progress, s, write_json};
 
 /// `learn train` が学習を試みる最低本数（`LearningTrainer.MINIMUM_EXAMPLES` と同じ）。
 const MINIMUM_EXAMPLES_FOR_TRAIN: usize = 3;
@@ -305,24 +304,7 @@ fn import(line: &CommandLine) -> Result<u8, String> {
             .unwrap_or_default();
         eprintln!("[取り込み] {file_name}（{} 区間）", ranges.len());
         let result = (|| -> Result<(), String> {
-            let total = std::fs::metadata(&source_path)
-                .map_err(|e| e.to_string())?
-                .len() as i64;
-            let mut last_percent = -1i64;
-            let sha256 = fingerprint::compute_sha256(
-                &source_path,
-                Some(&mut |bytes: i64| {
-                    if total <= 0 {
-                        return;
-                    }
-                    let percent = (bytes * 100 / total).clamp(0, 100);
-                    if percent != last_percent && percent % 10 == 0 {
-                        last_percent = percent;
-                        eprintln!("SHA-256 {percent}%");
-                    }
-                }),
-            )
-            .map_err(|e| e.to_string())?;
+            let sha256 = compute_sha256_with_progress(&source_path)?;
             if !is_usable_key(Some(&sha256)) {
                 return Err("SHA-256 を確定できないため飛ばします。".to_string());
             }

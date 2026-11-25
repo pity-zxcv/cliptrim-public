@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -105,24 +105,41 @@ pub fn flush_file_to_disk(file: &File) -> io::Result<()> {
 /// JSON を読む。ファイルが無い・空なら `Ok(None)`。構文エラーは `Err`（`InvalidData`）。
 /// 共有モードは読み取り中に置換を妨げない広さで開く（`FileShare.ReadWrite | Delete` 相当）。
 pub fn read<T: DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
-    if !path.exists() {
-        return Ok(None);
-    }
     let gate = gate_for(path);
     let _lock = gate.lock().unwrap();
-    if !path.exists() {
-        return Ok(None);
-    }
-    let mut text = String::new();
-    File::open(path)?.read_to_string(&mut text)?;
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
     // C# の File.ReadAllText 相当: UTF-8 BOM を外してから JSON として読む。
-    let text = cliptrim_core::serde_util::strip_utf8_bom(&text);
-    if text.trim().is_empty() {
+    let body = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+    if whitespace_only(body) {
         return Ok(None);
     }
-    let value = serde_json::from_str::<T>(text)
+    let value = serde_json::from_slice::<T>(body)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
     Ok(Some(value))
+}
+
+fn whitespace_only(bytes: &[u8]) -> bool {
+    let mut has_non_ascii = false;
+    for &byte in bytes {
+        if byte.is_ascii_whitespace() {
+            continue;
+        }
+        if byte.is_ascii() {
+            return false;
+        }
+        has_non_ascii = true;
+    }
+    if !has_non_ascii {
+        return true;
+    }
+    std::str::from_utf8(bytes)
+        .map(str::trim)
+        .map(str::is_empty)
+        .unwrap_or(false)
 }
 
 /// System.Text.Json は整数値の浮動小数を `0` / `1` のように小数点無しで書く。

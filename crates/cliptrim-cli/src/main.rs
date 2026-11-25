@@ -210,6 +210,28 @@ fn write_json(object: Map<String, Value>) {
     );
 }
 
+pub(crate) fn compute_sha256_with_progress(source_path: &str) -> Result<String, String> {
+    let total = std::fs::metadata(source_path)
+        .map_err(|e| e.to_string())?
+        .len() as i64;
+    eprintln!("SHA-256 を計算しています...");
+    let mut last_percent = -1i64;
+    fingerprint::compute_sha256(
+        source_path,
+        Some(&mut |bytes: i64| {
+            if total <= 0 {
+                return;
+            }
+            let percent = (bytes * 100 / total).clamp(0, 100);
+            if percent != last_percent && percent % 10 == 0 {
+                last_percent = percent;
+                eprintln!("SHA-256 {percent}%");
+            }
+        }),
+    )
+    .map_err(|e| e.to_string())
+}
+
 fn stream_json(stream: &FfprobeStreamInfo) -> Value {
     let mut object = Map::new();
     object.insert("index".to_string(), Value::from(stream.index));
@@ -329,25 +351,7 @@ fn probe_command(line: &CommandLine) -> Result<u8, String> {
 
     let mut sha256 = String::new();
     if !line.flag("no-sha256") {
-        let total = std::fs::metadata(&source_path)
-            .map_err(|e| e.to_string())?
-            .len() as i64;
-        eprintln!("SHA-256 を計算しています...");
-        let mut last_percent = -1i64;
-        sha256 = fingerprint::compute_sha256(
-            &source_path,
-            Some(&mut |bytes: i64| {
-                if total <= 0 {
-                    return;
-                }
-                let percent = (bytes * 100 / total).clamp(0, 100);
-                if percent != last_percent && percent % 10 == 0 {
-                    last_percent = percent;
-                    eprintln!("SHA-256 {percent}%");
-                }
-            }),
-        )
-        .map_err(|e| e.to_string())?;
+        sha256 = compute_sha256_with_progress(&source_path)?;
     }
 
     let identity = outcome.result.identity.with_fingerprint(&sha256);
@@ -434,25 +438,7 @@ fn index_command(line: &CommandLine) -> Result<u8, String> {
 
     let mut sha256 = String::new();
     if line.flag("sha256") {
-        let total = std::fs::metadata(&source_path)
-            .map_err(|e| e.to_string())?
-            .len() as i64;
-        eprintln!("SHA-256 を計算しています...");
-        let mut last_percent = -1i64;
-        sha256 = fingerprint::compute_sha256(
-            &source_path,
-            Some(&mut |bytes: i64| {
-                if total <= 0 {
-                    return;
-                }
-                let percent = (bytes * 100 / total).clamp(0, 100);
-                if percent != last_percent && percent % 10 == 0 {
-                    last_percent = percent;
-                    eprintln!("SHA-256 {percent}%");
-                }
-            }),
-        )
-        .map_err(|e| e.to_string())?;
+        sha256 = compute_sha256_with_progress(&source_path)?;
     }
 
     let video = index.video();
