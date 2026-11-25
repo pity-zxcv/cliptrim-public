@@ -501,21 +501,30 @@ pub(super) fn verification_of(s: &Arc<Shared>, path: &Path) -> VerificationState
     if let Some(v) = s.st.lock().unwrap().verify.get(path) {
         return v.state.clone();
     }
-    let state = receipts_ready(s, path);
-    s.st.lock().unwrap().verify.insert(
-        path.to_path_buf(),
-        VerifyEntry {
-            state: state.clone(),
-        },
-    );
-    state
+    // receipt は保存の記録と範囲があるときだけ読む（録画だけが並ぶ起動時はディスクを見ない）。
+    let has_saved_clip = s.ledger.get_by_path(path).is_some_and(|record| {
+        record
+            .clips
+            .iter()
+            .any(|c| Uuid::parse_str(&c.range_id).is_ok())
+    });
+    let receipts = if has_saved_clip {
+        s.services
+            .as_ref()
+            .map(|services| services.receipts().load_all())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    verification_of_uncached(s, path, &receipts)
 }
 
-fn receipts_ready(s: &Arc<Shared>, path: &Path) -> VerificationState {
+fn receipts_ready(
+    s: &Arc<Shared>,
+    path: &Path,
+    receipts: &[cliptrim_storage::domain::OutputReceipt],
+) -> VerificationState {
     let Some(record) = s.ledger.get_by_path(path) else {
-        return VerificationState::None;
-    };
-    let Some(services) = s.services.as_ref() else {
         return VerificationState::None;
     };
     let wanted: Vec<Uuid> = record
@@ -526,7 +535,6 @@ fn receipts_ready(s: &Arc<Shared>, path: &Path) -> VerificationState {
     if wanted.is_empty() {
         return VerificationState::None;
     }
-    let receipts = services.receipts().load_all();
     let strong = wanted.iter().all(|id| {
         receipts.iter().any(|r| {
             r.plan_id == record.plan_id
@@ -540,6 +548,24 @@ fn receipts_ready(s: &Arc<Shared>, path: &Path) -> VerificationState {
     } else {
         VerificationState::None
     }
+}
+
+fn verification_of_uncached(
+    s: &Arc<Shared>,
+    path: &Path,
+    receipts: &[cliptrim_storage::domain::OutputReceipt],
+) -> VerificationState {
+    if s.services.is_none() {
+        return VerificationState::None;
+    }
+    let state = receipts_ready(s, path, receipts);
+    s.st.lock().unwrap().verify.insert(
+        path.to_path_buf(),
+        VerifyEntry {
+            state: state.clone(),
+        },
+    );
+    state
 }
 
 pub(super) fn enqueue_verification(s: &Arc<Shared>, path: &Path) {
@@ -680,6 +706,8 @@ fn verify_one(s: &Arc<Shared>, path: &Path) {
 pub(super) fn deletable(s: &Arc<Shared>) -> Vec<DeletableRecording> {
     let listing = s.st.lock().unwrap().listing.clone();
     let mut out = Vec::new();
+    // receipt は 1 回だけ読む。件数が増えると、録画ごとの読み直しが起動時の主スレッドに効く。
+    let mut receipts: Option<Vec<cliptrim_storage::domain::OutputReceipt>> = None;
     for l in &listing {
         let Some(r) = s.ledger.get(&l.path, l.size, l.last_write.utc_ticks()) else {
             continue;
@@ -695,6 +723,25 @@ pub(super) fn deletable(s: &Arc<Shared>) -> Vec<DeletableRecording> {
             continue;
         }
         let tb = TimeBase::new(r.time_base.0, r.time_base.1).unwrap_or(TimeBase::SECONDS);
+        let verification = match s
+            .st
+            .lock()
+            .unwrap()
+            .verify
+            .get(&l.path)
+            .map(|v| v.state.clone())
+        {
+            Some(state) => state,
+            None => {
+                let receipts = receipts.get_or_insert_with(|| {
+                    s.services
+                        .as_ref()
+                        .map(|services| services.receipts().load_all())
+                        .unwrap_or_default()
+                });
+                verification_of_uncached(s, &l.path, receipts)
+            }
+        };
         out.push(DeletableRecording {
             path: l.path.clone(),
             file_name: l.file_name.clone(),
@@ -707,7 +754,7 @@ pub(super) fn deletable(s: &Arc<Shared>) -> Vec<DeletableRecording> {
                 })
                 .collect(),
             freed_bytes: r.freed_bytes(),
-            verification: verification_of(s, &l.path),
+            verification,
             verification_generation: r.generation,
             attention: r
                 .attention

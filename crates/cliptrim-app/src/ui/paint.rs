@@ -343,11 +343,13 @@ pub fn icon(icon: Icon, side: f32, color: Hsla) -> impl IntoElement {
 
 // ---- サムネイル → GPUI の画像 ----
 
-/// RGBA のサムネイルを GPUI の画像（BGRA）にしたものの置き場。
-/// 同じ画素列（Arc の指す先）は 1 度だけ変換する。古いものは GPU の atlas からも外す。
+/// BGRA のサムネイルを GPUI の画像にしたものの置き場。
+/// 同じ画素列（Arc の指す先）は 1 度だけ画像化する。元の Arc も保持し、
+/// 解放後に同じアドレスが再利用されて別画像へ誤認しないようにする。
+/// 古いものは GPU の atlas からも外す。
 #[derive(Default)]
 pub struct ImageCache {
-    map: HashMap<usize, Arc<RenderImage>>,
+    map: HashMap<usize, (Arc<RenderImage>, Arc<[u8]>)>,
     order: VecDeque<usize>,
     /// atlas から外すもの（次の描画で `drop_image` する）。
     evicted: Vec<Arc<RenderImage>>,
@@ -356,28 +358,24 @@ pub struct ImageCache {
 const IMAGE_CACHE_MAX: usize = 256;
 
 pub fn to_render_image(t: &ThumbnailImage) -> Option<Arc<RenderImage>> {
-    let mut bgra = t.rgba.to_vec();
-    for px in bgra.as_chunks_mut::<4>().0 {
-        px.swap(0, 2);
-    }
-    let buf = image::RgbaImage::from_raw(t.width, t.height, bgra)?;
+    let buf = image::RgbaImage::from_raw(t.width, t.height, t.bgra.to_vec())?;
     Some(Arc::new(RenderImage::new(vec![image::Frame::new(buf)])))
 }
 
 impl ImageCache {
     pub fn get(&mut self, t: &ThumbnailImage) -> Option<Arc<RenderImage>> {
-        let key = t.rgba.as_ptr() as usize;
-        if let Some(img) = self.map.get(&key) {
+        let key = t.bgra.as_ptr() as usize;
+        if let Some((img, _source)) = self.map.get(&key) {
             return Some(img.clone());
         }
         let img = to_render_image(t)?;
-        self.map.insert(key, img.clone());
+        self.map.insert(key, (img.clone(), t.bgra.clone()));
         self.order.push_back(key);
         while self.order.len() > IMAGE_CACHE_MAX {
             if let Some(old) = self.order.pop_front()
                 && let Some(img) = self.map.remove(&old)
             {
-                self.evicted.push(img);
+                self.evicted.push(img.0);
             }
         }
         Some(img)

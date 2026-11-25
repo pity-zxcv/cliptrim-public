@@ -116,6 +116,8 @@ pub struct AppView {
     pub(crate) vol_drag: bool,
     /// ホバーのサムネイル（秒の 1/2 刻み）。
     pub(crate) hover_thumbs: fx::HoverThumbs,
+    /// リプレイ一覧のスクロール（見えている行だけを組み立てる）。
+    pub(crate) side_scroll: ScrollHandle,
     pop_anim: PopAnim,
     toast_last: Option<Toast>,
     toast_gone_at: Option<f64>,
@@ -173,6 +175,7 @@ impl AppView {
             vol_bounds: Rc::new(Cell::new(Bounds::default())),
             vol_drag: false,
             hover_thumbs: fx::HoverThumbs::default(),
+            side_scroll: ScrollHandle::new(),
             pop_anim: PopAnim::default(),
             toast_last: None,
             toast_gone_at: None,
@@ -1211,6 +1214,7 @@ impl Render for AppView {
 
         let p = self.pal;
         let window_w = f32::from(window.viewport_size().width);
+        let window_h = f32::from(window.viewport_size().height);
         let main: AnyElement = match self.m.screen {
             Screen::Empty => self.render_empty(cx).into_any_element(),
             Screen::Tidy => self.render_tidy(cx).into_any_element(),
@@ -1250,7 +1254,7 @@ impl Render for AppView {
                         .flex_1()
                         .min_h_0()
                         .items_start()
-                        .child(self.render_sidebar(cx))
+                        .child(self.render_sidebar(cx, window_h))
                         .child(div().flex_1().min_w_0().h_full().child(main)),
                 ),
             )

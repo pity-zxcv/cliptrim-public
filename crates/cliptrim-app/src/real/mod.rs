@@ -468,19 +468,15 @@ fn build_learning(
     })
 }
 
-/// サムネイル（BGRA）を画面の RGBA にする。
-pub(crate) fn rgba_of(r: &cliptrim_core::ThumbnailResult) -> Option<ThumbnailImage> {
+/// サムネイルの画素列を画面で使う形にする。ffmpeg と GPUI はどちらも BGRA なので色順は変えない。
+pub(crate) fn thumbnail_image_of(r: &cliptrim_core::ThumbnailResult) -> Option<ThumbnailImage> {
     if r.is_empty() {
         return None;
-    }
-    let mut px = r.bgra_pixels.clone();
-    for c in px.as_chunks_mut::<4>().0 {
-        c.swap(0, 2);
     }
     Some(ThumbnailImage {
         width: r.width as u32,
         height: r.height as u32,
-        rgba: px.into(),
+        bgra: r.bgra_pixels.as_slice().into(),
     })
 }
 
@@ -740,5 +736,27 @@ impl Backend for RealBackend {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn thumbnail_image_keeps_bgra_byte_order() {
+        let result = cliptrim_core::ThumbnailResult {
+            bgra_pixels: vec![10, 20, 30, 255],
+            width: 1,
+            height: 1,
+        };
+        let image = thumbnail_image_of(&result).expect("thumbnail");
+        assert_eq!(image.bgra.as_ref(), [10, 20, 30, 255]);
+        assert_eq!((image.width, image.height), (1, 1));
+    }
+
+    #[test]
+    fn empty_thumbnail_result_has_no_image() {
+        assert!(thumbnail_image_of(&cliptrim_core::ThumbnailResult::empty()).is_none());
     }
 }

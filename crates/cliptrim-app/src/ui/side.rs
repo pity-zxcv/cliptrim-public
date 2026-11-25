@@ -22,6 +22,29 @@ fn row_id(i: usize) -> &'static str {
     ids[i]
 }
 
+/// 見出しの高さ（pt 24 + 文字 16 + pb 8）。
+const GROUP_H: f32 = 48.0;
+/// 行の占有高さ（border を含む 58 + margin-top 2）。
+const ROW_H: f32 = 60.0;
+/// スクロールの端でチラつかないよう、画面の外側まで組み立てる幅。
+const SIDE_OVERDRAW: f32 = 120.0;
+
+#[derive(Clone, Copy)]
+enum SideEntry {
+    TodoHead,
+    SavedHead,
+    Row(usize),
+}
+
+impl SideEntry {
+    fn height(self) -> f32 {
+        match self {
+            Self::TodoHead | Self::SavedHead => GROUP_H,
+            Self::Row(_) => ROW_H,
+        }
+    }
+}
+
 impl AppView {
     fn group_label(&self, text: String) -> Div {
         div()
@@ -233,7 +256,11 @@ impl AppView {
             .into_any_element()
     }
 
-    pub(crate) fn render_sidebar(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    pub(crate) fn render_sidebar(
+        &mut self,
+        cx: &mut Context<Self>,
+        window_h: f32,
+    ) -> impl IntoElement + use<> {
         let p = self.pal;
         let head = |t: Div, s: Option<AnyElement>| {
             h_flex()
@@ -274,20 +301,69 @@ impl AppView {
         let todo = self.m.todo_indices();
         let saved = self.m.saved_indices();
         let (verified, freed) = self.m.verified_summary();
-        let mut rows: Vec<AnyElement> = Vec::new();
-        rows.push(
-            self.group_label(format!("これから・{}", todo.len()))
-                .into_any_element(),
-        );
-        for i in todo {
-            rows.push(self.rec_row(i, cx));
+        // 一覧は数百本になりうるので、見えている前後だけを組み立てる。
+        // 行・見出しの高さはトークンで決まっているため、上下の spacer で元の流れと同じ位置にする。
+        let mut entries = Vec::with_capacity(todo.len() + saved.len() + 2);
+        entries.push(SideEntry::TodoHead);
+        entries.extend(todo.iter().copied().map(SideEntry::Row));
+        entries.push(SideEntry::SavedHead);
+        entries.extend(saved.iter().copied().map(SideEntry::Row));
+
+        let scroll_y = (-f32::from(self.side_scroll.offset().y)).max(0.0);
+        let measured_h = f32::from(self.side_scroll.bounds().size.height);
+        let viewport_h = if measured_h > 1.0 {
+            measured_h
+        } else {
+            // 最初のフレームでは前回の bounds が無い。実際の一覧はウィンドウより低いので、
+            // これを上限にしても見える分より多くは組み立てない。
+            window_h
+        };
+        let show_from = (scroll_y - SIDE_OVERDRAW).max(0.0);
+        let show_to = scroll_y + viewport_h + SIDE_OVERDRAW;
+        let mut before = 0.0;
+        let mut after = 0.0;
+        let mut y = 0.0;
+        let mut visible = Vec::new();
+        let mut entered = false;
+        for entry in entries {
+            let h = entry.height();
+            let end = y + h;
+            if end > show_from && y < show_to {
+                entered = true;
+                visible.push(entry);
+            } else if entered {
+                after += h;
+            } else {
+                before += h;
+            }
+            y = end;
         }
-        rows.push(
-            self.group_label(format!("保存済み・{}", saved.len()))
-                .into_any_element(),
-        );
-        for i in saved {
-            rows.push(self.rec_row(i, cx));
+        let visible_rows: Vec<usize> = visible
+            .iter()
+            .filter_map(|e| match e {
+                SideEntry::Row(i) => Some(*i),
+                _ => None,
+            })
+            .collect();
+        self.fx.retain_rows(|i| visible_rows.contains(&i));
+
+        let mut rows: Vec<AnyElement> = Vec::new();
+        if before > 0.0 {
+            rows.push(div().h(px(before)).flex_shrink_0().into_any_element());
+        }
+        for entry in visible {
+            rows.push(match entry {
+                SideEntry::TodoHead => self
+                    .group_label(format!("これから・{}", todo.len()))
+                    .into_any_element(),
+                SideEntry::SavedHead => self
+                    .group_label(format!("保存済み・{}", saved.len()))
+                    .into_any_element(),
+                SideEntry::Row(i) => self.rec_row(i, cx),
+            });
+        }
+        if after > 0.0 {
+            rows.push(div().h(px(after)).flex_shrink_0().into_any_element());
         }
         let frac = if total == 0 {
             0.0
@@ -348,6 +424,7 @@ impl AppView {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
+                    .track_scroll(&self.side_scroll)
                     .px(px(8.))
                     .pb(px(8.))
                     .children(rows),
