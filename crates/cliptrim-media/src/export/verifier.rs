@@ -699,9 +699,17 @@ impl OutputVerifier {
     ) -> MediaResult<DecodeRunOutcome> {
         let full = level == VerificationLevel::Strong;
         let limit = if full { usize::MAX } else { 1 };
-        if let Some(outcome) =
+        // Strong の全復号はキーフレーム境界で並列化する。区間の数え合わせが
+        // 直列と変わらないことは実素材で検証済み（implementation-notes）。
+        let native = if full {
+            crate::export::hevc_decode::decode_video_samples_parallel(output_path, 0, limit, cancel)
+                .or_else(|| {
+                    crate::export::hevc_decode::decode_video_samples(output_path, 0, limit, cancel)
+                })
+        } else {
             crate::export::hevc_decode::decode_video_samples(output_path, 0, limit, cancel)
-        {
+        };
+        if let Some(outcome) = native {
             return Ok(DecodeRunOutcome {
                 result: None,
                 frame_count: outcome.frames as i64,

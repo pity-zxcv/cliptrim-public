@@ -162,10 +162,173 @@ pub fn decode_video_samples(
     })
 }
 
+/// 1 区間（先頭キーフレームから次のキーフレームの手前まで）を独立した
+/// デコーダで復号する。キーフレーム（IDR）では参照が切れるので区間は独立。
+fn decode_segment(
+    path: &str,
+    track: &Mp4SampleTrack,
+    length_size: u8,
+    parameter_sets: &[u8],
+    start: usize,
+    end: usize,
+    threads: usize,
+) -> Option<(u64, u64)> {
+    let mut decoder = build_decoder(parameter_sets, threads)?;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut frames = 0u64;
+    let mut errors = 0u64;
+    let mut buffer = Vec::new();
+    for ordinal in start..end {
+        let sample = track.sample_at(ordinal);
+        if sample.size <= 0 {
+            return None;
+        }
+        buffer.resize(sample.size as usize, 0);
+        file.seek(SeekFrom::Start(sample.position as u64)).ok()?;
+        file.read_exact(&mut buffer).ok()?;
+        for nal in rust_h265::nal::parse_hvcc(&buffer, length_size) {
+            match decoder.decode_nal(&nal) {
+                Ok(Some(_frame)) => frames += 1,
+                Ok(None) => {}
+                Err(rust_h265::error::DecodeError::Unsupported(_)) => return None,
+                Err(_) => errors += 1,
+            }
+            while decoder.next_output().is_some() {
+                frames += 1;
+            }
+            while decoder.next_error().is_some() {
+                errors += 1;
+            }
+        }
+    }
+    while decoder.flush().is_some() {
+        frames += 1;
+    }
+    while decoder.next_error().is_some() {
+        errors += 1;
+    }
+    Some((frames, errors))
+}
+
+/// キーフレームの ordinal 列を返す。先頭サンプルがキーでなくても 0 を含める
+/// （出力は構造上キーフレーム始まりだが、そうでない入力でも壊れないように）。
+fn keyframe_ordinals(track: &Mp4SampleTrack, count: usize) -> Vec<usize> {
+    let mut keys = vec![0usize];
+    for ordinal in 1..count {
+        if track.sample_at(ordinal).is_key {
+            keys.push(ordinal);
+        }
+    }
+    keys
+}
+
 /// 復号に使うスレッド数。検証の全復号は wall-clock を縮めたいので
 /// 4 固定（rust_h265 のベンチで 2.5〜3.8 倍の帯。出力はスレッド数に依らない）。
 fn decode_threads() -> usize {
     4
+}
+
+/// 並列化の可否とワーカー数を決める。区間が十分あるときだけ並列にする
+/// （少ないときは直列のままの方が速い）。
+fn parallel_segments(track: &Mp4SampleTrack, count: usize) -> Option<(Vec<usize>, usize, usize)> {
+    let keys = keyframe_ordinals(track, count);
+    if keys.len() < 4 {
+        return None;
+    }
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    // ワーカー数はコア数と区間数の小さい方。各区間内の rust_h265 スレッドは
+    // 2 までに抑え、ワーカー数で並列度を取る（過剰スレッドで奪い合わない）。
+    // 実測チューニング用の上書き（本番では未設定）。
+    let workers = std::env::var("CLIPTRIM_DECODE_WORKERS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or_else(|| cores.min(keys.len()).max(1));
+    let inner_threads = std::env::var("CLIPTRIM_DECODE_INNER")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(if workers >= cores / 2 { 1 } else { 2 });
+    Some((keys, workers, inner_threads))
+}
+
+/// GOP 並列の全復号。キーフレーム境界で区間に分け、区間ごとに独立した
+/// デコーダで並列に復号する。フレーム数とエラー数は直列と同じ集計
+/// （IDR で参照が切れるので区間は独立。OBS・x265 の出力は IDR 区切り）。
+/// 前提が合わなければ None（呼び出し側は直列あるいは ffmpeg 経路へ）。
+pub fn decode_video_samples_parallel(
+    path: &str,
+    video_track_ordinal: usize,
+    sample_limit: usize,
+    cancel: &CancelToken,
+) -> Option<HevcDecodeOutcome> {
+    let started = Instant::now();
+    let (track, length_size, parameter_sets) = open_video_track(path, video_track_ordinal)?;
+    let count = track.sample_count().min(sample_limit);
+    let (keys, workers, inner_threads) = parallel_segments(&track, count)?;
+
+    // 区間の (start, end) 列を作る。end は count 打ち止め。
+    let mut spans: Vec<(usize, usize)> = Vec::with_capacity(keys.len());
+    for (i, &start) in keys.iter().enumerate() {
+        let end = keys.get(i + 1).copied().unwrap_or(count).min(count);
+        if start < end {
+            spans.push((start, end));
+        }
+    }
+    if spans.is_empty() {
+        return None;
+    }
+
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let cancelled = std::sync::atomic::AtomicBool::new(false);
+    let results: Vec<std::sync::Mutex<Option<(u64, u64)>>> = (0..spans.len())
+        .map(|_| std::sync::Mutex::new(None))
+        .collect();
+
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    if cancel.is_cancelled() {
+                        cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+                        return;
+                    }
+                    let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if index >= spans.len() {
+                        return;
+                    }
+                    let (start, end) = spans[index];
+                    let outcome = decode_segment(
+                        path,
+                        &track,
+                        length_size,
+                        &parameter_sets,
+                        start,
+                        end,
+                        inner_threads,
+                    );
+                    *results[index].lock().unwrap() = outcome;
+                }
+            });
+        }
+    });
+
+    if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    let mut frames = 0u64;
+    let mut errors = 0u64;
+    for slot in &results {
+        // 1 つでも前提不合格（None）なら全体をやり直すため None
+        let (f, e) = slot.lock().unwrap().or(None)?;
+        frames += f;
+        errors += e;
+    }
+    Some(HevcDecodeOutcome {
+        frames,
+        errors,
+        elapsed_ms: started.elapsed().as_millis() as i64,
+    })
 }
 
 #[cfg(test)]

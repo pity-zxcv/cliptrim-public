@@ -69,3 +69,132 @@ fn hevc_full_decode_matches_expected_frame_count() {
     assert_eq!(1, boundary.frames);
     assert_eq!(0, boundary.errors);
 }
+
+/// GOP 並列の全復号が直列と同じフレーム数・エラー数を返し、速いことを確認する。
+/// IDR 区切りで参照が切れることの実証 — ここがずれると検証の判定が変わる。
+#[test]
+fn hevc_parallel_decode_matches_serial_and_is_faster() {
+    if !media_tests_enabled() {
+        return;
+    }
+    let source = real_source_path();
+    if !Path::new(&source).is_file() {
+        return;
+    }
+    let workspace = TestWorkspace::new();
+    // 長めに取って区間数を確保する（キーフレーム約1秒間隔 → 20秒で約20区間）
+    let plan = build_plan_with_options(
+        &source,
+        &workspace.output_directory,
+        &[(10.20, 30.10)],
+        true,
+    );
+    let clip = &plan.clips[0];
+
+    let ffprobe = cliptrim_media::export::ffprobe::ExportFfprobe::new(
+        std::sync::Arc::new(cliptrim_media::tools::MediaToolLocator::create_default()),
+        None,
+    );
+    let document = ffprobe
+        .get_document(&source, &CancelToken::new())
+        .expect("probe");
+    let output = format!("{}/decode-parallel-target.mp4", workspace.output_directory);
+    cliptrim_media::export::native_mux::write_clip(
+        &plan,
+        clip,
+        &document,
+        &output,
+        None,
+        &CancelToken::new(),
+    )
+    .expect("mux");
+
+    let serial = hevc_decode::decode_video_samples(&output, 0, usize::MAX, &CancelToken::new())
+        .expect("直列の前提が合いません");
+    let parallel =
+        hevc_decode::decode_video_samples_parallel(&output, 0, usize::MAX, &CancelToken::new())
+            .expect("並列の前提が合いません");
+
+    eprintln!(
+        "直列: {}フレーム {}エラー {}ms / 並列: {}フレーム {}エラー {}ms（{:.1}倍速）",
+        serial.frames,
+        serial.errors,
+        serial.elapsed_ms,
+        parallel.frames,
+        parallel.errors,
+        parallel.elapsed_ms,
+        serial.elapsed_ms as f64 / parallel.elapsed_ms.max(1) as f64
+    );
+    assert_eq!(serial.frames, parallel.frames, "フレーム数が直列と違う");
+    assert_eq!(serial.errors, parallel.errors, "エラー数が直列と違う");
+    assert_eq!(0, parallel.errors);
+    assert!(
+        parallel.elapsed_ms < serial.elapsed_ms,
+        "並列のほうが遅い: serial={}ms parallel={}ms",
+        serial.elapsed_ms,
+        parallel.elapsed_ms
+    );
+}
+
+/// 並列復号のワーカー配分ベンチ。`cargo test --release -- --ignored` で手動実行。
+#[test]
+#[ignore]
+fn bench_parallel_decode_configs() {
+    if !media_tests_enabled() {
+        return;
+    }
+    let source = real_source_path();
+    if !Path::new(&source).is_file() {
+        return;
+    }
+    let workspace = TestWorkspace::new();
+    let plan = build_plan_with_options(
+        &source,
+        &workspace.output_directory,
+        &[(10.20, 30.10)],
+        true,
+    );
+    let clip = &plan.clips[0];
+    let ffprobe = cliptrim_media::export::ffprobe::ExportFfprobe::new(
+        std::sync::Arc::new(cliptrim_media::tools::MediaToolLocator::create_default()),
+        None,
+    );
+    let document = ffprobe
+        .get_document(&source, &CancelToken::new())
+        .expect("probe");
+    let output = format!("{}/decode-bench-target.mp4", workspace.output_directory);
+    cliptrim_media::export::native_mux::write_clip(
+        &plan,
+        clip,
+        &document,
+        &output,
+        None,
+        &CancelToken::new(),
+    )
+    .expect("mux");
+
+    for (workers, inner) in [(20usize, 1usize), (12, 1), (12, 2), (8, 2), (6, 4), (24, 1)] {
+        // ベンチ専用の単一スレッド利用なので安全側で囲むだけにする
+        unsafe {
+            std::env::set_var("CLIPTRIM_DECODE_WORKERS", workers.to_string());
+            std::env::set_var("CLIPTRIM_DECODE_INNER", inner.to_string());
+        }
+        // 2 回測ってウォームを採用
+        let mut best = i64::MAX;
+        for _ in 0..2 {
+            let outcome = hevc_decode::decode_video_samples_parallel(
+                &output,
+                0,
+                usize::MAX,
+                &CancelToken::new(),
+            )
+            .expect("bench decode");
+            best = best.min(outcome.elapsed_ms);
+        }
+        eprintln!("workers={workers} inner={inner}: {best}ms");
+    }
+    unsafe {
+        std::env::remove_var("CLIPTRIM_DECODE_WORKERS");
+        std::env::remove_var("CLIPTRIM_DECODE_INNER");
+    }
+}
