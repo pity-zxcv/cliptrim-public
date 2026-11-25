@@ -91,8 +91,10 @@ pub fn feature_count() -> usize {
 pub struct RecordingFeatures {
     /// この特徴量を作った録画の文脈（正規化の材料と窓の値を保持する）。
     pub context: RecordingFeatureContext,
-    /// セグメントごとの特徴ベクトル。行数は `grid.count()`。行の長さは `feature_count()`。
-    pub rows: Vec<Vec<f32>>,
+    /// セグメントごとの特徴ベクトル（行優先の平坦な配列）。行数は `grid.count()`。
+    pub values: Vec<f32>,
+    /// 1 行の列数。通常は `feature_count()`。
+    pub column_count: usize,
 }
 
 impl RecordingFeatures {
@@ -103,30 +105,33 @@ impl RecordingFeatures {
 
     /// セグメント数（= 行数）。
     pub fn segment_count(&self) -> usize {
-        self.rows.len()
+        self.values
+            .len()
+            .checked_div(self.column_count)
+            .unwrap_or(0)
     }
 
     /// セグメント `segment` の特徴ベクトル。変更してはいけない。
     pub fn row(&self, segment: usize) -> &[f32] {
-        &self.rows[segment]
+        let start = segment * self.column_count;
+        &self.values[start..start + self.column_count]
     }
 
     /// セグメント `segment` の `feature_index` 番目の値。
     pub fn value(&self, segment: usize, feature_index: usize) -> f32 {
-        self.rows[segment][feature_index]
+        self.values[(segment * self.column_count) + feature_index]
     }
 
     /// 列を足した複製を返す（層 A の対数オッズの追加に使う）。
     /// 学習器は `SegmentMatrix` を使うので、通常は不要。
     pub fn with_extra_column(&self, column: &[f64]) -> Self {
-        let row_count = self.rows.len();
-        let width = feature_count() + 1;
-        let mut rows = Vec::with_capacity(row_count);
-        for (i, source) in self.rows.iter().enumerate() {
-            let mut row = vec![0.0f32; width];
-            row[..source.len()].copy_from_slice(source);
-            row[width - 1] = column.get(i).copied().unwrap_or(0.0) as f32;
-            rows.push(row);
+        let row_count = self.segment_count();
+        let width = self.column_count + 1;
+        let mut values = vec![0.0f32; row_count * width];
+        for (i, source) in self.values.chunks_exact(self.column_count).enumerate() {
+            let start = i * width;
+            values[start..start + source.len()].copy_from_slice(source);
+            values[start + width - 1] = column.get(i).copied().unwrap_or(0.0) as f32;
         }
 
         Self {
@@ -137,7 +142,8 @@ impl RecordingFeatures {
                 has_audio: self.context.has_audio,
                 audio_track_count: self.context.audio_track_count,
             },
-            rows,
+            values,
+            column_count: width,
         }
     }
 
@@ -189,11 +195,13 @@ pub fn build(signals: &BaseSignals) -> RecordingFeatures {
         audio_track_count: signals.audio.len().min(TRACK_COUNT),
     };
 
-    let mut rows: Vec<Vec<f32>> = Vec::with_capacity(segment_count);
+    let feature_count = feature_count();
+    let mut values = vec![0.0f32; segment_count * feature_count];
     if segment_count == 0 {
         return RecordingFeatures {
             context,
-            rows: Vec::new(),
+            values: Vec::new(),
+            column_count: feature_count,
         };
     }
 
@@ -296,21 +304,21 @@ pub fn build(signals: &BaseSignals) -> RecordingFeatures {
     }
 
     // ---- 行の組み立て ----
-    let feature_count = feature_count();
     let total_seconds = duration_seconds.max(MINIMUM_DURATION_SECONDS);
     for i in 0..segment_count {
-        let mut row = vec![0.0f32; feature_count];
+        let start = i * feature_count;
+        let row = &mut values[start..start + feature_count];
         let mut column = 0usize;
 
         // 位置。「末尾からの秒」はリプレイ終端から何秒前かで、癖が最も出るところ。
         let from_start = segment_start[i];
         let from_end = (total_seconds - segment_mid[i]).max(0.0);
-        put(&mut row, &mut column, from_start);
-        put(&mut row, &mut column, from_end);
-        put(&mut row, &mut column, log1_plus(from_start.max(0.0)));
-        put(&mut row, &mut column, log1_plus(from_end));
+        put(row, &mut column, from_start);
+        put(row, &mut column, from_end);
+        put(row, &mut column, log1_plus(from_start.max(0.0)));
+        put(row, &mut column, log1_plus(from_end));
         put(
-            &mut row,
+            row,
             &mut column,
             if total_seconds > 0.0 {
                 (from_start / total_seconds).clamp(0.0, 1.0)
@@ -319,7 +327,7 @@ pub fn build(signals: &BaseSignals) -> RecordingFeatures {
             },
         );
         put(
-            &mut row,
+            row,
             &mut column,
             if total_seconds > 0.0 {
                 (from_end / total_seconds).clamp(0.0, 1.0)
@@ -327,25 +335,25 @@ pub fn build(signals: &BaseSignals) -> RecordingFeatures {
                 0.0
             },
         );
-        put(&mut row, &mut column, log1_plus(total_seconds));
-        put(&mut row, &mut column, segment_length[i]);
+        put(row, &mut column, log1_plus(total_seconds));
+        put(row, &mut column, segment_length[i]);
 
         // 映像
-        put(&mut row, &mut column, video_rate_z[i]);
-        put(&mut row, &mut column, video_rate_rank[i]);
-        put(&mut row, &mut column, video_key_z[i]);
-        put(&mut row, &mut column, video_max_z[i]);
+        put(row, &mut column, video_rate_z[i]);
+        put(row, &mut column, video_rate_rank[i]);
+        put(row, &mut column, video_key_z[i]);
+        put(row, &mut column, video_max_z[i]);
 
         // 音声（トラックごと。無いトラックは全ゼロ）
         for track in 0..TRACK_COUNT {
-            put(&mut row, &mut column, audio_rms_z[track][i]);
-            put(&mut row, &mut column, audio_rms_rank[track][i]);
-            put(&mut row, &mut column, audio_peak_z[track][i]);
-            put(&mut row, &mut column, audio_flux_z[track][i]);
-            put(&mut row, &mut column, audio_silence_z[track][i]);
-            put(&mut row, &mut column, audio_band_low_z[track][i]);
-            put(&mut row, &mut column, audio_band_high_z[track][i]);
-            put(&mut row, &mut column, audio_packet_z[track][i]);
+            put(row, &mut column, audio_rms_z[track][i]);
+            put(row, &mut column, audio_rms_rank[track][i]);
+            put(row, &mut column, audio_peak_z[track][i]);
+            put(row, &mut column, audio_flux_z[track][i]);
+            put(row, &mut column, audio_silence_z[track][i]);
+            put(row, &mut column, audio_band_low_z[track][i]);
+            put(row, &mut column, audio_band_high_z[track][i]);
+            put(row, &mut column, audio_packet_z[track][i]);
         }
 
         // 文脈
@@ -353,14 +361,16 @@ pub fn build(signals: &BaseSignals) -> RecordingFeatures {
             let source = &normalized_context[signal];
             let offset = i * CONTEXT_FEATURE_COUNT_PER_SIGNAL;
             for k in 0..CONTEXT_FEATURE_COUNT_PER_SIGNAL {
-                put(&mut row, &mut column, source[offset + k]);
+                put(row, &mut column, source[offset + k]);
             }
         }
-
-        rows.push(row);
     }
 
-    RecordingFeatures { context, rows }
+    RecordingFeatures {
+        context,
+        values,
+        column_count: feature_count,
+    }
 }
 
 /// 4 窓の平均・最大（8）＋ 前後差（1）をセグメントごとに並べる。

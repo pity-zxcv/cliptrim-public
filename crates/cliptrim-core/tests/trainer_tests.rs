@@ -368,3 +368,120 @@ fn 範囲が2つ以上ある録画は学習例の作成から除外される() {
     };
     assert!(multiple.has_multiple_ranges());
 }
+
+fn assert_f64_bits_eq(left: f64, right: f64, label: &str) {
+    assert_eq!(left.to_bits(), right.to_bits(), "{label}");
+}
+
+fn assert_f64_slice_bits_eq(left: &[f64], right: &[f64], label: &str) {
+    assert_eq!(left.len(), right.len(), "{label}.len");
+    for (index, (&a, &b)) in left.iter().zip(right.iter()).enumerate() {
+        assert_eq!(a.to_bits(), b.to_bits(), "{label}[{index}]");
+    }
+}
+
+fn assert_metrics_bits_eq(left: &EvaluationMetrics, right: &EvaluationMetrics) {
+    assert_f64_bits_eq(left.clip_recall, right.clip_recall, "clip_recall");
+    assert_f64_bits_eq(left.clip_precision, right.clip_precision, "clip_precision");
+    assert_f64_bits_eq(
+        left.second_coverage,
+        right.second_coverage,
+        "second_coverage",
+    );
+    assert_f64_bits_eq(
+        left.boundary_error_median_segments,
+        right.boundary_error_median_segments,
+        "boundary_error_median_segments",
+    );
+    assert_f64_bits_eq(left.unchanged_rate, right.unchanged_rate, "unchanged_rate");
+    assert_eq!(left.recording_count, right.recording_count);
+    assert_eq!(left.true_positive, right.true_positive);
+    assert_eq!(left.false_negative, right.false_negative);
+    assert_eq!(left.false_positive, right.false_positive);
+    assert_f64_bits_eq(left.f2, right.f2, "f2");
+}
+
+fn assert_decoder_bits_eq(
+    left: &cliptrim_core::learning::DecoderParameters,
+    right: &cliptrim_core::learning::DecoderParameters,
+) {
+    assert_f64_bits_eq(left.on_penalty, right.on_penalty, "on_penalty");
+    assert_f64_bits_eq(left.off_penalty, right.off_penalty, "off_penalty");
+    assert_f64_bits_eq(left.keep_weight, right.keep_weight, "keep_weight");
+    assert_f64_bits_eq(left.keep_threshold, right.keep_threshold, "keep_threshold");
+    assert_f64_bits_eq(
+        left.minimum_length_seconds,
+        right.minimum_length_seconds,
+        "minimum_length_seconds",
+    );
+    assert_eq!(left.maximum_clip_count, right.maximum_clip_count);
+    assert_f64_bits_eq(
+        left.merge_gap_seconds,
+        right.merge_gap_seconds,
+        "merge_gap_seconds",
+    );
+}
+
+fn assert_model_bits_eq(
+    left: &cliptrim_core::learning::TrainedModel,
+    right: &cliptrim_core::learning::TrainedModel,
+) {
+    assert_eq!(left.model_id, right.model_id);
+    assert_eq!(left.created_at, right.created_at);
+    assert_eq!(left.kind, right.kind);
+    assert_eq!(left.feature_schema_version, right.feature_schema_version);
+    assert_eq!(left.column_count, right.column_count);
+    assert_eq!(left.anchor, right.anchor);
+    assert_eq!(left.example_count, right.example_count);
+    assert_eq!(left.source_sha256, right.source_sha256);
+    assert_f64_slice_bits_eq(&left.mean, &right.mean, "mean");
+    assert_f64_slice_bits_eq(&left.scale, &right.scale, "scale");
+    assert_f64_slice_bits_eq(&left.weights, &right.weights, "weights");
+    assert_f64_bits_eq(left.initial_logit, right.initial_logit, "initial_logit");
+    assert_f64_bits_eq(left.learning_rate, right.learning_rate, "learning_rate");
+    assert_eq!(left.nodes.len(), right.nodes.len());
+    for (index, (a, b)) in left.nodes.iter().zip(right.nodes.iter()).enumerate() {
+        assert_eq!(a.feature, b.feature, "nodes[{index}].feature");
+        assert_f64_bits_eq(a.threshold, b.threshold, "nodes[].threshold");
+        assert_eq!(a.left, b.left, "nodes[{index}].left");
+        assert_eq!(a.right, b.right, "nodes[{index}].right");
+        assert_f64_bits_eq(a.value, b.value, "nodes[].value");
+    }
+    assert_eq!(left.tree_roots, right.tree_roots);
+    assert_f64_slice_bits_eq(&left.tree_weights, &right.tree_weights, "tree_weights");
+    assert_decoder_bits_eq(&left.decoder, &right.decoder);
+    assert_metrics_bits_eq(&left.metrics, &right.metrics);
+    assert_metrics_bits_eq(&left.baseline_metrics, &right.baseline_metrics);
+    assert_eq!(left.reasons, right.reasons);
+}
+
+#[test]
+fn 交差検証の並列と逐次はbit一致する() {
+    let input = make_input(trees::MINIMUM_EXAMPLES, 31337);
+    let parallel = TrainerOptions {
+        maximum_trees: 10,
+        parallelize_cross_validation: true,
+        ..TrainerOptions::default()
+    };
+    let sequential = TrainerOptions {
+        parallelize_cross_validation: false,
+        ..parallel.clone()
+    };
+
+    let parallel =
+        trainer::train(&input, None, now(), Some(&parallel)).expect("並列学習が成功する");
+    let sequential =
+        trainer::train(&input, None, now(), Some(&sequential)).expect("逐次学習が成功する");
+
+    assert_model_bits_eq(&parallel.model, &sequential.model);
+    assert_eq!(parallel.accepted, sequential.accepted);
+    assert_eq!(parallel.reason, sequential.reason);
+    assert_metrics_bits_eq(&parallel.baselines, &sequential.baselines);
+    assert_eq!(parallel.candidates.len(), sequential.candidates.len());
+    for (a, b) in parallel.candidates.iter().zip(sequential.candidates.iter()) {
+        assert_eq!(a.kind, b.kind);
+        assert_metrics_bits_eq(&a.metrics, &b.metrics);
+        assert_decoder_bits_eq(&a.decoder, &b.decoder);
+        assert_eq!(a.selected, b.selected);
+    }
+}

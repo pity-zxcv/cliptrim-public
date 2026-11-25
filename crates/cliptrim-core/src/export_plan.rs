@@ -140,18 +140,17 @@ impl Default for ExportPlanOptions {
 /// `PacketIndex` と `ClipSet` から `ExportPlan` を作る（technical-spec §6/§7/§8.1）。
 #[derive(Debug)]
 pub struct ExportPlanBuilder {
-    index: PacketIndex,
     planner: CutPlanner,
 }
 
 impl ExportPlanBuilder {
     pub fn new(index: PacketIndex) -> Self {
-        let planner = CutPlanner::new(index.clone());
-        Self { index, planner }
+        let planner = CutPlanner::new(index);
+        Self { planner }
     }
 
     pub fn index(&self) -> &PacketIndex {
-        &self.index
+        self.planner.index()
     }
 
     pub fn planner(&self) -> &CutPlanner {
@@ -201,7 +200,7 @@ impl ExportPlanBuilder {
         );
         let settings = options.unwrap_or_default();
 
-        let video_time_base = self.index.video().time_base();
+        let video_time_base = self.index().video().time_base();
         let mut used_names: Vec<String> = existing_file_names.to_vec();
         let mut planned: Vec<ExportClip> = Vec::new();
 
@@ -223,7 +222,7 @@ impl ExportPlanBuilder {
             }
 
             let Some((video_first, video_count)) =
-                packet_selection::video_range(self.index.video(), start, end)
+                packet_selection::video_range(self.index().video(), start, end)
             else {
                 continue;
             };
@@ -234,11 +233,11 @@ impl ExportPlanBuilder {
             let output_file_name = ClipNaming::make_unique(&candidate_name, &used_names);
             used_names.push(output_file_name.clone());
 
-            let video_packets = self.index.video().packets();
+            let video_packets = self.index().video().packets();
             let first_packet = video_packets[video_first];
             let last_packet = video_packets[video_first + video_count - 1];
             let selection = VideoSelection {
-                stream_index: self.index.video().descriptor().index,
+                stream_index: self.index().video().descriptor().index,
                 first_ordinal: video_first as i32,
                 count: video_count as i32,
                 first_pts: first_packet.pts,
@@ -246,9 +245,9 @@ impl ExportPlanBuilder {
             };
 
             let mut sample_bytes =
-                packet_selection::sum_bytes(self.index.video(), video_first, video_count);
+                packet_selection::sum_bytes(self.index().video(), video_first, video_count);
             let mut audio_selections = Vec::new();
-            for audio in self.index.audio_tracks() {
+            for audio in self.index().audio_tracks() {
                 let Some((audio_first, audio_count)) =
                     packet_selection::audio_range(audio, start, end, video_time_base)
                 else {
@@ -305,17 +304,17 @@ impl ExportPlanBuilder {
         }
 
         let plan_id = compute_plan_id(
-            self.index.source(),
+            self.index().source(),
             clips.revision,
             output_directory,
             &planned,
         );
         ExportPlan {
             plan_id,
-            source: self.index.source().clone(),
-            index_version: self.index.version(),
+            source: self.index().source().clone(),
+            index_version: self.index().version(),
             edit_revision: clips.revision,
-            movie_time_base: self.index.movie_time_base(),
+            movie_time_base: self.index().movie_time_base(),
             output_directory: output_directory.to_string(),
             clips: planned,
             created_at,
