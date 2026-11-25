@@ -2873,3 +2873,61 @@ dark・1440x900・背面、`--bench --exit-after-bench`。値は render〜paint 
   数 ms で支配項ではないが、数百件規模では録画の切り替え待ちにも効く可能性がある
 
 D:\obs の実素材は読み取り専用で使い、削除・移動・上書き・保存はしていない。
+
+## N1 rust-mux: ネイティブ mux による無劣化書き出し（2026-11-25）
+
+ffmpeg `-c copy` の代替として、shiguredo_mp4 のボックス群を直接組み立てる
+ネイティブ mux を実装した（`crates/cliptrim-media/src/export/native_mux.rs`）。
+配布物から ffmpeg/ffprobe を外す段階計画（調査レポート §2）の最初の段階。
+
+### 設計
+
+- `Mp4FileMuxer` は `TrackKind` キーのライブ mux 用途で音声トラックを複数持てず、
+  チャンク配置も制御できないため使わない。コピー元の情報は全部揃っているので、
+  stbl/moov を直接構築する方式（muxer 自体のドキュメントも同じ指針）
+- サンプル選択: 保存計画の連続 ordinal 区間を `sample_table`（既存の moov 直読み）で
+  引き、位置とサイズで元動画からコピーする。再符号化なし
+- AAC priming: 先行パケットを物理保持し、elst の `media_time` で提示から除く。
+  ffmpeg 経路のような音声のみの複製（2 入力）は**作らない**。
+  `media_time = 共通原点 - 先行パケットの元 PTS` で、提示 PTS の契約
+  （出力 PTS = 元 PTS - video_in_pts）をそのまま満たす
+- ffmpeg の出力形に寄せる: mvhd timescale=1000、映像にも no-op elst、
+  音声に sgpd/sbgp の roll グループ（実素材の ffmpeg 出力と同じバイト列）、
+  tkhd/elst の尺は四捨五入（15626.67ms→15627 で実測と一致）
+- タイムスケールの違うトラックは出力 DTS の交差乗算（i128）でインタリーブ。
+  チャンクは連続する同じトラックのサンプルで区切る
+- 前提が合わない入力（サンプル表が読めない・提示を変える編集情報・PTS が尺と
+  連続でない・media_time が負など）は `Precondition` エラーで ffmpeg 経路へ
+  フォールバックする。保存を失敗させない
+
+### 切り替え口
+
+`ExportWriteMode`（`Ffmpeg` / `NativeMux`）を `FfmpegExportService` に追加。
+`CLIPTRIM_EXPORT_WRITE=native` で差分試験の同じシナリオを両経路で走らせられる。
+既定は従来どおり ffmpeg（差分試験での一致確認が済んでから既定化する）。
+
+### 検証
+
+- 実素材 priming 付き（10.20-20.10）で mux 出力が Standard 検証 13 チェック合格。
+  先頭音声の提示値が ffmpeg 出力と一致（pts=-1488 + skip_samples=1488 = 0）
+- exporter 経路でフォールバックせずネイティブが使われ、出力に Lavf メタデータを
+  含まないことを固定する試験 2 件（`native_mux_tests.rs`）
+- pipeline 統合試験 55 件を両モードで全件合格（`CLIPTRIM_MEDIA_TESTS=1`、
+  合成素材・実素材・priming・破損検出・削除ゲートを含む）
+- 出力サイズは容器オーバーヘッド差でわずかに小さい（実素材 clip01 で -307 バイト。
+  free/udta を書かない分）。パケット列の同一性は検証が保証する
+- `powershell -File tools/rust-check.ps1` 合格（build 警告 0・clippy・fmt・全件）
+
+### 実測（実素材 30-50 秒・約 480MB クリップの export 全体）
+
+- ffmpeg 経路: 6.2〜8.1 秒
+- ネイティブ: 4.9〜5.0 秒（priming 用の音声複製が要らない分とプロセス起動なしの分）
+
+### 残課題
+
+- 複数音声トラックの実素材が手元に無く未検証。ロジックは汎用で、合わなければ
+  検証不合格→ffmpeg フォールバックの fail-closed だが、2 音声の fixture を足して
+  固定したい
+- ffmpeg 既定化は差分試験の蓄積後。N2（検証読み取りのネイティブ化）で ffprobe
+  依存を減らしてから配布物に反映する
+

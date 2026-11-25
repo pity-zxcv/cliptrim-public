@@ -292,7 +292,7 @@ pub fn make_exporter(
     receipts: &Arc<OutputReceiptStore>,
     priming_temp_directory: Option<&str>,
 ) -> FfmpegExportService {
-    FfmpegExportService::new(
+    let mut service = FfmpegExportService::new(
         Arc::new(MediaToolLocator::create_default()),
         Arc::new(OutputVerifier::new(MediaToolLocator::create_default())),
         Arc::new(TransactionFactoryAdapter::new(
@@ -300,7 +300,9 @@ pub fn make_exporter(
         )),
         Some(Arc::new(ReceiptSinkAdapter::new(receipts.clone()))),
         priming_temp_directory,
-    )
+    );
+    service.set_write_mode(cliptrim_media::export::exporter::ExportWriteMode::from_env());
+    service
 }
 
 /// 組み立てから実行まで（C# `ExportAsync`）。receipts・journal は試験側が観察できるよう

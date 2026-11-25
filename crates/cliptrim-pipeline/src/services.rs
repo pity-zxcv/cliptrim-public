@@ -80,7 +80,7 @@ impl ExportServices {
         verifier: Arc<OutputVerifier>,
         priming_temp_directory: Option<&str>,
     ) -> io::Result<Self> {
-        let exporter = FfmpegExportService::new(
+        let mut exporter = FfmpegExportService::new(
             locator.clone(),
             verifier.clone(),
             Arc::new(TransactionFactoryAdapter::new(
@@ -89,6 +89,7 @@ impl ExportServices {
             Some(Arc::new(ReceiptSinkAdapter::new(receipts.clone()))),
             priming_temp_directory,
         );
+        exporter.set_write_mode(cliptrim_media::export::exporter::ExportWriteMode::from_env());
         Ok(Self {
             paths,
             journal,

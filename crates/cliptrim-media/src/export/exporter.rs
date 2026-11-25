@@ -28,6 +28,7 @@ use crate::export::contracts::{
     AudioPrimingRoute, CommittedOutput, ExportTransactionFactory, OutputReceiptSink, error_codes,
 };
 use crate::export::ffprobe::{ExportFfprobe, verification_tool_error};
+use crate::export::native_mux::{self, MuxWriteError};
 use crate::export::priming::{self, PrimingAudioSource};
 use crate::export::process::{self as export_process, DEFAULT_SAVE_TIMEOUT, ExportProcessResult};
 use crate::export::sample_table;
@@ -79,7 +80,29 @@ fn source_changed(message: impl Into<String>) -> ClipStepError {
 pub type ProgressReporter<'a> = dyn Fn(ExportProgress) + Send + Sync + 'a;
 
 /// FFmpeg CLI の stream copy による無劣化保存。
+/// 書き出しの実装。`NativeMux` は前提の合わない入力で ffmpeg 経路へ戻る
+/// （docs/rust-migration-research.md §2 の段階 2。`rust-mux`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportWriteMode {
+    /// ffmpeg `-c copy`（従来）。
+    Ffmpeg,
+    /// ネイティブ mux を優先し、前提が合わなければ ffmpeg へフォールバック。
+    NativeMux,
+}
+
+impl ExportWriteMode {
+    /// `CLIPTRIM_EXPORT_WRITE` 環境変数（`native` でネイティブ mux。既定は ffmpeg）。
+    /// 差分試験で同じシナリオを両経路で走らせるための切り替え口。
+    pub fn from_env() -> Self {
+        match std::env::var("CLIPTRIM_EXPORT_WRITE").as_deref() {
+            Ok("native") => Self::NativeMux,
+            _ => Self::Ffmpeg,
+        }
+    }
+}
+
 pub struct FfmpegExportService {
+    write_mode: ExportWriteMode,
     locator: Arc<MediaToolLocator>,
     ffprobe: ExportFfprobe,
     verifier: Arc<OutputVerifier>,
@@ -113,6 +136,7 @@ impl FfmpegExportService {
                     .to_string()
             });
         Self {
+            write_mode: ExportWriteMode::Ffmpeg,
             ffprobe: ExportFfprobe::new(locator.clone(), None),
             locator,
             verifier,
@@ -121,6 +145,11 @@ impl FfmpegExportService {
             priming_temp_directory,
             audio_priming_routes: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// 書き出し実装を切り替える（`rust-mux` の段階的導入）。
+    pub fn set_write_mode(&mut self, mode: ExportWriteMode) {
+        self.write_mode = mode;
     }
 
     /// 直近の `run` で各クリップが使った音声先行パケットの経路（technical-spec §7-2 の記録）。
@@ -185,7 +214,10 @@ impl FfmpegExportService {
         self.audio_priming_routes.lock().unwrap().clear();
         let mut priming_audio: HashMap<i32, PrimingAudioSource> = HashMap::new();
         let mut priming_unavailable: Option<String> = None;
-        if requires_audio_priming_plan(plan) {
+        // ネイティブ mux は先行パケットを元動画から直接書くため、音声のみの複製は要らない。
+        // 前提が合わず ffmpeg 経路へ戻る場合も単一入力で保存を成立させる方針は同じ。
+        let skip_priming_extraction = self.write_mode == ExportWriteMode::NativeMux;
+        if requires_audio_priming_plan(plan) && !skip_priming_extraction {
             priming_unavailable = describe_priming_unavailable(plan, &source_probe);
             if priming_unavailable.is_none() {
                 let result = (|| -> Result<(), ClipStepError> {
@@ -856,113 +888,179 @@ impl FfmpegExportService {
                 result
             };
 
-        let arguments = if priming_audio.is_empty() {
-            Ok(Self::build_ffmpeg_arguments(
-                plan,
-                clip,
-                source_probe,
-                transaction.partial_path(),
-            ))
-        } else {
-            Self::build_ffmpeg_arguments_with_priming(
-                plan,
-                clip,
-                source_probe,
-                transaction.partial_path(),
-                priming_audio,
-            )
-        };
-        let arguments = match arguments {
-            Ok(arguments) => arguments,
-            Err(error) => {
-                return abort_and_return(
-                    transaction,
-                    failed(
-                        clip,
-                        error_codes::FFMPEG_FAILED,
-                        truncate(&error.to_string()),
-                    ),
-                );
+        // rust-mux: ネイティブ mux を優先する。前提が合わない入力だけ ffmpeg 経路へ戻す。
+        let mut native_written = false;
+        if self.write_mode == ExportWriteMode::NativeMux {
+            if let Some(progress) = progress {
+                progress(clip_progress(
+                    ExportStage::Writing,
+                    clip,
+                    index,
+                    total,
+                    Some(0.0),
+                ));
             }
-        };
-
-        if let Some(progress) = progress {
-            progress(clip_progress(
-                ExportStage::Writing,
-                clip,
-                index,
-                total,
-                Some(0.0),
-            ));
-        }
-        let mut stderr = String::new();
-        let run = match export_process::run(
-            &ffmpeg.executable_path,
-            &arguments,
-            Some(&mut |line: &str| {
-                report_write_progress(line, duration_seconds, clip, index, total, progress)
-            }),
-            Some(&mut |line: &str| {
-                if stderr.len() < 16 * 1024 {
-                    stderr.push_str(line);
-                    stderr.push('\n');
+            let write_progress = |fraction: f64| {
+                if let Some(progress) = progress {
+                    progress(clip_progress(
+                        ExportStage::Writing,
+                        clip,
+                        index,
+                        total,
+                        Some(fraction),
+                    ));
                 }
-            }),
-            Some(DEFAULT_SAVE_TIMEOUT),
-            cancel,
-            false,
-        ) {
-            Ok(run) => run,
-            Err(error) => {
-                if error.is_cancelled() {
+            };
+            match native_mux::write_clip(
+                plan,
+                clip,
+                source_probe,
+                transaction.partial_path(),
+                Some(&write_progress),
+                cancel,
+            ) {
+                Ok(()) => {
+                    native_written = true;
+                }
+                Err(MuxWriteError::Precondition(message)) => {
+                    if let Some(progress) = progress {
+                        progress(clip_message(
+                            ExportStage::Writing,
+                            clip,
+                            index,
+                            total,
+                            format!("ネイティブ mux ではなく ffmpeg で保存します: {message}"),
+                        ));
+                    }
+                }
+                Err(MuxWriteError::Cancelled) => {
                     return abort_and_return(
                         transaction,
                         failed(clip, error_codes::CANCELLED, "キャンセルされました"),
                     );
                 }
+                Err(MuxWriteError::Io(error)) => {
+                    return abort_and_return(
+                        transaction,
+                        failed(
+                            clip,
+                            error_codes::IO_ERROR,
+                            truncate(&format!("書き出しに失敗しました: {error}")),
+                        ),
+                    );
+                }
+            }
+        }
+
+        if !native_written {
+            let arguments = if priming_audio.is_empty() {
+                Ok(Self::build_ffmpeg_arguments(
+                    plan,
+                    clip,
+                    source_probe,
+                    transaction.partial_path(),
+                ))
+            } else {
+                Self::build_ffmpeg_arguments_with_priming(
+                    plan,
+                    clip,
+                    source_probe,
+                    transaction.partial_path(),
+                    priming_audio,
+                )
+            };
+            let arguments = match arguments {
+                Ok(arguments) => arguments,
+                Err(error) => {
+                    return abort_and_return(
+                        transaction,
+                        failed(
+                            clip,
+                            error_codes::FFMPEG_FAILED,
+                            truncate(&error.to_string()),
+                        ),
+                    );
+                }
+            };
+
+            if let Some(progress) = progress {
+                progress(clip_progress(
+                    ExportStage::Writing,
+                    clip,
+                    index,
+                    total,
+                    Some(0.0),
+                ));
+            }
+            let mut stderr = String::new();
+            let run = match export_process::run(
+                &ffmpeg.executable_path,
+                &arguments,
+                Some(&mut |line: &str| {
+                    report_write_progress(line, duration_seconds, clip, index, total, progress)
+                }),
+                Some(&mut |line: &str| {
+                    if stderr.len() < 16 * 1024 {
+                        stderr.push_str(line);
+                        stderr.push('\n');
+                    }
+                }),
+                Some(DEFAULT_SAVE_TIMEOUT),
+                cancel,
+                false,
+            ) {
+                Ok(run) => run,
+                Err(error) => {
+                    if error.is_cancelled() {
+                        return abort_and_return(
+                            transaction,
+                            failed(clip, error_codes::CANCELLED, "キャンセルされました"),
+                        );
+                    }
+                    return abort_and_return(
+                        transaction,
+                        failed(
+                            clip,
+                            error_codes::FFMPEG_FAILED,
+                            truncate(&format!("ffmpeg を起動できません: {error}")),
+                        ),
+                    );
+                }
+            };
+
+            if run.canceled {
+                return abort_and_return(
+                    transaction,
+                    failed(clip, error_codes::CANCELLED, "キャンセルされました"),
+                );
+            }
+            if run.timed_out {
                 return abort_and_return(
                     transaction,
                     failed(
                         clip,
                         error_codes::FFMPEG_FAILED,
-                        truncate(&format!("ffmpeg を起動できません: {error}")),
+                        truncate(&format!(
+                            "ffmpeg が {} 分以内に終了しませんでした（保存先の I/O が停止している可能性があります）",
+                            DEFAULT_SAVE_TIMEOUT.as_secs() / 60
+                        )),
                     ),
                 );
             }
-        };
-
-        if run.canceled {
-            return abort_and_return(
-                transaction,
-                failed(clip, error_codes::CANCELLED, "キャンセルされました"),
-            );
-        }
-        if run.timed_out {
-            return abort_and_return(
-                transaction,
-                failed(
-                    clip,
-                    error_codes::FFMPEG_FAILED,
-                    truncate(&format!(
-                        "ffmpeg が {} 分以内に終了しませんでした（保存先の I/O が停止している可能性があります）",
-                        DEFAULT_SAVE_TIMEOUT.as_secs() / 60
-                    )),
-                ),
-            );
-        }
-        if !run.succeeded() {
-            return abort_and_return(
-                transaction,
-                failed(
-                    clip,
-                    error_codes::FFMPEG_FAILED,
-                    truncate(&format!(
-                        "ffmpeg が終了コード {} で失敗しました: {}",
-                        run.exit_code,
-                        describe_failure(&run, &stderr)
-                    )),
-                ),
-            );
+            if !run.succeeded() {
+                return abort_and_return(
+                    transaction,
+                    failed(
+                        clip,
+                        error_codes::FFMPEG_FAILED,
+                        truncate(&format!(
+                            "ffmpeg が終了コード {} で失敗しました: {}",
+                            run.exit_code,
+                            describe_failure(&run, &stderr)
+                        )),
+                    ),
+                );
+            }
         }
 
         if let Some(progress) = progress {
@@ -1166,7 +1264,12 @@ impl FfmpegExportService {
         }
 
         let single_input_clip = without_audio_priming(clip);
-        if priming_unavailable.is_some() || priming_audio.is_empty() {
+        // ネイティブ mux は先行パケットを元動画から直接書くので音声のみの複製を待たない。
+        // （mux の前提が合わず ffmpeg 経路に落ちた場合は検証で不合格になり、
+        // 単一入力へ戻る。手順は増えるが保存は成立する）
+        let priming_ready =
+            !priming_audio.is_empty() || self.write_mode == ExportWriteMode::NativeMux;
+        if priming_unavailable.is_some() || !priming_ready {
             if let Some(progress) = progress {
                 progress(clip_message(
                     ExportStage::Preparing,
