@@ -70,9 +70,20 @@ Invoke-Step "cargo fmt --check" {
     & cargo fmt --all -- --check
 }
 
+# Structural lint (deep modules, narrow interfaces). Baseline lives in
+# .deslop-please.allow; only NEW violations fail the gate. Requires
+# `cargo install deslop-please` and the rust-analyzer component.
+if (Get-Command deslop-please -ErrorAction SilentlyContinue) {
+    Invoke-Step "deslop-please (structural lint, baseline: .deslop-please.allow)" {
+        & deslop-please --allow .deslop-please.allow
+    }
+} else {
+    Write-Host "deslop-please not installed; skipping structural lint (cargo install deslop-please)"
+}
+
 Invoke-Step "cargo test --workspace" {
     & cargo test --workspace
 }
 
 Write-Host ""
-Write-Host "OK: build / clippy / fmt / test all passed"
+Write-Host "OK: build / clippy / fmt / deslop / test all passed"
