@@ -42,6 +42,7 @@ powershell -File tools/rust-check.ps1
 
 - 画面（`crates/cliptrim-app`）の規則は ui-spec v4 §9（トークン）・§10（余白・角丸・文字・色・動き・コピー）に従う。下の「UI 変更時の合格条件」は C# 版のもので、Rust 版の画面には使わない
 - C# 版（下記）は差分試験の正解として残す。変更しない
+- **`CARGO_TARGET_DIR` を明示設定しない**（export・env 指定・ツール側の上書きすべて禁止）。rust-check.ps1 は git common dir のハッシュで全 worktree が 1 つの target を共有する設計になっており、外側で上書きすると target が checkout ごとに増殖してディスクを数百 GB 食う（2026-11 に実害済み）。cargo を直接呼ぶ場合も同様に未設定のままにする
 
 ## UI 変更時の合格条件（C# 版・unslop 手法）
 
