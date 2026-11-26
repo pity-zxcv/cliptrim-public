@@ -100,6 +100,13 @@ impl Alhazen {
         }
     }
 
+    /// 再生中か（描画の request_animation_frame を回すかの判断に使う）。
+    pub fn playing(&self) -> bool {
+        self.player
+            .as_ref()
+            .is_some_and(|p| matches!(p.state(), alhazen_core::PlayerState::Playing))
+    }
+
     /// 再生位置（秒）。alhazen のクロックは音声駆動で、シークは即時に反映される。
     pub fn time(&self) -> Option<f64> {
         self.player.as_ref().map(|p| p.position().as_secs_f64())

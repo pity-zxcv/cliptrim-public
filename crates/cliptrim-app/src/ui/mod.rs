@@ -105,6 +105,9 @@ pub struct AppView {
     focus: FocusHandle,
     pub(crate) player: Player,
     pub(crate) images: ImageCache,
+    /// alhazen の描画: 最後に描いたフレームの画像とその pts（同じ pts では作り直さない）。
+    pub(crate) video_img: Option<Arc<RenderImage>>,
+    pub(crate) video_img_pts: Option<f64>,
     pub(crate) fx: HoverFx,
     /// タイムライン（`.tl`）の位置と大きさ（前のフレーム）。
     pub(crate) tl_bounds: Rc<Cell<Bounds<Pixels>>>,
@@ -168,6 +171,8 @@ impl AppView {
             focus: cx.focus_handle(),
             player,
             images: ImageCache::default(),
+            video_img: None,
+            video_img_pts: None,
             fx: HoverFx::default(),
             tl_bounds: Rc::new(Cell::new(Bounds::default())),
             tip_bounds: Rc::new(Cell::new(None)),

@@ -70,6 +70,9 @@ impl Player {
 
     /// 実ファイルを映している（画面はプレースホルダーを描かない）。
     pub fn is_active(&self) -> bool {
+        if self.use_alhazen {
+            return self.active && self.alhazen.loaded();
+        }
         self.active && self.mpv.is_some()
     }
 
@@ -212,6 +215,25 @@ impl Player {
     /// 最初のフレームが出た時刻（起動の計測用）。
     pub fn first_frame_at(&self) -> Option<std::time::Instant> {
         self.mpv.as_ref()?.snapshot().first_frame_at
+    }
+
+    /// alhazen モードか（画面は frame() を描く。mpv の子 HWND は無い）。
+    pub fn use_alhazen(&self) -> bool {
+        self.use_alhazen
+    }
+
+    /// alhazen が再生中か（描画を駆動するかの判断）。
+    pub fn alhazen_playing(&self) -> bool {
+        self.use_alhazen && self.alhazen.playing()
+    }
+
+    /// alhazen の最新フレーム（画面の描画用）。
+    pub fn frame(&self) -> Option<alhazen::Frame> {
+        if self.use_alhazen && self.active {
+            self.alhazen.frame()
+        } else {
+            None
+        }
     }
 
     /// 映像の置き場所を合わせる。`show` が偽なら隠す（録画以外の画面）。

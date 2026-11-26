@@ -808,6 +808,7 @@ impl AppView {
         let scale = window.scale_factor();
         let cutouts = self.overlay_cutouts(scale);
         let entity = cx.entity();
+        let entity2 = entity.clone();
         let (t, seed) = (self.m.t, self.m.rec().map(|r| r.seed).unwrap_or(1));
         let active = self.player.is_active();
         let video = canvas(
@@ -838,8 +839,39 @@ impl AppView {
                 });
                 rect
             },
-            move |_, rect, window, _| {
-                if active {
+            move |_, rect, window, cx| {
+                if active && entity2.read(cx).player.use_alhazen() {
+                    // alhazen: 復号済みフレームを直接描く（子 HWND は無い）。
+                    let prep = entity2.update(cx, |this, _| {
+                        let f = match this.player.frame() {
+                            Some(f) => f,
+                            None => return None,
+                        };
+                        if this.video_img_pts == Some(f.pts)
+                            && let Some(img) = &this.video_img
+                        {
+                            return Some((img.clone(), None));
+                        }
+                        let buf = image::RgbaImage::from_raw(f.width, f.height, f.bgra.to_vec())?;
+                        let img = Arc::new(gpui_kit::RenderImage::new(vec![image::Frame::new(buf)]));
+                        let retired = this.video_img.replace(img.clone());
+                        this.video_img_pts = Some(f.pts);
+                        Some((img, retired))
+                    });
+                    if let Some((img, retired)) = prep {
+                        // 退役した画像を atlas から外す（フレームごとに新しいので溜まる）。
+                        if let Some(old) = retired {
+                            let _ = window.drop_image(old);
+                        }
+                        paint::paint_image(window, rect, 12.0, &img);
+                    } else {
+                        window.paint_quad(fill(rect, p.video_bg).corner_radii(theme::R12));
+                    }
+                    // 再生中は vsync で描き直す（フレームの更新を拾い続ける）。
+                    if entity2.read(cx).player.alhazen_playing() {
+                        window.request_animation_frame();
+                    }
+                } else if active {
                     window.paint_quad(fill(rect, p.video_bg).corner_radii(theme::R12));
                 } else {
                     paint::paint_frame(window, rect, t, seed);

@@ -31,7 +31,7 @@ image = { version = "0.25", default-features = false }
 # Backend の通知で画面を起こす（スレッド → GPUI の前景タスク）。gpui-pre と同じ版。
 async-channel = "2.5"
 # alhazen 移行スパイク: mpv 代替の再生エンジン（フォーク — GPU 読み戻し修正 + 速度制御）
-alhazen-core = { git = "https://github.com/pity-zxcv/alhazen-core", rev = "9ac0679" }
+alhazen-core = { git = "https://github.com/pity-zxcv/alhazen-core", rev = "720f79f" }
 
 # mpv を子 HWND に埋め込む（prototypes/gpui と同じ版）。アプリは Windows x64 専用。
 [dependencies.windows-sys]
