@@ -26,7 +26,7 @@ pub struct Player {
     parent: isize,
     host: Option<VideoHost>,
     mpv: Option<Mpv>,
-    /// alhazen 移行スパイク: CLIPTRIM_PLAYER=alhazen で mpv の代わりに使う。
+    /// alhazen が既定の再生エンジン。CLIPTRIM_PLAYER=mpv で旧 mpv 経路に戻せる。
     alhazen: Alhazen,
     use_alhazen: bool,
     /// 実ファイルを映している。
@@ -49,7 +49,7 @@ impl Player {
             host: None,
             mpv: None,
             alhazen: Alhazen::new(),
-            use_alhazen: std::env::var("CLIPTRIM_PLAYER").is_ok_and(|v| v == "alhazen")
+            use_alhazen: !matches!(std::env::var("CLIPTRIM_PLAYER").as_deref(), Ok("mpv"))
                 && !disabled,
             active: false,
             volume: (40, false),
