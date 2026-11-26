@@ -32,7 +32,7 @@ powershell -File tools/lint-grid.ps1
 
 ## Rust 版（移行中・こちらが本流）
 
-計画の正本は `docs/rust-rewrite-plan.md`、画面の正本は `design/mock/index.html`（モック v3）と `docs/ui-spec.md` v4。
+計画の正本は `docs/rust-rewrite-plan.md`、画面の正本は `design/mock/frost-v2.html`（Frost テーマ。構成はモック v3 `design/mock/index.html` のまま）と `docs/ui-spec.md` v4。
 製品の思想: リプレイ末尾の自動トリム専用。範囲は基本 1 つ、2 つ以上の録画は学習に使わない。汎用の編集機能は作らない。
 
 ```powershell

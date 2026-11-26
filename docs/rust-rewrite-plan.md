@@ -8,9 +8,10 @@
 - 残すのはたいてい録画の最後のほう、数十秒〜1 分。**1 本の録画につき範囲は基本 1 つ**
 - 2 つ以上残すこともできるが、**範囲が 2 つ以上の録画は学習に使わない**（切り方がふだんと違うため）
 - 複数クリップの結合・エフェクトなど汎用エディタの機能は作らない。「まとめたいなら普通の編集ソフトで」
-- すべて Rust。ただし ffmpeg.exe / ffprobe.exe / mpv.exe は当面子プロセスとして使う（§4）
+- すべて Rust。外部プロセスは配布物に含めない（§4。開発環境の ffmpeg/mpv は fallback・退避用）
 
-画面の正本は [design/mock/index.html](../design/mock/index.html)（モック v3）と `docs/ui-spec.md` v4（モックとの食い違いは ui-spec v4 §14 の決定を正とする）。以下「v3」はモック v3 を指し、C# 版の ui-spec v3 ではない。
+画面の正本は [design/mock/frost-v2.html](../design/mock/frost-v2.html)（Frost テーマ、2026-11-26 から）と `docs/ui-spec.md` v4（Frost に合わせて §9・§10 を更新済み。モックとの食い違いは ui-spec v4 §14 の決定を正とする）。
+画面の構成（領域・操作・流れ）はモック v3（[design/mock/index.html](../design/mock/index.html)）のまま。以下「v3」はモック v3 を指し、C# 版の ui-spec v3 ではない。
 
 ## 2. 不変条件（壊すな）
 
@@ -48,8 +49,9 @@ tests/differential/  C# CLI と Rust CLI の突き合わせ
 ## 4. 外部ツールの扱い
 
 **2026-11-25 時点で ffmpeg/ffprobe は配布物から除去済み**（N1-N6 完了。経緯と検証は implementation-notes）。
-配布物に含まれる外部プロセスは mpv.exe だけ。コード内には ffmpeg への fallback 経路が残っており、
-ffmpeg のある環境では異種入力（4:2:2 HEVC 等）で自動的にそちらへ落ちる。
+続いて再生を alhazen に切り替え（`cb83ad2`）、**mpv も配布物から除外**した（`6939a5f`、375MB → 46.4MB）。
+配布物に外部プロセスは無い。コード内には ffmpeg への fallback 経路が残っており、
+ffmpeg のある環境では異種入力（4:2:2 HEVC 等）で自動的にそちらへ落ちる。mpv は `CLIPTRIM_PLAYER=mpv` で退避できる。
 
 | 処理 | 現在の実装 |
 | --- | --- |
@@ -59,14 +61,17 @@ ffmpeg のある環境では異種入力（4:2:2 HEVC 等）で自動的にそ�
 | 検証の復号 | rust_h265（強検証の全復号は GOP 並列） |
 | サムネイル | Media Foundation（NV12/P010）。色変換は BT.709/BT.2020 limited |
 | 波形・音声特徴 | symphonia-codec-aac |
-| 再生 | mpv.exe `--wid` + JSON IPC |
+| 再生 | alhazen（フォーク `pity-zxcv/alhazen-core`）。復号フレームを GPUI が直接描く。mpv は `CLIPTRIM_PLAYER=mpv` で退避 |
 
-GPUI の Windows 側（gpui-pre-windows）は、待機中の vsync を需要駆動にする最小パッチを
-`vendor/` に持つ（U4。差分と上流版を上げる手順は `vendor/README.md`）。
+GPUI は `vendor/` に 2 つ持つ（差分と上流版を上げる手順は `vendor/README.md`、差分は `vendor/patches/`）:
+
+- `gpui-pre-windows`: 待機中の vsync を需要駆動にする最小パッチ（U4）+ GPU backdrop-filter の DirectX 側
+- `gpui-pre`（0.3.12 全量）: `Window::paint_backdrop`（Frost テーマのすりガラス。2026-11-26）
 
 ## 5. 段階と担当
 
-担当: **画面（cliptrim-app）は Opus 5.5**、**それ以外の Rust（core・media・storage・cli・試験）は SWE-2**。
+担当: **画面（cliptrim-app）は Opus 5.5**、**それ以外の Rust（core・media・storage・cli・試験）は SWE-2**（下の表は当時の割り振り）。
+2026-11-25 から実装の委譲先は **SWE-2.1**（Devin。Orca の worker として起動）。画面の作業も利用者の指定で SWE-2.1 に任せることがある（Frost テーマ）。
 各段階は git worktree の別ブランチで進め、指揮役がマージする。
 
 | 段階 | 内容 | 担当 | 依存 |
@@ -90,7 +95,9 @@ R1・R2・U1 は R0 のあと並列に進められる。R3 と R5 も R1 のあ�
 - media・cli は差分試験（C# CLI と同素材・同引数で JSON を突き合わせ）が一致。書き出しは「検証レポートが一致」を基準にする
 - 実素材は読み取り専用。削除の試験は合成素材のコピーだけで行う
 - UI: 余白・角丸・高さは 4 の倍数、文字 12/13/14/20（16 は許すが未使用）、ウェイト 400/500、色は ui-spec v4 §9 のトークンだけ
-  （トークン名は mock の CSS 変数と同じ名前で `cliptrim-app` のテーマに置く）
+  （トークン名は mock の CSS 変数と同じ名前で `cliptrim-app` のテーマに置く）。
+  Frost の例外（判定行の 48px / 300 の数字、浮く面の影、反転選択、面の角丸 20）は ui-spec v4 §10 に明記したものだけ許す
+- `powershell -File tools/rust-check.ps1`（build・clippy・fmt・deslop・test）が通る
 - 実装の記録は `docs/implementation-notes.md` に Rust 版の節として追記する
 
 ## 7. 出典
