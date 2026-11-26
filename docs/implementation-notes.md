@@ -3442,3 +3442,28 @@ https://github.com/pity-zxcv/alhazen-core コミット 9ac0679。
   （シークで正確にリベースされる。編集用途では無害）
 
 これで移行の技術的障害は「ライブラリの成熟度リスクを受け入れるか」の一点に絞られた。
+
+## alhazen 移行スパイク開始（2026-11-26、ブランチ spike/alhazen-player）
+
+上流 PR 2 件を提出済み: alhazen-rs/alhazen-core#3（GPU 読み戻しパイプライン化）・#4（速度制御）。
+採用されればフォーク保守の負債が消える。
+
+### 統合の設計（確定事項）
+
+- **alhazen-gpui は使えない** — 公式 gpui 0.2.2 依存だが ClipTrim は gpui-pre 0.3.12 系。
+  描画は自前で gpui-pre に統合する。ただし alhazen-gpui は 595 行の薄い層で、やることは
+  `current_frame()` を取って RenderImage として描くだけ — サムネイルの既存経路
+  （`paint.rs` の `image::Frame::new`）と同じ仕組みが使える
+- 子 HWND 方式は消える — ちらつきの根源（合成・place の位置合わせ）が構造的に不要になる
+- 命令語彙はそのまま写る: Load→Player::open 作り直し、Seek/Play/Speed/Volume/Unload は
+  alhazen API に 1 対 1。Speed はフォークで実装済み（確認再生の 4 倍速はクランプ上限ちょうど）
+- alhazen は内部スレッドを持ちハンドルはスレッド安全 — mpv.rs のような専用スレッド不要
+
+### スパイクの現在地（ブランチ spike/alhazen-player）
+
+`CLIPTRIM_PLAYER=alhazen` で命令経路が alhazen に切り替わる。コンパイル検証済み。
+注意: ビルドには NASM が PATH に必要（rav1d 依存。%LOCALAPPDATA%\nasm\nasm-2.16.03）かつ
+target を OneDrive 外に出すこと（rav1d のビルドスクリプトが日本語パスで壊れる）。
+
+残り: ①画面への描画配線（player.frame() → RenderImage）②シーク完了の厳密追跡
+③mpv との実測比較 ④恒久対応（NASM の同梱または rust-check.ps1 での PATH 解決）
