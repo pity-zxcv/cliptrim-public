@@ -65,3 +65,9 @@ wide-directory crates/cliptrim-media/src/export/
 wide-directory crates/cliptrim-storage/src/
 long-file crates/cliptrim-app/src/model.rs
 long-file crates/cliptrim-media/src/export/verifier.rs
+field-leak hl_phase0::blend::Blender::float_texture
+field-leak hl_phase0::gpu::Gpu::context
+field-leak hl_phase0::gpu::Gpu::device
+field-leak hl_phase0::gpu::Gpu::manager
+field-leak hl_phase0::input::VideoInput::codec
+field-leak hl_phase0::input::VideoInput::path

@@ -1,0 +1,300 @@
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use anyhow::{Context, Result, anyhow, bail};
+use cliptrim_media::export::sample_table::{self, Mp4SampleTrack};
+use cliptrim_media::native::mp4::{fourcc, handler_type, read_header};
+use shiguredo_mp4::boxes::SampleEntry;
+
+#[derive(Clone, Debug)]
+pub enum CodecConfig {
+    Hevc {
+        parameter_sets: Vec<u8>,
+        length_size: usize,
+        profile: String,
+        bit_depth: u8,
+    },
+    H264 {
+        parameter_sets: Vec<u8>,
+        length_size: usize,
+        profile: String,
+        bit_depth: u8,
+    },
+}
+
+impl CodecConfig {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Hevc { .. } => "hevc",
+            Self::H264 { .. } => "h264",
+        }
+    }
+
+    pub fn parameter_sets(&self) -> &[u8] {
+        match self {
+            Self::Hevc { parameter_sets, .. } | Self::H264 { parameter_sets, .. } => parameter_sets,
+        }
+    }
+
+    pub fn length_size(&self) -> usize {
+        match self {
+            Self::Hevc { length_size, .. } | Self::H264 { length_size, .. } => *length_size,
+        }
+    }
+
+    pub fn profile(&self) -> &str {
+        match self {
+            Self::Hevc { profile, .. } | Self::H264 { profile, .. } => profile,
+        }
+    }
+
+    pub fn bit_depth(&self) -> u8 {
+        match self {
+            Self::Hevc { bit_depth, .. } | Self::H264 { bit_depth, .. } => *bit_depth,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct VideoInput {
+    pub path: PathBuf,
+    pub track: Arc<Mp4SampleTrack>,
+    pub codec: CodecConfig,
+    pub width: u32,
+    pub height: u32,
+    pub frame_count: usize,
+    pub duration_seconds: f64,
+    pub fps: f64,
+    pub bitrate_mbps: f64,
+    pub gop_mean_frames: f64,
+    pub gop_max_frames: u32,
+    pub audio_track_count: usize,
+    pub _file_size: u64,
+}
+
+impl VideoInput {
+    pub fn open(path: &Path) -> Result<Self> {
+        let path = path
+            .canonicalize()
+            .with_context(|| format!("input not found: {}", path.display()))?;
+        let path_string = path.to_string_lossy().to_string();
+        let table = sample_table::try_read(&path_string)
+            .ok_or_else(|| anyhow!("sample table is unsupported: {}", path.display()))?;
+        let track = table
+            .video_tracks()
+            .into_iter()
+            .next()
+            .ok_or_else(|| anyhow!("no video track: {}", path.display()))?;
+        let header = read_header(&path).map_err(|e| anyhow!(e.to_string()))?;
+        let mut codec = None;
+        for trak in &header.moov.trak_boxes {
+            if fourcc(handler_type(trak)) != "vide" {
+                continue;
+            }
+            if let Some(entry) = trak.mdia_box.minf_box.stbl_box.stsd_box.entries.first() {
+                codec = Some(parse_codec(entry)?);
+                break;
+            }
+        }
+        let codec = codec.ok_or_else(|| anyhow!("no video sample entry: {}", path.display()))?;
+        let (width, height) = codec_dimensions(&codec)?;
+        let frame_count = track.sample_count();
+        if frame_count == 0 {
+            bail!("video track has no samples");
+        }
+        let mut end_ticks = 0i64;
+        let mut key_ordinals = Vec::new();
+        for i in 0..frame_count {
+            let s = track.sample_at(i);
+            end_ticks = end_ticks.max(s.pts + i64::from(s.duration));
+            if s.is_key {
+                key_ordinals.push(i as u32);
+            }
+        }
+        let duration_seconds = end_ticks as f64 / track.time_scale as f64;
+        if duration_seconds <= 0.0 {
+            bail!("video duration is zero");
+        }
+        let file_size = std::fs::metadata(&path)?.len();
+        let mut intervals: Vec<u32> = key_ordinals.windows(2).map(|w| w[1] - w[0]).collect();
+        if intervals.is_empty() && frame_count > 1 {
+            intervals.push(frame_count as u32);
+        }
+        let gop_mean_frames = if intervals.is_empty() {
+            0.0
+        } else {
+            intervals.iter().sum::<u32>() as f64 / intervals.len() as f64
+        };
+        let gop_max_frames = intervals.iter().copied().max().unwrap_or(0);
+        Ok(Self {
+            path,
+            track,
+            codec,
+            width,
+            height,
+            frame_count,
+            duration_seconds,
+            fps: frame_count as f64 / duration_seconds,
+            bitrate_mbps: file_size as f64 * 8.0 / duration_seconds / 1_000_000.0,
+            gop_mean_frames,
+            gop_max_frames,
+            audio_track_count: table.audio_tracks().len(),
+            _file_size: file_size,
+        })
+    }
+
+    pub fn read_annexb_packet(
+        &self,
+        file: &mut File,
+        ordinal: usize,
+        read_buffer: &mut Vec<u8>,
+        out: &mut Vec<u8>,
+    ) -> Result<(i64, i64)> {
+        let sample = self.track.sample_at(ordinal);
+        read_buffer.resize(sample.size as usize, 0);
+        file.seek(SeekFrom::Start(sample.position as u64))?;
+        file.read_exact(read_buffer)?;
+        out.clear();
+        if sample.is_key {
+            out.extend_from_slice(self.codec.parameter_sets());
+        }
+        length_prefixed_to_annexb(read_buffer, self.codec.length_size(), out)?;
+        Ok((sample.pts, i64::from(sample.duration)))
+    }
+
+    pub fn time_to_100ns(&self, ticks: i64) -> i64 {
+        ((ticks as i128 * 10_000_000) / self.track.time_scale as i128) as i64
+    }
+}
+
+fn parse_codec(entry: &SampleEntry) -> Result<CodecConfig> {
+    match entry {
+        SampleEntry::Hev1(b) => parse_hevc(&b.hvcc_box),
+        SampleEntry::Hvc1(b) => parse_hevc(&b.hvcc_box),
+        SampleEntry::Avc1(b) => parse_h264(&b.avcc_box),
+        other => bail!("unsupported video sample entry: {other:?}"),
+    }
+}
+
+fn parse_hevc(hvcc: &shiguredo_mp4::boxes::HvccBox) -> Result<CodecConfig> {
+    let mut parameter_sets = Vec::new();
+    let mut sps = None;
+    for array in &hvcc.nalu_arrays {
+        for nalu in &array.nalus {
+            parameter_sets.extend_from_slice(&[0, 0, 0, 1]);
+            parameter_sets.extend_from_slice(nalu);
+            if array.nal_unit_type.get() == 33 && sps.is_none() {
+                sps = Some(nalu.clone());
+            }
+        }
+    }
+    let sps = sps.ok_or_else(|| anyhow!("hvcC has no SPS"))?;
+    let parsed = shiguredo_mp4::bitstream::h265::parse_sps(&sps)
+        .map_err(|e| anyhow!("invalid HEVC SPS: {e}"))?;
+    Ok(CodecConfig::Hevc {
+        parameter_sets,
+        length_size: usize::from(hvcc.length_size_minus_one.get()) + 1,
+        profile: format!(
+            "profile_idc {} level {}",
+            parsed.general_profile_idc, parsed.general_level_idc
+        ),
+        bit_depth: parsed.bit_depth_luma_minus8 + 8,
+    })
+}
+
+fn parse_h264(avcc: &shiguredo_mp4::boxes::AvccBox) -> Result<CodecConfig> {
+    let mut parameter_sets = Vec::new();
+    for nalu in avcc.sps_list.iter().chain(avcc.pps_list.iter()) {
+        parameter_sets.extend_from_slice(&[0, 0, 0, 1]);
+        parameter_sets.extend_from_slice(nalu);
+    }
+    let sps = avcc
+        .sps_list
+        .first()
+        .ok_or_else(|| anyhow!("avcC has no SPS"))?;
+    let parsed = shiguredo_mp4::bitstream::h264::parse_sps(sps)
+        .map_err(|e| anyhow!("invalid H.264 SPS: {e}"))?;
+    Ok(CodecConfig::H264 {
+        parameter_sets,
+        length_size: usize::from(avcc.length_size_minus_one.get()) + 1,
+        profile: format!(
+            "profile_idc {} level {}",
+            parsed.profile_level_id.profile_idc, parsed.profile_level_id.level_idc
+        ),
+        bit_depth: parsed.bit_depth_luma_minus8 + 8,
+    })
+}
+
+fn codec_dimensions(codec: &CodecConfig) -> Result<(u32, u32)> {
+    match codec {
+        CodecConfig::Hevc { parameter_sets, .. } => {
+            let sps = find_start_code_nal(parameter_sets, 33, true)
+                .ok_or_else(|| anyhow!("HEVC parameter sets have no SPS"))?;
+            let parsed = shiguredo_mp4::bitstream::h265::parse_sps(sps)
+                .map_err(|e| anyhow!("invalid HEVC SPS: {e}"))?;
+            Ok((u32::from(parsed.width), u32::from(parsed.height)))
+        }
+        CodecConfig::H264 { parameter_sets, .. } => {
+            let sps = find_start_code_nal(parameter_sets, 7, false)
+                .ok_or_else(|| anyhow!("H.264 parameter sets have no SPS"))?;
+            let parsed = shiguredo_mp4::bitstream::h264::parse_sps(sps)
+                .map_err(|e| anyhow!("invalid H.264 SPS: {e}"))?;
+            Ok((u32::from(parsed.width), u32::from(parsed.height)))
+        }
+    }
+}
+
+fn find_start_code_nal(data: &[u8], wanted_type: u8, hevc: bool) -> Option<&[u8]> {
+    let mut pos = 0usize;
+    while pos + 5 <= data.len() {
+        if data[pos] == 0 && data[pos + 1] == 0 && data[pos + 2] == 0 && data[pos + 3] == 1 {
+            let start = pos + 4;
+            let mut end = data.len();
+            for i in start + 1..data.len().saturating_sub(3) {
+                if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 0 && data[i + 3] == 1 {
+                    end = i;
+                    break;
+                }
+            }
+            let nal = &data[start..end];
+            let nal_type = if hevc {
+                (nal.first()? >> 1) & 0x3f
+            } else {
+                nal.first()? & 0x1f
+            };
+            if nal_type == wanted_type {
+                return Some(nal);
+            }
+            pos = end;
+        } else {
+            pos += 1;
+        }
+    }
+    None
+}
+
+fn length_prefixed_to_annexb(data: &[u8], length_size: usize, out: &mut Vec<u8>) -> Result<()> {
+    if !(1..=4).contains(&length_size) {
+        bail!("unsupported NAL length size {length_size}");
+    }
+    let mut offset = 0usize;
+    while offset + length_size <= data.len() {
+        let mut length = 0usize;
+        for i in 0..length_size {
+            length = (length << 8) | usize::from(data[offset + i]);
+        }
+        offset += length_size;
+        if length == 0 || offset + length > data.len() {
+            bail!("malformed length-prefixed NAL");
+        }
+        out.extend_from_slice(&[0, 0, 0, 1]);
+        out.extend_from_slice(&data[offset..offset + length]);
+        offset += length;
+    }
+    if offset != data.len() {
+        bail!("trailing bytes in video sample");
+    }
+    Ok(())
+}

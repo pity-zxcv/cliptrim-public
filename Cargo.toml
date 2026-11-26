@@ -12,6 +12,7 @@ members = [
     "crates/cliptrim-pipeline",
     "crates/cliptrim-cli",
     "crates/cliptrim-app",
+    "crates/hl-phase0",
 ]
 
 [workspace.package]

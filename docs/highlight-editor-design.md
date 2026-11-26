@@ -249,7 +249,7 @@ eguiは毎フレーム描き直す即時モードで、待機中の軽さで劣�
 
 - **Phase 0**: 実素材(実際のOBS設定の録画)でMedia FoundationのHWデコード→D3D11→HWエンコードの
   スループット実測。録画のコーデック・ビット深度(8bit/10bit)・解像度・fpsを記録してから測る。
-  数倍の実時間倍速が出なければ撤退判断。ここが全ての前提検証
+  数倍の実時間倍速が出なければ撤退判断。ここが全ての前提検証。実測結果: [highlight-phase0-results.md](highlight-phase0-results.md)
 - **Phase 1**: まず **EditList の JSON スキーマ**を決める(GUIとMCPが同じデータを編集する構造の要)。
   その上でヘッドレスレンダリングエンジン(JSON EditList→動画)。timeMap+フレームブレンディング(blend2 → windowed)含む。
   補間(動き推定)は Phase 1 の後半か Phase 2 と並行
