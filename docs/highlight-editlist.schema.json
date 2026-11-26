@@ -1,0 +1,642 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "EditList",
+  "description": "Root document. This JSON is the single source of truth shared by GUI,\nautomation, and the headless renderer.",
+  "type": "object",
+  "properties": {
+    "schemaVersion": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "project": {
+      "$ref": "#/$defs/Project"
+    },
+    "sources": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Source"
+      }
+    },
+    "tracks": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Track"
+      }
+    },
+    "delivery": {
+      "description": "Reserved for vertical/horizontal delivery layouts. Phase 1 rejects it.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Delivery"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "smartRender": {
+      "description": "Reserved for packet-copy smart rendering. Phase 1 rejects it.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/SmartRender"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  },
+  "required": [
+    "schemaVersion",
+    "project",
+    "sources",
+    "tracks"
+  ],
+  "$defs": {
+    "Project": {
+      "type": "object",
+      "properties": {
+        "output": {
+          "$ref": "#/$defs/OutputSettings"
+        },
+        "audioPolicy": {
+          "$ref": "#/$defs/AudioPolicy"
+        }
+      },
+      "required": [
+        "output",
+        "audioPolicy"
+      ]
+    },
+    "OutputSettings": {
+      "type": "object",
+      "properties": {
+        "width": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "height": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "fps": {
+          "$ref": "#/$defs/RationalRate"
+        },
+        "codec": {
+          "$ref": "#/$defs/Codec"
+        },
+        "bitrate": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "encoder": {
+          "$ref": "#/$defs/EncoderKind",
+          "default": "hardware"
+        }
+      },
+      "required": [
+        "width",
+        "height",
+        "fps",
+        "codec",
+        "bitrate"
+      ]
+    },
+    "RationalRate": {
+      "description": "A frame rate as `num / den` frames per second.",
+      "type": "object",
+      "properties": {
+        "num": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "den": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "num",
+        "den"
+      ]
+    },
+    "Codec": {
+      "type": "string",
+      "enum": [
+        "h264"
+      ]
+    },
+    "EncoderKind": {
+      "type": "string",
+      "enum": [
+        "hardware",
+        "software"
+      ]
+    },
+    "AudioPolicy": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "mute"
+          ]
+        },
+        {
+          "description": "Keep source audio only where instantaneous speed is exactly 1.0;\nsilence elsewhere. Schema-level support only in Phase 1.",
+          "type": "string",
+          "const": "keep"
+        }
+      ]
+    },
+    "Source": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "fps": {
+          "type": "number",
+          "format": "double"
+        },
+        "width": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "height": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "duration": {
+          "$ref": "#/$defs/RationalTime"
+        },
+        "colorSpace": {
+          "$ref": "#/$defs/ColorSpace"
+        },
+        "sourceType": {
+          "$ref": "#/$defs/SourceType"
+        }
+      },
+      "required": [
+        "id",
+        "path",
+        "fps",
+        "width",
+        "height",
+        "duration",
+        "colorSpace",
+        "sourceType"
+      ]
+    },
+    "RationalTime": {
+      "description": "A time value in seconds, represented as `value / rate`.\n\nThis follows OTIO RationalTime's precision model: JSON may carry exact\nframe-boundary times such as `1/60` without binary floating point rounding.",
+      "type": "object",
+      "properties": {
+        "value": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "rate": {
+          "type": "integer",
+          "format": "int64"
+        }
+      },
+      "required": [
+        "value",
+        "rate"
+      ]
+    },
+    "ColorSpace": {
+      "type": "string",
+      "enum": [
+        "bt709Limited",
+        "bt709Full",
+        "bt2020Limited",
+        "bt2020Full"
+      ]
+    },
+    "SourceType": {
+      "type": "string",
+      "enum": [
+        "liveRecording",
+        "replayPov",
+        "replayFreeCamera"
+      ]
+    },
+    "Track": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/TrackKind"
+        },
+        "clips": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Clip"
+          }
+        }
+      },
+      "required": [
+        "id",
+        "kind",
+        "clips"
+      ]
+    },
+    "TrackKind": {
+      "type": "string",
+      "enum": [
+        "video"
+      ]
+    },
+    "Clip": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "sourceId": {
+          "type": "string"
+        },
+        "sourceRange": {
+          "$ref": "#/$defs/TimeRange"
+        },
+        "timeMap": {
+          "$ref": "#/$defs/TimeMap"
+        },
+        "frameSynthesis": {
+          "$ref": "#/$defs/FrameSynthesis"
+        },
+        "effects": {
+          "description": "Reserved for impact/shake/flash presets. Phase 1 rejects non-empty use.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Effect"
+          }
+        },
+        "interpolate": {
+          "description": "Reserved for motion-vector / learned frame interpolation.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Interpolate"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "lut": {
+          "description": "Reserved for color LUTs.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Lut"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "analysisRef": {
+          "description": "Reserved reference to event/beat analysis.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AnalysisRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "sourceId",
+        "sourceRange",
+        "timeMap",
+        "frameSynthesis"
+      ]
+    },
+    "TimeRange": {
+      "description": "A half-open source range `[start, start + duration)`.",
+      "type": "object",
+      "properties": {
+        "start": {
+          "$ref": "#/$defs/RationalTime"
+        },
+        "duration": {
+          "$ref": "#/$defs/RationalTime"
+        }
+      },
+      "required": [
+        "start",
+        "duration"
+      ]
+    },
+    "TimeMap": {
+      "description": "Piecewise speed curve. The authoritative mapping is its integral `T(t)`.\n\nTimes are clip-local output seconds. The first keyframe is expected at\n`t = 0`; validation reports malformed curves. Methods are nevertheless\ntotal so malformed input cannot panic rendering-adjacent callers.",
+      "type": "object",
+      "properties": {
+        "keyframes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SpeedKeyframe"
+          }
+        }
+      },
+      "required": [
+        "keyframes"
+      ]
+    },
+    "SpeedKeyframe": {
+      "description": "Instantaneous source speed at an output time local to its clip.\n\n`speed` is `dT/dt`: source seconds consumed per output second. It must be\npositive, so the integrated output-time -> source-time map is monotonic.",
+      "type": "object",
+      "properties": {
+        "t": {
+          "$ref": "#/$defs/RationalTime"
+        },
+        "speed": {
+          "type": "number",
+          "format": "double"
+        },
+        "ease": {
+          "$ref": "#/$defs/Ease",
+          "default": "linear"
+        }
+      },
+      "required": [
+        "t",
+        "speed"
+      ]
+    },
+    "Ease": {
+      "description": "How speed moves from one keyframe to the next.",
+      "oneOf": [
+        {
+          "description": "Keep this keyframe's speed until the next keyframe.",
+          "type": "string",
+          "const": "hold"
+        },
+        {
+          "description": "Linear interpolation of instantaneous speed.",
+          "type": "string",
+          "const": "linear"
+        },
+        {
+          "description": "Cubic smoothstep interpolation of instantaneous speed.",
+          "type": "string",
+          "const": "smooth"
+        },
+        {
+          "description": "Quadratic ease-in.",
+          "type": "string",
+          "const": "easeIn"
+        },
+        {
+          "description": "Quadratic ease-out.",
+          "type": "string",
+          "const": "easeOut"
+        }
+      ]
+    },
+    "FrameSynthesis": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "mode": {
+              "type": "string",
+              "const": "nearest"
+            }
+          },
+          "required": [
+            "mode"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "mode": {
+              "type": "string",
+              "const": "blend2"
+            }
+          },
+          "required": [
+            "mode"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "mode": {
+              "type": "string",
+              "const": "windowed"
+            },
+            "blurAmount": {
+              "type": "number",
+              "format": "double"
+            },
+            "weighting": {
+              "$ref": "#/$defs/Weighting"
+            }
+          },
+          "required": [
+            "mode",
+            "blurAmount",
+            "weighting"
+          ]
+        }
+      ]
+    },
+    "Weighting": {
+      "description": "Weighting function for a windowed temporal average.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "equal"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "description": "Community reconstruction of Vegas-like endpoint-half weights.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "vegas"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "pyramid"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "gaussianSym"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "custom"
+            },
+            "weights": {
+              "type": "array",
+              "items": {
+                "type": "number",
+                "format": "double"
+              }
+            }
+          },
+          "required": [
+            "kind",
+            "weights"
+          ]
+        }
+      ]
+    },
+    "Effect": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "impact"
+            },
+            "punch": {
+              "type": "number",
+              "format": "double"
+            },
+            "shake": {
+              "type": "number",
+              "format": "double"
+            },
+            "flash": {
+              "type": "number",
+              "format": "double"
+            },
+            "intensity": {
+              "type": "number",
+              "format": "double"
+            }
+          },
+          "required": [
+            "kind",
+            "punch",
+            "shake",
+            "flash",
+            "intensity"
+          ]
+        }
+      ]
+    },
+    "Interpolate": {
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string"
+        },
+        "factor": {
+          "type": "number",
+          "format": "double"
+        }
+      },
+      "required": [
+        "method",
+        "factor"
+      ]
+    },
+    "Lut": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "intensity": {
+          "type": "number",
+          "format": "double"
+        }
+      },
+      "required": [
+        "path",
+        "intensity"
+      ]
+    },
+    "AnalysisRef": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "path"
+      ]
+    },
+    "Delivery": {
+      "type": "object",
+      "properties": {
+        "aspect": {
+          "type": "string"
+        },
+        "mode": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "aspect",
+        "mode"
+      ]
+    },
+    "SmartRender": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "enabled"
+      ]
+    }
+  }
+}

@@ -1,0 +1,210 @@
+use std::collections::BTreeMap;
+use std::fs::File;
+
+use anyhow::{Context, Result, anyhow, bail};
+
+use crate::decoder::Decoder;
+use crate::framestore::FrameStore;
+use crate::gpu::Gpu;
+use crate::input::VideoInput;
+
+/// Forward-only decode stream for one clip.
+///
+/// Packets are fed in decode order from the closest preceding keyframe. The
+/// small presentation-ordered cache is backed by NV12 atlas slots and is
+/// enough for decoder reordering plus the temporal synthesis window.
+pub struct ClipFrameStream<'a> {
+    input: &'a VideoInput,
+    decoder: Decoder,
+    file: File,
+    read_buffer: Vec<u8>,
+    packet: Vec<u8>,
+    next_decode: usize,
+    timestamp_to_decode: BTreeMap<i64, usize>,
+    cache: BTreeMap<usize, u32>,
+    drop_before: usize,
+    drain_started: bool,
+    drained: bool,
+}
+
+impl<'a> ClipFrameStream<'a> {
+    pub fn new(gpu: &Gpu, input: &'a VideoInput, start_presentation: usize) -> Result<Self> {
+        let target_decode = input.presentation_to_decode(start_presentation);
+        let key_decode = input.keyframe_decode_before(target_decode);
+        let decoder = Decoder::new(
+            gpu,
+            &input.codec(),
+            input.width,
+            input.height,
+            input.fps.round().max(1.0) as u32,
+        )?;
+        let file =
+            File::open(input.path()).with_context(|| format!("open {}", input.path().display()))?;
+        Ok(Self {
+            input,
+            decoder,
+            file,
+            read_buffer: Vec::new(),
+            packet: Vec::new(),
+            next_decode: key_decode,
+            timestamp_to_decode: BTreeMap::new(),
+            cache: BTreeMap::new(),
+            // Frames decoded while walking forward from a keyframe to the clip
+            // start can never be referenced by the edit: taps are clamped to
+            // the clip range. Dropping them avoids overflowing the fixed-size
+            // atlas when the keyframe is a long GOP behind the clip start.
+            drop_before: start_presentation,
+            drain_started: false,
+            drained: false,
+        })
+    }
+
+    pub fn ensure(&mut self, gpu: &Gpu, store: &mut FrameStore, presentation: usize) -> Result<()> {
+        let mut guard = 0usize;
+        while !self.cache.contains_key(&presentation) {
+            guard += 1;
+            if guard > 20_000 {
+                bail!("decoder made no progress while waiting for frame {presentation}");
+            }
+            if self.feed_one(gpu, store)? {
+                continue;
+            }
+            self.finish_drain(gpu, store)?;
+            if !self.cache.contains_key(&presentation) {
+                bail!(
+                    "source ended before presentation frame {presentation} was decoded (cached {} frames)",
+                    self.cache.len()
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub fn slots(
+        &mut self,
+        gpu: &Gpu,
+        store: &mut FrameStore,
+        presentations: &[usize],
+    ) -> Result<Vec<u32>> {
+        let max = presentations
+            .iter()
+            .copied()
+            .max()
+            .ok_or_else(|| anyhow!("no frame indices requested"))?;
+        self.ensure(gpu, store, max)?;
+        presentations
+            .iter()
+            .map(|presentation| {
+                self.cache.get(presentation).copied().ok_or_else(|| {
+                    anyhow!("presentation frame {presentation} is missing from the decode cache")
+                })
+            })
+            .collect()
+    }
+
+    /// Drop frames that monotonically advancing synthesis can never need again.
+    pub fn release_below(&mut self, store: &mut FrameStore, min_presentation: usize) {
+        let keys: Vec<usize> = self
+            .cache
+            .range(..min_presentation)
+            .map(|(k, _)| *k)
+            .collect();
+        for key in keys {
+            if let Some(slot) = self.cache.remove(&key) {
+                store.release(slot);
+            }
+        }
+    }
+
+    pub fn cached_len(&self) -> usize {
+        self.cache.len()
+    }
+
+    fn feed_one(&mut self, gpu: &Gpu, store: &mut FrameStore) -> Result<bool> {
+        if self.next_decode >= self.input.frame_count {
+            return Ok(false);
+        }
+        let decode = self.next_decode;
+        let (pts, duration) = self.input.read_annexb_packet(
+            &mut self.file,
+            decode,
+            &mut self.read_buffer,
+            &mut self.packet,
+        )?;
+        let pts_100ns = self.input.time_to_100ns(pts);
+        let duration_100ns = self.input.time_to_100ns(duration).max(1);
+        self.timestamp_to_decode.insert(pts_100ns, decode);
+        let sample = self
+            .decoder
+            .make_sample(&self.packet, pts_100ns, duration_100ns)?;
+        loop {
+            if self.decoder.process_input(&sample)? {
+                break;
+            }
+            self.receive_available(gpu, store)?;
+        }
+        self.next_decode += 1;
+        self.receive_available(gpu, store)?;
+        Ok(true)
+    }
+
+    fn finish_drain(&mut self, gpu: &Gpu, store: &mut FrameStore) -> Result<()> {
+        if !self.drain_started {
+            self.decoder.drain();
+            self.drain_started = true;
+        }
+        if self.drained {
+            return Ok(());
+        }
+        for _ in 0..4096 {
+            match self.decoder.receive()? {
+                Some(frame) => self.insert_frame(gpu, store, frame)?,
+                None => {
+                    self.drained = true;
+                    return Ok(());
+                }
+            }
+        }
+        bail!("decoder drain did not finish after 4096 outputs")
+    }
+
+    fn receive_available(&mut self, gpu: &Gpu, store: &mut FrameStore) -> Result<()> {
+        for _ in 0..64 {
+            match self.decoder.receive()? {
+                Some(frame) => self.insert_frame(gpu, store, frame)?,
+                None => return Ok(()),
+            }
+        }
+        Ok(())
+    }
+
+    fn insert_frame(
+        &mut self,
+        gpu: &Gpu,
+        store: &mut FrameStore,
+        frame: crate::decoder::DecodedFrame,
+    ) -> Result<()> {
+        let timestamp = unsafe { frame.sample.GetSampleTime() }
+            .map_err(|e| anyhow!("decoded frame has no sample time: {e}"))?;
+        let decode = self
+            .timestamp_to_decode
+            .get(&timestamp)
+            .copied()
+            .ok_or_else(|| {
+                anyhow!("decoded frame timestamp {timestamp} does not match an input packet")
+            })?;
+        let presentation = self.input.decode_to_presentation(decode);
+        if presentation == usize::MAX {
+            return Ok(());
+        }
+        if presentation < self.drop_before {
+            return Ok(());
+        }
+        if self.cache.contains_key(&presentation) {
+            return Ok(());
+        }
+        let slot = store.allocate_copy(gpu, &frame)?;
+        self.cache.insert(presentation, slot);
+        Ok(())
+    }
+}

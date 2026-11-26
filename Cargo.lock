@@ -3191,12 +3191,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "hl-editlist"
+version = "0.1.0"
+dependencies = [
+ "schemars",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "hl-phase0"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
  "cliptrim-media",
+ "png 0.18.1",
+ "serde",
+ "serde_json",
+ "shiguredo_mp4",
+ "windows 0.62.2",
+]
+
+[[package]]
+name = "hl-render"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "cliptrim-media",
+ "hl-editlist",
  "png 0.18.1",
  "serde",
  "serde_json",

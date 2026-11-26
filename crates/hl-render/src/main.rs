@@ -1,0 +1,47 @@
+use std::path::PathBuf;
+
+use anyhow::Result;
+use clap::Parser;
+use hl_render::render::{RenderOptions, render_editlist};
+
+#[derive(Parser)]
+#[command(about = "Render a highlight-editor JSON EditList headlessly")]
+struct Args {
+    /// Input EditList JSON.
+    editlist: PathBuf,
+    /// Output MP4 path. The file must not already exist.
+    #[arg(short, long)]
+    output: PathBuf,
+    /// Directory for diagnostic PNG frames.
+    #[arg(long)]
+    frames_png: Option<PathBuf>,
+    /// Write every Nth frame when --frames-png is used.
+    #[arg(long, default_value_t = 30)]
+    every: usize,
+}
+
+fn main() -> Result<()> {
+    let args = Args::parse();
+    let report = render_editlist(
+        &args.editlist,
+        &args.output,
+        &RenderOptions {
+            frames_png_dir: args.frames_png,
+            png_every: args.every,
+        },
+    )?;
+    println!("output: {}", report.output_path);
+    println!(
+        "frames: {} ({:.3}s at {:.3}fps)",
+        report.frames, report.output_duration_seconds, report.fps
+    );
+    println!(
+        "elapsed: {:.3}s | realtime: {:.2}x | encoder: {}",
+        report.elapsed_seconds, report.realtime_multiplier, report.encoder_name
+    );
+    for warning in &report.warnings {
+        println!("warning: {warning}");
+    }
+    println!("report-json: {}", serde_json::to_string(&report)?);
+    Ok(())
+}

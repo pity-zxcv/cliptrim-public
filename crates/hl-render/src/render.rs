@@ -1,0 +1,562 @@
+use std::collections::{BTreeMap, HashMap};
+use std::fs::File;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use anyhow::{Context, Result, anyhow, bail};
+use hl_editlist::{
+    AudioPolicy, Clip, EditList, EncoderKind, FrameSynthesis, Source, validate_editlist,
+    window_frame_count, window_weights,
+};
+use serde::Serialize;
+use windows::Win32::Graphics::Direct3D11::*;
+use windows::Win32::Graphics::Dxgi::Common::*;
+
+use crate::blend::{Blender, MAX_TAPS};
+use crate::encoder::{Nv12Converter, Nv12Encoder, Nv12EncoderSettings};
+use crate::framestore::FrameStore;
+use crate::gpu::Gpu;
+use crate::input::VideoInput;
+use crate::stream::ClipFrameStream;
+
+const CACHE_SLOTS: u32 = 64;
+
+#[derive(Clone, Debug)]
+pub struct RenderOptions {
+    pub frames_png_dir: Option<PathBuf>,
+    pub png_every: usize,
+}
+
+impl Default for RenderOptions {
+    fn default() -> Self {
+        Self {
+            frames_png_dir: None,
+            png_every: 30,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct RenderReport {
+    pub output_path: String,
+    pub frames: usize,
+    pub output_duration_seconds: f64,
+    pub elapsed_seconds: f64,
+    pub realtime_multiplier: f64,
+    pub width: u32,
+    pub height: u32,
+    pub fps: f64,
+    pub encoder_name: String,
+    pub warnings: Vec<String>,
+}
+
+pub fn render_editlist(
+    editlist_path: &Path,
+    output_path: &Path,
+    options: &RenderOptions,
+) -> Result<RenderReport> {
+    if output_path.exists() {
+        bail!(
+            "output already exists; refusing to overwrite it atomically: {}",
+            output_path.display()
+        );
+    }
+    let temp_path = temporary_output_path(output_path);
+    if temp_path.exists() {
+        std::fs::remove_file(&temp_path)
+            .with_context(|| format!("remove stale temporary file {}", temp_path.display()))?;
+    }
+    let result = render_inner(editlist_path, &temp_path, output_path, options);
+    match result {
+        Ok(report) => {
+            std::fs::rename(&temp_path, output_path).with_context(|| {
+                format!(
+                    "rename completed temporary output {} to {}",
+                    temp_path.display(),
+                    output_path.display()
+                )
+            })?;
+            Ok(report)
+        }
+        Err(error) => {
+            let _ = std::fs::remove_file(&temp_path);
+            Err(error)
+        }
+    }
+}
+
+fn render_inner(
+    editlist_path: &Path,
+    temp_output_path: &Path,
+    final_output_path: &Path,
+    options: &RenderOptions,
+) -> Result<RenderReport> {
+    let wall = Instant::now();
+    let edit_text = std::fs::read_to_string(editlist_path)
+        .with_context(|| format!("read EditList {}", editlist_path.display()))?;
+    let edit: EditList = serde_json::from_str(&edit_text)
+        .with_context(|| format!("parse EditList {}", editlist_path.display()))?;
+    let validation = validate_editlist(&edit);
+    if !validation.errors.is_empty() {
+        let details = validation
+            .errors
+            .iter()
+            .map(|e| format!("{}: {}", e.path, e.message))
+            .collect::<Vec<_>>()
+            .join("\n");
+        bail!("EditList validation failed:\n{details}");
+    }
+    if edit.project.audio_policy == AudioPolicy::Keep {
+        bail!(
+            "audioPolicy keep is represented in the schema but not implemented by the Phase 1 renderer; use mute"
+        );
+    }
+    let mut warnings: Vec<String> = validation
+        .warnings
+        .iter()
+        .map(|w| format!("{}: {}", w.path, w.message))
+        .collect();
+    if let Some(dir) = &options.frames_png_dir {
+        std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+    }
+
+    let base_dir = editlist_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+    let mut inputs = HashMap::new();
+    for source in &edit.sources {
+        let path = resolve_source_path(&base_dir, source);
+        let input = VideoInput::open(&path)?;
+        check_source_matches(&edit, source, &input, &mut warnings)?;
+        inputs.insert(source.id.clone(), input);
+    }
+
+    let gpu = Gpu::create()?;
+    let output = &edit.project.output;
+    let mut encoder = Nv12Encoder::new(
+        &gpu,
+        temp_output_path,
+        &Nv12EncoderSettings {
+            codec: "h264".into(),
+            width: output.width,
+            height: output.height,
+            fps_num: output.fps.num,
+            fps_den: output.fps.den,
+            bitrate: output.bitrate,
+            use_hardware: output.encoder == EncoderKind::Hardware,
+        },
+    )?;
+    let encoder_name = encoder.encoder_name.clone();
+    let output_fps = output.fps.fps();
+    let mut total_frames = 0usize;
+
+    for (clip_index, clip) in edit.tracks[0].clips.iter().enumerate() {
+        let input = inputs
+            .get(&clip.source_id)
+            .ok_or_else(|| anyhow!("missing probed source '{}'", clip.source_id))?;
+        render_clip(
+            &mut ClipRenderContext {
+                gpu: &gpu,
+                input,
+                output_fps,
+                output_size: (output.width, output.height),
+                encoder: &mut encoder,
+                options,
+                total_frames: &mut total_frames,
+            },
+            clip,
+            clip_index,
+        )?;
+    }
+
+    encoder.finalize().context("finalize encoder")?;
+    validate_encoded_output(temp_output_path, total_frames, output_fps)?;
+
+    let elapsed = wall.elapsed().as_secs_f64();
+    let output_duration = total_frames as f64 / output_fps;
+    Ok(RenderReport {
+        output_path: final_output_path.to_string_lossy().to_string(),
+        frames: total_frames,
+        output_duration_seconds: output_duration,
+        elapsed_seconds: elapsed,
+        realtime_multiplier: if elapsed > 0.0 {
+            output_duration / elapsed
+        } else {
+            0.0
+        },
+        width: output.width,
+        height: output.height,
+        fps: output_fps,
+        encoder_name,
+        warnings,
+    })
+}
+
+struct ClipRenderContext<'a> {
+    gpu: &'a Gpu,
+    input: &'a VideoInput,
+    output_fps: f64,
+    output_size: (u32, u32),
+    encoder: &'a mut Nv12Encoder,
+    options: &'a RenderOptions,
+    total_frames: &'a mut usize,
+}
+
+fn render_clip(context: &mut ClipRenderContext<'_>, clip: &Clip, clip_index: usize) -> Result<()> {
+    let gpu = context.gpu;
+    let input = context.input;
+    let output_fps = context.output_fps;
+    let output_size = context.output_size;
+    let options = context.options;
+    let source_duration = clip.source_range.duration.seconds();
+    let output_duration = clip
+        .time_map
+        .output_duration_for_source_duration(source_duration);
+    let clip_frames = (output_duration * output_fps).round().max(1.0) as usize;
+    let input_fps = input.fps;
+    let start_frame = (clip.source_range.start.seconds() * input_fps + 1e-7).floor() as usize;
+    let range_frames = (source_duration * input_fps).round().max(1.0) as usize;
+    let end_frame = (start_frame + range_frames - 1).min(input.frame_count.saturating_sub(1));
+    if start_frame >= input.frame_count || end_frame < start_frame {
+        bail!(
+            "clip {} source range resolves to invalid frame span {}..={} of {} frames",
+            clip_index,
+            start_frame,
+            end_frame,
+            input.frame_count
+        );
+    }
+
+    let mut store = FrameStore::new(gpu, input.width, input.height, CACHE_SLOTS)?;
+    let blender = Blender::new(gpu, input.width, input.height)?;
+    let mut converter = Nv12Converter::new(
+        gpu,
+        &blender.float_texture(),
+        (input.width, input.height),
+        output_size,
+    )?;
+    let mut stream = ClipFrameStream::new(gpu, input, start_frame)?;
+
+    for local_output_frame in 0..clip_frames {
+        let output_time = local_output_frame as f64 / output_fps;
+        let mapped_seconds = clip.time_map.map_output_time(output_time);
+        let source_time = clip.source_range.start.seconds() + mapped_seconds;
+        let source_position = source_time * input_fps;
+        let speed = clip.time_map.speed_at(output_time);
+        let wanted = tap_indices(
+            &clip.frame_synthesis,
+            source_position,
+            speed,
+            input_fps,
+            output_fps,
+            start_frame,
+            end_frame,
+        )?;
+        let indices: Vec<usize> = wanted.iter().map(|(index, _)| *index).collect();
+        let slots = stream.slots(gpu, &mut store, &indices)?;
+        let taps: Vec<(u32, f64)> = slots
+            .iter()
+            .copied()
+            .zip(wanted.iter().map(|(_, weight)| *weight))
+            .collect();
+        blender.blend(gpu, &store, &taps)?;
+        let nv12 = converter.convert(gpu)?;
+        if let Some(dir) = &options.frames_png_dir
+            && options.png_every > 0
+            && (*context.total_frames).is_multiple_of(options.png_every)
+        {
+            let path = dir.join(format!("frame{:06}.png", *context.total_frames));
+            save_nv12_png(gpu, &nv12, &path)?;
+        }
+        context.encoder.write_frame(&nv12)?;
+        *context.total_frames += 1;
+        let minimum = indices.iter().copied().min().unwrap_or(start_frame);
+        stream.release_below(&mut store, minimum);
+    }
+    Ok(())
+}
+
+fn tap_indices(
+    synthesis: &FrameSynthesis,
+    source_position: f64,
+    speed: f64,
+    input_fps: f64,
+    output_fps: f64,
+    start_frame: usize,
+    end_frame: usize,
+) -> Result<Vec<(usize, f64)>> {
+    let mut weighted: BTreeMap<usize, f64> = BTreeMap::new();
+    match synthesis {
+        FrameSynthesis::Nearest => {
+            let index = source_position.round() as isize;
+            add_weight(&mut weighted, index, 1.0, start_frame, end_frame);
+        }
+        FrameSynthesis::Blend2 => {
+            let floor = source_position.floor();
+            let fraction = source_position - floor;
+            add_weight(
+                &mut weighted,
+                floor as isize,
+                1.0 - fraction,
+                start_frame,
+                end_frame,
+            );
+            if fraction > 1e-12 {
+                add_weight(
+                    &mut weighted,
+                    floor as isize + 1,
+                    fraction,
+                    start_frame,
+                    end_frame,
+                );
+            }
+        }
+        FrameSynthesis::Windowed {
+            blur_amount,
+            weighting,
+        } => {
+            let effective_input_fps = input_fps * speed.max(0.0);
+            let count = window_frame_count(effective_input_fps, output_fps, *blur_amount);
+            if count > MAX_TAPS {
+                bail!(
+                    "windowed synthesis needs {count} taps, above the renderer limit {MAX_TAPS}; reduce blurAmount or speed"
+                );
+            }
+            let weights = window_weights(weighting, count);
+            let center = source_position.round() as isize;
+            let radius = count as isize / 2;
+            for (offset, weight) in weights.iter().copied().enumerate() {
+                add_weight(
+                    &mut weighted,
+                    center - radius + offset as isize,
+                    weight,
+                    start_frame,
+                    end_frame,
+                );
+            }
+        }
+    }
+    let sum: f64 = weighted.values().sum();
+    if sum <= 0.0 {
+        bail!("frame synthesis produced an empty weight sum");
+    }
+    Ok(weighted
+        .into_iter()
+        .map(|(index, weight)| (index, weight / sum))
+        .collect())
+}
+
+fn add_weight(
+    weighted: &mut BTreeMap<usize, f64>,
+    index: isize,
+    weight: f64,
+    start_frame: usize,
+    end_frame: usize,
+) {
+    if weight <= 0.0 {
+        return;
+    }
+    let clamped = index.clamp(start_frame as isize, end_frame as isize) as usize;
+    *weighted.entry(clamped).or_insert(0.0) += weight;
+}
+
+fn resolve_source_path(base_dir: &Path, source: &Source) -> PathBuf {
+    let path = PathBuf::from(&source.path);
+    if path.is_absolute() {
+        path
+    } else {
+        base_dir.join(path)
+    }
+}
+
+fn check_source_matches(
+    edit: &EditList,
+    source: &Source,
+    input: &VideoInput,
+    warnings: &mut Vec<String>,
+) -> Result<()> {
+    if input.width != source.width || input.height != source.height {
+        bail!(
+            "source '{}' dimensions differ from the EditList: probe {}x{}, schema {}x{}",
+            source.id,
+            input.width,
+            input.height,
+            source.width,
+            source.height
+        );
+    }
+    if (input.fps - source.fps).abs() > 0.25 {
+        bail!(
+            "source '{}' fps differs from the EditList: probe {:.3}, schema {:.3}",
+            source.id,
+            input.fps,
+            source.fps
+        );
+    }
+    if (input.fps - source.fps).abs() > 0.005 {
+        warnings.push(format!(
+            "sources['{}']: probed fps {:.6} differs slightly from schema fps {:.6}; using the probed value",
+            source.id, input.fps, source.fps
+        ));
+    }
+    for clip in edit.tracks[0]
+        .clips
+        .iter()
+        .filter(|clip| clip.source_id == source.id)
+    {
+        if clip.source_range.end_seconds() > input.duration_seconds + 0.02 {
+            bail!(
+                "clip '{}' ends at {:.6}s but probed source duration is {:.6}s",
+                clip.id,
+                clip.source_range.end_seconds(),
+                input.duration_seconds
+            );
+        }
+    }
+    Ok(())
+}
+
+fn validate_encoded_output(path: &Path, expected_frames: usize, fps: f64) -> Result<()> {
+    let probe = VideoInput::open(path).context("encoded output cannot be probed")?;
+    if probe.frame_count != expected_frames {
+        bail!(
+            "encoded frame count {} != expected {}",
+            probe.frame_count,
+            expected_frames
+        );
+    }
+    let expected_duration = expected_frames as f64 / fps;
+    if (probe.duration_seconds - expected_duration).abs() > 0.12 {
+        bail!(
+            "encoded duration {:.6}s differs from expected {:.6}s",
+            probe.duration_seconds,
+            expected_duration
+        );
+    }
+    Ok(())
+}
+
+fn temporary_output_path(output: &Path) -> PathBuf {
+    let stem = output
+        .file_stem()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "render".to_string());
+    output.with_file_name(format!("{stem}.tmp.mp4"))
+}
+
+fn create_texture(
+    gpu: &Gpu,
+    width: u32,
+    height: u32,
+    usage: D3D11_USAGE,
+    bind: u32,
+    cpu: u32,
+) -> Result<ID3D11Texture2D> {
+    unsafe {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: width,
+            Height: height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_NV12,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: usage,
+            BindFlags: bind,
+            CPUAccessFlags: cpu,
+            MiscFlags: 0,
+        };
+        let mut texture = None;
+        gpu.device()
+            .CreateTexture2D(&desc, None, Some(&mut texture))?;
+        texture.ok_or_else(|| anyhow!("CreateTexture2D returned none"))
+    }
+}
+
+pub fn save_nv12_png(gpu: &Gpu, texture: &ID3D11Texture2D, path: &Path) -> Result<()> {
+    unsafe {
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        texture.GetDesc(&mut desc);
+        let staging = create_texture(
+            gpu,
+            desc.Width,
+            desc.Height,
+            D3D11_USAGE_STAGING,
+            0,
+            D3D11_CPU_ACCESS_READ.0 as u32,
+        )?;
+        gpu.context().CopyResource(&staging, texture);
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        gpu.context()
+            .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+        let width = desc.Width as usize;
+        let height = desc.Height as usize;
+        let pitch = mapped.RowPitch as usize;
+        let base = mapped.pData.cast::<u8>();
+        let mut rgb = vec![0u8; width * height * 3];
+        for y in 0..height {
+            for x in 0..width {
+                let yy = *base.add(y * pitch + x) as f32;
+                let uvx = x / 2 * 2;
+                let uvy = height + y / 2;
+                let u = *base.add(uvy * pitch + uvx) as f32 - 128.0;
+                let v = *base.add(uvy * pitch + uvx + 1) as f32 - 128.0;
+                let c = 1.164 * (yy - 16.0);
+                let r = (c + 1.5748 * v).clamp(0.0, 255.0) as u8;
+                let g = (c - 0.1873 * u - 0.4681 * v).clamp(0.0, 255.0) as u8;
+                let b = (c + 1.8556 * u).clamp(0.0, 255.0) as u8;
+                let p = (y * width + x) * 3;
+                rgb[p] = r;
+                rgb[p + 1] = g;
+                rgb[p + 2] = b;
+            }
+        }
+        gpu.context().Unmap(&staging, 0);
+        let file = File::create(path)?;
+        let mut encoder = png::Encoder::new(file, desc.Width, desc.Height);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header()?;
+        writer.write_image_data(&rgb)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hl_editlist::{FrameSynthesis, Weighting};
+
+    #[test]
+    fn nearest_selects_rounded_source_frame() {
+        let taps = tap_indices(&FrameSynthesis::Nearest, 4.49, 1.0, 60.0, 60.0, 0, 100).unwrap();
+        assert_eq!(taps, vec![(4, 1.0)]);
+        let taps = tap_indices(&FrameSynthesis::Nearest, 4.51, 1.0, 60.0, 60.0, 0, 100).unwrap();
+        assert_eq!(taps, vec![(5, 1.0)]);
+    }
+
+    #[test]
+    fn blend2_interpolates_neighboring_frames() {
+        let taps = tap_indices(&FrameSynthesis::Blend2, 4.25, 1.0, 60.0, 60.0, 0, 100).unwrap();
+        assert_eq!(taps.len(), 2);
+        assert_eq!(taps[0].0, 4);
+        assert_eq!(taps[1].0, 5);
+        assert!((taps[0].1 - 0.75).abs() < 1e-12);
+        assert!((taps[1].1 - 0.25).abs() < 1e-12);
+    }
+
+    #[test]
+    fn windowed_window_depends_on_speed() {
+        let synthesis = FrameSynthesis::Windowed {
+            blur_amount: 1.0,
+            weighting: Weighting::Equal,
+        };
+        let fast = tap_indices(&synthesis, 100.0, 1.0, 240.0, 60.0, 0, 200).unwrap();
+        let slow = tap_indices(&synthesis, 100.0, 0.25, 240.0, 60.0, 0, 200).unwrap();
+        assert_eq!(fast.len(), 5);
+        assert_eq!(slow.len(), 1);
+    }
+}

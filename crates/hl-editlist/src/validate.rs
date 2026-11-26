@@ -1,0 +1,501 @@
+use std::collections::HashSet;
+
+use crate::model::{Clip, EditList, FrameSynthesis, SCHEMA_VERSION, TrackKind};
+use crate::weights::Weighting;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ValidationIssue {
+    /// JSON-like location, for example `tracks[0].clips[2].timeMap.keyframes[1].speed`.
+    pub path: String,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ValidationReport {
+    pub errors: Vec<ValidationIssue>,
+    pub warnings: Vec<ValidationIssue>,
+}
+
+impl ValidationReport {
+    pub fn is_valid(&self) -> bool {
+        self.errors.is_empty()
+    }
+
+    fn error(&mut self, path: impl Into<String>, message: impl Into<String>) {
+        self.errors.push(ValidationIssue {
+            path: path.into(),
+            message: message.into(),
+        });
+    }
+
+    fn warning(&mut self, path: impl Into<String>, message: impl Into<String>) {
+        self.warnings.push(ValidationIssue {
+            path: path.into(),
+            message: message.into(),
+        });
+    }
+}
+
+pub fn validate_editlist(edit: &EditList) -> ValidationReport {
+    let mut report = ValidationReport::default();
+    if edit.schema_version != SCHEMA_VERSION {
+        report.error(
+            "schemaVersion",
+            format!(
+                "unsupported schemaVersion {}; expected {}",
+                edit.schema_version, SCHEMA_VERSION
+            ),
+        );
+    }
+    validate_output(edit, &mut report);
+    validate_reserved_root(edit, &mut report);
+    validate_sources(edit, &mut report);
+    validate_tracks(edit, &mut report);
+    report
+}
+
+fn validate_output(edit: &EditList, report: &mut ValidationReport) {
+    let output = &edit.project.output;
+    if !output.fps.is_valid() {
+        report.error(
+            "project.output.fps",
+            "fps denominator and numerator must be positive",
+        );
+    } else if (output.fps.fps() - 60.0).abs() > 1e-9 {
+        report.error(
+            "project.output.fps",
+            "Phase 1 supports exactly 60 fps output",
+        );
+    }
+    let supported = matches!((output.width, output.height), (1920, 1080) | (2560, 1440));
+    if !supported {
+        report.error(
+            "project.output",
+            format!(
+                "Phase 1 supports 1920x1080 or 2560x1440 output, got {}x{}",
+                output.width, output.height
+            ),
+        );
+    }
+    if !(1_000_000..=200_000_000).contains(&output.bitrate) {
+        report.error(
+            "project.output.bitrate",
+            "bitrate must be between 1 Mbps and 200 Mbps",
+        );
+    }
+}
+
+fn validate_reserved_root(edit: &EditList, report: &mut ValidationReport) {
+    if edit.delivery.is_some() {
+        report.error(
+            "delivery",
+            "delivery layouts are reserved but not supported in Phase 1",
+        );
+    }
+    if edit.smart_render.is_some() {
+        report.error(
+            "smartRender",
+            "smartRender is reserved but not supported in Phase 1",
+        );
+    }
+}
+
+fn validate_sources(edit: &EditList, report: &mut ValidationReport) {
+    let mut ids = HashSet::new();
+    for (index, source) in edit.sources.iter().enumerate() {
+        let path = format!("sources[{index}]");
+        if source.id.is_empty() {
+            report.error(format!("{path}.id"), "source id must not be empty");
+        }
+        if !ids.insert(source.id.as_str()) {
+            report.error(
+                format!("{path}.id"),
+                format!("duplicate source id '{}'", source.id),
+            );
+        }
+        if source.path.is_empty() {
+            report.error(format!("{path}.path"), "source path must not be empty");
+        }
+        if !source.fps.is_finite() || source.fps <= 0.0 {
+            report.error(format!("{path}.fps"), "source fps must be positive");
+        }
+        if source.width == 0 || source.height == 0 {
+            report.error(path.to_string(), "source width and height must be positive");
+        }
+        if !source.duration.is_valid() || !source.duration.is_positive() {
+            report.error(
+                format!("{path}.duration"),
+                "source duration must be a positive rational time",
+            );
+        }
+    }
+}
+
+fn validate_tracks(edit: &EditList, report: &mut ValidationReport) {
+    if edit.tracks.is_empty() {
+        report.error("tracks", "EditList must contain one video track");
+        return;
+    }
+    if edit.tracks.len() != 1 {
+        report.error(
+            "tracks",
+            "Phase 1 supports exactly one video track; additional tracks are reserved",
+        );
+    }
+    for (track_index, track) in edit.tracks.iter().enumerate() {
+        let track_path = format!("tracks[{track_index}]");
+        if track.kind != TrackKind::Video {
+            report.error(
+                format!("{track_path}.kind"),
+                "Phase 1 supports video tracks only",
+            );
+        }
+        if track.clips.is_empty() {
+            report.error(
+                format!("{track_path}.clips"),
+                "a video track must contain at least one clip",
+            );
+        }
+        for (clip_index, clip) in track.clips.iter().enumerate() {
+            let path = format!("{track_path}.clips[{clip_index}]");
+            let Some(source) = edit.sources.iter().find(|s| s.id == clip.source_id) else {
+                report.error(
+                    format!("{path}.sourceId"),
+                    format!("unknown source id '{}'", clip.source_id),
+                );
+                continue;
+            };
+            validate_clip_range(clip, &path, source.duration.seconds(), report);
+            validate_time_map(clip, &path, report);
+            validate_frame_synthesis(clip, &path, report);
+            validate_reserved_clip(clip, &path, report);
+            validate_effective_fps(edit, clip, &path, source.fps, report);
+        }
+    }
+}
+
+fn validate_clip_range(
+    clip: &Clip,
+    clip_path: &str,
+    source_duration: f64,
+    report: &mut ValidationReport,
+) {
+    let path = format!("{clip_path}.sourceRange");
+    let range = clip.source_range;
+    if !range.start.is_valid() || range.start.is_negative() {
+        report.error(
+            format!("{path}.start"),
+            "range start must be a non-negative rational time",
+        );
+    }
+    if !range.duration.is_valid() || !range.duration.is_positive() {
+        report.error(
+            format!("{path}.duration"),
+            "range duration must be a positive rational time",
+        );
+    }
+    if range.end_seconds() > source_duration + 1e-9 {
+        report.error(
+            format!("{path}.duration"),
+            format!(
+                "range end {:.9}s exceeds source duration {:.9}s",
+                range.end_seconds(),
+                source_duration
+            ),
+        );
+    }
+}
+
+fn validate_time_map(clip: &Clip, clip_path: &str, report: &mut ValidationReport) {
+    let base = format!("{clip_path}.timeMap");
+    if clip.time_map.keyframes.is_empty() {
+        report.error(
+            format!("{base}.keyframes"),
+            "timeMap needs at least one speed keyframe",
+        );
+        return;
+    }
+    let mut previous_t = None;
+    for (key_index, key) in clip.time_map.keyframes.iter().enumerate() {
+        let path = format!("{base}.keyframes[{key_index}]");
+        if !key.t.is_valid() || key.t.is_negative() {
+            report.error(
+                format!("{path}.t"),
+                "keyframe time must be a non-negative rational time",
+            );
+        }
+        let seconds = key.t.seconds();
+        if key_index == 0 && seconds != 0.0 {
+            report.error(
+                format!("{path}.t"),
+                "the first timeMap keyframe must be at output time 0",
+            );
+        }
+        if let Some(previous) = previous_t
+            && seconds <= previous
+        {
+            report.error(
+                format!("{path}.t"),
+                "timeMap keyframes must be in strictly increasing output-time order",
+            );
+        }
+        previous_t = Some(seconds);
+        if !key.speed.is_finite() || !(0.05..=10.0).contains(&key.speed) {
+            report.error(
+                format!("{path}.speed"),
+                format!(
+                    "speed {:.6} is outside the supported range 0.05..=10.0",
+                    key.speed
+                ),
+            );
+        }
+    }
+    // Positive speed is what makes T(t) monotonic. Check a few integrated
+    // samples as a guard against future easing implementations violating it.
+    if clip.time_map.keyframes.len() > 1 {
+        let last_t = clip
+            .time_map
+            .keyframes
+            .iter()
+            .map(|k| k.t.seconds())
+            .fold(0.0_f64, f64::max)
+            .max(1.0);
+        let mut previous = 0.0;
+        for i in 1..=64 {
+            let t = last_t * i as f64 / 64.0;
+            let mapped = clip.time_map.map_output_time(t);
+            if mapped < previous {
+                report.error(
+                    base.to_string(),
+                    "integrated timeMap is not monotonically increasing",
+                );
+                break;
+            }
+            previous = mapped;
+        }
+    }
+}
+
+fn validate_frame_synthesis(clip: &Clip, clip_path: &str, report: &mut ValidationReport) {
+    let path = format!("{clip_path}.frameSynthesis");
+    if let FrameSynthesis::Windowed {
+        blur_amount,
+        weighting,
+    } = &clip.frame_synthesis
+    {
+        if !blur_amount.is_finite() || !(0.05..=8.0).contains(blur_amount) {
+            report.error(
+                format!("{path}.blurAmount"),
+                "blurAmount must be finite and in the range 0.05..=8.0",
+            );
+        }
+        if let Weighting::Custom { weights } = weighting {
+            if weights.is_empty() {
+                report.error(
+                    format!("{path}.weighting.weights"),
+                    "custom weighting needs at least one weight",
+                );
+            }
+            if weights.iter().any(|w| !w.is_finite() || *w < 0.0) {
+                report.error(
+                    format!("{path}.weighting.weights"),
+                    "custom weights must be finite and non-negative",
+                );
+            }
+            if weights.iter().sum::<f64>() <= 0.0 {
+                report.error(
+                    format!("{path}.weighting.weights"),
+                    "custom weights must have a positive sum",
+                );
+            }
+        }
+    }
+}
+
+fn validate_reserved_clip(clip: &Clip, clip_path: &str, report: &mut ValidationReport) {
+    let base = clip_path.to_string();
+    if !clip.effects.is_empty() {
+        report.error(
+            format!("{base}.effects"),
+            "effects are reserved but not supported in Phase 1",
+        );
+    }
+    if clip.interpolate.is_some() {
+        report.error(
+            format!("{base}.interpolate"),
+            "interpolate is reserved but not supported in Phase 1",
+        );
+    }
+    if clip.lut.is_some() {
+        report.error(
+            format!("{base}.lut"),
+            "LUTs are reserved but not supported in Phase 1",
+        );
+    }
+    if clip.analysis_ref.is_some() {
+        report.error(
+            format!("{base}.analysisRef"),
+            "analysisRef is reserved but not supported in Phase 1",
+        );
+    }
+}
+
+fn validate_effective_fps(
+    edit: &EditList,
+    clip: &Clip,
+    clip_path: &str,
+    source_fps: f64,
+    report: &mut ValidationReport,
+) {
+    if clip.time_map.keyframes.is_empty() {
+        return;
+    }
+    let min_speed = clip
+        .time_map
+        .keyframes
+        .iter()
+        .map(|k| k.speed)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .fold(f64::INFINITY, f64::min);
+    if !min_speed.is_finite() {
+        return;
+    }
+    let output_fps = edit.project.output.fps.fps();
+    let effective = source_fps * min_speed;
+    if effective < output_fps * 0.5 {
+        report.warning(
+            format!("{clip_path}.timeMap"),
+            format!(
+                "minimum effective fps is {:.2} (source {:.2} x speed {:.3}), below half of output fps {:.2}",
+                effective,
+                source_fps,
+                min_speed,
+                output_fps
+            ),
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        AudioPolicy, Clip, Codec, ColorSpace, EditList, EncoderKind, FrameSynthesis,
+        OutputSettings, Project, RationalRate, RationalTime, Source, SourceType, TimeMap,
+        TimeRange, Track, TrackKind,
+    };
+
+    fn valid_edit() -> EditList {
+        EditList {
+            schema_version: SCHEMA_VERSION,
+            project: Project {
+                output: OutputSettings {
+                    width: 1920,
+                    height: 1080,
+                    fps: RationalRate::FPS_60,
+                    codec: Codec::H264,
+                    bitrate: 36_000_000,
+                    encoder: EncoderKind::Hardware,
+                },
+                audio_policy: AudioPolicy::Mute,
+            },
+            sources: vec![Source {
+                id: "a".into(),
+                path: "a.mp4".into(),
+                fps: 240.0,
+                width: 2560,
+                height: 1440,
+                duration: RationalTime::new(10, 1),
+                color_space: ColorSpace::Bt709Limited,
+                source_type: SourceType::ReplayPov,
+            }],
+            tracks: vec![Track {
+                id: "v".into(),
+                kind: TrackKind::Video,
+                clips: vec![Clip {
+                    id: "c".into(),
+                    source_id: "a".into(),
+                    source_range: TimeRange {
+                        start: RationalTime::ZERO,
+                        duration: RationalTime::new(2, 1),
+                    },
+                    time_map: TimeMap::constant(1.0),
+                    frame_synthesis: FrameSynthesis::Nearest,
+                    effects: Vec::new(),
+                    interpolate: None,
+                    lut: None,
+                    analysis_ref: None,
+                }],
+            }],
+            delivery: None,
+            smart_render: None,
+        }
+    }
+
+    #[test]
+    fn json_roundtrip_preserves_the_document() {
+        let edit = valid_edit();
+        let json = serde_json::to_string_pretty(&edit).unwrap();
+        assert!(json.contains("\"schemaVersion\""));
+        assert!(json.contains("\"sourceRange\""));
+        assert!(json.contains("\"frameSynthesis\""));
+        let decoded: EditList = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, edit);
+    }
+
+    #[test]
+    fn valid_document_has_no_errors_or_warnings() {
+        let report = validate_editlist(&valid_edit());
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    }
+
+    #[test]
+    fn out_of_range_clip_is_reported_with_json_path() {
+        let mut edit = valid_edit();
+        edit.tracks[0].clips[0].source_range.duration = RationalTime::new(11, 1);
+        let report = validate_editlist(&edit);
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|e| e.path == "tracks[0].clips[0].sourceRange.duration")
+        );
+    }
+
+    #[test]
+    fn bad_time_map_is_rejected() {
+        let mut edit = valid_edit();
+        edit.tracks[0].clips[0].time_map.keyframes[0].speed = 20.0;
+        let report = validate_editlist(&edit);
+        assert!(report.errors.iter().any(|e| e.path.ends_with(".speed")));
+    }
+
+    #[test]
+    fn low_effective_fps_is_a_warning() {
+        let mut edit = valid_edit();
+        edit.tracks[0].clips[0].time_map = TimeMap::constant(0.1);
+        let report = validate_editlist(&edit);
+        assert!(report.errors.is_empty());
+        assert_eq!(report.warnings.len(), 1);
+        assert!(report.warnings[0].message.contains("effective fps"));
+    }
+
+    #[test]
+    fn reserved_effect_is_reported_as_unsupported() {
+        let mut edit = valid_edit();
+        edit.tracks[0].clips[0].effects.push(crate::Effect::Impact {
+            punch: 1.0,
+            shake: 1.0,
+            flash: 0.0,
+            intensity: 1.0,
+        });
+        let report = validate_editlist(&edit);
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|e| e.path == "tracks[0].clips[0].effects")
+        );
+    }
+}
