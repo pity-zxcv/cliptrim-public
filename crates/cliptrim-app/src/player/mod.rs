@@ -49,7 +49,8 @@ impl Player {
             host: None,
             mpv: None,
             alhazen: Alhazen::new(),
-            use_alhazen: std::env::var("CLIPTRIM_PLAYER").is_ok_and(|v| v == "alhazen") && !disabled,
+            use_alhazen: std::env::var("CLIPTRIM_PLAYER").is_ok_and(|v| v == "alhazen")
+                && !disabled,
             active: false,
             volume: (40, false),
             error: None,

@@ -34,17 +34,29 @@ pub struct Frame {
     pub pts: f64,
 }
 
+impl Default for Alhazen {
+    fn default() -> Self {
+        Self {
+            player: None,
+            volume: (40, false),
+            speed: 1.0,
+            pending_seek: None,
+        }
+    }
+}
+
 impl Alhazen {
     pub fn new() -> Self {
-        Self { player: None, volume: (40, false), speed: 1.0, pending_seek: None }
+        Self::default()
     }
 
     fn config() -> PlayerConfig {
-        let mut c = PlayerConfig::default();
         // ビューサイズに縮小してから変換する（変換の帯域を大幅に減らす）。
         // 映像領域はレイアウト上せいぜい 1280 幅なので 2 倍の余裕を見る。
-        c.max_output_size = Some((1920, 1080));
-        c
+        PlayerConfig {
+            max_output_size: Some((1920, 1080)),
+            ..Default::default()
+        }
     }
 
     fn apply_state(&self, p: &AzPlayer) {
@@ -132,9 +144,17 @@ impl Alhazen {
     /// 最新の復号済みフレーム（画面の描画用）。まだ無ければ None。
     pub fn frame(&self) -> Option<Frame> {
         match self.player.as_ref()?.current_frame()? {
-            VideoFrame::Bgra { width, height, bgra, pts } => {
-                Some(Frame { width, height, bgra, pts: pts.as_secs_f64() })
-            }
+            VideoFrame::Bgra {
+                width,
+                height,
+                bgra,
+                pts,
+            } => Some(Frame {
+                width,
+                height,
+                bgra,
+                pts: pts.as_secs_f64(),
+            }),
             // frame_formats は既定（Bgra のみ）なので来ない。
             _ => None,
         }

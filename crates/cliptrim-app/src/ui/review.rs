@@ -853,7 +853,8 @@ impl AppView {
                             return Some((img.clone(), None));
                         }
                         let buf = image::RgbaImage::from_raw(f.width, f.height, f.bgra.to_vec())?;
-                        let img = Arc::new(gpui_kit::RenderImage::new(vec![image::Frame::new(buf)]));
+                        let img =
+                            Arc::new(gpui_kit::RenderImage::new(vec![image::Frame::new(buf)]));
                         let retired = this.video_img.replace(img.clone());
                         this.video_img_pts = Some(f.pts);
                         Some((img, retired))
