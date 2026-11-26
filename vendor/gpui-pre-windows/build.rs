@@ -26,6 +26,7 @@ mod shader_compilation {
         let out_dir = std::env::var("OUT_DIR").unwrap();
 
         println!("cargo:rerun-if-changed={}", shader_path.display());
+        println!("cargo:rerun-if-changed={}", shader_path.with_file_name("liquid_glass.hlsl").display());
 
         // Check if fxc.exe is available
         let fxc_path = find_fxc_compiler();
@@ -40,6 +41,9 @@ mod shader_compilation {
             "monochrome_sprite",
             "subpixel_sprite",
             "polychrome_sprite",
+            "backdrop_down",
+            "backdrop_blur",
+            "backdrop",
         ];
 
         let rust_binding_path = format!("{}/shaders_bytes.rs", out_dir);

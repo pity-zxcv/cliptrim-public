@@ -4,7 +4,9 @@
 //! 構成: ツールバー（自前キャプション）/ サイドバー（`side`）/ 中央（`review` か `tidy`、
 //! 空の状態）/ 浮く部品（通知・ポップオーバー。この file）。
 
+mod background;
 mod fx;
+mod glass;
 mod paint;
 mod perf;
 mod review;
@@ -67,6 +69,8 @@ pub struct Options {
     pub preview_at: Option<f64>,
     /// mpv を使わず合成の映像だけにする。
     pub no_mpv: bool,
+    /// Some(true/false) でガラスのオン/オフを固定。None は設定。
+    pub glass: Option<bool>,
     /// タイムラインのこの割合の位置にポインタがあるものとする（ホバーの確認用）。
     pub hover: Option<f32>,
     pub pop: Option<Pop>,
@@ -80,8 +84,8 @@ pub struct Options {
     pub auto_delete: bool,
 }
 
-pub(crate) const SIDEBAR_W: f32 = 280.0;
-pub(crate) const TOOLBAR_H: f32 = 52.0;
+pub(crate) const SIDEBAR_W: f32 = 288.0;
+pub(crate) const TOOLBAR_H: f32 = 48.0;
 
 fn hwnd_of(window: &Window) -> isize {
     match HasWindowHandle::window_handle(window).map(|h| h.as_raw()) {
@@ -108,6 +112,8 @@ pub struct AppView {
     /// alhazen の描画: 最後に描いたフレームの画像とその pts（同じ pts では作り直さない）。
     pub(crate) video_img: Option<Arc<RenderImage>>,
     pub(crate) video_img_pts: Option<f64>,
+    pub(crate) ambient: background::Ambient,
+    pub(crate) glass: bool,
     pub(crate) fx: HoverFx,
     /// タイムライン（`.tl`）の位置と大きさ（前のフレーム）。
     pub(crate) tl_bounds: Rc<Cell<Bounds<Pixels>>>,
@@ -145,12 +151,14 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let pal = match opts.dark {
+        let theme_dark = opts.dark.or(backend.settings().theme_dark);
+        let pal = match theme_dark {
             Some(true) => Palette::dark(),
             Some(false) => Palette::light(),
             None => Palette::for_appearance(window.appearance()),
         };
         theme::apply(&pal, cx);
+        let glass0 = opts.glass.unwrap_or_else(|| backend.settings().glass);
         let mut ctl = Controller::boxed(backend);
         // 通知が積まれたら起こす（溜まった合図は 1 つにまとまる）。
         let (wake_tx, wake_rx) = async_channel::bounded::<()>(1);
@@ -173,6 +181,8 @@ impl AppView {
             images: ImageCache::default(),
             video_img: None,
             video_img_pts: None,
+            ambient: background::Ambient::default(),
+            glass: glass0,
             fx: HoverFx::default(),
             tl_bounds: Rc::new(Cell::new(Bounds::default())),
             tip_bounds: Rc::new(Cell::new(None)),
@@ -209,9 +219,11 @@ impl AppView {
         if opts.dark.is_none() {
             this._subs
                 .push(cx.observe_window_appearance(window, |this, window, cx| {
-                    this.pal = Palette::for_appearance(window.appearance());
-                    theme::apply(&this.pal, cx);
-                    cx.notify();
+                    if this.opts.dark.is_none() {
+                        this.pal = Palette::for_appearance(window.appearance());
+                        theme::apply(&this.pal, cx);
+                        cx.notify();
+                    }
                 }));
         }
         this.start_listening(wake_rx, cx);
@@ -666,8 +678,6 @@ impl AppView {
         h_flex()
             .h(px(TOOLBAR_H))
             .flex_shrink_0()
-            .border_b_1()
-            .border_color(p.separator)
             .child(
                 div()
                     .w(px(SIDEBAR_W))
@@ -675,11 +685,17 @@ impl AppView {
                     .flex_shrink_0()
                     .flex()
                     .items_center()
-                    .pl(px(16.))
-                    .bg(p.sidebar)
-                    .border_r_1()
-                    .border_color(p.separator)
+                    .pl(px(24.))
                     .window_control_area(WindowControlArea::Drag)
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .w(px(16.))
+                            .h(px(16.))
+                            .rounded(theme::R4)
+                            .border_2()
+                            .border_color(p.trim),
+                    )
                     .child(
                         div()
                             .font_family(theme::FONT_DISPLAY)
@@ -744,6 +760,7 @@ impl AppView {
                         this.m.toggle_pop(Pop::Keys);
                         cx.notify();
                     }))
+                    .child(self.theme_switch(cx))
                     .child(
                         h_flex()
                             .ml(px(4.))
@@ -852,7 +869,12 @@ impl AppView {
         }
     }
 
-    fn render_pop(&mut self, now: f64, window_w: f32) -> Option<AnyElement> {
+    fn render_pop(
+        &mut self,
+        now: f64,
+        window_w: f32,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let (pop, e) = self.pop_progress(now)?;
         let p = self.pal;
         let (right, width) = match pop {
@@ -862,7 +884,7 @@ impl AppView {
         let bounds_cell = self.pop_bounds.clone();
         let content = match pop {
             Pop::Learn => self.learn_content().into_any_element(),
-            Pop::Keys => self.keys_content().into_any_element(),
+            Pop::Keys => self.keys_content(cx).into_any_element(),
         };
         let mut el = div()
             .id("pop")
@@ -871,11 +893,11 @@ impl AppView {
             .top(px(TOOLBAR_H - 8.0 * (1.0 - e)))
             .w(px(width))
             .p(px(16.))
-            .rounded(theme::R12)
-            .bg(p.elevated)
-            .border_1()
-            .border_color(p.float_line)
+            .relative()
+            .overflow_hidden()
+            .rounded(theme::R20)
             .opacity(e)
+            .child(glass::surface(p, theme::R20, self.glass))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(content)
             .child(
@@ -885,15 +907,13 @@ impl AppView {
                     .left_0()
                     .size_full(),
             );
-        if !p.dark {
-            el = el.shadow(vec![BoxShadow {
-                color: p.float_shadow,
-                offset: point(px(0.), px(8.)),
-                blur_radius: px(24.),
-                spread_radius: px(0.),
-                inset: false,
-            }]);
-        }
+        el = el.shadow(vec![BoxShadow {
+            color: p.float_shadow,
+            offset: point(px(0.), px(8.)),
+            blur_radius: px(24.),
+            spread_radius: px(0.),
+            inset: false,
+        }]);
         Some(el.into_any_element())
     }
 
@@ -1006,7 +1026,7 @@ impl AppView {
             )
     }
 
-    fn keys_content(&self) -> impl IntoElement + use<> {
+    fn keys_content(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let p = self.pal;
         const KEYS: [(&[&str], &str); 10] = [
             (&["Enter"], "保存して次へ"),
@@ -1020,34 +1040,115 @@ impl AppView {
             (&["Delete"], "範囲を外す"),
             (&["Tab"], "次の範囲"),
         ];
-        v_flex().gap(px(8.)).children(KEYS.iter().map(|(ks, d)| {
-            h_flex()
-                .gap(px(16.))
-                .child(
-                    h_flex()
-                        .w(px(56.))
-                        .flex_shrink_0()
-                        .children(ks.iter().map(|k| {
-                            div()
-                                .min_w(px(24.))
-                                .h(px(24.))
-                                .px(px(4.))
-                                .mr(px(4.))
-                                .rounded(theme::R4)
-                                .bg(p.fill_2)
-                                .border_b_1()
-                                .border_color(p.separator)
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .font_family(theme::MONO)
-                                .text_size(theme::T12)
-                                .font_weight(theme::W500)
-                                .child(*k)
-                        })),
-                )
-                .child(div().text_color(p.label_2).child(*d))
-        }))
+        let glass_on = self.glass;
+        let glass_toggle = h_flex()
+            .mt(px(8.))
+            .pt(px(8.))
+            .border_t_1()
+            .border_color(p.separator)
+            .justify_between()
+            .items_center()
+            .child(div().text_color(p.label_2).child("すりガラスを使う"))
+            .child(
+                div()
+                    .id("glass-toggle")
+                    .h(px(24.))
+                    .px(px(10.))
+                    .rounded(theme::R12)
+                    .flex()
+                    .items_center()
+                    .bg(if glass_on { p.inv } else { p.fill_2 })
+                    .text_color(if glass_on { p.inv_fg } else { p.label_2 })
+                    .text_size(theme::T12)
+                    .cursor_pointer()
+                    .child(if glass_on { "オン" } else { "オフ" })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let next = !this.glass;
+                        this.set_glass(next, cx);
+                    })),
+            );
+        v_flex()
+            .gap(px(8.))
+            .children(KEYS.iter().map(|(ks, d)| {
+                h_flex()
+                    .gap(px(16.))
+                    .child(
+                        h_flex()
+                            .w(px(56.))
+                            .flex_shrink_0()
+                            .children(ks.iter().map(|k| {
+                                div()
+                                    .min_w(px(24.))
+                                    .h(px(24.))
+                                    .px(px(4.))
+                                    .mr(px(4.))
+                                    .rounded(theme::R4)
+                                    .bg(p.fill_2)
+                                    .border_b_1()
+                                    .border_color(p.separator)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .font_family(theme::MONO)
+                                    .text_size(theme::T12)
+                                    .font_weight(theme::W500)
+                                    .child(*k)
+                            })),
+                    )
+                    .child(div().text_color(p.label_2).child(*d))
+            }))
+            .child(glass_toggle)
+    }
+
+    fn set_theme_dark(&mut self, dark: bool, cx: &mut Context<Self>) {
+        self.opts.dark = Some(dark);
+        self.pal = if dark {
+            Palette::dark()
+        } else {
+            Palette::light()
+        };
+        theme::apply(&self.pal, cx);
+        self.ctl.backend.set_theme_dark(Some(dark));
+        cx.notify();
+    }
+
+    fn set_glass(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.glass = enabled;
+        self.opts.glass = Some(enabled);
+        self.ctl.backend.set_glass(enabled);
+        cx.notify();
+    }
+
+    fn theme_switch(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let p = self.pal;
+        let dark = p.dark;
+        let btn =
+            |id: &'static str, icon: Icon, on: bool, dark_mode: bool, cx: &mut Context<Self>| {
+                div()
+                    .id(id)
+                    .w(px(28.))
+                    .h(px(24.))
+                    .rounded(theme::R12)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(if on { p.inv } else { theme::alpha(p.inv, 0.0) })
+                    .cursor_pointer()
+                    .child(paint::icon(
+                        icon,
+                        13.0,
+                        if on { p.inv_fg } else { p.label_3 },
+                    ))
+                    .on_click(cx.listener(move |this, _, _, cx| this.set_theme_dark(dark_mode, cx)))
+            };
+        h_flex()
+            .h(px(26.))
+            .p(px(1.))
+            .rounded(theme::R12)
+            .bg(p.fill)
+            .flex_shrink_0()
+            .child(btn("theme-light", Icon::Sun, !dark, false, cx))
+            .child(btn("theme-dark", Icon::Moon, dark, true, cx))
     }
 
     fn render_toast(&mut self, now: f64) -> Option<AnyElement> {
@@ -1099,15 +1200,13 @@ impl AppView {
             })
             .when(!toast.done, |d| d.pl(px(16.)))
             .child(div().whitespace_nowrap().child(toast.text));
-        if !p.dark {
-            card = card.shadow(vec![BoxShadow {
-                color: p.float_shadow,
-                offset: point(px(0.), px(8.)),
-                blur_radius: px(24.),
-                spread_radius: px(0.),
-                inset: false,
-            }]);
-        }
+        card = card.shadow(vec![BoxShadow {
+            color: p.float_shadow,
+            offset: point(px(0.), px(8.)),
+            blur_radius: px(24.),
+            spread_radius: px(0.),
+            inset: false,
+        }]);
         // 録画を開いている画面では操作行（高さ 44 + ドックの下 24）の上に出し、
         // 状態の文言を隠さない（ui-spec v4 §13.1-17）。
         let bottom = if self.m.screen == Screen::Review && self.m.rec().is_some() {
@@ -1190,6 +1289,7 @@ impl Render for AppView {
         self.perf.borrow_mut().on_render_start();
         let now = self.now();
         self.images.flush(window);
+        self.ambient.flush(window);
         // 確認再生も通常再生も、プレーヤー（mpv の time-pos の通知・無ければ模擬の再生）の位置で進む。
         let pt = if self.m.playing || self.m.preview.is_some() {
             self.player.time()
@@ -1228,15 +1328,18 @@ impl Render for AppView {
         if self.m.screen != Screen::Review {
             self.player.place(None);
         }
-        let pop = self.render_pop(now, window_w);
+        let pop = self.render_pop(now, window_w, cx);
         let toast = self.render_toast(now);
         let perf = self.perf.clone();
+        let seed = self.m.rec().map(|r| r.seed).unwrap_or(1);
+        let real = self.player.frame().map(|f| (f.width, f.height, f.bgra));
+        let ambient_img = self.ambient.get(self.m.t, seed, real, &p, self.glass);
 
         div()
             .id("root")
             .relative()
             .size_full()
-            .bg(p.window)
+            .bg(p.bg)
             .text_color(p.label)
             .font_family(theme::FONT)
             .text_size(theme::T13)
@@ -1253,12 +1356,16 @@ impl Render for AppView {
                     }
                 }),
             )
+            .child(background::layer(ambient_img))
             .child(
                 v_flex().size_full().child(self.render_toolbar(cx)).child(
                     h_flex()
                         .flex_1()
                         .min_h_0()
                         .items_start()
+                        .gap(px(12.))
+                        .px(px(12.))
+                        .pb(px(12.))
                         .child(self.render_sidebar(cx, window_h))
                         .child(div().flex_1().min_w_0().h_full().child(main)),
                 ),

@@ -4,8 +4,8 @@ use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::paint;
 use super::{AppView, Btn, BtnSize, SIDEBAR_W};
+use super::{glass, paint};
 use crate::model::{RecStatus, Screen, fmt_bytes, fmt_time};
 use crate::theme;
 
@@ -134,7 +134,7 @@ impl AppView {
             .gap(px(12.))
             .p(px(8.))
             .mt(px(2.))
-            .rounded(theme::R8)
+            .rounded(theme::R12)
             .bg(bg)
             .border_1()
             .border_color(if cur {
@@ -155,13 +155,13 @@ impl AppView {
                 canvas(
                     |_, _, _| {},
                     move |b, _, window, _| {
-                        window.paint_quad(fill(b, video_bg).corner_radii(theme::R4));
+                        window.paint_quad(fill(b, video_bg).corner_radii(theme::R6));
                         if let Some(img) = &thumb {
-                            paint::paint_image(window, b, 4.0, img);
+                            paint::paint_image(window, b, 6.0, img);
                             if done {
                                 // `.rec.done canvas { opacity: .55 }`（黒の上）
                                 window.paint_quad(
-                                    fill(b, theme::alpha(video_bg, 0.45)).corner_radii(theme::R4),
+                                    fill(b, theme::alpha(video_bg, 0.45)).corner_radii(theme::R6),
                                 );
                             }
                         }
@@ -175,7 +175,7 @@ impl AppView {
                                 trim,
                             ));
                         }
-                        paint::paint_corner_masks(window, b, 4.0, under);
+                        paint::paint_corner_masks(window, b, 6.0, under);
                     },
                 )
                 .w(px(72.))
@@ -191,6 +191,7 @@ impl AppView {
                             .whitespace_nowrap()
                             .overflow_hidden()
                             .text_ellipsis()
+                            .font_weight(if cur { theme::W500 } else { theme::W400 })
                             .child(r.short_name()),
                     )
                     .child(
@@ -222,7 +223,7 @@ impl AppView {
                     .gap(px(8.))
                     .px(px(8.))
                     .h(px(28.))
-                    .rounded(theme::R8)
+                    .rounded(theme::R12)
                     .bg(theme::mix(theme::alpha(p.fill, 0.0), p.fill, k))
                     .text_size(theme::T12)
                     .cursor_pointer()
@@ -283,9 +284,17 @@ impl AppView {
             .w(px(SIDEBAR_W))
             .flex_shrink_0()
             .h_full()
-            .bg(p.sidebar)
-            .border_r_1()
-            .border_color(p.separator);
+            .relative()
+            .rounded(theme::R20)
+            .overflow_hidden()
+            .shadow(vec![BoxShadow {
+                color: p.panel_shadow,
+                offset: point(px(0.), px(12.)),
+                blur_radius: px(32.),
+                spread_radius: px(0.),
+                inset: false,
+            }])
+            .child(glass::surface(p, theme::R20, self.glass));
         if self.m.screen == Screen::Empty {
             return side.child(head(title, None)).child(
                 div()
@@ -420,14 +429,32 @@ impl AppView {
             )
             .child(
                 div()
-                    .id("list")
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.side_scroll)
-                    .px(px(8.))
-                    .pb(px(8.))
-                    .children(rows),
+                    .relative()
+                    .child(
+                        div()
+                            .id("list")
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.side_scroll)
+                            .px(px(8.))
+                            .pb(px(8.))
+                            .children(rows),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .right_0()
+                            .bottom_0()
+                            .h(px(48.))
+                            .bg(linear_gradient(
+                                180.,
+                                linear_color_stop(theme::alpha(p.glass, 0.0), 0.),
+                                linear_color_stop(p.glass, 1.),
+                            )),
+                    ),
             )
             .child(self.render_output_row(cx))
             .child(

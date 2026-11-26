@@ -668,6 +668,8 @@ impl Backend for RealBackend {
             preview_muted: st.preview_muted(),
             keep_last_seconds: st.keep_last_seconds().max(1) as u32,
             last_output_dir: st.last_output_directory().map(PathBuf::from),
+            theme_dark: crate::ui_prefs::load().theme_dark,
+            glass: crate::ui_prefs::load().glass,
         }
     }
 
@@ -690,6 +692,16 @@ impl Backend for RealBackend {
         self.s.settings.set_last_output_directory(text.as_deref());
         self.s.settings.save();
         self.s.st.lock().unwrap().output_problem = None;
+        self.s.emit(BackendEvent::SettingsChanged);
+    }
+
+    fn set_theme_dark(&self, dark: Option<bool>) {
+        crate::ui_prefs::set_theme_dark(dark);
+        self.s.emit(BackendEvent::SettingsChanged);
+    }
+
+    fn set_glass(&self, enabled: bool) {
+        crate::ui_prefs::set_glass(enabled);
         self.s.emit(BackendEvent::SettingsChanged);
     }
 

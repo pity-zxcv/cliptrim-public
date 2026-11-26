@@ -21,6 +21,7 @@ pub mod real;
 pub mod review;
 pub mod theme;
 pub mod ui;
+pub mod ui_prefs;
 
 pub use backend::*;
 pub use fake::FakeBackend;
