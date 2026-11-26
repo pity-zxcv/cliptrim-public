@@ -183,6 +183,8 @@ pub enum Icon {
     Maximize,
     Close,
     Film,
+    Sun,
+    Moon,
 }
 
 impl Icon {
@@ -192,6 +194,7 @@ impl Icon {
             Icon::Check => 12.0,
             Icon::Minimize | Icon::Maximize | Icon::Close => 10.0,
             Icon::Film => 28.0,
+            Icon::Sun | Icon::Moon => 16.0,
             _ => 16.0,
         }
     }
@@ -310,6 +313,54 @@ pub fn paint_icon(window: &mut Window, b: Bounds<Pixels>, icon: Icon, color: Hsl
         Icon::Close => {
             stroke_path(window, k, &[m(0.0, 0.0), m(10.0, 10.0)], color);
             stroke_path(window, k, &[m(10.0, 0.0), m(0.0, 10.0)], color);
+        }
+        Icon::Sun => {
+            let (cx, cy) = m(8.0, 8.0);
+            let r = 3.0 * k;
+            let mut pb = PathBuilder::fill();
+            for i in 0..=24 {
+                let a = i as f32 / 24.0 * std::f32::consts::TAU;
+                let pt = point(px(cx + r * a.cos()), px(cy + r * a.sin()));
+                if i == 0 {
+                    pb.move_to(pt);
+                } else {
+                    pb.line_to(pt);
+                }
+            }
+            pb.close();
+            if let Ok(path) = pb.build() {
+                window.paint_path(path, color);
+            }
+            for i in 0..8 {
+                let a = i as f32 / 8.0 * std::f32::consts::TAU;
+                let (x0, y0) = (cx + a.cos() * 4.6 * k, cy + a.sin() * 4.6 * k);
+                let (x1, y1) = (cx + a.cos() * 6.6 * k, cy + a.sin() * 6.6 * k);
+                stroke_path(window, 1.2 * k, &[(x0, y0), (x1, y1)], color);
+            }
+        }
+        Icon::Moon => {
+            // 弧 2 本の三日月（太い外弧から細い内弧へ戻る）。
+            let mut pb = PathBuilder::fill();
+            let (x0, y0) = m(10.5, 2.0);
+            pb.move_to(point(px(x0), px(y0)));
+            pb.arc_to(
+                point(px(7.0 * k), px(7.0 * k)),
+                px(0.),
+                false,
+                false,
+                point(px(m(10.5, 14.0).0), px(m(10.5, 14.0).1)),
+            );
+            pb.arc_to(
+                point(px(5.2 * k), px(5.2 * k)),
+                px(0.),
+                false,
+                true,
+                point(px(x0), px(y0)),
+            );
+            pb.close();
+            if let Ok(path) = pb.build() {
+                window.paint_path(path, color);
+            }
         }
         Icon::Film => {
             let (x, y) = m(3.0, 6.0);

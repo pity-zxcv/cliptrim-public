@@ -1146,6 +1146,18 @@ impl Backend for FakeBackend {
         inner.events.push_back(BackendEvent::SettingsChanged);
     }
 
+    fn set_theme_dark(&self, dark: Option<bool>) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.settings.theme_dark = dark;
+        inner.events.push_back(BackendEvent::SettingsChanged);
+    }
+
+    fn set_glass(&self, enabled: bool) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.settings.glass = enabled;
+        inner.events.push_back(BackendEvent::SettingsChanged);
+    }
+
     fn job_status(&self, job: JobId) -> JobStatus {
         let mut inner = self.inner.lock().unwrap();
         self.poll(&mut inner);

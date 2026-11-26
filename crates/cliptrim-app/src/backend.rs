@@ -441,6 +441,10 @@ pub struct AppSettings {
     pub keep_last_seconds: u32,
     /// 最後に選んだ保存先。未設定なら「元動画と同じフォルダーの Clips」。
     pub last_output_dir: Option<PathBuf>,
+    /// 利用者が選んだテーマ（true = ダーク、false = ライト、None = システム）。
+    pub theme_dark: Option<bool>,
+    /// すりガラスを使う。false では不透明寄りの面に落とす。
+    pub glass: bool,
 }
 
 /// ホバーの吹き出しのサムネイルの刻み（秒）。backend はこの刻みに丸めた時刻（実際には
@@ -454,6 +458,8 @@ impl Default for AppSettings {
             preview_muted: false,
             keep_last_seconds: 30,
             last_output_dir: None,
+            theme_dark: None,
+            glass: true,
         }
     }
 }
@@ -588,6 +594,12 @@ pub trait Backend {
 
     /// 保存先の記憶。
     fn set_last_output_dir(&self, dir: Option<PathBuf>);
+
+    /// テーマ（Some(true) ダーク / Some(false) ライト / None でシステム）。
+    fn set_theme_dark(&self, dark: Option<bool>);
+
+    /// すりガラスを使うか。
+    fn set_glass(&self, enabled: bool);
 
     // ---- ジョブ・通知 ----
 

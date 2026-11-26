@@ -65,6 +65,13 @@ fn parse_args() -> (Options, Launch) {
                 }
             }
             "--no-mpv" => o.no_mpv = true,
+            "--glass" => {
+                o.glass = args.next().and_then(|s| match s.as_str() {
+                    "on" | "true" | "1" => Some(true),
+                    "off" | "false" | "0" => Some(false),
+                    _ => None,
+                })
+            }
             "--open" => o.open = args.next().and_then(|s| s.parse().ok()),
             "--background" => o.background = true,
             "--bench" => o.bench = args.next().map(PathBuf::from),

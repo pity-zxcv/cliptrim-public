@@ -9,7 +9,7 @@ use gpui_kit::*;
 
 use super::paint::{self, Icon};
 use super::perf::BENCH_PHASE;
-use super::{AppView, Btn, BtnSize};
+use super::{AppView, Btn, BtnSize, glass};
 use crate::model::{Chip, Drag, Headline, Preset, Range, fmt_time, tl};
 use crate::player::{PhysRect, Placement};
 use crate::theme;
@@ -49,7 +49,7 @@ impl AppView {
             p.fill
         };
         let bg = if pressed {
-            p.fill_3
+            p.inv
         } else {
             theme::mix(rest, p.fill_2, k)
         };
@@ -57,7 +57,7 @@ impl AppView {
             .id(id)
             .h(px(28.))
             .px(px(12.))
-            .rounded(theme::R8)
+            .rounded(px(10.))
             .flex()
             .items_center()
             .gap(px(4.))
@@ -66,12 +66,12 @@ impl AppView {
             .bg(bg)
             .border_1()
             .border_color(if pressed {
-                p.separator
+                theme::alpha(p.inv, 0.0)
             } else {
                 theme::alpha(p.separator, 0.0)
             })
             .text_color(if pressed {
-                p.label
+                p.inv_fg
             } else {
                 theme::mix(p.label_2, p.label, k)
             })
@@ -91,22 +91,50 @@ impl AppView {
         };
         let saved = self.m.rec().is_some_and(|r| r.status.is_saved());
         let multi = self.m.rec().is_some_and(|r| r.is_multi());
-        let b = |text: String| div().text_color(p.trim_text).child(text);
-        let headline = h_flex()
-            .items_baseline()
-            .font_family(theme::FONT_DISPLAY)
-            .text_size(theme::T20)
-            .line_height(px(28.))
-            .font_weight(theme::W500)
-            .whitespace_nowrap();
+        let big = |secs: i64| {
+            div()
+                .font_family(theme::FONT_DISPLAY)
+                .text_size(theme::T48)
+                .line_height(px(52.))
+                .font_weight(theme::W300)
+                .whitespace_nowrap()
+                .child(crate::model::fmt_time(secs as f64, false))
+        };
         let headline = match v.headline {
-            Headline::Tail { secs } => headline
-                .child("最後の ")
-                .child(b(format!("{secs} 秒")))
-                .child("を残す"),
-            Headline::Plain { secs } => headline.child(b(format!("{secs} 秒"))).child("を残す"),
-            Headline::Multi { count, total_s } => headline
-                .child(b(format!("{count} か所")))
+            Headline::Tail { secs } => h_flex()
+                .items_center()
+                .gap(px(12.))
+                .whitespace_nowrap()
+                .child(big(secs))
+                .child(Self::dot(p.trim))
+                .child(
+                    div()
+                        .text_size(theme::T14)
+                        .line_height(px(20.))
+                        .text_color(p.label_2)
+                        .child("最後を残す"),
+                ),
+            Headline::Plain { secs } => h_flex()
+                .items_center()
+                .gap(px(12.))
+                .whitespace_nowrap()
+                .child(big(secs))
+                .child(Self::dot(p.trim))
+                .child(
+                    div()
+                        .text_size(theme::T14)
+                        .line_height(px(20.))
+                        .text_color(p.label_2)
+                        .child("残す"),
+                ),
+            Headline::Multi { count, total_s } => h_flex()
+                .items_baseline()
+                .font_family(theme::FONT_DISPLAY)
+                .text_size(theme::T20)
+                .line_height(px(28.))
+                .font_weight(theme::W500)
+                .whitespace_nowrap()
+                .child(div().text_color(p.trim_text).child(format!("{count} か所")))
                 .child(format!("・計 {total_s} 秒を残す")),
         };
         let chip = v.chip.map(|c| {
@@ -119,7 +147,7 @@ impl AppView {
                 .h(px(24.))
                 .px(px(8.))
                 .gap(px(8.))
-                .rounded(theme::R6)
+                .rounded(theme::R12)
                 .bg(p.fill)
                 .text_color(p.label_2)
                 .whitespace_nowrap()
@@ -127,7 +155,7 @@ impl AppView {
                 .child(text)
         });
         let sub = h_flex()
-            .mt(px(4.))
+            .mt(px(2.))
             .gap(px(12.))
             .items_center()
             .text_size(theme::T12)
@@ -213,7 +241,7 @@ impl AppView {
             .items_end()
             .justify_between()
             .gap(px(16.))
-            .mb(px(16.))
+            .mb(px(12.))
             .child(v_flex().min_w_0().child(headline).child(sub))
             .child(presets)
             .into_any_element()
@@ -833,7 +861,7 @@ impl AppView {
                 entity.update(cx, |this, _| {
                     this.player.place(Some(Placement {
                         rect: phys,
-                        radius: (12.0 * scale).round() as i32,
+                        radius: (16.0 * scale).round() as i32,
                         cutouts: cutouts.clone(),
                     }));
                 });
@@ -864,19 +892,19 @@ impl AppView {
                         if let Some(old) = retired {
                             let _ = window.drop_image(old);
                         }
-                        paint::paint_image(window, rect, 12.0, &img);
+                        paint::paint_image(window, rect, 16.0, &img);
                     } else {
-                        window.paint_quad(fill(rect, p.video_bg).corner_radii(theme::R12));
+                        window.paint_quad(fill(rect, p.video_bg).corner_radii(theme::R16));
                     }
                     // 再生中は vsync で描き直す（フレームの更新を拾い続ける）。
                     if entity2.read(cx).player.alhazen_playing() {
                         window.request_animation_frame();
                     }
                 } else if active {
-                    window.paint_quad(fill(rect, p.video_bg).corner_radii(theme::R12));
+                    window.paint_quad(fill(rect, p.video_bg).corner_radii(theme::R16));
                 } else {
                     paint::paint_frame(window, rect, t, seed);
-                    paint::paint_corner_masks(window, rect, 12.0, p.window);
+                    paint::paint_corner_masks(window, rect, 16.0, p.bg);
                 }
             },
         )
@@ -897,13 +925,27 @@ impl AppView {
                     .child(video),
             )
             .child(
-                v_flex()
+                div()
                     .flex_shrink_0()
-                    .px(px(32.))
-                    .pb(px(24.))
-                    .child(verdict)
-                    .child(timeline)
-                    .child(actions),
+                    .relative()
+                    .rounded(theme::R20)
+                    .overflow_hidden()
+                    .shadow(vec![BoxShadow {
+                        color: p.panel_shadow,
+                        offset: point(px(0.), px(12.)),
+                        blur_radius: px(32.),
+                        spread_radius: px(0.),
+                        inset: false,
+                    }])
+                    .child(glass::surface(p, theme::R20, self.glass))
+                    .child(
+                        v_flex()
+                            .px(px(20.))
+                            .py(px(16.))
+                            .child(verdict)
+                            .child(timeline)
+                            .child(actions),
+                    ),
             )
             .into_any_element()
     }

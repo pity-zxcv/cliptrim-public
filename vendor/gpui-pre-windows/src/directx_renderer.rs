@@ -20,6 +20,11 @@ use windows::{
 };
 
 use crate::directx_renderer::shader_resources::{RawShaderBytes, ShaderModule, ShaderTarget};
+
+#[path = "backdrop.rs"]
+mod backdrop;
+#[path = "gpu_timer.rs"]
+mod gpu_timer;
 use crate::*;
 use gpui::*;
 
@@ -48,6 +53,9 @@ pub(crate) struct DirectXRenderer {
 
     width: u32,
     height: u32,
+
+    /// DEVHUB: GPU timestamps (`DEVHUB_GPUI_GPUTIME=1`).
+    gpu_timer: Option<gpu_timer::GpuTimer>,
 
     /// Whether we want to skip drwaing due to device lost events.
     ///
@@ -92,12 +100,15 @@ struct DirectXRenderPipelines {
     mono_sprites: PipelineState<MonochromeSprite>,
     subpixel_sprites: PipelineState<SubpixelSprite>,
     poly_sprites: PipelineState<PolychromeSprite>,
+    backdrops: Option<backdrop::BackdropPipeline>,
 }
 
 struct DirectXGlobalElements {
     global_params_buffer: Option<ID3D11Buffer>,
     batch_params_buffer: Option<ID3D11Buffer>,
     sampler: Option<ID3D11SamplerState>,
+    /// DEVHUB: 最近傍で拡大する面用 (`polychrome` の最近傍バッチ)。
+    sampler_point: Option<ID3D11SamplerState>,
 }
 
 struct Annotation<'a>(&'a ID3DUserDefinedAnnotation);
@@ -193,6 +204,7 @@ impl DirectXRenderer {
             font_info: Self::get_font_info(),
             width: 1,
             height: 1,
+            gpu_timer: gpu_timer::GpuTimer::from_env(),
             skip_draws: false,
         })
     }
@@ -356,6 +368,9 @@ impl DirectXRenderer {
             _ => [0.0f32; 4],
         })?;
         self.upload_scene_buffers(scene)?;
+        if let (Some(timer), Some(devices)) = (self.gpu_timer.as_mut(), self.devices.as_ref()) {
+            timer.begin_frame(&devices.device, &devices.device_context);
+        }
 
         let annotation = self
             .devices
@@ -381,10 +396,29 @@ impl DirectXRenderer {
                 PrimitiveBatch::SubpixelSprites { texture_id, range } => {
                     self.draw_subpixel_sprites(texture_id, range.start, range.len())
                 }
-                PrimitiveBatch::PolychromeSprites { texture_id, range } => {
-                    self.draw_polychrome_sprites(texture_id, range.start, range.len())
-                }
+                PrimitiveBatch::PolychromeSprites {
+                    texture_id,
+                    range,
+                    nearest,
+                } => self.draw_polychrome_sprites(texture_id, range.start, range.len(), nearest),
                 PrimitiveBatch::Surfaces(range) => self.draw_surfaces(&scene.surfaces[range]),
+                PrimitiveBatch::Backdrops(range) => {
+                    if let (Some(timer), Some(devices)) = (self.gpu_timer.as_mut(), self.devices.as_ref()) {
+                        timer.batch(&devices.device, &devices.device_context, true);
+                    }
+                    let r = self.draw_backdrops(&scene.backdrops[range.clone()], range.start);
+                    if let (Some(timer), Some(devices)) = (self.gpu_timer.as_mut(), self.devices.as_ref()) {
+                        timer.batch(&devices.device, &devices.device_context, false);
+                    }
+                    if let Err(e) = r {
+                        // fail-open: ぼかしに失敗したフレームでも scene 全体を落とさない。
+                        // 面の塗りは backdrop の後に別 primitive として描かれる。
+                        log::error!("backdrop draw failed; continuing without glass: {e:?}");
+                        Ok(())
+                    } else {
+                        r
+                    }
+                }
             }
             .with_context(|| {
                 format!(
@@ -400,6 +434,9 @@ impl DirectXRenderer {
                     scene.surfaces.len(),
                 )
             })?;
+        }
+        if let (Some(timer), Some(devices)) = (self.gpu_timer.as_mut(), self.devices.as_ref()) {
+            timer.end_frame(&devices.device_context);
         }
         Ok(())
     }
@@ -516,6 +553,9 @@ impl DirectXRenderer {
         }
 
         resources.recreate_resources(devices, width, height)?;
+        if let Some(backdrops) = &mut self.pipelines.backdrops {
+            backdrops.reset_textures();
+        }
 
         unsafe {
             devices
@@ -575,6 +615,10 @@ impl DirectXRenderer {
                 &devices.device_context,
                 &scene.polychrome_sprites,
             )?;
+        }
+
+        if let Some(backdrops) = &mut self.pipelines.backdrops {
+            backdrops.upload(&devices.device, &devices.device_context, &scene.backdrops)?;
         }
 
         Ok(())
@@ -792,6 +836,7 @@ impl DirectXRenderer {
         texture_id: AtlasTextureId,
         start: usize,
         len: usize,
+        nearest: bool,
     ) -> Result<()> {
         if len == 0 {
             return Ok(());
@@ -800,6 +845,12 @@ impl DirectXRenderer {
         let Some(texture_view) = self.atlas.get_texture_view(texture_id) else {
             return Ok(());
         };
+        // DEVHUB: 最近傍バッチだけ POINT で標本化する (既定は線形のまま)。
+        let sampler = if nearest {
+            &self.globals.sampler_point
+        } else {
+            &self.globals.sampler
+        };
         self.pipelines.poly_sprites.draw_range_with_texture(
             &devices.device_context,
             &texture_view,
@@ -807,9 +858,34 @@ impl DirectXRenderer {
                 .batch_params_buffer
                 .as_ref()
                 .context("batch params buffer missing")?,
-            slice::from_ref(&self.globals.sampler),
+            slice::from_ref(sampler),
             start as u32,
             len as u32,
+        )
+    }
+
+    fn draw_backdrops(&mut self, backdrops: &[Backdrop], start: usize) -> Result<()> {
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let resources = self.resources.as_ref().context("resources missing")?;
+        let render_target = resources
+            .render_target
+            .as_ref()
+            .context("render target missing")?;
+        let Some(pipeline) = &mut self.pipelines.backdrops else {
+            return Ok(());
+        };
+        pipeline.draw(
+            &devices.device,
+            &devices.device_context,
+            render_target,
+            &resources.render_target_view,
+            &resources.viewport,
+            self.globals
+                .batch_params_buffer
+                .as_ref()
+                .context("batch params buffer missing")?,
+            backdrops,
+            start,
         )
     }
 
@@ -997,6 +1073,15 @@ impl DirectXRenderPipelines {
             16,
             create_blend_state(device)?,
         )?;
+        // fail-open: backdrop 用の pipeline だけを作れない環境でも、通常の面の描画で
+        // 画面を出し続ける（ClipTrim はその上に半透明/不透明寄りの塗りを重ねる）。
+        let backdrops = match backdrop::BackdropPipeline::new(device, create_blend_state(device)?) {
+            Ok(p) => Some(p),
+            Err(e) => {
+                log::error!("backdrop pipeline unavailable; continuing without glass: {e:?}");
+                None
+            }
+        };
 
         Ok(Self {
             shadow_pipeline,
@@ -1007,6 +1092,7 @@ impl DirectXRenderPipelines {
             mono_sprites,
             subpixel_sprites,
             poly_sprites,
+            backdrops,
         })
     }
 }
@@ -1057,10 +1143,31 @@ impl DirectXGlobalElements {
             output
         };
 
+        // DEVHUB: 最近傍 (POINT) サンプラ。ピクセル風景の壁紙を低解像度のまま
+        // 窓いっぱいに拡大するときに使う (線形だとドットの境目がにじむ)。
+        let sampler_point = unsafe {
+            let desc = D3D11_SAMPLER_DESC {
+                Filter: D3D11_FILTER_MIN_MAG_MIP_POINT,
+                AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+                AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+                AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+                MipLODBias: 0.0,
+                MaxAnisotropy: 1,
+                ComparisonFunc: D3D11_COMPARISON_ALWAYS,
+                BorderColor: [0.0; 4],
+                MinLOD: 0.0,
+                MaxLOD: D3D11_FLOAT32_MAX,
+            };
+            let mut output = None;
+            device.CreateSamplerState(&desc, Some(&mut output))?;
+            output
+        };
+
         Ok(Self {
             global_params_buffer,
             batch_params_buffer,
             sampler,
+            sampler_point,
         })
     }
 }
@@ -1310,7 +1417,7 @@ fn create_swap_chain_for_composition(
             Count: 1,
             Quality: 0,
         },
-        BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+        BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT | DXGI_USAGE_SHADER_INPUT,
         BufferCount: BUFFER_COUNT as u32,
         // Composition SwapChains only support the DXGI_SCALING_STRETCH Scaling.
         Scaling: DXGI_SCALING_STRETCH,
@@ -1339,7 +1446,7 @@ fn create_swap_chain(
             Count: 1,
             Quality: 0,
         },
-        BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+        BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT | DXGI_USAGE_SHADER_INPUT,
         BufferCount: BUFFER_COUNT as u32,
         Scaling: DXGI_SCALING_NONE,
         SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
@@ -1716,6 +1823,9 @@ pub(crate) mod shader_resources {
         MonochromeSprite,
         SubpixelSprite,
         PolychromeSprite,
+        BackdropDown,
+        BackdropBlur,
+        Backdrop,
     }
 
     #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -1788,6 +1898,18 @@ pub(crate) mod shader_resources {
                 ShaderModule::PolychromeSprite => match target {
                     ShaderTarget::Vertex => POLYCHROME_SPRITE_VERTEX_BYTES,
                     ShaderTarget::Fragment => POLYCHROME_SPRITE_FRAGMENT_BYTES,
+                },
+                ShaderModule::BackdropDown => match target {
+                    ShaderTarget::Vertex => BACKDROP_DOWN_VERTEX_BYTES,
+                    ShaderTarget::Fragment => BACKDROP_DOWN_FRAGMENT_BYTES,
+                },
+                ShaderModule::BackdropBlur => match target {
+                    ShaderTarget::Vertex => BACKDROP_BLUR_VERTEX_BYTES,
+                    ShaderTarget::Fragment => BACKDROP_BLUR_FRAGMENT_BYTES,
+                },
+                ShaderModule::Backdrop => match target {
+                    ShaderTarget::Vertex => BACKDROP_VERTEX_BYTES,
+                    ShaderTarget::Fragment => BACKDROP_FRAGMENT_BYTES,
                 },
             };
             Self { inner: bytes }
@@ -1869,6 +1991,9 @@ pub(crate) mod shader_resources {
                 ShaderModule::MonochromeSprite => "monochrome_sprite",
                 ShaderModule::SubpixelSprite => "subpixel_sprite",
                 ShaderModule::PolychromeSprite => "polychrome_sprite",
+                ShaderModule::BackdropDown => "backdrop_down",
+                ShaderModule::BackdropBlur => "backdrop_blur",
+                ShaderModule::Backdrop => "backdrop",
             }
         }
     }

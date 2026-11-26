@@ -948,6 +948,13 @@ float4 shadow_fragment(ShadowFragmentInput input): SV_TARGET {
         float element_distance = quad_sdf(input.position.xy, shadow.element_bounds,
                                           shadow.element_corner_radii);
         alpha *= saturate(0.5 - element_distance);
+    } else {
+        // A drop shadow belongs outside its element, including when the element
+        // has a translucent backdrop material. Without the cutout the glass
+        // samples its own solid shadow and white surfaces turn into gray slabs.
+        float element_distance = quad_sdf(input.position.xy, shadow.element_bounds,
+                                          shadow.element_corner_radii);
+        alpha *= saturate(0.5 + element_distance);
     }
 
     return input.color * float4(1., 1., 1., alpha);
@@ -1265,4 +1272,298 @@ float4 polychrome_sprite_fragment(PolychromeSpriteFragmentInput input): SV_Targe
     }
     color.a *= sprite.opacity * saturate(0.5 - distance);
     return color;
+}
+
+/*
+**
+**              DEVHUB: Backdrop filter (Liquid Glass)
+**
+** A backdrop batch copies the render target into `t_sprite`, shrinks it with
+** `backdrop_down` (a 5-tap dual-filter downsample per level), blurs the last
+** level with the separable `backdrop_blur`, and then `backdrop` composites each
+** region: refraction at the rim, saturate(), brightness(), rim lighting.
+** Every pass reads only inside `bd_src_clamp` so stale texels from earlier
+** frames never leak in.
+**
+*/
+
+cbuffer BackdropPassParams: register(b2) {
+    // Destination rectangle (pixels of the target) and the target's size.
+    float4 bd_dst_rect;
+    float2 bd_dst_size;
+    // Source texture size and the texel rectangle reads are clamped to (min.xy, max.zw).
+    float2 bd_src_size;
+    float4 bd_src_clamp;
+    // Blur direction in source texels, sigma in texels, tap radius.
+    float2 bd_dir;
+    float bd_sigma;
+    float bd_radius;
+    // Composite: device pixels per blurred texel.
+    float bd_level_scale;
+    float bd_pad;
+    // Texel position of the source's (0, 0): non-zero for a region-sized copy.
+    float2 bd_src_origin;
+    float2 bd_sharp_size;
+    float2 bd_sharp_origin;
+    float4 bd_sharp_clamp;
+};
+
+SamplerState s_backdrop: register(s1);
+Texture2D<float4> t_backdrop_sharp: register(t2);
+
+struct BackdropPassOutput {
+    float4 position: SV_Position;
+};
+
+BackdropPassOutput backdrop_pass_vertex_impl(uint vertex_id) {
+    float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
+    float2 position = bd_dst_rect.xy + unit_vertex * bd_dst_rect.zw;
+    BackdropPassOutput output;
+    output.position = float4(position / bd_dst_size * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
+    return output;
+}
+
+float4 backdrop_texel(float2 texel_pos) {
+    float2 p = clamp(texel_pos, bd_src_clamp.xy, bd_src_clamp.zw) - bd_src_origin;
+    return t_sprite.SampleLevel(s_backdrop, p / bd_src_size, 0);
+}
+
+BackdropPassOutput backdrop_down_vertex(uint vertex_id: SV_VertexID) {
+    return backdrop_pass_vertex_impl(vertex_id);
+}
+
+float4 backdrop_down_fragment(BackdropPassOutput input): SV_Target {
+    // The 2x2 block under this texel, plus four bilinear taps one source texel
+    // out on the diagonals (a 4x4 tent). Wide enough that scrolling text does
+    // not shimmer through the blur.
+    float2 c = input.position.xy * 2.0;
+    float4 sum = backdrop_texel(c) * 4.0;
+    sum += backdrop_texel(c + float2(-1.0, -1.0));
+    sum += backdrop_texel(c + float2(1.0, -1.0));
+    sum += backdrop_texel(c + float2(-1.0, 1.0));
+    sum += backdrop_texel(c + float2(1.0, 1.0));
+    return sum / 8.0;
+}
+
+BackdropPassOutput backdrop_blur_vertex(uint vertex_id: SV_VertexID) {
+    return backdrop_pass_vertex_impl(vertex_id);
+}
+
+float4 backdrop_blur_fragment(BackdropPassOutput input): SV_Target {
+    float2 c = input.position.xy;
+    float inv = -0.5 / (bd_sigma * bd_sigma);
+    float4 sum = backdrop_texel(c);
+    float total = 1.0;
+    // Pairs of taps merged into one bilinear fetch (half the samples).
+    [loop]
+    for (float i = 1.0; i <= bd_radius; i += 2.0) {
+        float w0 = exp(i * i * inv);
+        float w1 = exp((i + 1.0) * (i + 1.0) * inv);
+        float w = w0 + w1;
+        float o = i + w1 / max(w, 1e-6);
+        sum += (backdrop_texel(c + bd_dir * o) + backdrop_texel(c - bd_dir * o)) * w;
+        total += 2.0 * w;
+    }
+    return sum / total;
+}
+
+struct Backdrop {
+    uint order;
+    float opacity;
+    Bounds bounds;
+    Bounds content_mask;
+    Corners corner_radii;
+    float blur;
+    float saturation;
+    float brightness;
+    float bezel;
+    float refraction;
+    float dispersion;
+    float mask;
+    float4 light;
+    // (rim width, band whiteness, key light, fill light) / bubble: (-, -, reflection, caustic)
+    float4 rim;
+    // (magnification, recess shade / bubble edge, seam line, rim gloss)
+    float4 lens;
+    // (0 legacy / 1 Regular / 2 Clear, interaction, light theme, material scale)
+    float4 glass;
+};
+
+struct BackdropVertexOutput {
+    nointerpolation uint backdrop_id: TEXCOORD0;
+    float4 position: SV_Position;
+    float4 clip_distance: SV_ClipDistance;
+};
+
+struct BackdropFragmentInput {
+    nointerpolation uint backdrop_id: TEXCOORD0;
+    float4 position: SV_Position;
+};
+
+StructuredBuffer<Backdrop> backdrops: register(t1);
+
+BackdropVertexOutput backdrop_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_InstanceID) {
+    float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
+    uint id = batch_start_index + instance_id;
+    Backdrop b = backdrops[id];
+    BackdropVertexOutput output;
+    output.position = to_device_position(unit_vertex, b.bounds);
+    output.clip_distance = distance_from_clip_rect(unit_vertex, b.bounds, b.content_mask);
+    output.backdrop_id = id;
+    return output;
+}
+
+// Device pixel -> blurred texel position.
+float3 backdrop_sample(float2 device_pos) {
+    return backdrop_texel(device_pos / bd_level_scale).rgb;
+}
+
+float3 backdrop_optical_sample(float2 device_pos, float clarity) {
+    float2 p = clamp(device_pos, bd_sharp_clamp.xy, bd_sharp_clamp.zw);
+    float3 sharp = t_backdrop_sharp.SampleLevel(s_backdrop, (p - bd_sharp_origin) / bd_sharp_size, 0).rgb;
+    return lerp(backdrop_sample(device_pos), sharp, clarity);
+}
+
+// Outward normal of a rounded rectangle at `pt` (same construction as the
+// web lens map, so corners bend along the arc and the sides stay straight).
+float2 backdrop_normal(float2 pt, Bounds bounds, Corners corner_radii) {
+    float2 half_size = bounds.size / 2.0;
+    float2 ctp = pt - (bounds.origin + half_size);
+    float r = min(pick_corner_radius(ctp, corner_radii), min(half_size.x, half_size.y));
+    float2 q = abs(ctp) - (half_size - r);
+    float2 s = float2(ctp.x < 0.0 ? -1.0 : 1.0, ctp.y < 0.0 ? -1.0 : 1.0);
+    if (q.x > 0.0 && q.y > 0.0) {
+        return normalize(q) * s;
+    }
+    return q.x > q.y ? float2(s.x, 0.0) : float2(0.0, s.y);
+}
+
+#include "liquid_glass.hlsl"
+
+float4 backdrop_fragment(BackdropFragmentInput input): SV_Target {
+    Backdrop b = backdrops[input.backdrop_id];
+    float2 p = input.position.xy;
+    float distance = quad_sdf(p, b.bounds, b.corner_radii);
+    float cover = saturate(0.5 - distance) * b.opacity;
+    if (b.mask > 0.5) {
+        // Scroll-edge fades (the web's mask-image stops), measured from the edge.
+        float t = saturate((p.y - b.bounds.origin.y) / max(b.bounds.size.y, 1.0));
+        if (b.mask > 1.5) {
+            t = 1.0 - t;
+            cover *= t < 0.6 ? 1.0 : lerp(1.0, 0.0, (t - 0.6) / 0.4);
+        } else if (t < 0.38) {
+        } else if (t < 0.62) {
+            cover *= lerp(1.0, 0.55, (t - 0.38) / 0.24);
+        } else if (t < 0.82) {
+            cover *= lerp(0.55, 0.2, (t - 0.62) / 0.2);
+        } else {
+            cover *= lerp(0.2, 0.0, (t - 0.82) / 0.18);
+        }
+    }
+    if (cover <= 0.0) {
+        discard;
+    }
+
+    if (b.glass.x > 0.5) {
+        return float4(liquid_glass_material(b, p, distance), cover);
+    }
+
+    float3 color;
+    float2 n = float2(0.0, 0.0);
+    float t = 1.0;
+    float2 center = b.bounds.origin + b.bounds.size / 2.0;
+    // Bubble lens: magnify around the centre, then bend hard in the rim band
+    // (the web lens map: (1-t)^2.2 instead of the glass rim's (1-t)^2.4).
+    float zoom = max(b.lens.x, 1.0);
+    bool bubble = zoom > 1.001;
+    float2 base = bubble ? center + (p - center) / zoom : p;
+    if (b.bezel > 0.5) {
+        t = saturate(-distance / b.bezel);
+        n = backdrop_normal(p, b.bounds, b.corner_radii);
+        float m = bubble
+            ? pow(1.0 - t, 2.2) * (0.4 + 0.6 * min(1.0, t * 5.0))
+            : pow(1.0 - t, 2.4) * (0.35 + 0.65 * min(1.0, t * 6.0));
+        float shift = b.refraction * 0.5 * m;
+        // Total displacement: the sample is taken at `p - d`.
+        float2 d = (p - base) + n * shift;
+        // The curved lip is clear glass; only the flat interior is frosted.
+        // Bending an already heavily blurred image erases the optical effect.
+        float clarity = (1.0 - smoothstep(0.0, 0.85, t)) * 0.9;
+        if (length(d) * b.dispersion > 0.35) {
+            color.r = backdrop_optical_sample(p - d, clarity).r;
+            color.g = backdrop_optical_sample(p - d * (1.0 - b.dispersion * 0.5), clarity).g;
+            color.b = backdrop_optical_sample(p - d * (1.0 - b.dispersion), clarity).b;
+        } else {
+            color = backdrop_optical_sample(p - d, clarity);
+        }
+    } else {
+        color = backdrop_sample(base);
+    }
+
+    // CSS saturate() and brightness(), in that order, on sRGB values.
+    float s = b.saturation;
+    float3x3 sat = float3x3(
+        0.213 + 0.787 * s, 0.715 - 0.715 * s, 0.072 - 0.072 * s,
+        0.213 - 0.213 * s, 0.715 + 0.285 * s, 0.072 - 0.072 * s,
+        0.213 - 0.213 * s, 0.715 - 0.715 * s, 0.072 + 0.928 * s);
+    color = saturate(mul(sat, color) * b.brightness);
+
+    // Rim light: a specular line on the edges that face the light (top left),
+    // a dimmer one opposite, a soft inner glow, and shade at the bottom.
+    if (b.bezel > 0.5 && any(b.light > 0.0)) {
+        float2 l = float2(-0.45, -0.89);
+        float dir = dot(n, l);
+        float top = max(dir, 0.0);
+        float bottom = max(-dir, 0.0);
+        float depth = max(-distance, 0.0);
+        float edge = depth < 7.0 ? exp(-depth / 1.3) : 0.0;
+        float spec = b.light.x * top * sqrt(top) * edge + b.light.y * bottom * sqrt(bottom) * edge;
+        float glow = b.light.z * top * top * pow(1.0 - t, 2.2);
+        float white = saturate(spec + glow);
+        float shade = b.light.w * bottom * (1.0 - t) * (1.0 - t);
+        color = (color * (1.0 - white) + white) * (1.0 - shade);
+    }
+
+    float depth = max(-distance, 0.0);
+    float3 ink = float3(0.078, 0.118, 0.235);
+    if (b.rim.x > 0.5 || bubble) {
+        float2 nr = backdrop_normal(p, b.bounds, b.corner_radii);
+        float top = max(-nr.y, 0.0);
+        float bot = max(nr.y, 0.0);
+        float lw = max(1.0, b.rim.x * 0.3);
+        if (bubble) {
+            // A glass bubble: studio reflection at the top left, light gathered
+            // at the bottom, a dark Fresnel edge and a bright lip on top.
+            float2 uv = (p - b.bounds.origin) / max(b.bounds.size, float2(1.0, 1.0));
+            float spec = saturate(1.0 - length((uv - float2(0.28, 0.22)) / float2(0.38, 0.44)) / 0.72);
+            float caus = saturate(1.0 - length((uv - float2(0.56, 1.08)) / float2(0.64, 0.46)) / 0.74);
+            color = lerp(color, float3(1.0, 1.0, 1.0), saturate(spec * b.rim.z + caus * b.rim.w));
+            float edge = exp(-depth / max(1.5, b.bezel * 0.16));
+            color = lerp(color, ink, edge * b.lens.y);
+            float lip = saturate(1.0 - depth / 1.5);
+            color = lerp(color, float3(1.0, 1.0, 1.0), lip * (0.85 * sqrt(top) + 0.35 * sqrt(bot)) * b.rim.z);
+        } else {
+            // Continuous curved glass, rather than a constant white bevel
+            // and a dark seam. Fresnel reflection increases toward the edge.
+            float w = b.rim.x;
+            float curve = exp(-depth / max(w, 1.0));
+            float fresnel = pow(curve, 3.0);
+            float key = pow(max(dot(nr, normalize(float2(-0.6, -0.8))), 0.0), 4.0);
+            float fill = pow(max(dot(nr, normalize(float2(0.6, 0.8))), 0.0), 5.0);
+            float reflection = fresnel * (b.rim.y + b.lens.w * key);
+            color = lerp(color, float3(1.0, 1.0, 1.0), saturate(reflection));
+            float caustic = exp(-pow((depth - w * 1.1) / max(w * 0.55, 1.0), 2.0));
+            color += float3(0.85, 0.94, 1.0) * caustic * fill * b.rim.w * 0.28;
+            color *= 1.0 - b.lens.y * curve * (1.0 - key) * 0.25;
+            float lip = saturate(1.0 - depth / lw);
+            color = lerp(color, float3(1.0, 1.0, 1.0), saturate(lip * (b.rim.z * sqrt(top) + b.rim.w * sqrt(bot))));
+            // A broad, faint glass sheen across the window (CSS: 112deg, peak at 47%).
+            float2 dir = float2(0.927, 0.375);
+            float len = abs(b.bounds.size.x * dir.x) + abs(b.bounds.size.y * dir.y);
+            float tt = 0.5 + dot(p - center, dir) / max(len, 1.0);
+            float sh = saturate(1.0 - abs(tt - 0.47) / 0.1);
+            color = lerp(color, float3(1.0, 1.0, 1.0), sh * b.rim.y * 0.4);
+        }
+    }
+    return float4(color, cover);
 }

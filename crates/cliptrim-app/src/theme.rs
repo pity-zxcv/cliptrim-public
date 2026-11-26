@@ -12,51 +12,64 @@
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::{App, FontWeight, Hsla, Pixels, Rgba, WindowAppearance, px};
 
-/// 画面の配色。モックの `:root` と `:root[data-theme="light"]`。
+/// 画面の配色。frost-v2.html の `.mock` / `.mock[data-theme="light"]` の CSS 変数。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Palette {
     pub dark: bool,
-    // グラファイトの段
-    pub deep: Hsla,
-    pub window: Hsla,
-    pub sidebar: Hsla,
-    pub elevated: Hsla,
+    // Frost の CSS 変数（`--glass-2` → `glass_2`）
+    pub bg: Hsla,
+    pub amb_opacity: f32,
+    pub glass: Hsla,
+    pub glass_2: Hsla,
+    pub glass_hi: Hsla,
+    pub inv: Hsla,
+    pub inv_fg: Hsla,
+    pub orb_a: Hsla,
+    pub orb_b: Hsla,
+    pub glass_line: Hsla,
     pub fill: Hsla,
     pub fill_2: Hsla,
     pub fill_3: Hsla,
-    pub separator: Hsla,
-    // 文字は 3 役だけ
+    pub sep: Hsla,
     pub label: Hsla,
     pub label_2: Hsla,
     pub label_3: Hsla,
     pub primary_bg: Hsla,
-    pub primary_hover: Hsla,
     pub primary_fg: Hsla,
+    pub primary_hover: Hsla,
     pub trim: Hsla,
-    pub trim_fg: Hsla,
     pub trim_text: Hsla,
-    pub red: Hsla,
     pub green: Hsla,
+    pub red: Hsla,
     pub dim: Hsla,
     pub wave: Hsla,
     pub wave_in: Hsla,
-    /// `--float` の 1px 線（ダークは線だけ、ライトは線 + 影）。
-    pub float_line: Hsla,
-    /// `--float` の影（ライトのみ。ダークは透明）。
+    pub grain_opacity: f32,
+    // グラデーション・影など CSS 変数 1 つに写せないもの
+    pub trim_fg: Hsla,
+    /// ガラス面の下影（`.glass` の `0 12px 32px`）。
+    pub panel_shadow: Hsla,
+    /// 浮く部品の影（`--float`）。
     pub float_shadow: Hsla,
-    // 以下はモックの CSS に直書きされている色（トークン化して名前を付けた）
+    /// `--float` / `--frame` の 1px 線。
+    pub float_line: Hsla,
     /// 映像の下地（`.video { background: #000 }`）。
     pub video_bg: Hsla,
     /// 閉じるボタンのホバー（`#c42b1c`）。
     pub close_hover: Hsla,
-    /// 色の上の文字（危険ボタン・通知の印・範囲番号。`#fff`）。
+    /// 色の上の文字（`#fff`）。
     pub on_color: Hsla,
-    /// 選んでいない範囲の枠（`rgba(255,255,255,.72)` / ライト `rgba(23,23,23,.6)`）。
+    /// 選んでいない範囲の枠。
     pub ring_other: Hsla,
     /// 端のつまみの溝（`rgba(0,0,0,.5)`）。
     pub grip: Hsla,
-    /// 再生位置の縁（`rgba(0,0,0,.35)`）。
+    /// 再生位置の縁（ガラス面の色）。
     pub playhead_ring: Hsla,
+    // 旧モック v3 の名前。残っている参照を Frost の対応トークンへ橋渡しする。
+    pub window: Hsla,
+    pub sidebar: Hsla,
+    pub elevated: Hsla,
+    pub separator: Hsla,
 }
 
 /// `#rrggbb`。
@@ -83,74 +96,106 @@ pub fn rgba(r: u8, g: u8, b: u8, a: f32) -> Hsla {
 
 impl Palette {
     pub fn dark() -> Self {
+        let bg = hex(0x08080a);
+        let glass = rgba(24, 24, 27, 0.52);
+        let glass_2 = rgba(40, 40, 44, 0.62);
+        let sep = rgba(255, 255, 255, 0.07);
         Self {
             dark: true,
-            deep: hex(0x0f0f10),
-            window: hex(0x141415),
-            sidebar: hex(0x19191b),
-            elevated: hex(0x232325),
+            bg,
+            amb_opacity: 0.75,
+            glass,
+            glass_2,
+            glass_hi: rgba(255, 255, 255, 0.16),
+            inv: hex(0xf5f5f7),
+            inv_fg: hex(0x0a0a0b),
+            orb_a: rgba(255, 255, 255, 0.10),
+            orb_b: rgba(255, 255, 255, 0.05),
+            glass_line: rgba(255, 255, 255, 0.08),
             fill: rgba(255, 255, 255, 0.05),
-            fill_2: rgba(255, 255, 255, 0.08),
-            fill_3: rgba(255, 255, 255, 0.12),
-            separator: rgba(237, 237, 237, 0.08),
-            label: hex(0xededed),
-            label_2: hex(0xa1a1a6),
-            label_3: hex(0x85858b),
-            primary_bg: hex(0xededed),
-            primary_hover: hex(0xd9d9dc),
-            primary_fg: hex(0x141415),
+            fill_2: rgba(255, 255, 255, 0.09),
+            fill_3: rgba(255, 255, 255, 0.14),
+            sep,
+            label: hex(0xf5f5f7),
+            label_2: rgba(245, 245, 247, 0.64),
+            label_3: rgba(245, 245, 247, 0.42),
+            primary_bg: hex(0xf5f5f7),
+            primary_fg: hex(0x0a0a0b),
+            primary_hover: hex(0xffffff),
             trim: hex(0xffd60a),
-            trim_fg: hex(0x1a1400),
             trim_text: hex(0xffd60a),
-            red: hex(0xe5484d),
             green: hex(0x4cc38a),
-            dim: rgba(0, 0, 0, 0.62),
-            wave: rgba(237, 237, 237, 0.18),
-            wave_in: rgba(237, 237, 237, 0.78),
-            float_line: rgba(237, 237, 237, 0.1),
-            float_shadow: rgba(0, 0, 0, 0.0),
+            red: hex(0xff5f57),
+            dim: rgba(0, 0, 0, 0.5),
+            wave: rgba(255, 255, 255, 0.18),
+            wave_in: rgba(255, 255, 255, 0.82),
+            grain_opacity: 0.06,
+            trim_fg: hex(0x1a1400),
+            panel_shadow: rgba(0, 0, 0, 0.10),
+            float_shadow: rgba(0, 0, 0, 0.45),
+            float_line: rgba(255, 255, 255, 0.08),
             video_bg: hex(0x000000),
             close_hover: hex(0xc42b1c),
             on_color: hex(0xffffff),
             ring_other: rgba(255, 255, 255, 0.72),
             grip: rgba(0, 0, 0, 0.5),
-            playhead_ring: rgba(0, 0, 0, 0.35),
+            playhead_ring: glass_2,
+            window: bg,
+            sidebar: glass,
+            elevated: glass_2,
+            separator: sep,
         }
     }
 
     pub fn light() -> Self {
+        let bg = hex(0xe7e7ea);
+        let glass = rgba(255, 255, 255, 0.52);
+        let glass_2 = rgba(255, 255, 255, 0.78);
+        let sep = rgba(0, 0, 0, 0.07);
         Self {
             dark: false,
-            deep: hex(0xf4f4f5),
-            window: hex(0xfafafa),
-            sidebar: hex(0xffffff),
-            elevated: hex(0xffffff),
+            bg,
+            amb_opacity: 0.38,
+            glass,
+            glass_2,
+            glass_hi: rgba(255, 255, 255, 0.95),
+            inv: hex(0x0b0b0c),
+            inv_fg: hex(0xffffff),
+            orb_a: rgba(255, 255, 255, 0.9),
+            orb_b: rgba(255, 255, 255, 0.6),
+            glass_line: rgba(0, 0, 0, 0.06),
             fill: rgba(0, 0, 0, 0.035),
             fill_2: rgba(0, 0, 0, 0.06),
-            fill_3: rgba(0, 0, 0, 0.09),
-            separator: rgba(23, 23, 23, 0.08),
-            label: hex(0x171717),
-            label_2: hex(0x525252),
-            label_3: hex(0x737373),
-            primary_bg: hex(0x171717),
-            primary_hover: hex(0x2e2e2e),
+            fill_3: rgba(0, 0, 0, 0.1),
+            sep,
+            label: hex(0x0b0b0c),
+            label_2: rgba(11, 11, 12, 0.6),
+            label_3: rgba(11, 11, 12, 0.42),
+            primary_bg: hex(0x0b0b0c),
             primary_fg: hex(0xffffff),
-            trim: hex(0xf2b705),
-            trim_fg: hex(0x1a1400),
-            trim_text: hex(0xa16207),
-            red: hex(0xdc2626),
+            primary_hover: hex(0x26262a),
+            trim: hex(0xf5b800),
+            trim_text: hex(0x9a6700),
             green: hex(0x16a34a),
-            dim: rgba(250, 250, 250, 0.66),
-            wave: rgba(23, 23, 23, 0.18),
-            wave_in: rgba(23, 23, 23, 0.72),
-            float_line: rgba(23, 23, 23, 0.06),
-            float_shadow: rgba(0, 0, 0, 0.06),
+            red: hex(0xe5484d),
+            dim: rgba(255, 255, 255, 0.55),
+            wave: rgba(0, 0, 0, 0.16),
+            wave_in: rgba(0, 0, 0, 0.72),
+            grain_opacity: 0.045,
+            trim_fg: hex(0x1a1400),
+            panel_shadow: rgba(0, 0, 0, 0.10),
+            float_shadow: rgba(0, 0, 0, 0.12),
+            float_line: rgba(0, 0, 0, 0.06),
             video_bg: hex(0x000000),
             close_hover: hex(0xc42b1c),
             on_color: hex(0xffffff),
             ring_other: rgba(23, 23, 23, 0.6),
             grip: rgba(0, 0, 0, 0.5),
-            playhead_ring: rgba(0, 0, 0, 0.35),
+            playhead_ring: glass_2,
+            window: bg,
+            sidebar: glass,
+            elevated: glass_2,
+            separator: sep,
         }
     }
 
@@ -161,7 +206,6 @@ impl Palette {
         }
     }
 }
-
 /// 2 色の線形補間（ホバーの色の移り変わり）。
 pub fn mix(a: Hsla, b: Hsla, k: f32) -> Hsla {
     let k = k.clamp(0.0, 1.0);
@@ -204,6 +248,8 @@ pub const T13: Pixels = px(13.);
 pub const T14: Pixels = px(14.);
 pub const T16: Pixels = px(16.);
 pub const T20: Pixels = px(20.);
+pub const T48: Pixels = px(48.);
+pub const W300: FontWeight = FontWeight::LIGHT;
 pub const W400: FontWeight = FontWeight::NORMAL;
 pub const W500: FontWeight = FontWeight::MEDIUM;
 pub const FONT: &str = "Segoe UI Variable Text";
@@ -217,6 +263,8 @@ pub const R6: Pixels = px(6.);
 pub const R8: Pixels = px(8.);
 pub const R10: Pixels = px(10.);
 pub const R12: Pixels = px(12.);
+pub const R16: Pixels = px(16.);
+pub const R20: Pixels = px(20.);
 
 // ---- 動き ----
 /// 色・面の変化（`--t-fast`）。
@@ -286,7 +334,7 @@ pub fn apply(pal: &Palette, cx: &mut App) {
     Theme::update(cx, move |theme: &mut Theme| {
         theme.shadow = false;
         theme.radius = R8;
-        theme.radius_lg = R12;
+        theme.radius_lg = R20;
         theme.font_size = T13;
         theme.mono_font_size = T12;
         theme.font_family = FONT.into();
