@@ -839,6 +839,10 @@ impl AppView {
         let entity2 = entity.clone();
         let (t, seed) = (self.m.t, self.m.rec().map(|r| r.seed).unwrap_or(1));
         let active = self.player.is_active();
+        // 合成映像の角は、下に見えている ambient 背景と同じ色で覆う。
+        // ここで get しても同じキーならキャッシュ済みを返すだけで、root の背景と共有される。
+        let real = self.player.frame().map(|f| (f.width, f.height, f.bgra));
+        let ambient = self.ambient.get(t, seed, real, &p, self.glass);
         let video = canvas(
             move |b, _, cx| {
                 // 16:9 で収める（`.video { aspect-ratio: 16/9; height: 100%; max-width: 100% }`）。
@@ -904,7 +908,11 @@ impl AppView {
                     window.paint_quad(fill(rect, p.video_bg).corner_radii(theme::R16));
                 } else {
                     paint::paint_frame(window, rect, t, seed);
-                    paint::paint_corner_masks(window, rect, 16.0, p.bg);
+                    if let Some(img) = &ambient {
+                        paint::paint_corner_masks_ambient(window, rect, 16.0, img);
+                    } else {
+                        paint::paint_corner_masks(window, rect, 16.0, p.bg);
+                    }
                 }
             },
         )

@@ -48,6 +48,10 @@ Device HUB の GPUI 移植から写した。`gpui-pre` 側は `Scene` に `Backd
 `backdrop_down` / `backdrop_blur` / `backdrop` シェーダーでその primitive を描く。
 屈折やレンズのパラメーターも上流実装には残るが、ClipTrim は blur / saturation と縁の光だけを使う。
 
+`src/gpu_timer.rs` は計測専用で、通常は何もしない。`DEVHUB_GPUI_GPUTIME=1` のときだけ
+D3D11 timestamp query を回し、60 フレームごと（`DEVHUB_GPUI_GPUTIME_FRAMES` で変更可）に
+frame / backdrop の GPU 時間を stderr へ出す。
+
 対象ファイル:
 - `gpui-pre`: `src/scene.rs`・`src/style.rs`・`src/window.rs`・`src/elements/div.rs`
 - `gpui-pre-windows`: `build.rs`・`src/directx_renderer.rs`・`src/shaders.hlsl`・追加の

@@ -3,8 +3,8 @@
 //!
 //! 使い方: cliptrim-app [--dir <リプレイのフォルダー>] [--fake]
 //!                      [--theme dark|light] [--scene review|ready|multi|tidy|empty]
-//!                      [--preview-at 0.45] [--hover 0.8] [--pop learn|keys] [--no-mpv] [--open N]
-//!                      [--background] [--size 1440x900] [--pos X,Y]
+//!                      [--preview-at 0.45] [--pause-at 0.5] [--play-at 0.5] [--hover 0.8] [--pop learn|keys] [--no-mpv] [--open N]
+//!                      [--background] [--size 1440x900] [--pos X,Y] [--maximized]
 //!                      [--bench out.json] [--exit-after-bench]
 //!
 //! - データ置き場は `%LOCALAPPDATA%\ClipTrim`（`CLIPTRIM_DATA_DIR` で差し替え）。C# 版の
@@ -56,6 +56,8 @@ fn parse_args() -> (Options, Launch) {
                 }
             }
             "--preview-at" => o.preview_at = args.next().and_then(|s| s.parse().ok()),
+            "--pause-at" => o.pause_at = args.next().and_then(|s| s.parse().ok()),
+            "--play-at" => o.play_at = args.next().and_then(|s| s.parse().ok()),
             "--hover" => o.hover = args.next().and_then(|s| s.parse().ok()),
             "--pop" => {
                 o.pop = match args.next().as_deref() {
@@ -74,6 +76,7 @@ fn parse_args() -> (Options, Launch) {
             }
             "--open" => o.open = args.next().and_then(|s| s.parse().ok()),
             "--background" => o.background = true,
+            "--maximized" => o.maximized = true,
             "--bench" => o.bench = args.next().map(PathBuf::from),
             "--exit-after-bench" => o.exit_after_bench = true,
             "--size" => {
@@ -134,8 +137,13 @@ fn main() {
                 Some((x, y)) => Bounds::new(point(px(x), px(y)), size),
                 None => Bounds::centered(None, size, cx),
             };
+            let initial_bounds = if opts.maximized {
+                WindowBounds::Maximized(bounds)
+            } else {
+                WindowBounds::Windowed(bounds)
+            };
             let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_bounds: Some(initial_bounds),
                 window_min_size: Some(gpui_kit::size(px(960.), px(640.))),
                 focus: !opts.background,
                 ..TitleBar::window_options()

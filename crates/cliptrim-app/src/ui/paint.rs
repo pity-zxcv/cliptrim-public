@@ -142,6 +142,11 @@ pub fn paint_frame(window: &mut Window, b: Bounds<Pixels>, t: f64, seed: u32) {
 /// bounds の四隅を、半径 r の角丸の外側だけ color で塗る。
 /// GPUI の content mask は矩形だけなので、画像・合成映像の角丸はこれで作る。
 pub fn paint_corner_masks(window: &mut Window, b: Bounds<Pixels>, r: f32, color: Hsla) {
+    paint_corner_masks_with(window, b, r, [color; 4]);
+}
+
+/// 角ごとに色を変える角の覆い。順番は左上・右上・右下・左下。
+pub fn paint_corner_masks_with(window: &mut Window, b: Bounds<Pixels>, r: f32, colors: [Hsla; 4]) {
     let (x0, y0) = (f32::from(b.origin.x), f32::from(b.origin.y));
     let (x1, y1) = (x0 + f32::from(b.size.width), y0 + f32::from(b.size.height));
     // (角, 円弧の始点, 円弧の終点)
@@ -151,7 +156,7 @@ pub fn paint_corner_masks(window: &mut Window, b: Bounds<Pixels>, r: f32, color:
         ((x1, y1), (x1 - r, y1), (x1, y1 - r)),
         ((x0, y1), (x0, y1 - r), (x0 + r, y1)),
     ];
-    for (c, a, z) in corners {
+    for ((c, a, z), color) in corners.into_iter().zip(colors) {
         let mut pb = PathBuilder::fill();
         pb.move_to(point(px(c.0), px(c.1)));
         pb.line_to(point(px(a.0), px(a.1)));
@@ -167,6 +172,73 @@ pub fn paint_corner_masks(window: &mut Window, b: Bounds<Pixels>, r: f32, color:
             window.paint_path(path, color);
         }
     }
+}
+
+/// Frost の ambient 背景に合わせた色で角を覆う。
+///
+/// 角丸の外側は窓の地色ではなく、映像から作った霞・光・ヴィネットが見える場所。
+/// 低解像度の ambient は局所的にほぼ一色なので、角ごとに 5×5 平均を取って
+/// 覆いへ使う。これでライトでも角だけ白い島にならない。
+pub fn paint_corner_masks_ambient(
+    window: &mut Window,
+    b: Bounds<Pixels>,
+    r: f32,
+    img: &Arc<RenderImage>,
+) {
+    let Some(bytes) = img.as_bytes(0) else {
+        return;
+    };
+    let size = img.size(0);
+    let (iw, ih) = (i32::from(size.width), i32::from(size.height));
+    if iw <= 0 || ih <= 0 {
+        return;
+    }
+    let viewport = window.viewport_size();
+    let (vw, vh) = (f32::from(viewport.width), f32::from(viewport.height));
+    if vw <= 0.0 || vh <= 0.0 {
+        return;
+    }
+    let (x0, y0) = (f32::from(b.origin.x), f32::from(b.origin.y));
+    let (x1, y1) = (x0 + f32::from(b.size.width), y0 + f32::from(b.size.height));
+    let sample = |x: f32, y: f32| {
+        // background::layer は窓を 12% だけ外へ広げた 1.24 倍の矩形へ描く。
+        let u = ((x + vw * 0.12) / (vw * 1.24) * (iw - 1) as f32).round() as i32;
+        let v = ((y + vh * 0.12) / (vh * 1.24) * (ih - 1) as f32).round() as i32;
+        let mut acc = [0usize; 3];
+        let mut n = 0usize;
+        for yy in v - 2..=v + 2 {
+            for xx in u - 2..=u + 2 {
+                if (0..iw).contains(&xx) && (0..ih).contains(&yy) {
+                    let i = (yy as usize * iw as usize + xx as usize) * 4;
+                    if i + 3 < bytes.len() {
+                        // RenderImage は BGRA。
+                        acc[0] += bytes[i + 2] as usize;
+                        acc[1] += bytes[i + 1] as usize;
+                        acc[2] += bytes[i] as usize;
+                        n += 1;
+                    }
+                }
+            }
+        }
+        if n == 0 {
+            return theme::rgba(0, 0, 0, 1.0);
+        }
+        theme::rgba(
+            (acc[0] / n) as u8,
+            (acc[1] / n) as u8,
+            (acc[2] / n) as u8,
+            1.0,
+        )
+    };
+    // 角そのものではなく、覆いが実際に見える帯の中央付近を読む。
+    let k = r * 0.28;
+    let colors = [
+        sample(x0 + k, y0 + k),
+        sample(x1 - k, y0 + k),
+        sample(x1 - k, y1 - k),
+        sample(x0 + k, y1 - k),
+    ];
+    paint_corner_masks_with(window, b, r, colors);
 }
 
 // ---- アイコン（モックの SVG を写したもの。16 などの箱の座標で書く） ----

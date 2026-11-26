@@ -61,12 +61,18 @@ pub struct Options {
     pub dark: Option<bool>,
     pub scene: Scene,
     pub background: bool,
+    /// 最大化で開く（GPU 計測用。restore サイズは `size`）。
+    pub maximized: bool,
     pub size: (f32, f32),
     pub pos: Option<(f32, f32)>,
     pub bench: Option<PathBuf>,
     pub exit_after_bench: bool,
     /// 確認再生の進みを止める（スクリーンショット用）。
     pub preview_at: Option<f64>,
+    /// 録画を開いたあと、この割合の位置へシークして止める（GPU 計測用）。
+    pub pause_at: Option<f64>,
+    /// 録画を開いたあと、この割合の位置から通常再生する（GPU 計測用）。
+    pub play_at: Option<f64>,
     /// mpv を使わず合成の映像だけにする。
     pub no_mpv: bool,
     /// Some(true/false) でガラスのオン/オフを固定。None は設定。
@@ -247,6 +253,17 @@ impl AppView {
         }
         if let Some(i) = self.opts.open {
             self.m.open(i);
+        }
+        if let Some(f) = self.opts.pause_at {
+            // 自動の確認再生を抑え、停止中の映像だけを出す。
+            self.m.freeze_frame_at_fraction(f);
+        }
+        if let Some(f) = self.opts.play_at {
+            // 確認再生は終わらないうちに止まってしまうので、計測は通常再生にする。
+            self.m.finish_preview_now();
+            let t = self.m.dur() * f.clamp(0.0, 1.0);
+            self.m.seek(t);
+            self.m.toggle_play();
         }
         self.flush();
     }

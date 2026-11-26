@@ -23,6 +23,7 @@ struct FrameQueries {
 }
 
 pub(crate) struct GpuTimer {
+    report_every: usize,
     in_flight: VecDeque<FrameQueries>,
     pool: Vec<FrameQueries>,
     current: Option<FrameQueries>,
@@ -56,7 +57,11 @@ fn read<T: Default>(context: &ID3D11DeviceContext, q: &ID3D11Query) -> Option<T>
 impl GpuTimer {
     pub(crate) fn from_env() -> Option<Self> {
         std::env::var_os("DEVHUB_GPUI_GPUTIME")?;
-        Some(Self { in_flight: VecDeque::new(), pool: Vec::new(), current: None, frame_ms: Vec::new(), backdrop_ms: Vec::new(), batches: 0 })
+        let report_every = std::env::var("DEVHUB_GPUI_GPUTIME_FRAMES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(REPORT_EVERY);
+        Some(Self { report_every, in_flight: VecDeque::new(), pool: Vec::new(), current: None, frame_ms: Vec::new(), backdrop_ms: Vec::new(), batches: 0 })
     }
 
     pub(crate) fn begin_frame(&mut self, device: &ID3D11Device, context: &ID3D11DeviceContext) {
@@ -131,17 +136,18 @@ impl GpuTimer {
             }
             self.pool.push(frame);
         }
-        if self.frame_ms.len() >= REPORT_EVERY {
+        if self.frame_ms.len() >= self.report_every {
             let stats = |v: &mut Vec<f32>| {
+                let avg = v.iter().sum::<f32>() / v.len() as f32;
                 v.sort_by(|a, b| a.total_cmp(b));
                 let at = |p: f32| v[((v.len() - 1) as f32 * p) as usize];
-                (at(0.5), at(0.95), *v.last().unwrap())
+                (avg, at(0.5), at(0.95), *v.last().unwrap())
             };
             let n = self.frame_ms.len();
-            let (f50, f95, fmax) = stats(&mut self.frame_ms);
-            let (b50, b95, _) = stats(&mut self.backdrop_ms);
+            let (favg, f50, f95, fmax) = stats(&mut self.frame_ms);
+            let (bavg, b50, b95, bmax) = stats(&mut self.backdrop_ms);
             eprintln!(
-                "GPUTIME frames={n} frame p50={f50:.3}ms p95={f95:.3}ms max={fmax:.3}ms backdrop p50={b50:.3}ms p95={b95:.3}ms batches/frame={:.1}",
+                "GPUTIME frames={n} frame avg={favg:.3}ms p50={f50:.3}ms p95={f95:.3}ms max={fmax:.3}ms backdrop avg={bavg:.3}ms p50={b50:.3}ms p95={b95:.3}ms max={bmax:.3}ms batches/frame={:.1}",
                 self.batches as f32 / n as f32
             );
             self.frame_ms.clear();

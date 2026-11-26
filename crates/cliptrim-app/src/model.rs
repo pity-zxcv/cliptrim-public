@@ -919,6 +919,12 @@ impl Model {
         self.confirmed = self.rec().map(|r| r.ranges.clone()).unwrap_or_default();
     }
 
+    /// 計測用に、確認再生の自動表示を止めて指定割合の静止画へ移す。
+    pub fn freeze_frame_at_fraction(&mut self, f: f64) {
+        self.preview_at = None;
+        self.seek(self.dur() * f.clamp(0.0, 1.0));
+    }
+
     /// 進行中の確認再生を止める（済んだ確認は消さない）。プレーヤーは止めて速度を戻す。
     fn stop_preview(&mut self) {
         self.preview_at = None;
