@@ -1,12 +1,14 @@
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
 use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Serialize;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 
 use crate::blend::{Blender, PreparedFrame};
 use crate::decoder::{DecodedFrame, Decoder};
@@ -61,6 +63,14 @@ pub struct RunReport {
     pub copy_inputs: u64,
     pub direct_inputs: u64,
     pub output_path: Option<String>,
+    pub startup_seconds: f64,
+    pub input_seconds: f64,
+    pub decoder_drain_seconds: f64,
+    pub encoder_finalize_seconds: f64,
+    pub encoder_queue_blocked_seconds: f64,
+    pub encoder_name: Option<String>,
+    pub codec_api_log: Option<String>,
+    pub measured_output_bitrate_mbps: Option<f64>,
 }
 
 struct Outcome {
@@ -69,6 +79,32 @@ struct Outcome {
     copy_inputs: u64,
     direct_inputs: u64,
     output_path: Option<PathBuf>,
+    startup_seconds: f64,
+    input_seconds: f64,
+    decoder_drain_seconds: f64,
+    encoder_finalize_seconds: f64,
+    encoder_queue_blocked_seconds: f64,
+    encoder_name: Option<String>,
+    codec_api_log: Option<String>,
+}
+
+impl Outcome {
+    fn bare(input_frames: usize) -> Self {
+        Self {
+            input_frames,
+            output_frames: 0,
+            copy_inputs: 0,
+            direct_inputs: 0,
+            output_path: None,
+            startup_seconds: 0.0,
+            input_seconds: 0.0,
+            decoder_drain_seconds: 0.0,
+            encoder_finalize_seconds: 0.0,
+            encoder_queue_blocked_seconds: 0.0,
+            encoder_name: None,
+            codec_api_log: None,
+        }
+    }
 }
 
 pub fn run_all(
@@ -76,6 +112,7 @@ pub fn run_all(
     iterations: usize,
     artifact_dir: &Path,
     max_frames: Option<usize>,
+    suite: &str,
 ) -> Result<BenchReport> {
     let gpu = Gpu::create()?;
     let probe_decoder = Decoder::new(
@@ -93,6 +130,19 @@ pub fn run_all(
         inputs: inputs.iter().map(input_report).collect(),
         runs: Vec::new(),
     };
+    if suite != "original" {
+        run_extended_matrix(
+            &gpu,
+            inputs,
+            iterations,
+            artifact_dir,
+            max_frames,
+            suite == "software",
+            &mut report,
+        );
+        return Ok(report);
+    }
+
     let encoders = ["hevc", "h264"];
     let resolutions = [
         (inputs[0].width, inputs[0].height, "native"),
@@ -151,7 +201,12 @@ pub fn run_all(
                         &config,
                         artifact_dir,
                         |g, i, dir| {
-                            run_blend(g, i, Some((codec, w, h, out.clone(), dir)), max_frames)
+                            run_blend(
+                                g,
+                                i,
+                                Some((codec, w, h, out.clone(), dir, EncodeMode::HardwareSync)),
+                                max_frames,
+                            )
                         },
                     ));
                 }
@@ -159,6 +214,98 @@ pub fn run_all(
         }
     }
     Ok(report)
+}
+
+fn run_extended_matrix(
+    gpu: &Gpu,
+    inputs: &[VideoInput],
+    iterations: usize,
+    artifact_dir: &Path,
+    max_frames: Option<usize>,
+    software_only: bool,
+    report: &mut BenchReport,
+) {
+    for input in inputs {
+        for iteration in 0..iterations {
+            if !software_only {
+                report.runs.push(measure(
+                    gpu,
+                    input,
+                    iteration,
+                    "A",
+                    "decode-only-60s",
+                    artifact_dir,
+                    |g, i, _| run_decode_only(g, i, false, max_frames),
+                ));
+                report.runs.push(measure(
+                    gpu,
+                    input,
+                    iteration,
+                    "D",
+                    "decode-readback-60s",
+                    artifact_dir,
+                    |g, i, _| run_decode_only(g, i, true, max_frames),
+                ));
+                report.runs.push(measure(
+                    gpu,
+                    input,
+                    iteration,
+                    "B",
+                    "240-to-60-4tap-blend-60s",
+                    artifact_dir,
+                    |g, i, _| run_blend(g, i, None, max_frames),
+                ));
+            }
+            let jobs = [
+                ("h264", 2560, 1440, "native", EncodeMode::HardwareSync),
+                ("h264", 2560, 1440, "native", EncodeMode::HardwarePipeline),
+                ("h264", 2560, 1440, "native", EncodeMode::Software),
+                ("h264", 1920, 1080, "1080p", EncodeMode::HardwareSync),
+                ("h264", 1920, 1080, "1080p", EncodeMode::HardwarePipeline),
+                ("h264", 1920, 1080, "1080p", EncodeMode::Software),
+                ("hevc", 2560, 1440, "native", EncodeMode::HardwareSync),
+                ("hevc", 2560, 1440, "native", EncodeMode::HardwarePipeline),
+                ("hevc", 1920, 1080, "1080p", EncodeMode::HardwareSync),
+                ("hevc", 1920, 1080, "1080p", EncodeMode::HardwarePipeline),
+            ];
+            for (codec, w, h, resolution, mode) in jobs {
+                if software_only && mode != EncodeMode::Software {
+                    continue;
+                }
+                let config = format!("{codec}-{}-{w}x{h}p60-{resolution}-60s", mode.label());
+                let out = artifact_dir.join(format!(
+                    "{}-{}-{}-{}-iter{}.mp4",
+                    input
+                        .path
+                        .file_stem()
+                        .unwrap()
+                        .to_string_lossy()
+                        .replace(' ', "_"),
+                    codec,
+                    mode.label(),
+                    resolution,
+                    iteration + 1
+                ));
+                let _ = std::fs::remove_file(&out);
+                report.runs.push(measure(
+                    gpu,
+                    input,
+                    iteration,
+                    "C",
+                    &config,
+                    artifact_dir,
+                    |g, i, dir| {
+                        run_blend(
+                            g,
+                            i,
+                            Some((codec, w, h, out.clone(), dir, mode)),
+                            max_frames,
+                        )
+                    },
+                ));
+            }
+        }
+    }
 }
 
 fn measure(
@@ -185,6 +332,14 @@ fn measure(
     let cpus = logical_cpus();
     match result {
         Ok(o) => {
+            let measured_output_bitrate_mbps = o.output_path.as_ref().and_then(|path| {
+                let bytes = std::fs::metadata(path).ok()?.len() as f64;
+                if o.output_frames == 0 {
+                    return None;
+                }
+                let seconds = o.output_frames as f64 / 60.0;
+                (seconds > 0.0).then_some(bytes * 8.0 / seconds / 1_000_000.0)
+            });
             let basis = if stage == "A" || stage == "D" {
                 o.input_frames
             } else {
@@ -222,6 +377,14 @@ fn measure(
                 copy_inputs: o.copy_inputs,
                 direct_inputs: o.direct_inputs,
                 output_path: o.output_path.map(|p| p.to_string_lossy().to_string()),
+                startup_seconds: o.startup_seconds,
+                input_seconds: o.input_seconds,
+                decoder_drain_seconds: o.decoder_drain_seconds,
+                encoder_finalize_seconds: o.encoder_finalize_seconds,
+                encoder_queue_blocked_seconds: o.encoder_queue_blocked_seconds,
+                encoder_name: o.encoder_name,
+                codec_api_log: o.codec_api_log,
+                measured_output_bitrate_mbps,
             }
         }
         Err(e) => RunReport {
@@ -242,7 +405,120 @@ fn measure(
             copy_inputs: 0,
             direct_inputs: 0,
             output_path: None,
+            startup_seconds: 0.0,
+            input_seconds: 0.0,
+            decoder_drain_seconds: 0.0,
+            encoder_finalize_seconds: 0.0,
+            encoder_queue_blocked_seconds: 0.0,
+            encoder_name: None,
+            codec_api_log: None,
+            measured_output_bitrate_mbps: None,
         },
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum EncodeMode {
+    HardwareSync,
+    HardwarePipeline,
+    Software,
+}
+
+impl EncodeMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::HardwareSync => "hw-sync",
+            Self::HardwarePipeline => "hw-pipeline",
+            Self::Software => "cpu-mf",
+        }
+    }
+
+    fn use_hardware(self) -> bool {
+        self != Self::Software
+    }
+}
+
+enum EncodeSink {
+    Sync(Nv12Encoder),
+    Pipeline(EncoderWorker),
+}
+
+impl EncodeSink {
+    fn write_frame(&mut self, texture: &ID3D11Texture2D) -> Result<f64> {
+        match self {
+            Self::Sync(encoder) => {
+                encoder.write_frame(texture)?;
+                Ok(0.0)
+            }
+            Self::Pipeline(worker) => worker.write_frame(texture),
+        }
+    }
+
+    fn finish(self) -> Result<f64> {
+        match self {
+            Self::Sync(encoder) => {
+                let wall = Instant::now();
+                encoder.finalize()?;
+                Ok(wall.elapsed().as_secs_f64())
+            }
+            Self::Pipeline(worker) => worker.finish(),
+        }
+    }
+}
+
+struct SendEncoder(Nv12Encoder);
+// The encoder object is moved once into the worker and is then touched only by
+// that worker. MF and D3D11 objects used here are free-threaded, and the D3D11
+// device itself was created with multithread protection.
+unsafe impl Send for SendEncoder {}
+
+enum EncoderMessage {
+    Frame(ID3D11Texture2D),
+    Finish,
+}
+
+struct EncoderWorker {
+    tx: mpsc::SyncSender<EncoderMessage>,
+    join: Option<std::thread::JoinHandle<Result<f64>>>,
+}
+
+impl EncoderWorker {
+    fn spawn(encoder: Nv12Encoder) -> Self {
+        let (tx, rx) = mpsc::sync_channel::<EncoderMessage>(8);
+        let encoder = SendEncoder(encoder);
+        let join = std::thread::spawn(move || {
+            let mut encoder = encoder;
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            }
+            while let Ok(EncoderMessage::Frame(texture)) = rx.recv() {
+                encoder.0.write_frame(&texture)?;
+            }
+            let finalize_wall = Instant::now();
+            encoder.0.finalize()?;
+            Ok(finalize_wall.elapsed().as_secs_f64())
+        });
+        Self {
+            tx,
+            join: Some(join),
+        }
+    }
+
+    fn write_frame(&mut self, texture: &ID3D11Texture2D) -> Result<f64> {
+        let wall = Instant::now();
+        self.tx
+            .send(EncoderMessage::Frame(texture.clone()))
+            .map_err(|_| anyhow!("encoder worker queue is closed"))?;
+        Ok(wall.elapsed().as_secs_f64())
+    }
+
+    fn finish(mut self) -> Result<f64> {
+        let _ = self.tx.send(EncoderMessage::Finish);
+        self.join
+            .take()
+            .ok_or_else(|| anyhow!("encoder worker was already joined"))?
+            .join()
+            .map_err(|_| anyhow!("encoder worker panicked"))?
     }
 }
 
@@ -261,28 +537,27 @@ fn run_decode_only(
         None
     };
     let mut count = 0usize;
-    decode_frames(gpu, input, max_frames, |frame| {
+    let timing = decode_frames(gpu, input, max_frames, |frame| {
         count += 1;
         if let Some(r) = readbacker.as_mut() {
             r.read(gpu, &frame)?;
         }
         Ok(())
     })?;
-    Ok(Outcome {
-        input_frames: count,
-        output_frames: 0,
-        copy_inputs: 0,
-        direct_inputs: 0,
-        output_path: None,
-    })
+    let mut outcome = Outcome::bare(count);
+    outcome.startup_seconds = timing.startup_seconds;
+    outcome.input_seconds = timing.input_seconds;
+    outcome.decoder_drain_seconds = timing.drain_seconds;
+    Ok(outcome)
 }
 
 fn run_blend(
     gpu: &Gpu,
     input: &VideoInput,
-    encode: Option<(&str, u32, u32, PathBuf, &Path)>,
+    encode: Option<(&str, u32, u32, PathBuf, &Path, EncodeMode)>,
     max_frames: Option<usize>,
 ) -> Result<Outcome> {
+    let pipeline_setup = Instant::now();
     let group = (input.fps / 60.0).round() as usize;
     if group != 4 {
         bail!(
@@ -291,7 +566,7 @@ fn run_blend(
         );
     }
     let mut blender = Blender::new(gpu, input.width, input.height)?;
-    let mut encoder_state = if let Some((codec, w, h, path, artifact_dir)) = encode {
+    let mut encoder_state = if let Some((codec, w, h, path, artifact_dir, mode)) = encode {
         let converter = Nv12Converter::new(
             gpu,
             &blender.float_texture,
@@ -303,16 +578,32 @@ fn run_blend(
         } else {
             36_000_000
         };
-        let encoder = Nv12Encoder::new(gpu, &path, codec, w, h, bitrate)?;
-        Some((converter, encoder, path, artifact_dir.to_path_buf()))
+        let encoder = Nv12Encoder::new(gpu, &path, codec, w, h, bitrate, mode.use_hardware())?;
+        let encoder_name = encoder.encoder_name.clone();
+        let codec_api_log = encoder.codec_api_log.clone();
+        let sink = if mode == EncodeMode::HardwarePipeline {
+            EncodeSink::Pipeline(EncoderWorker::spawn(encoder))
+        } else {
+            EncodeSink::Sync(encoder)
+        };
+        Some((
+            converter,
+            sink,
+            path,
+            artifact_dir.to_path_buf(),
+            encoder_name,
+            codec_api_log,
+        ))
     } else {
         None
     };
+    let pipeline_setup_seconds = pipeline_setup.elapsed().as_secs_f64();
     let mut pending: BTreeMap<i64, PreparedFrame> = BTreeMap::new();
     let mut input_count = 0usize;
     let mut output_count = 0usize;
     let mut png_saved = false;
-    decode_frames(gpu, input, max_frames, |frame| {
+    let mut queue_blocked_seconds = 0.0;
+    let timing = decode_frames(gpu, input, max_frames, |frame| {
         input_count += 1;
         let pts = unsafe { frame.sample.GetSampleTime() }.unwrap_or(input_count as i64);
         let prepared = blender.prepare(gpu, frame)?;
@@ -330,22 +621,19 @@ fn run_blend(
             }
             blender.blend4(gpu, &group_frames)?;
             output_count += 1;
-            if let Some((converter, encoder, _, artifact_dir)) = encoder_state.as_mut() {
+            if let Some((converter, encoder, encoded_path, artifact_dir, _, _)) =
+                encoder_state.as_mut()
+            {
                 let nv12 = converter.convert(gpu)?;
                 if !png_saved && output_count == 30 {
                     let png = artifact_dir.join(format!(
                         "{}-frame30.png",
-                        input
-                            .path
-                            .file_stem()
-                            .unwrap()
-                            .to_string_lossy()
-                            .replace(' ', "_")
+                        encoded_path.file_stem().unwrap().to_string_lossy()
                     ));
                     save_nv12_png(gpu, &nv12, &png)?;
                     png_saved = true;
                 }
-                encoder.write_frame(&nv12)?;
+                queue_blocked_seconds += encoder.write_frame(&nv12)?;
             }
         }
         Ok(())
@@ -353,21 +641,38 @@ fn run_blend(
     if !pending.is_empty() {
         bail!("{} unpaired frames remained after drain", pending.len());
     }
-    let output_path = if let Some((_, encoder, path, _)) = encoder_state {
+    let mut encoder_finalize_seconds = 0.0;
+    let mut encoder_name = None;
+    let mut codec_api_log = None;
+    let output_path = if let Some((_, encoder, path, _, name, log)) = encoder_state {
         let written = output_count;
-        encoder.finalize()?;
+        encoder_name = Some(name);
+        codec_api_log = Some(log);
+        encoder_finalize_seconds = encoder.finish()?;
         validate_output(input, &path, written, max_frames)?;
         Some(path)
     } else {
         None
     };
-    Ok(Outcome {
-        input_frames: input_count,
-        output_frames: output_count,
-        copy_inputs: blender.copy_inputs,
-        direct_inputs: blender.direct_inputs,
-        output_path,
-    })
+    let mut outcome = Outcome::bare(input_count);
+    outcome.output_frames = output_count;
+    outcome.copy_inputs = blender.copy_inputs;
+    outcome.direct_inputs = blender.direct_inputs;
+    outcome.output_path = output_path;
+    outcome.startup_seconds = pipeline_setup_seconds + timing.startup_seconds;
+    outcome.input_seconds = timing.input_seconds;
+    outcome.decoder_drain_seconds = timing.drain_seconds;
+    outcome.encoder_finalize_seconds = encoder_finalize_seconds;
+    outcome.encoder_queue_blocked_seconds = queue_blocked_seconds;
+    outcome.encoder_name = encoder_name;
+    outcome.codec_api_log = codec_api_log;
+    Ok(outcome)
+}
+
+struct DecodeTiming {
+    startup_seconds: f64,
+    input_seconds: f64,
+    drain_seconds: f64,
 }
 
 fn decode_frames(
@@ -375,8 +680,9 @@ fn decode_frames(
     input: &VideoInput,
     max_frames: Option<usize>,
     mut on_frame: impl FnMut(DecodedFrame) -> Result<()>,
-) -> Result<()> {
+) -> Result<DecodeTiming> {
     let _ = gpu;
+    let startup = Instant::now();
     let decoder = Decoder::new(
         gpu,
         &input.codec,
@@ -385,6 +691,8 @@ fn decode_frames(
         input.fps.round().max(1.0) as u32,
     )?;
     let mut file = File::open(&input.path)?;
+    let startup_seconds = startup.elapsed().as_secs_f64();
+    let input_wall = Instant::now();
     let mut read_buf = Vec::new();
     let mut packet = Vec::new();
     let sample_count = max_frames
@@ -403,6 +711,8 @@ fn decode_frames(
         }
         receive_available(&decoder, &mut on_frame)?;
     }
+    let input_seconds = input_wall.elapsed().as_secs_f64();
+    let drain_wall = Instant::now();
     decoder.drain();
     for _ in 0..10_000 {
         match decoder.receive()? {
@@ -410,7 +720,11 @@ fn decode_frames(
             None => break,
         }
     }
-    Ok(())
+    Ok(DecodeTiming {
+        startup_seconds,
+        input_seconds,
+        drain_seconds: drain_wall.elapsed().as_secs_f64(),
+    })
 }
 
 fn receive_available(

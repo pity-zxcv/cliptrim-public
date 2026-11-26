@@ -2,10 +2,14 @@ use std::mem::ManuallyDrop;
 use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, bail};
+use windows::Win32::Foundation::PROPERTYKEY;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Media::MediaFoundation::*;
+use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
+use windows::Win32::System::Variant::VARIANT;
+use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, PSCreateMemoryPropertyStore};
 use windows::core::Interface;
 
 use crate::gpu::Gpu;
@@ -209,8 +213,163 @@ fn rect((w, h): (u32, u32)) -> RECT {
     }
 }
 
+fn encoder_property_store(bitrate: u32) -> Result<IPropertyStore> {
+    unsafe {
+        let mut raw = std::ptr::null_mut();
+        PSCreateMemoryPropertyStore(&IPropertyStore::IID, &mut raw)
+            .context("PSCreateMemoryPropertyStore")?;
+        if raw.is_null() {
+            bail!("PSCreateMemoryPropertyStore returned null");
+        }
+        let store = IPropertyStore::from_raw(raw);
+        for (key, value) in [
+            (
+                CODECAPI_AVEncCommonRateControlMode,
+                eAVEncCommonRateControlMode_CBR.0 as u32,
+            ),
+            (CODECAPI_AVEncCommonMeanBitRate, bitrate),
+            (CODECAPI_AVEncCommonMaxBitRate, bitrate),
+            (CODECAPI_AVEncCommonBufferSize, bitrate / 8),
+        ] {
+            let property_key = PROPERTYKEY { fmtid: key, pid: 0 };
+            store
+                .SetValue(&property_key, &PROPVARIANT::from(value))
+                .with_context(|| format!("encoder property store SetValue {key:?}"))?;
+        }
+        Ok(store)
+    }
+}
+
+fn configure_encoder_rate_control(
+    writer: &IMFSinkWriter,
+    stream_index: u32,
+    bitrate: u32,
+    software_threading: bool,
+) -> Result<(String, String)> {
+    unsafe {
+        let ex: IMFSinkWriterEx = writer
+            .cast()
+            .context("sink writer does not expose IMFSinkWriterEx")?;
+        let mut category = windows::core::GUID::zeroed();
+        let mut transform = None;
+        ex.GetTransformForStream(stream_index, 0, Some(&mut category), &mut transform)
+            .context("IMFSinkWriterEx::GetTransformForStream")?;
+        let transform =
+            transform.ok_or_else(|| anyhow!("sink writer returned no encoder transform"))?;
+        let name = transform
+            .GetAttributes()
+            .ok()
+            .and_then(|attrs| {
+                attrs
+                    .GetStringLength(&MFT_FRIENDLY_NAME_Attribute)
+                    .ok()
+                    .and_then(|len| {
+                        let mut buf = vec![0u16; len as usize + 1];
+                        attrs
+                            .GetString(&MFT_FRIENDLY_NAME_Attribute, &mut buf, None)
+                            .ok()
+                            .map(|_| String::from_utf16_lossy(&buf[..len as usize]))
+                    })
+            })
+            .unwrap_or_else(|| "unknown encoder".to_string());
+        let codec_api: ICodecAPI = transform
+            .cast()
+            .context("encoder transform does not expose ICodecAPI")?;
+        let mut log = Vec::new();
+        set_codec_u32(
+            &codec_api,
+            &CODECAPI_AVEncCommonRateControlMode,
+            eAVEncCommonRateControlMode_CBR.0 as u32,
+            "RateControlMode=CBR",
+            &mut log,
+        );
+        set_codec_u32(
+            &codec_api,
+            &CODECAPI_AVEncCommonMeanBitRate,
+            bitrate,
+            "MeanBitRate",
+            &mut log,
+        );
+        set_codec_u32(
+            &codec_api,
+            &CODECAPI_AVEncCommonMaxBitRate,
+            bitrate,
+            "MaxBitRate",
+            &mut log,
+        );
+        set_codec_u32(
+            &codec_api,
+            &CODECAPI_AVEncCommonBufferSize,
+            bitrate / 8,
+            "BufferSize",
+            &mut log,
+        );
+        if software_threading {
+            set_codec_bool(
+                &codec_api,
+                &CODECAPI_AVLowLatencyMode,
+                false,
+                "LowLatencyMode=false",
+                &mut log,
+            );
+            set_codec_u32(
+                &codec_api,
+                &CODECAPI_AVEncNumWorkerThreads,
+                16,
+                "NumWorkerThreads=16",
+                &mut log,
+            );
+        }
+        Ok((name, log.join("; ")))
+    }
+}
+
+fn set_codec_bool(
+    codec_api: &ICodecAPI,
+    key: &windows::core::GUID,
+    value: bool,
+    label: &str,
+    log: &mut Vec<String>,
+) {
+    unsafe {
+        let result = codec_api.SetValue(key, &VARIANT::from(value));
+        let readback = codec_api
+            .GetValue(key)
+            .map(|v| format!("readback-vt-{:?}", v.vt()))
+            .unwrap_or_else(|e| format!("readback-error-{e:?}"));
+        log.push(match result {
+            Ok(()) => format!("{label}:set/{readback}"),
+            Err(e) => format!("{label}:set-error-{e:?}/{readback}"),
+        });
+    }
+}
+
+fn set_codec_u32(
+    codec_api: &ICodecAPI,
+    key: &windows::core::GUID,
+    value: u32,
+    label: &str,
+    log: &mut Vec<String>,
+) {
+    unsafe {
+        match codec_api.SetValue(key, &VARIANT::from(value)) {
+            Ok(()) => {
+                let readback = codec_api
+                    .GetValue(key)
+                    .ok()
+                    .map(|v| format!("{:?}", v.vt()))
+                    .unwrap_or_else(|| "unreadable".to_string());
+                log.push(format!("{label}={value}:set/readback-vt-{readback}"))
+            }
+            Err(e) => log.push(format!("{label}:set-failed:{e}")),
+        }
+    }
+}
+
 pub struct Nv12Encoder {
     writer: IMFSinkWriter,
+    pub encoder_name: String,
+    pub codec_api_log: String,
     stream_index: u32,
     frame_duration_100ns: i64,
     next_time_100ns: i64,
@@ -224,6 +383,7 @@ impl Nv12Encoder {
         width: u32,
         height: u32,
         bitrate: u32,
+        use_hardware: bool,
     ) -> Result<Self> {
         unsafe {
             let attrs = {
@@ -231,8 +391,15 @@ impl Nv12Encoder {
                 MFCreateAttributes(&mut attrs, 4).context("MFCreateAttributes")?;
                 attrs.ok_or_else(|| anyhow!("no sink attributes"))?
             };
-            attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)?;
-            attrs.SetUINT32(&MF_LOW_LATENCY, 1)?;
+            attrs.SetUINT32(
+                &MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
+                u32::from(use_hardware),
+            )?;
+            attrs.SetUINT32(&MF_LOW_LATENCY, u32::from(use_hardware))?;
+            let encoder_store = encoder_property_store(bitrate)?;
+            attrs
+                .SetUnknown(&MF_SINK_WRITER_ENCODER_CONFIG, &encoder_store)
+                .context("set sink encoder property store")?;
             attrs
                 .SetUnknown(&MF_SINK_WRITER_D3D_MANAGER, &gpu.manager)
                 .context("set sink D3D manager")?;
@@ -270,12 +437,33 @@ impl Nv12Encoder {
             input_type.SetUINT64(&MF_MT_FRAME_RATE, (60u64 << 32) | 1)?;
             input_type.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, (1u64 << 32) | 1)?;
             input_type.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+            let mut encoding_params = None;
+            MFCreateAttributes(&mut encoding_params, 4).context("encoder parameter attributes")?;
+            let encoding_params =
+                encoding_params.ok_or_else(|| anyhow!("no encoder parameters"))?;
+            encoding_params.SetUINT32(
+                &CODECAPI_AVEncCommonRateControlMode,
+                eAVEncCommonRateControlMode_CBR.0 as u32,
+            )?;
+            encoding_params.SetUINT32(&CODECAPI_AVEncCommonMeanBitRate, bitrate)?;
+            encoding_params.SetUINT32(&CODECAPI_AVEncCommonMaxBitRate, bitrate)?;
+            encoding_params.SetUINT32(&CODECAPI_AVEncCommonBufferSize, bitrate / 8)?;
             writer
-                .SetInputMediaType(stream_index, &input_type, None)
+                .SetInputMediaType(stream_index, &input_type, Some(&encoding_params))
                 .context("sink SetInputMediaType")?;
+            let (encoder_name, codec_api_log) =
+                configure_encoder_rate_control(&writer, stream_index, bitrate, !use_hardware)
+                    .unwrap_or_else(|e| {
+                        (
+                            "unavailable".to_string(),
+                            format!("rate-control query failed: {e:#}"),
+                        )
+                    });
             writer.BeginWriting().context("sink BeginWriting")?;
             Ok(Self {
                 writer,
+                encoder_name,
+                codec_api_log,
                 stream_index,
                 frame_duration_100ns: 10_000_000 / 60,
                 next_time_100ns: 0,

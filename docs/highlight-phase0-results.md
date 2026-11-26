@@ -4,9 +4,9 @@
 
 ## 判定
 
-**撤退基準に対して不合格。** エンドツーエンド C の平均実時間倍率は最高でも H.264 1080p60 の **2.20x**（全 run の最大 2.33x）で、「数倍の実時間倍速」に届かなかった。A の decode-only は平均 4.25x、B の decode+blend は平均 3.87x 出るが、HW encode を足すと unified video codec engine が頭打ちになる。
+**初回どおり「数倍の実時間倍速」という厳密な Phase 0 基準には届かないが、「Vegas より速い」という設計動機は明確に確認できた。** 60 秒窓・正しいレート制御での最速構成は H.264 HW encode 1080p60 の **2.58x**、native 1440p60 では H.264 HW encode の **2.15x** だった。一方、同じ 60 秒を Vegas Pro 2026 で Smart Resample 付き H.264 出力すると 0.331–0.414x で、native 1440p60 同士ではこの harness が **約 5.2–5.9 倍速い**。
 
-ボトルネックは **GPU の video codec engine**（この AMD 環境のカウンタは decode/encode を分離できない）である。A/B/C いずれもこのエンジンが 80–95% に張り付く。3D エンジンは 5–8% 程度、CPU は 1 コア換算で 20–40% 程度なので、compute shader のブレンドや Video Processor よりも映像エンジンが支配的だった。CPU readback D は平均 1.28x まで落ち、CPU へ戻す設計がさらに悪いことも確認できた。
+ボトルネックは HW encode 経路では引き続き AMD unified video codec engine（decode/encode 合算で 94–97%）であり、encode だけ別スレッドにしても 1–2% しか変わらなかった。MF software H.264 は `MF_LOW_LATENCY` を外すと 2.01–2.19x まで上がり、video engine を 73–75% まで下げるが、CPU 2–3 コア程度しか使わず HW 1080p を超えなかった。CPU readback は 1.35x で最も悪い。
 
 ## 実素材 probe
 
@@ -117,6 +117,56 @@ fps は A/D が入力 frame/sec、B/C が出力 frame/sec。実時間倍率も A
 - PNG はゲーム画面として明るさ・色相がおおむね正しい。調査中に FP16 を G22 として渡すとほぼ黒になる AMD 固有らしき変換問題があり、linear `RGB_FULL_G10_NONE_P709` へ変更して修正した
 - レート制御は未完成ではないが不正確だった。H.264 は 36Mbps 指定に対し約 72Mbps、HEVC は 24Mbps 指定に対し 0.2–0.4Mbps になった。Phase 0 のスループット判定には影響しないが、継続する場合は encoder property を調べる必要がある
 
-## 結論
 
-「デコードとブレンドだけなら 4x 前後、しかし HW encode まで通すと 1.5–2.2x」という結果だった。最速条件でも数倍に届かないため、設計書の Phase 0 基準では **撤退/設計見直し** が妥当である。改善余地として encoder MFT を直接駆動する、解像度を下げる、bitrate/品質を落とす、複数 GPU/エンジンへ分散する、あるいは encode を別プロセスで非同期化する方法はあるが、この単一 D3D11 device + AMD unified video engine の構成では、少なくとも現設計の数倍速という前提は成立しなかった。
+## 追測定（60 秒窓・レート制御修正・CPU encode・Vegas 比較）
+
+### 測り方
+
+初回の 5 秒窓は起動と drain/finalize の影響が大きいため、`Replay 2026-11-20 20-35-00.mp4` の先頭 60 秒（14,400 input frame、3,600 output frame）を 1 run 測った。3 本×3 run のばらつきは初回表、同じ素材の 5 秒窓との直接比較は修正済み encoder で測り直した値を使う。`startup` は encoder/converter/decoder 初期化、`drain` は decoder flush、`finalize` は SinkWriter finalize、main input loop は frame 処理と encoder 投入を含む。
+
+エンコードは CBR へ修正した。`MF_SINK_WRITER_ENCODER_CONFIG` の property store、`SetInputMediaType` の encoding parameters、`IMFSinkWriterEx::GetTransformForStream` から取得した encoder MFT への `ICodecAPI` の 3 経路で `RateControlMode=CBR`、`MeanBitRate`（H.264 36Mbps、HEVC 24Mbps）、`MaxBitRate`、`BufferSize` を設定し、ICodecAPI では set/readback が成功した。出力 mp4 の実測 bitrate は下表のとおりで、初回の H.264 約 72Mbps・HEVC 0.2–0.4Mbps という異常は解消した。
+
+### 60 秒窓と 5 秒窓
+
+| 条件 | 5s x | 60s x | startup s | drain s | finalize s | CPU %（1コア換算） | unified video % | 3D % | output Mbps |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| A decode only | 4.12 | 4.20 | 0.001 | 0.000 | 0.000 | 14.5 | 93.3 | 0.0 | — |
+| D decode + CPU readback | 1.24 | 1.35 | 0.001 | 0.003 | 0.000 | 8.7 | 76.9 | 8.1 | — |
+| B decode + 4tap blend | 4.02 | 3.83 | 0.007 | 0.000 | 0.000 | 20.2 | 94.6 | 5.0 | — |
+| C H.264 HW sync 1440p60 | 1.79 | 2.15 | 0.231 | 0.000 | 0.247 | 23.4 | 95.6 | 7.4 | 36.01 |
+| C H.264 HW pipeline 1440p60 | — | 2.10 | 0.161 | 0.000 | 0.300 | 21.6 | 94.6 | 7.3 | 36.00 |
+| C H.264 MF CPU 1440p60 | — | 2.01 | 0.024 | 0.030 | 0.216 | 280.4 | 73.1 | 9.3 | 34.99 |
+| C H.264 HW sync 1080p60 | 2.20 | 2.58 | 0.239 | 0.000 | 0.176 | 29.0 | 94.0 | 7.5 | 36.01 |
+| C H.264 HW pipeline 1080p60 | — | 2.55 | 0.158 | 0.000 | 0.195 | 23.9 | 93.4 | 7.7 | 36.01 |
+| C H.264 MF CPU 1080p60 | — | 2.19 | 0.023 | 0.000 | 0.145 | 206.3 | 74.8 | 7.7 | 33.43 |
+| C HEVC HW sync 1440p60 | 1.49 | 1.69 | 0.188 | 0.008 | 0.101 | 16.8 | 96.5 | 5.8 | 24.10 |
+| C HEVC HW pipeline 1440p60 | — | 1.68 | 0.112 | 0.000 | 0.093 | 23.8 | 96.6 | 5.8 | 24.10 |
+| C HEVC HW sync 1080p60 | 2.05 | 2.26 | 0.155 | 0.005 | 0.055 | 23.4 | 96.5 | 6.6 | 24.08 |
+| C HEVC HW pipeline 1080p60 | — | 2.25 | 0.268 | 0.000 | 0.045 | 19.9 | 96.2 | 6.5 | 24.08 |
+
+5 秒窓と 60 秒窓の差は A/B では数%程度だが、encoder 付きでは H.264 1080p で 2.20x→2.58x、H.264 1440p で 1.79x→2.15x、HEVC 1080p で 2.05x→2.26x と 10–20% 開いた。startup+finalize は 0.2–0.5s 程度なので、5 秒窓では固定費と encoder の立ち上がりを過大に見ていたことになる。もっとも 60 秒窓でも倍率の順位は変わらない。
+
+### CPU encode と pipeline
+
+MF software H.264 encoder は、最初 `MF_LOW_LATENCY=1` のままでは 1440p 1.37x・1080p 1.62x だった。`MF_LOW_LATENCY` を software encoder では 0 にし、ICodecAPI で `AVLowLatencyMode=false`、`NumWorkerThreads=16` を設定すると **1440p 2.01x・1080p 2.19x** に改善した。`NumWorkerThreads=0(auto)` と 16 の差はほぼなかったが、low-latency 解除の差は大きい。画質は同じ 36Mbps 指定で、実測 33.4–35.0Mbps。目視 PNG は `%LOCALAPPDATA%\ClipTrim-dev-artifacts\phase0\software60-t16-nolowlat` の `*-encoded.png`、HW との比較用 contact sheet は `%LOCALAPPDATA%\ClipTrim-dev-artifacts\phase0\extended60\encoder-quality-contact.jpg` に保存した。
+
+HW encode の producer/consumer 化（decode+blend 側と encoder worker を bounded queue で分離）は速くならなかった。H.264 1080p は sync 2.58x・pipeline 2.55x、1440p は sync 2.15x・pipeline 2.10x。pipeline の encoder queue blocked time は 1080p で 18.0s/23.5s、1440pで 23.0s/28.6s と大半を占め、encoder 自体がボトルネックで、sync 実装が順番待ちで損しているわけではないことが分かる。現状の分離は encode consumer までで decode と blend は同一 producer だが、decode+blend 単独が 3.83x、pipeline 実測が encoder 限界の 99% 前後に達しているため、decode と blend をさらに分けても single encoder の end-to-end は 1% 程度しか変わらない見込みである。
+
+### Vegas Pro 2026 との比較
+
+`vegas2026.exe /NOLOGO /SCRIPT:<cs>` で自動化できた。C# script はプロジェクトを 60fps progressive/Best にし、同じ素材の先頭 60 秒を 1 本の video event として配置し、`VideoEvent.ResampleMode=Smart` に設定して `Vegas.Render(RenderArgs)` の wall time を測った。script・result・出力 mp4・PNG は `%LOCALAPPDATA%\ClipTrim-dev-artifacts\phase0\vegas` にある。純正 template には 1440p60 がなかったため、template binary の width/height/fps/bitrate field を patch して `Renderer.CreateRenderTemplate(byte[])` で ephemeral custom template を作り、1440p60/36Mbps を検証した。純正 default template は moov のない不正な mp4 を出力したため採用していない。Vegas 側は Smart Resample の内部実装が公開されていないので、Rust 側の 4tap equal average と完全に同じ重みであることは証明できない。
+
+| 条件 | 出力設定 | render s | 実時間倍率 | 同解像度の最速 ClipTrim 比 |
+|---|---|---:|---:|---:|
+| Vegas 1080p CPU（純正 template） | 1920x1080 59.94fps / 20Mbps / CPU | 162.941 | 0.368x | 7.0x |
+| Vegas 1080p AMD VCE（純正 template） | 1920x1080 59.94fps / 20Mbps / AMF | 181.223 | 0.331x | 7.8x |
+| Vegas 1440p CPU（custom template） | 2560x1440 60fps / 36Mbps / CPU | 144.854 | 0.414x | 5.2x |
+| Vegas 1440p AMD VCE（custom template） | 2560x1440 60fps / 36Mbps / AMF | 164.914 | 0.364x | 5.9x |
+
+1080p の純正 template は 59.94fps/20Mbps で、今回の Rust 側 60fps/36Mbps と完全一致しない。それでも Vegas のほうが 7 倍程度遅い。1440p は 60fps/36Mbps にそろえた custom template で、出力は ffprobe 上 3600 frame・60.0s・36.1–36.6Mbps、CPU/AMD とも正常な H.264 mp4 だった。
+
+### 更新結論
+
+最速 end-to-end は **H.264 HW sync 1080p60 の 2.58x**、native 1440p60 は **H.264 HW sync の 2.15x** である。厳密な「数倍」基準では不合格だが、Vegas 比では native 1440p で **約 5.2–5.9 倍**、1080p でも約 7 倍と大きい。したがって「Vegas より速いハイライト書き出し」を作る動機は成立する一方、Phase 0 の目標を数倍速のままにするなら設計見直しが必要である。
+
+設計上の対策は次のとおりである。HW encode では unified video engine が支配的なので、直接 MFT 化や細かい pipeline よりも、encoder 負荷を減らす・1080p を使う・segment ごとに複数 encoder へ並列化する・必要なら CPU encoder を併用する方が効く。CPU encoder は low-latency を外せば HW に近い 2.0–2.2x まで来るが、MF SinkWriter 経路では CPU をまだ 2–3 コア程度しか使えず、単独で HW 1080p を超えなかった。decode を間引くと 4tap frame blend の時間密度と見た目が変わるため、同じハイライト品質を保つ設計では間引けない。readback 経路は 1.35x で最悪なので、D3D11 texture のまま流す方針自体は維持すべきである。
