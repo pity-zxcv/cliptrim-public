@@ -3494,3 +3494,46 @@ gpui-kit/gpui-pre 側が taffy 0.15.0 に揃ったとき。feature フラグ 1 �
 - ハーネスは `%LOCALAPPDATA%\alhazen-spike` の soak/abuse/corruptplay。注意: ハーネスの feature に `native`（MP4 デマクサ）が必要 — 無いと「unsupported container format」で全ファイルを弾く（実害は無いが検証が無効になる。asm 無効化済みなので native を入れても NASM は要らない）
 
 残る移行作業: 4 倍速の音質の耳確認（ユーザー確認項目）/ OBS 変種でのネイティブ mux 適合性検証（ffmpeg 削除条件）/ mpv 削除の最終決断と本番移行。
+
+## alhazen 移行スパイク開始（2026-11-26、ブランチ spike/alhazen-player）
+
+上流 PR 2 件を提出済み: alhazen-rs/alhazen-core#3（GPU 読み戻しパイプライン化）・#4（速度制御）。
+採用されればフォーク保守の負債が消える。
+
+### 統合の設計（確定事項）
+
+- **alhazen-gpui は使えない** — 公式 gpui 0.2.2 依存だが ClipTrim は gpui-pre 0.3.12 系。
+  描画は自前で gpui-pre に統合する。ただし alhazen-gpui は 595 行の薄い層で、やることは
+  `current_frame()` を取って RenderImage として描くだけ — サムネイルの既存経路
+  （`paint.rs` の `image::Frame::new`）と同じ仕組みが使える
+- 子 HWND 方式は消える — ちらつきの根源（合成・place の位置合わせ）が構造的に不要になる
+- 命令語彙はそのまま写る: Load→Player::open 作り直し、Seek/Play/Speed/Volume/Unload は
+  alhazen API に 1 対 1。Speed はフォークで実装済み（確認再生の 4 倍速はクランプ上限ちょうど）
+- alhazen は内部スレッドを持ちハンドルはスレッド安全 — mpv.rs のような専用スレッド不要
+
+### スパイクの現在地（ブランチ spike/alhazen-player）
+
+`CLIPTRIM_PLAYER=alhazen` で命令経路が alhazen に切り替わる。コンパイル検証済み。
+注意: ビルドには NASM が PATH に必要（rav1d 依存。%LOCALAPPDATA%\nasm\nasm-2.16.03）かつ
+target を OneDrive 外に出すこと（rav1d のビルドスクリプトが日本語パスで壊れる）。
+
+残り: ①画面への描画配線（player.frame() → RenderImage）②シーク完了の厳密追跡
+③mpv との実測比較 ④恒久対応（NASM の同梱または rust-check.ps1 での PATH 解決）
+
+## 配布サイズの実態と ffmpeg 削除の調査（2026-11-26）
+
+実測: 配布物 375MB の内訳は ffmpeg 194MB・mpv 153MB・app 23.8MB。**最大要素は ffmpeg**。
+alhazen の静的リンクコストは実測 9.4MB（スパイクバイナリ全体）で、移行しても
+mpv 削除だけでは 225MB にしかならない。約 30MB の理想には ffmpeg 削除が必須。
+
+ffmpeg の実行時依存の実態:
+1. **ネイティブ mux のフォールバック**（本番で生きている）— `NativeMux` は前提の合わない
+   入力で ffmpeg `-c copy` 経路に戻る設計（fail-closed）。OBS リプレイという対象入力では
+   ネイティブ経路が検証済みだが、変種入力の安全網として ffmpeg が効いている
+2. `ffmpeg_extractor`（tools-cli の音声 PCM 経路）— ネイティブ AAC に置き換わったレガシー
+3. 差分試験の正解側 — テスト用途は配布に不要
+
+削除の条件: OBS の出力バリアント（レート制御・解像度変更・中断再開など）がすべて
+ネイティブ mux の前提を満たすかの検証。満たさない入力への対応方針（エラー表示で
+保存不可にするか、前提を拡張するか）は製品判断。alhazen はデコード側なので mux の
+肩代わりはできない点に注意。
