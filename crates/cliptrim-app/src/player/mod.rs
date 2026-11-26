@@ -6,6 +6,7 @@
 //! ツールの場所は cliptrim-media の `MediaToolLocator`（CLIPTRIM_TOOLS_DIR → アプリの tools →
 //! %LOCALAPPDATA%\ClipTrim\tools → PATH → 既定の場所）。
 
+pub mod alhazen;
 pub mod mpv;
 pub mod video_host;
 
@@ -17,6 +18,7 @@ use cliptrim_media::tools::{MediaToolKind, MediaToolLocator};
 
 use crate::controller::PlayerCmd;
 use crate::review::SimPlayer;
+use alhazen::Alhazen;
 use mpv::{Cmd, Mpv};
 pub use video_host::{PhysRect, Placement, VideoHost};
 
@@ -24,6 +26,9 @@ pub struct Player {
     parent: isize,
     host: Option<VideoHost>,
     mpv: Option<Mpv>,
+    /// alhazen 移行スパイク: CLIPTRIM_PLAYER=alhazen で mpv の代わりに使う。
+    alhazen: Alhazen,
+    use_alhazen: bool,
     /// 実ファイルを映している。
     active: bool,
     volume: (u8, bool),
@@ -43,6 +48,8 @@ impl Player {
             parent,
             host: None,
             mpv: None,
+            alhazen: Alhazen::new(),
+            use_alhazen: std::env::var("CLIPTRIM_PLAYER").is_ok_and(|v| v == "alhazen") && !disabled,
             active: false,
             volume: (40, false),
             error: None,
@@ -107,6 +114,27 @@ impl Player {
     pub fn handle(&mut self, cmd: PlayerCmd) {
         self.advance_sim();
         self.sim.on_cmd(&cmd);
+        if self.use_alhazen {
+            match cmd {
+                PlayerCmd::Load(path) => {
+                    if path.is_file() {
+                        self.alhazen.load(&path);
+                        self.active = self.alhazen.loaded();
+                    } else {
+                        self.active = false;
+                    }
+                }
+                PlayerCmd::Seek(t) => self.alhazen.seek(t),
+                PlayerCmd::Play(p) => self.alhazen.play(p),
+                PlayerCmd::Speed(v) => self.alhazen.set_speed(v),
+                PlayerCmd::Volume { percent, muted } => self.alhazen.set_volume(percent, muted),
+                PlayerCmd::Unload => {
+                    self.alhazen.unload();
+                    self.active = false;
+                }
+            }
+            return;
+        }
         match cmd {
             PlayerCmd::Load(path) => {
                 self.active = path.is_file() && self.ensure();
@@ -168,6 +196,9 @@ impl Player {
     /// まだ済んでいない間は None（その間の位置はシークの前のもので、確認再生の判定を誤らせる）。
     /// 実ファイルが無ければ模擬の再生の位置。
     pub fn time(&mut self) -> Option<f64> {
+        if self.use_alhazen {
+            return self.alhazen.time();
+        }
         if self.active
             && let Some(m) = self.mpv.as_ref()
         {
@@ -185,6 +216,9 @@ impl Player {
 
     /// 映像の置き場所を合わせる。`show` が偽なら隠す（録画以外の画面）。
     pub fn place(&mut self, placement: Option<Placement>) {
+        if self.use_alhazen {
+            return; // 子 HWND は無い（画面が直接描く。スパイクでは描画は未配線）
+        }
         let active = self.is_active();
         let Some(host) = self.host.as_mut() else {
             return;
