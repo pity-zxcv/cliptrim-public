@@ -3459,3 +3459,17 @@ https://github.com/pity-zxcv/alhazen-core コミット 9ac0679。
 3. NASM の配布/ビルド対応（rav1d。rust-check.ps1 での PATH 解決か asm 無効化）
 4. 速度 4 倍超の扱い（確認再生は 4x ちょうど — クランプ範囲内だが音質は要耳確認）
 5. リリースビルドのサイズ実測と mpv 削除の決断
+
+## gpui-fast の評価実験（2026-11-26、ブロック記録）
+
+gpui-kit 作者の GPUI Fast（リテインドモード backend。連続再描画負荷で CPU 40-70%→10-25%
+と謳う）を試そうとした。alhazen 移行で再生中は vsync ごとに GPUI 全面再描画になるため、
+移行とセットで評価すべき最適化。
+
+結果: **依存解決でブロック**。gpui-fast 0.1.14 が taffy を `=0.15.0` と厳密ピンしており、
+gpui-pre 0.3.12 の `^0.15.0`（lock は 0.15.1）と衝突。taffy 0.15.0 への downgrade は
+unicode-properties の連鎖衝突で失敗。対処は fork/patch によるピン緩和が必要で、
+費用対効果が合わず中断。gpui-fast は生後 7 週間の実験段階 — 上流で依存が整うのを
+待って再評価するのが自然。再評価条件: gpui-fast の taffy ピンが緩和されるか、
+gpui-kit/gpui-pre 側が taffy 0.15.0 に揃ったとき。feature フラグ 1 つで試せる状態は
+維持（gpui-kit 0.9.1 に gpui-fast feature は存在する）。
