@@ -136,7 +136,7 @@ dependencies = [
 [[package]]
 name = "alhazen-core"
 version = "0.7.2"
-source = "git+https://github.com/pity-zxcv/alhazen-core?rev=720f79f#720f79fc9a8549df3b35a686e61e07b1587e9622"
+source = "git+https://github.com/pity-zxcv/alhazen-core?rev=8d86305#8d863050089973c92b6408f77c8fa89385199d03"
 dependencies = [
  "aes",
  "cbc",
