@@ -1,4 +1,4 @@
-# ClipTrim Rust quality gate (docs/rust-rewrite-plan.md section 6).
+﻿# ClipTrim Rust quality gate (docs/rust-rewrite-plan.md section 6).
 #
 #   powershell -File tools\rust-check.ps1
 #
@@ -19,18 +19,6 @@ Set-Location (Split-Path $PSScriptRoot -Parent)
 
 # rustc crashed (0xc0000005 / 0xc0000374) several times only when run through sccache.
 # Bypass the wrapper unless CLIPTRIM_USE_SCCACHE=1.
-# rav1d (alhazen-core dependency) needs nasm to build its x86 asm. Use a
-# machine-local install if present (%LOCALAPPDATA%
-asm
-asm-*); the build
-# fails only when av1 is actually compiled, but the dependency is unconditional
-# for now, so make it reliable here.
-$nasmDir = Get-ChildItem "$env:LOCALAPPDATA
-asm
-asm-*" -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending | Select-Object -First 1
-if ($nasmDir -and (Test-Path (Join-Path $nasmDir.FullName "nasm.exe"))) {
-    $env:PATH = "$($nasmDir.FullName);$env:PATH"
-}
 
 if ($env:CLIPTRIM_USE_SCCACHE -ne "1") {
     $env:RUSTC_WRAPPER = ""
