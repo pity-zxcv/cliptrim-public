@@ -20,6 +20,10 @@ pub struct Alhazen {
     player: Option<AzPlayer>,
     volume: (u8, bool),
     speed: f64,
+    /// まだ映像が追いついていないシークの目標（秒）。mpv の seek_done 相当:
+    /// current_frame の pts が目標に届くまで time() は None にして、確認再生の
+    /// 判定がシーク前の古い位置で誤動作しないようにする。
+    pending_seek: Option<(f64, std::time::Instant)>,
 }
 
 /// 復号済みの最新フレーム（画面が描画に使う）。
@@ -32,7 +36,7 @@ pub struct Frame {
 
 impl Alhazen {
     pub fn new() -> Self {
-        Self { player: None, volume: (40, false), speed: 1.0 }
+        Self { player: None, volume: (40, false), speed: 1.0, pending_seek: None }
     }
 
     fn config() -> PlayerConfig {
@@ -58,6 +62,7 @@ impl Alhazen {
         if let Ok(p) = AzPlayer::open(src, Self::config()) {
             self.apply_state(&p);
             self.player = Some(p);
+            self.pending_seek = Some((0.0, std::time::Instant::now())); // 最初のフレームが出るまで
         }
     }
 
@@ -79,9 +84,11 @@ impl Alhazen {
         }
     }
 
-    pub fn seek(&self, t: f64) {
+    pub fn seek(&mut self, t: f64) {
         if let Some(p) = &self.player {
-            p.seek(Duration::from_secs_f64(t.max(0.0)));
+            let t = t.max(0.0);
+            p.seek(Duration::from_secs_f64(t));
+            self.pending_seek = Some((t, std::time::Instant::now()));
         }
     }
 
@@ -107,9 +114,19 @@ impl Alhazen {
             .is_some_and(|p| matches!(p.state(), alhazen_core::PlayerState::Playing))
     }
 
-    /// 再生位置（秒）。alhazen のクロックは音声駆動で、シークは即時に反映される。
-    pub fn time(&self) -> Option<f64> {
-        self.player.as_ref().map(|p| p.position().as_secs_f64())
+    /// 再生位置（秒）。シークが未完（映像が目標に追いついていない）の間は None。
+    pub fn time(&mut self) -> Option<f64> {
+        let p = self.player.as_ref()?;
+        if let Some((target, at)) = self.pending_seek {
+            // 近傍判定（前後どちらのシークでも正しい）: 240fps の 2 フレーム強。
+            // 末尾へのシークなど届かない場合に備えて 1 秒で打ち切る。
+            let arrived = self.frame().is_some_and(|f| (f.pts - target).abs() < 0.010);
+            if !arrived && at.elapsed() < std::time::Duration::from_secs(1) {
+                return None;
+            }
+            self.pending_seek = None;
+        }
+        Some(p.position().as_secs_f64())
     }
 
     /// 最新の復号済みフレーム（画面の描画用）。まだ無ければ None。
