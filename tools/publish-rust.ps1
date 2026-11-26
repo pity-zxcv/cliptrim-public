@@ -22,7 +22,10 @@
 param(
     [string]$InstallDirectory,
     [string]$MpvPath,
-    [string]$ZipPath
+    [string]$ZipPath,
+    # mpv を同梱する（既定は同梱しない。再生は alhazen が既定エンジンで、mpv は
+    # CLIPTRIM_PLAYER=mpv の退避経路。同梱しない場合その退避は別途 mpv を用意した環境だけで効く）
+    [switch]$IncludeMpv
 )
 
 $ErrorActionPreference = 'Stop'
@@ -111,8 +114,12 @@ function Resolve-VcRuntimeDirectory {
     return ''
 }
 
-$mpv = Resolve-Tool $MpvPath 'mpv' 'mpv.exe'
-$pinnedTools = -not $MpvPath
+$mpv = ''
+$pinnedTools = $false
+if ($IncludeMpv -or $MpvPath) {
+    $mpv = Resolve-Tool $MpvPath 'mpv' 'mpv.exe'
+    $pinnedTools = -not $MpvPath
+}
 
 Push-Location $projectRoot
 try {
@@ -166,36 +173,40 @@ try {
     }
     $vcRuntimeVersion = (Get-Item -LiteralPath (Join-Path $installPath 'vcruntime140.dll')).VersionInfo.ProductVersion
 
-    Write-Host '再生ツールを同梱しています...'
-    # cliptrim-media の解決順（tools.rs: tools\mpv）に合わせる。
-    $mpvDestination = Join-Path $installPath 'tools\mpv'
-    Copy-Tool $mpv $mpvDestination
-    # mpv.com はコンソール出力用の伴走EXE。あれば同梱してバージョン確認に使う。
-    $mpvCom = Join-Path (Split-Path -Parent $mpv) 'mpv.com'
-    if (Test-Path -LiteralPath $mpvCom -PathType Leaf) {
-        Copy-Item -LiteralPath $mpvCom -Destination $mpvDestination -Force
+    if ($mpv) {
+        Write-Host '再生ツールを同梱しています...'
+        # cliptrim-media の解決順（tools.rs: tools\mpv）に合わせる。
+        $mpvDestination = Join-Path $installPath 'tools\mpv'
+        Copy-Tool $mpv $mpvDestination
+        # mpv.com はコンソール出力用の伴走EXE。あれば同梱してバージョン確認に使う。
+        $mpvCom = Join-Path (Split-Path -Parent $mpv) 'mpv.com'
+        if (Test-Path -LiteralPath $mpvCom -PathType Leaf) {
+            Copy-Item -LiteralPath $mpvCom -Destination $mpvDestination -Force
+        }
+
+        $mpvLicenseCandidates = @(
+            (Join-Path (Split-Path -Parent $mpv) 'LICENSE.GPL'),
+            (Join-Path (Split-Path -Parent $mpv) 'LICENSE')
+        )
+        foreach ($mpvLicense in $mpvLicenseCandidates) {
+            if (Test-Path -LiteralPath $mpvLicense -PathType Leaf) {
+                Copy-Item -LiteralPath $mpvLicense -Destination (Join-Path $licenseDirectory 'mpv-LICENSE-GPL.txt') -Force
+                break
+            }
+        }
+        $mpvDocumentation = Join-Path (Split-Path -Parent $mpv) 'doc'
+        if (Test-Path -LiteralPath $mpvDocumentation -PathType Container) {
+            $mpvLicenseDirectory = Join-Path $licenseDirectory 'mpv'
+            New-Item -ItemType Directory -Path $mpvLicenseDirectory -Force | Out-Null
+            Get-ChildItem -LiteralPath $mpvDocumentation -File |
+                ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination $mpvLicenseDirectory -Force }
+        }
+
     }
 
     Write-Host 'ライセンス文書を配置しています...'
     $licenseDirectory = Join-Path $installPath 'licenses'
     New-Item -ItemType Directory -Path $licenseDirectory -Force | Out-Null
-    $mpvLicenseCandidates = @(
-        (Join-Path (Split-Path -Parent $mpv) 'LICENSE.GPL'),
-        (Join-Path (Split-Path -Parent $mpv) 'LICENSE')
-    )
-    foreach ($mpvLicense in $mpvLicenseCandidates) {
-        if (Test-Path -LiteralPath $mpvLicense -PathType Leaf) {
-            Copy-Item -LiteralPath $mpvLicense -Destination (Join-Path $licenseDirectory 'mpv-LICENSE-GPL.txt') -Force
-            break
-        }
-    }
-    $mpvDocumentation = Join-Path (Split-Path -Parent $mpv) 'doc'
-    if (Test-Path -LiteralPath $mpvDocumentation -PathType Container) {
-        $mpvLicenseDirectory = Join-Path $licenseDirectory 'mpv'
-        New-Item -ItemType Directory -Path $mpvLicenseDirectory -Force | Out-Null
-        Get-ChildItem -LiteralPath $mpvDocumentation -File |
-            ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination $mpvLicenseDirectory -Force }
-    }
 
     # Rust 依存の一覧。cargo-about があればそちら、無ければ cargo metadata の
     # （名前・解決版・license フィールド）を列挙する簡易版を出す。
@@ -265,10 +276,13 @@ EXEと同じフォルダーのtoolsも必要なので、移動する場合はフ
 '@ | Set-Content -LiteralPath (Join-Path $installPath 'はじめに.txt') -Encoding UTF8
 
     # バージョン確認は配置先の同梱物を実行する（ダウンロード領域からは何も実行しない）。
-    $mpvConsole = Join-Path $mpvDestination 'mpv.com'
-    if (-not (Test-Path -LiteralPath $mpvConsole -PathType Leaf)) { $mpvConsole = Join-Path $mpvDestination 'mpv.exe' }
-    $mpvVersion = (& $mpvConsole --version 2>$null |
-        Select-Object -First 1) -replace '^mpv\s+v?', ''
+    $mpvVersion = ''
+    if ($mpv) {
+        $md = Join-Path $installPath 'tools\mpv'
+        $mpvConsole = Join-Path $md 'mpv.com'
+        if (-not (Test-Path -LiteralPath $mpvConsole -PathType Leaf)) { $mpvConsole = Join-Path $md 'mpv.exe' }
+        $mpvVersion = (& $mpvConsole --version 2>$null | Select-Object -First 1) -replace '^mpv\s+v?', ''
+    }
     $workspaceVersion = ([regex]::Match(
         (Get-Content -LiteralPath (Join-Path $projectRoot 'Cargo.toml') -Raw),
         '(?m)^version\s*=\s*"([^"]+)"')).Groups[1].Value
@@ -281,7 +295,7 @@ EXEと同じフォルダーのtoolsも必要なので、移動する場合はフ
         WorkspaceVersion = $workspaceVersion
         Executable = $appExePath
         CliExecutable = $cliExePath
-        BundledTools = @('tools\mpv\mpv.exe')
+        BundledTools = $(if ($mpv) { @('tools\mpv\mpv.exe') } else { @() })
         ToolVersions = [ordered]@{ Mpv = $mpvVersion }
         VcRuntimeVersion = $vcRuntimeVersion
         VcRuntimeFiles = $vcRuntimeFiles

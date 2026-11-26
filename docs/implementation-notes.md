@@ -3541,3 +3541,7 @@ ffmpeg の実行時依存の実態:
 ### 本番移行（2026-11-26）— alhazen が既定の再生エンジン
 
 `cb83ad2` で master にマージ。環境変数なしで alhazen が使われ、`CLIPTRIM_PLAYER=mpv` で旧経路に退避できる。ゲート全緑・既定モードで確認再生の完走を確認済み。mpv のコードと配布物は退避用に残してある — 削除は別の決断（ffmpeg 削除条件の mux 変種検証と一緒に進めるのが効率的）。上流 PR #3・#4 は依然オープンのまま — 採用されればフォーク依存を解消できる。
+
+### 配布物から mpv を除外（2026-11-26）— 375MB → 46.4MB（-88%）
+
+`publish-rust.ps1` で mpv の同梱を `-IncludeMpv` 指定時のみに変更（既定は同梱しない）。ffmpeg は Rust 版配布では元々同梱していなかった（フォールバック経路のみが使う設計）。最終配布物: cliptrim-app.exe（alhazen 静的リンク込み）+ cliptrim.exe + VC ランタイム + licenses = **46.4MB**（従来 375MB から -88%）。publish は PEXIT:0 で完走し、配布バイナリ単体で確認再生の完走を確認済み。退避経路 `CLIPTRIM_PLAYER=mpv` は mpv を別途用意した環境でのみ効く。過程で修正: licenseDirectory の巻き上げ・cargo metadata --offline 用の全プラットフォーム依存の事前取得が必要（alsa 等）・build-info 生成の mpv 依存を条件化。THIRD-PARTY-NOTICES/はじめに.txt の mpv 記述は構造修正のみで文言は未整理。
