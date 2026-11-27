@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use hl_editlist::{
     AudioPolicy, Clip, EditList, SmartRenderEvaluation, SmartRenderSourceInfo,
     evaluate_smart_render,
@@ -187,6 +187,14 @@ fn smart_render_inner(
                     &child_options,
                     None,
                 )?);
+                crate::input::mp4color::ensure_bt709_limited_colr(&rendered_path).with_context(
+                    || {
+                        format!(
+                            "write deterministic BT.709 color metadata to smart-render segment {}",
+                            rendered_path.display()
+                        )
+                    },
+                )?;
                 packet_inputs.push(PacketMuxInput::open(&rendered_path)?);
                 rendered_input.insert(clip.id.clone(), packet_inputs.len() - 1);
             }

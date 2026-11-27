@@ -99,7 +99,9 @@ fn render(edit: &EditList, dir: &Path, name: &str) -> PathBuf {
 
 #[test]
 fn hevc_hardware_output_is_main_8bit_bt709_limited_and_rate_controlled() {
-    let _guard = gpu_test_lock().lock().unwrap();
+    let _guard = gpu_test_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let dir = test_dir("hevc-color");
     let input = dir.join("input.mp4");
     write_synthetic_video(&input, 320, 192, 60, 120).unwrap();
@@ -121,7 +123,9 @@ fn hevc_hardware_output_is_main_8bit_bt709_limited_and_rate_controlled() {
 
 #[test]
 fn h264_output_carries_the_same_bt709_limited_color_tag() {
-    let _guard = gpu_test_lock().lock().unwrap();
+    let _guard = gpu_test_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let dir = test_dir("h264-color");
     let input = dir.join("input.mp4");
     write_synthetic_video(&input, 320, 192, 60, 120).unwrap();
