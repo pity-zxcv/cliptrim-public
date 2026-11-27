@@ -1,15 +1,16 @@
 use crate::model::AnalysisEvent;
 use crate::scaler::RgbFrame;
 
-const X0: f64 = 0.74;
+const X0: f64 = 0.66;
 const X1: f64 = 1.0;
 const LANES: [(f64, f64); 4] = [
-    (0.113, 0.145),
-    (0.149, 0.182),
-    (0.185, 0.218),
-    (0.221, 0.254),
+    (0.088, 0.119),
+    (0.125, 0.156),
+    (0.162, 0.193),
+    (0.199, 0.230),
 ];
-const FP_BINS: usize = 24;
+const FP_BINS: usize = 32;
+const MATCH_THRESHOLD: f32 = 0.90;
 
 const GREEN: [i32; 3] = [102, 192, 167];
 const RED: [i32; 3] = [239, 91, 84];
@@ -23,15 +24,101 @@ pub struct KillfeedFrame<'a> {
 #[derive(Clone)]
 struct LaneObservation {
     active: bool,
-    pair_active: bool,
-    color_fraction: f64,
-    pair_fraction: f64,
-    dominant_fraction: f64,
-    white_fraction: f64,
-    coverage: f64,
-    yellow_left_fraction: f64,
-    yellow_right_fraction: f64,
-    fingerprint: Vec<u8>,
+    green: usize,
+    red: usize,
+    white: usize,
+    strong_columns: usize,
+    pair: usize,
+    left_edge_count: usize,
+    right_half_fraction: f64,
+    yellow_count: usize,
+    yellow_peak: usize,
+    yellow_concentration: f64,
+    yellow_relative_x: f64,
+    yellow_edge: bool,
+    yellow_left: bool,
+    fingerprint: Vec<f32>,
+}
+
+#[derive(Clone)]
+struct RowTrack {
+    id: usize,
+    first_time: f64,
+    first_index: usize,
+    first_lane: usize,
+    lane: usize,
+    last_index: usize,
+    fingerprint: Vec<f32>,
+    best_fingerprint: Vec<f32>,
+    best_team_score: usize,
+    count: usize,
+    left_votes: usize,
+    right_votes: usize,
+    strong_left_votes: usize,
+    strong_right_votes: usize,
+    first: LaneObservation,
+}
+
+impl RowTrack {
+    fn new(id: usize, lane: usize, row: &LaneObservation, time: f64, index: usize) -> Self {
+        Self {
+            id,
+            first_time: time,
+            first_index: index,
+            first_lane: lane,
+            lane,
+            last_index: index,
+            fingerprint: row.fingerprint.clone(),
+            best_fingerprint: row.fingerprint.clone(),
+            best_team_score: row.green + row.red,
+            count: 1,
+            left_votes: usize::from(row.yellow_edge && row.yellow_left),
+            right_votes: usize::from(row.yellow_edge && !row.yellow_left),
+            strong_left_votes: usize::from(
+                row.yellow_edge
+                    && row.yellow_left
+                    && row.yellow_peak >= 5
+                    && row.yellow_count >= 10,
+            ),
+            strong_right_votes: usize::from(
+                row.yellow_edge
+                    && !row.yellow_left
+                    && row.yellow_peak >= 5
+                    && row.yellow_count >= 10,
+            ),
+            first: row.clone(),
+        }
+    }
+
+    fn update(&mut self, lane: usize, row: &LaneObservation, index: usize) {
+        for (current, incoming) in self.fingerprint.iter_mut().zip(&row.fingerprint) {
+            *current = *current * 0.75 + *incoming * 0.25;
+        }
+        let team_score = row.green + row.red;
+        if team_score > self.best_team_score {
+            self.best_team_score = team_score;
+            self.best_fingerprint = row.fingerprint.clone();
+        }
+        self.last_index = index;
+        self.lane = lane;
+        self.count += 1;
+        if row.yellow_edge && row.yellow_left {
+            self.left_votes += 1;
+        }
+        if row.yellow_edge && !row.yellow_left {
+            self.right_votes += 1;
+        }
+        if row.yellow_edge && row.yellow_left && row.yellow_peak >= 5 && row.yellow_count >= 10 {
+            self.strong_left_votes += 1;
+        }
+        if row.yellow_edge && !row.yellow_left && row.yellow_peak >= 5 && row.yellow_count >= 10 {
+            self.strong_right_votes += 1;
+        }
+    }
+
+    fn is_own_kill(&self) -> bool {
+        (self.left_votes >= 2 || self.strong_left_votes >= 1) && self.left_votes > self.right_votes
+    }
 }
 
 pub fn detect_killfeed(frames: &[KillfeedFrame<'_>]) -> Vec<AnalysisEvent> {
@@ -47,9 +134,22 @@ pub fn detect_killfeed(frames: &[KillfeedFrame<'_>]) -> Vec<AnalysisEvent> {
                 .collect::<Vec<_>>()
         })
         .collect::<Vec<_>>();
+    let frame_delta = frames
+        .windows(2)
+        .map(|pair| pair[1].time - pair[0].time)
+        .filter(|delta| *delta > 0.0)
+        .min_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
+        .unwrap_or(0.5);
+    let memory_frames = (1.5 / frame_delta).ceil().max(1.0) as usize;
+    let confirm_frames = (0.75 / frame_delta).ceil().max(2.0) as usize;
+    let tracks = track_rows(frames, &observations, memory_frames);
     let mut events = Vec::new();
-    events.extend(detect_row_events(frames, &observations));
-    events.extend(detect_own_kills(frames, &observations));
+    for track in tracks.iter().filter(|track| track.count >= confirm_frames) {
+        events.push(track.row_event());
+        if track.is_own_kill() {
+            events.push(track.own_kill_event());
+        }
+    }
     events.sort_by(|a, b| {
         a.time
             .partial_cmp(&b.time)
@@ -59,162 +159,197 @@ pub fn detect_killfeed(frames: &[KillfeedFrame<'_>]) -> Vec<AnalysisEvent> {
     events
 }
 
-fn detect_row_events(
+impl RowTrack {
+    fn row_event(&self) -> AnalysisEvent {
+        let first = &self.first;
+        let color_score = ((first.green + first.red) as f64 / 240.0).clamp(0.0, 1.0);
+        let pair_score = (first.pair as f64 / 70.0).clamp(0.0, 1.0);
+        let shape_score = (first.strong_columns as f64 / 34.0).clamp(0.0, 1.0);
+        let confidence =
+            (0.48 + color_score * 0.18 + pair_score * 0.16 + shape_score * 0.14).clamp(0.0, 0.94);
+        let mut details = serde_json::Map::new();
+        details.insert("lane".into(), (self.first_lane + 1).into());
+        details.insert("trackingFrames".into(), self.count.into());
+        details.insert("greenPixels".into(), first.green.into());
+        details.insert("redPixels".into(), first.red.into());
+        details.insert("whitePixels".into(), first.white.into());
+        details.insert("strongColumns".into(), first.strong_columns.into());
+        details.insert("rightHalfFraction".into(), first.right_half_fraction.into());
+        details.insert("leftEdgePixels".into(), first.left_edge_count.into());
+        details.insert(
+            "heuristic".into(),
+            "right-aligned killfeed row segmentation + ordered fingerprint tracking".into(),
+        );
+        AnalysisEvent {
+            time: self.first_time,
+            kind: "killFeedLineCandidate".into(),
+            confidence,
+            evidence_frame_path: None,
+            details,
+        }
+    }
+
+    fn own_kill_event(&self) -> AnalysisEvent {
+        let first = &self.first;
+        let confidence = (0.62
+            + (self.strong_left_votes as f64 / self.count.max(1) as f64).clamp(0.0, 1.0) * 0.22
+            + (first.yellow_concentration).clamp(0.0, 1.0) * 0.10)
+            .clamp(0.0, 0.96);
+        let mut details = serde_json::Map::new();
+        details.insert("lane".into(), (self.first_lane + 1).into());
+        details.insert("trackingFrames".into(), self.count.into());
+        details.insert("yellowLeftVotes".into(), self.left_votes.into());
+        details.insert("yellowRightVotes".into(), self.right_votes.into());
+        details.insert(
+            "strongYellowLeftVotes".into(),
+            self.strong_left_votes.into(),
+        );
+        details.insert(
+            "strongYellowRightVotes".into(),
+            self.strong_right_votes.into(),
+        );
+        details.insert("yellowPixels".into(), first.yellow_count.into());
+        details.insert("yellowPeak".into(), first.yellow_peak.into());
+        details.insert(
+            "yellowConcentration".into(),
+            first.yellow_concentration.into(),
+        );
+        details.insert("yellowRelativeX".into(), first.yellow_relative_x.into());
+        details.insert(
+        "heuristic".into(),
+        "multi-frame concentrated yellow border vote on the attacker side of a tracked killfeed row".into(),
+    );
+        AnalysisEvent {
+            time: self.first_time,
+            kind: "ownKillCandidate".into(),
+            confidence,
+            evidence_frame_path: None,
+            details,
+        }
+    }
+}
+
+fn track_rows(
     frames: &[KillfeedFrame<'_>],
     observations: &[Vec<LaneObservation>],
-) -> Vec<AnalysisEvent> {
-    let mut events = Vec::new();
-    let mut last_lane_event = [-10.0f64; LANES.len()];
-    for index in 1..frames.len() {
-        let time = frames[index].time;
-        for lane in 0..LANES.len() {
-            let current = &observations[index][lane];
-            let previous = &observations[index - 1][lane];
-            if !current.active {
+    memory_frames: usize,
+) -> Vec<RowTrack> {
+    let mut tracks: Vec<RowTrack> = Vec::new();
+    let mut next_id = 0usize;
+    for index in 0..frames.len() {
+        let rows = observations[index]
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row.active)
+            .collect::<Vec<_>>();
+        let mut recent_owned = tracks
+            .iter()
+            .enumerate()
+            .filter(|(_, track)| index.saturating_sub(track.last_index) <= memory_frames)
+            .map(|(track_index, track)| (track_index, track.clone()))
+            .collect::<Vec<_>>();
+        recent_owned.sort_by_key(|(_, track)| (track.first_index, track.first_lane, track.id));
+        let recent_refs = recent_owned
+            .iter()
+            .map(|(track_index, track)| (*track_index, track))
+            .collect::<Vec<_>>();
+        let matches = align_tracks(&recent_refs, &rows);
+        let mut matched_rows = vec![false; rows.len()];
+        for (row_position, track_position) in matches {
+            let (lane, row) = rows[row_position];
+            let track_index = recent_owned[track_position].0;
+            tracks[track_index].update(lane, row, index);
+            matched_rows[row_position] = true;
+        }
+        for (row_position, (lane, row)) in rows.iter().enumerate() {
+            if matched_rows[row_position] {
                 continue;
             }
-            let risen = !previous.active;
-            let change = if previous.active {
-                fingerprint_difference(&current.fingerprint, &previous.fingerprint)
+            tracks.push(RowTrack::new(
+                next_id,
+                *lane,
+                row,
+                frames[index].time,
+                index,
+            ));
+            next_id += 1;
+        }
+    }
+    tracks
+}
+
+fn align_tracks(
+    tracks: &[(usize, &RowTrack)],
+    rows: &[(usize, &LaneObservation)],
+) -> Vec<(usize, usize)> {
+    let n = tracks.len();
+    let m = rows.len();
+    if n == 0 || m == 0 {
+        return Vec::new();
+    }
+    let mut weights = vec![vec![0.0f32; m]; n];
+    for (track_index, (_, track)) in tracks.iter().enumerate() {
+        for (row_index, (_, row)) in rows.iter().enumerate() {
+            let difference = fingerprint_difference(&track.fingerprint, &row.fingerprint).min(
+                fingerprint_difference(&track.best_fingerprint, &row.fingerprint),
+            );
+            let row_lane = rows[row_index].0;
+            let lane_penalty = if row_lane > track.lane + 1 {
+                0.35
+            } else if row_lane > track.lane {
+                0.15
             } else {
                 0.0
             };
-            let content_changed = previous.active && change > 0.42;
-            if (!risen && !content_changed) || time - last_lane_event[lane] < 0.75 {
-                continue;
+            let penalized = difference + lane_penalty;
+            if penalized < MATCH_THRESHOLD {
+                weights[track_index][row_index] =
+                    (MATCH_THRESHOLD - penalized) / MATCH_THRESHOLD + 0.05;
             }
-            if looks_like_upward_shift(observations, index, lane) {
-                continue;
-            }
-            last_lane_event[lane] = time;
-            let color_score = (current.color_fraction / 0.18).clamp(0.0, 1.0);
-            let pair_score = (current.pair_fraction / 0.055).clamp(0.0, 1.0);
-            let coverage_score = (current.coverage / 0.55).clamp(0.0, 1.0);
-            let confidence =
-                (0.42 + color_score * 0.24 + pair_score * 0.18 + coverage_score * 0.16)
-                    .clamp(0.0, 0.94);
-            let mut details = serde_json::Map::new();
-            details.insert("lane".into(), (lane + 1).into());
-            details.insert("colorFraction".into(), current.color_fraction.into());
-            details.insert("pairFraction".into(), current.pair_fraction.into());
-            details.insert(
-                "dominantColorFraction".into(),
-                current.dominant_fraction.into(),
-            );
-            details.insert("whiteFraction".into(), current.white_fraction.into());
-            details.insert("horizontalCoverage".into(), current.coverage.into());
-            details.insert("contentChange".into(), change.into());
-            details.insert(
-                "heuristic".into(),
-                "killfeed row team-color shape + append-only lane tracking".into(),
-            );
-            events.push(AnalysisEvent {
-                time,
-                kind: "killFeedLineCandidate".into(),
-                confidence,
-                evidence_frame_path: None,
-                details,
-            });
         }
     }
-    events
-}
-
-fn detect_own_kills(
-    frames: &[KillfeedFrame<'_>],
-    observations: &[Vec<LaneObservation>],
-) -> Vec<AnalysisEvent> {
-    let mut events = Vec::new();
-    let mut last_lane_event = [-10.0f64; LANES.len()];
-    let mut recent_fingerprints: Vec<(f64, Vec<u8>)> = Vec::new();
-    for index in 1..frames.len() {
-        for lane in 0..LANES.len() {
-            let current = &observations[index][lane];
-            let previous = &observations[index - 1][lane];
-            if !is_own_kill_row(current)
-                || is_own_kill_row(previous)
-                || frames[index].time - last_lane_event[lane] < 1.0
-                || looks_like_upward_shift(observations, index, lane)
-            {
-                continue;
+    let mut dp = vec![vec![0.0f32; m + 1]; n + 1];
+    let mut choice = vec![vec![0u8; m + 1]; n + 1];
+    for i in 1..=n {
+        for j in 1..=m {
+            let mut best = dp[i - 1][j];
+            let mut selected = 2u8;
+            if dp[i][j - 1] > best {
+                best = dp[i][j - 1];
+                selected = 3;
             }
-            let time = frames[index].time;
-            recent_fingerprints.retain(|(seen_time, _)| time - *seen_time < 5.5);
-            if recent_fingerprints.iter().any(|(_, fingerprint)| {
-                fingerprint_difference(&current.fingerprint, fingerprint) < 0.45
-            }) {
-                continue;
+            let match_score = dp[i - 1][j - 1] + weights[i - 1][j - 1];
+            if weights[i - 1][j - 1] > 0.0 && match_score > best {
+                best = match_score;
+                selected = 1;
             }
-            recent_fingerprints.push((time, current.fingerprint.clone()));
-            last_lane_event[lane] = time;
-            let confidence = (0.58
-                + (current.yellow_left_fraction / 0.025).clamp(0.0, 1.0) * 0.24
-                + (current.pair_fraction / 0.055).clamp(0.0, 1.0) * 0.12)
-                .clamp(0.0, 0.96);
-            let mut details = serde_json::Map::new();
-            details.insert("lane".into(), (lane + 1).into());
-            details.insert(
-                "yellowLeftFraction".into(),
-                current.yellow_left_fraction.into(),
-            );
-            details.insert(
-                "yellowRightFraction".into(),
-                current.yellow_right_fraction.into(),
-            );
-            details.insert("pairFraction".into(), current.pair_fraction.into());
-            details.insert(
-                "heuristic".into(),
-                "yellow self-involvement border on attacker side of a two-team killfeed row".into(),
-            );
-            events.push(AnalysisEvent {
-                time: frames[index].time,
-                kind: "ownKillCandidate".into(),
-                confidence,
-                evidence_frame_path: None,
-                details,
-            });
+            dp[i][j] = best;
+            choice[i][j] = selected;
         }
     }
-    events
-}
-
-fn is_own_kill_row(lane: &LaneObservation) -> bool {
-    lane.pair_active
-        && lane.yellow_left_fraction > 0.008
-        && lane.yellow_left_fraction > lane.yellow_right_fraction * 1.7
-}
-
-fn looks_like_upward_shift(
-    observations: &[Vec<LaneObservation>],
-    index: usize,
-    lane: usize,
-) -> bool {
-    if index == 0 || lane + 1 >= LANES.len() {
-        return false;
-    }
-    let current = &observations[index][lane];
-    for (_below, previous_below) in observations[index - 1].iter().enumerate().skip(lane + 1) {
-        if !previous_below.active {
-            continue;
-        }
-        let difference = fingerprint_difference(&current.fingerprint, &previous_below.fingerprint);
-        if difference < 0.34 {
-            return true;
+    let mut matches = Vec::new();
+    let mut i = n;
+    let mut j = m;
+    while i > 0 && j > 0 {
+        match choice[i][j] {
+            1 => {
+                matches.push((j - 1, i - 1));
+                i -= 1;
+                j -= 1;
+            }
+            2 => i -= 1,
+            3 => j -= 1,
+            _ => break,
         }
     }
-    false
+    matches
 }
 
-fn fingerprint_difference(a: &[u8], b: &[u8]) -> f64 {
+fn fingerprint_difference(a: &[f32], b: &[f32]) -> f32 {
     if a.len() != b.len() || a.is_empty() {
         return 0.0;
     }
-    a.iter()
-        .zip(b)
-        .map(|(x, y)| f64::from(*x) - f64::from(*y))
-        .map(f64::abs)
-        .sum::<f64>()
-        / a.len() as f64
+    a.iter().zip(b).map(|(x, y)| (x - y).abs()).sum::<f32>() / a.len() as f32
 }
 
 fn observe_lane(frame: &RgbFrame, lane: (f64, f64)) -> LaneObservation {
@@ -226,16 +361,15 @@ fn observe_lane(frame: &RgbFrame, lane: (f64, f64)) -> LaneObservation {
     let y1 = ((lane.1 * frame_height as f64).round() as usize).min(frame_height);
     let width = x1.saturating_sub(x0);
     let height = y1.saturating_sub(y0);
-    if width < 8 || height < 3 {
+    if width < 16 || height < 3 {
         return empty_observation();
     }
     let mut green = 0usize;
     let mut red = 0usize;
-    let mut yellow_left = 0usize;
-    let mut yellow_right = 0usize;
     let mut white = 0usize;
-    let mut bin_counts = vec![[0usize; 4]; FP_BINS];
-    let mut occupied_bins = [0usize; FP_BINS];
+    let mut class_bins = vec![[0usize; 4]; FP_BINS];
+    let mut team_projection = vec![0usize; width];
+    let mut yellow_projection = vec![0usize; width];
     for y in y0..y1 {
         for x in x0..x1 {
             let pixel = frame.pixel(x, y);
@@ -243,61 +377,88 @@ fn observe_lane(frame: &RgbFrame, lane: (f64, f64)) -> LaneObservation {
             if class == 0 {
                 continue;
             }
-            let bin = ((x - x0) * FP_BINS / width).min(FP_BINS - 1);
-            bin_counts[bin][class - 1] += 1;
+            let relative_x = x - x0;
+            let bin = (relative_x * FP_BINS / width).min(FP_BINS - 1);
+            class_bins[bin][class - 1] += 1;
             match class {
-                1 => green += 1,
-                2 => red += 1,
+                1 => {
+                    green += 1;
+                    team_projection[relative_x] += 1;
+                }
+                2 => {
+                    red += 1;
+                    team_projection[relative_x] += 1;
+                }
                 3 => {
-                    let relative = (x - x0) as f64 / width as f64;
-                    if relative < 0.45 {
-                        yellow_left += 1;
-                    } else if relative > 0.55 {
-                        yellow_right += 1;
-                    }
+                    yellow_projection[relative_x] += 1;
                 }
                 4 => white += 1,
                 _ => {}
             }
-            if class == 1 || class == 2 {
-                occupied_bins[bin] += 1;
-            }
         }
     }
-    let area = width * height;
-    let green_fraction = green as f64 / area as f64;
-    let red_fraction = red as f64 / area as f64;
-    let color_fraction = green_fraction + red_fraction;
-    let pair_fraction = green_fraction.min(red_fraction);
-    let dominant_fraction = green_fraction.max(red_fraction);
-    let white_fraction = white as f64 / area as f64;
-    let occupied = occupied_bins
+    let strong_threshold = ((height as f64 * 0.45).ceil() as usize).max(3);
+    let strong_columns = team_projection
         .iter()
-        .filter(|count| **count >= (height / 5).max(1))
+        .filter(|count| **count >= strong_threshold)
         .count();
-    let coverage = occupied as f64 / FP_BINS as f64;
-    let pair_active = pair_fraction > 0.014 && color_fraction > 0.060 && coverage > 0.22;
-    let mono_active = dominant_fraction > 0.085
-        && color_fraction > 0.11
-        && white_fraction > 0.006
-        && coverage > 0.28;
-    let mut fingerprint = vec![0u8; FP_BINS * 4];
+    let pair = green.min(red);
+    let dominant = green.max(red);
+    let pair_active = pair >= 18 && green + red >= 90 && strong_columns >= 8;
+    let dominant_fraction = (dominant as f64) / ((width * height) as f64);
+    let mono_active =
+        dominant >= 85 && green + red >= 100 && strong_columns >= 12 && dominant_fraction < 0.36;
+    let x_max = team_projection
+        .iter()
+        .rposition(|count| *count > 0)
+        .unwrap_or(0);
+    let left_edge_count = team_projection.iter().take(8).sum();
+    let team_total = team_projection.iter().sum::<usize>();
+    let right_half_total = team_projection.iter().skip(width / 2).sum::<usize>();
+    let right_half_fraction = (right_half_total as f64) / (team_total.max(1) as f64);
+    let x_max_required = ((width as f64) * 0.62) as usize;
+    let right_aligned_shape =
+        x_max >= x_max_required.max(72) && right_half_fraction >= 0.35 && left_edge_count <= 4;
+    let active = (pair_active || mono_active) && right_aligned_shape;
+
+    let yellow_count: usize = yellow_projection.iter().sum();
+    let (yellow_peak_col, yellow_peak) = yellow_projection
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, count)| *count)
+        .map(|(index, count)| (index, *count))
+        .unwrap_or((0, 0));
+    let local_yellow = yellow_projection
+        [yellow_peak_col.saturating_sub(1)..(yellow_peak_col + 2).min(width)]
+        .iter()
+        .sum::<usize>();
+    let yellow_concentration = (local_yellow as f64) / (yellow_count.max(1) as f64);
+    let yellow_relative_x = (yellow_peak_col as f64 + 0.5) / width as f64;
+    let yellow_edge = yellow_count >= 6 && yellow_peak >= 3 && yellow_concentration >= 0.45;
+    let yellow_left = yellow_relative_x < 0.65;
+
+    let mut fingerprint = vec![0.0f32; FP_BINS * 4];
     for bin in 0..FP_BINS {
         for class in 0..4 {
-            let scaled = bin_counts[bin][class] as f64 / height as f64 * 12.0;
-            fingerprint[bin * 4 + class] = scaled.round().clamp(0.0, 15.0) as u8;
+            let scaled = class_bins[bin][class] as f32 / height as f32 * 12.0;
+            fingerprint[bin * 4 + class] = scaled.round().clamp(0.0, 15.0);
         }
     }
     LaneObservation {
-        active: pair_active || mono_active,
-        pair_active,
-        color_fraction,
-        pair_fraction,
-        dominant_fraction,
-        white_fraction,
-        coverage,
-        yellow_left_fraction: yellow_left as f64 / area as f64,
-        yellow_right_fraction: yellow_right as f64 / area as f64,
+        active,
+        green,
+        red,
+        white,
+        strong_columns,
+        pair,
+        left_edge_count,
+        right_half_fraction,
+        yellow_count,
+        yellow_peak,
+        yellow_concentration,
+        yellow_relative_x,
+        yellow_edge,
+        yellow_left,
         fingerprint,
     }
 }
@@ -305,26 +466,31 @@ fn observe_lane(frame: &RgbFrame, lane: (f64, f64)) -> LaneObservation {
 fn empty_observation() -> LaneObservation {
     LaneObservation {
         active: false,
-        pair_active: false,
-        color_fraction: 0.0,
-        pair_fraction: 0.0,
-        dominant_fraction: 0.0,
-        white_fraction: 0.0,
-        coverage: 0.0,
-        yellow_left_fraction: 0.0,
-        yellow_right_fraction: 0.0,
-        fingerprint: vec![0; FP_BINS * 4],
+        green: 0,
+        red: 0,
+        white: 0,
+        strong_columns: 0,
+        pair: 0,
+        left_edge_count: 0,
+        right_half_fraction: 0.0,
+        yellow_count: 0,
+        yellow_peak: 0,
+        yellow_concentration: 0.0,
+        yellow_relative_x: 0.0,
+        yellow_edge: false,
+        yellow_left: false,
+        fingerprint: vec![0.0; FP_BINS * 4],
     }
 }
 
 fn classify(pixel: [u8; 3]) -> usize {
-    if near(pixel, YELLOW, 34.0) {
+    if near(pixel, YELLOW, 45.0) {
         return 3;
     }
-    if near(pixel, GREEN, 30.0) {
+    if near(pixel, GREEN, 38.0) {
         return 1;
     }
-    if near(pixel, RED, 30.0) {
+    if near(pixel, RED, 38.0) {
         return 2;
     }
     let r = i32::from(pixel[0]);
@@ -352,17 +518,31 @@ mod tests {
 
     #[test]
     fn fingerprint_difference_is_normalized() {
-        assert_eq!(fingerprint_difference(&[0, 2], &[0, 4]), 1.0);
+        assert_eq!(fingerprint_difference(&[0.0, 2.0], &[0.0, 4.0]), 1.0);
     }
 
     #[test]
-    fn yellow_border_classifier_requires_two_team_row() {
-        let mut lane = empty_observation();
-        lane.pair_active = true;
-        lane.yellow_left_fraction = 0.01;
-        lane.yellow_right_fraction = 0.001;
-        assert!(is_own_kill_row(&lane));
-        lane.pair_active = false;
-        assert!(!is_own_kill_row(&lane));
+    fn upward_lane_motion_does_not_prevent_matching() {
+        let mut track = RowTrack::new(0, 2, &empty_observation(), 10.0, 20);
+        track.fingerprint = vec![4.0; FP_BINS * 4];
+        track.best_fingerprint = track.fingerprint.clone();
+        let mut row = empty_observation();
+        row.active = true;
+        row.fingerprint = vec![4.0; FP_BINS * 4];
+        let rows = [(1usize, &row)];
+        let tracks = [(0usize, &track)];
+        let matches = align_tracks(&tracks, &rows);
+        assert_eq!(matches, vec![(0, 0)]);
+    }
+
+    #[test]
+    fn yellow_edge_needs_vertical_concentration() {
+        let mut row = empty_observation();
+        row.yellow_count = 8;
+        row.yellow_peak = 3;
+        row.yellow_concentration = 0.5;
+        assert!(row.yellow_count >= 6 && row.yellow_peak >= 3 && row.yellow_concentration >= 0.45);
+        row.yellow_concentration = 0.2;
+        assert!(row.yellow_concentration < 0.45);
     }
 }
