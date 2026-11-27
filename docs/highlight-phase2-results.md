@@ -56,7 +56,7 @@ Phase 1b merge では、master 側の音声フィーダ・LUT/impact 合成と G
 
 `powershell -File tools/rust-check.ps1` 成功。警告 0、clippy `-D warnings`、fmt、deslop、全テスト成功。
 
-- ワークスペース全体（Phase 1b merge 後）: 83 スイート、**841 passed / 0 failed / 1 ignored**（ignored は既存のベンチ用試験）
+- ワークスペース全体（Phase 1b merge・preview 確認試験追加後）: 84 スイート、**843 passed / 0 failed / 1 ignored**（ignored は既存のベンチ用試験）
   - merge 前の Phase 2 単体では 81 スイート、824 passed / 0 failed / 1 ignored だった
 - `hl-app`: 11 件（モデル 7 件 + テーマ 4 件）
   - クリップ追加と validation
@@ -66,6 +66,7 @@ Phase 1b merge では、master 側の音声フィーダ・LUT/impact 合成と G
   - 並べ替え・削除・undo/redo
   - 速度キーの追加/移動/ease/削除/undo
   - JSON 保存・再読込
+- `hl-render/tests/render_preview.rs`: 2 件。GUI が使う `render_preview_frame` で、clip LUT・project LUT が BGRA preview の色へ効くこと、impact punch が landmark の位置を動かすことを合成素材で確認した
 
 rust-check 末尾:
 
