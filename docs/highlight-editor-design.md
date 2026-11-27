@@ -271,7 +271,7 @@ eguiは毎フレーム描き直す即時モードで、待機中の軽さで劣�
 - **Phase 1**: まず **EditList の JSON スキーマ**を決める(GUIとMCPが同じデータを編集する構造の要)。
   その上でヘッドレスレンダリングエンジン(JSON EditList→動画)。timeMap+フレームブレンディング(blend2 → windowed)含む。
   補間(動き推定)は Phase 1 の後半か Phase 2 と並行。
-  実測結果: [highlight-phase1-results.md](highlight-phase1-results.md)。現状: スキーマとヘッドレス書き出し・合成素材試験・実素材デモは完了。Phase 1b で `audioPolicy=keep`、BGM/ducking、impact（punch/shake/flash）、clip/project LUT も完了。残作業は BT.2020 HDR transfer/10bit、64 tap 超過、音声 range decode など(結果文書の一覧)。BT.2020/full range SDR の入力変換と 8bit HEVC 出力は 2026-11-27 追記で完了
+  実測結果: [highlight-phase1-results.md](highlight-phase1-results.md)。現状: スキーマとヘッドレス書き出し・合成素材試験・実素材デモは完了。Phase 1b で `audioPolicy=keep`、BGM/ducking、impact（punch/shake/flash）、clip/project LUT も完了。残作業は音声 range decode など(結果文書の一覧)。BT.2020/full range SDR の入力変換と HEVC 出力、BT.2020 HDR transfer/10bit、64 tap 超過の書き出しは 2026-11-27 追記で完了
 - **Phase 2**: GUI(タイムライン・波形・プレビュー・音楽)
   実測結果: [highlight-phase2-results.md](highlight-phase2-results.md)。現状: GPUI/Frost の `hl-app`、タイムライン・波形・速度グラフ・停止時合成プレビュー・非同期書き出しは完了。Phase 2b で音声トラック・BGM 波形・マーカー(±1 フレーム・ずれの色分け)・impact/LUT・出力設定・個別ファイル追加の編集 UI も完了。Phase 2c で hl-analysis との接続（キル/シーン/オンセット層、キルからのクリップ作成、ビートマーカー/拍合わせ）も完了。残作業は音声 range decode・クリップ境界プリロールなど再生プレビュー品質の底上げなど(結果文書の一覧)
 - **Phase 3**: MCPサーバー+解析ツール群

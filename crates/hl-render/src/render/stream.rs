@@ -198,10 +198,6 @@ impl<'a> ClipFrameStream<'a> {
         }
     }
 
-    pub fn cached_len(&self) -> usize {
-        self.cache.len()
-    }
-
     fn feed_one(&mut self, gpu: &Gpu, store: &mut FrameStore) -> Result<bool> {
         if self.next_decode >= self.input.frame_count {
             return Ok(false);

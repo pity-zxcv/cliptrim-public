@@ -16,6 +16,7 @@ use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::PCSTR;
 
+use super::stream::ClipFrameStream;
 use crate::audio::{AudioTimeline, PcmAudio, build_audio_timeline, decode_audio_file};
 use crate::blend::{Blender, LutBinding, MAX_TAPS};
 use crate::framestore::FrameStore;
@@ -25,7 +26,6 @@ use crate::render::{
     PreviewFrame, clip_output_frame_count, effective_color_space, load_lut_binding,
     resolve_source_path, tap_indices, tap_transforms,
 };
-use crate::stream::ClipFrameStream;
 
 const BGRA_SHADER: &str = r#"
 Texture2D<float4> src : register(t0);

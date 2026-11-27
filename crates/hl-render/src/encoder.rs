@@ -11,6 +11,10 @@ use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, PSCreateMemoryPropertyStore};
 use windows::core::{Interface, PCSTR};
 
+use hl_editlist::OutputTransfer;
+
+use crate::color::output_yuv_encode_params;
+use crate::framestore::YuvPixelFormat;
 use crate::gpu::Gpu;
 
 pub struct Nv12Converter {
@@ -20,12 +24,17 @@ pub struct Nv12Converter {
     input_srv: ID3D11ShaderResourceView,
     src: (u32, u32),
     dst: (u32, u32),
+    format: YuvPixelFormat,
+    transfer: OutputTransfer,
 }
 
 const CONVERT_SHADER: &str = r#"
 cbuffer ConvertParams : register(b0) {
     float4 src_size;
     float4 dst_size; // width, height, source pixels per output x/y
+    float4 encode0; // integer y offset, y scale, chroma center, chroma scale
+    float4 encode1; // Yr, Yg, Yb, Cb divisor
+    float4 encode2; // Cr divisor, normalized output-code scale, unused, unused
 };
 
 Texture2D<float4> src_texture : register(t0);
@@ -33,15 +42,18 @@ RWTexture2D<float> dst_y : register(u0);
 RWTexture2D<float2> dst_uv : register(u1);
 SamplerState linear_sampler : register(s0);
 
-float3 rgb_to_bt709_limited(float3 rgb) {
+float quantize_code(float code) {
+    return floor(code + 0.5) * encode2.y;
+}
+float3 rgb_to_output_limited(float3 rgb) {
     rgb = saturate(rgb);
-    float y = dot(rgb, float3(0.2126, 0.7152, 0.0722));
-    float cb = (rgb.b - y) / 1.8556;
-    float cr = (rgb.r - y) / 1.5748;
+    float y = dot(rgb, encode1.xyz);
+    float cb = (rgb.b - y) / encode1.w;
+    float cr = (rgb.r - y) / encode2.x;
     return float3(
-        (16.0 + 219.0 * y) / 255.0,
-        (128.0 + 224.0 * cb) / 255.0,
-        (128.0 + 224.0 * cr) / 255.0);
+        quantize_code(encode0.x + encode0.y * y),
+        quantize_code(encode0.z + encode0.w * cb),
+        quantize_code(encode0.z + encode0.w * cr));
 }
 
 float3 sample_bilinear(float2 normalized) {
@@ -87,7 +99,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     dst_y.GetDimensions(width, height);
     if (id.x < width && id.y < height) {
         float2 normalized = (float2(id.xy) + 0.5) / float2(width, height);
-        float3 yuv = rgb_to_bt709_limited(sample_area(normalized));
+        float3 yuv = rgb_to_output_limited(sample_area(normalized));
         dst_y[id.xy] = yuv.x;
     }
     uint uv_width;
@@ -99,7 +111,7 @@ void main(uint3 id : SV_DispatchThreadID) {
         float2 normalized = float2(
             (2.0 * id.x + 0.5) / width,
             (2.0 * id.y + 1.0) / height);
-        float3 yuv = rgb_to_bt709_limited(sample_area(normalized));
+        float3 yuv = rgb_to_output_limited(sample_area(normalized));
         dst_uv[id.xy] = yuv.yz;
     }
 }
@@ -109,6 +121,9 @@ void main(uint3 id : SV_DispatchThreadID) {
 struct ConvertConstants {
     src_size: [f32; 4],
     dst_size: [f32; 4],
+    encode0: [f32; 4],
+    encode1: [f32; 4],
+    encode2: [f32; 4],
 }
 
 impl Nv12Converter {
@@ -117,6 +132,24 @@ impl Nv12Converter {
         input: &ID3D11Texture2D,
         src: (u32, u32),
         dst: (u32, u32),
+    ) -> Result<Self> {
+        Self::new_with_format(
+            gpu,
+            input,
+            src,
+            dst,
+            YuvPixelFormat::Nv12,
+            OutputTransfer::Sdr,
+        )
+    }
+
+    pub fn new_with_format(
+        gpu: &Gpu,
+        input: &ID3D11Texture2D,
+        src: (u32, u32),
+        dst: (u32, u32),
+        format: YuvPixelFormat,
+        transfer: OutputTransfer,
     ) -> Result<Self> {
         unsafe {
             let shader = compile_convert_shader(&gpu.device())?;
@@ -156,6 +189,8 @@ impl Nv12Converter {
                 input_srv: input_srv.ok_or_else(|| anyhow!("no FP16 conversion input SRV"))?,
                 src,
                 dst,
+                format,
+                transfer,
             })
         }
     }
@@ -166,6 +201,18 @@ impl Nv12Converter {
         // this), so each frame gets a fresh surface. Nv12Encoder drops them as
         // sink-writer statistics report completion, bounding live memory.
         let (output, y_uav, uv_uav) = self.create_surface(gpu)?;
+        let bit_depth = if self.format == YuvPixelFormat::P010 {
+            10
+        } else {
+            8
+        };
+        let (encode_range, encode_coefficients) =
+            output_yuv_encode_params(bit_depth, self.transfer);
+        let normalized_code_scale = if bit_depth > 8 {
+            64.0 / 65_535.0
+        } else {
+            1.0 / 255.0
+        };
         let constants = ConvertConstants {
             src_size: [
                 self.src.0 as f32,
@@ -179,6 +226,14 @@ impl Nv12Converter {
                 self.src.0 as f32 / self.dst.0 as f32,
                 self.src.1 as f32 / self.dst.1 as f32,
             ],
+            encode0: encode_range,
+            encode1: [
+                encode_coefficients[0],
+                encode_coefficients[1],
+                encode_coefficients[2],
+                encode_coefficients[3],
+            ],
+            encode2: [encode_coefficients[4], normalized_code_scale, 0.0, 0.0],
         };
         unsafe {
             gpu.context().UpdateSubresource(
@@ -224,23 +279,34 @@ impl Nv12Converter {
                 Height: self.dst.1,
                 MipLevels: 1,
                 ArraySize: 1,
-                Format: DXGI_FORMAT_NV12,
+                Format: self.format.dxgi(),
                 SampleDesc: DXGI_SAMPLE_DESC {
                     Count: 1,
                     Quality: 0,
                 },
                 Usage: D3D11_USAGE_DEFAULT,
-                BindFlags: (D3D11_BIND_UNORDERED_ACCESS.0 | D3D11_BIND_VIDEO_ENCODER.0) as u32,
+                // AMD accepts VIDEO_ENCODER on NV12 but rejects it on P010.
+                // Media Foundation only needs a shared/default DXGI surface;
+                // keep the legacy NV12 flag and use UAV-only for 10-bit.
+                BindFlags: if self.format == YuvPixelFormat::Nv12 {
+                    (D3D11_BIND_UNORDERED_ACCESS.0 | D3D11_BIND_VIDEO_ENCODER.0) as u32
+                } else {
+                    D3D11_BIND_UNORDERED_ACCESS.0 as u32
+                },
                 CPUAccessFlags: 0,
                 MiscFlags: 0,
             };
             let mut output = None;
             gpu.device()
                 .CreateTexture2D(&desc, None, Some(&mut output))
-                .context("create NV12 encoder texture")?;
-            let output = output.ok_or_else(|| anyhow!("no NV12 encoder texture"))?;
-            let y_uav = create_plane_uav(gpu, &output, DXGI_FORMAT_R8_UNORM)?;
-            let uv_uav = create_plane_uav(gpu, &output, DXGI_FORMAT_R8G8_UNORM)?;
+                .context("create NV12/P010 encoder texture")?;
+            let output = output.ok_or_else(|| anyhow!("no NV12/P010 encoder texture"))?;
+            let (y_format, uv_format) = match self.format {
+                YuvPixelFormat::Nv12 => (DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8_UNORM),
+                YuvPixelFormat::P010 => (DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R16G16_UNORM),
+            };
+            let y_uav = create_plane_uav(gpu, &output, y_format)?;
+            let uv_uav = create_plane_uav(gpu, &output, uv_format)?;
             Ok((output, y_uav, uv_uav))
         }
     }
@@ -307,11 +373,28 @@ fn compile_convert_shader(device: &ID3D11Device) -> Result<ID3D11ComputeShader> 
     }
 }
 
-fn set_bt709_limited_color_attributes(media_type: &IMFMediaType) -> Result<()> {
+fn set_limited_color_attributes(media_type: &IMFMediaType, transfer: OutputTransfer) -> Result<()> {
     unsafe {
-        media_type.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32)?;
-        media_type.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32)?;
-        media_type.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32)?;
+        let (primaries, transfer_function, matrix) = match transfer {
+            OutputTransfer::Sdr => (
+                MFVideoPrimaries_BT709.0 as u32,
+                MFVideoTransFunc_709.0 as u32,
+                MFVideoTransferMatrix_BT709.0 as u32,
+            ),
+            OutputTransfer::Pq => (
+                MFVideoPrimaries_BT2020.0 as u32,
+                MFVideoTransFunc_2084.0 as u32,
+                MFVideoTransferMatrix_BT2020_10.0 as u32,
+            ),
+            OutputTransfer::Hlg => (
+                MFVideoPrimaries_BT2020.0 as u32,
+                MFVideoTransFunc_HLG.0 as u32,
+                MFVideoTransferMatrix_BT2020_10.0 as u32,
+            ),
+        };
+        media_type.SetUINT32(&MF_MT_VIDEO_PRIMARIES, primaries)?;
+        media_type.SetUINT32(&MF_MT_TRANSFER_FUNCTION, transfer_function)?;
+        media_type.SetUINT32(&MF_MT_YUV_MATRIX, matrix)?;
         media_type.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32)?;
     }
     Ok(())
@@ -502,6 +585,7 @@ pub struct Nv12Encoder {
     frame_index: i64,
     fps_num: u32,
     fps_den: u32,
+    transfer: OutputTransfer,
 }
 
 impl Nv12Encoder {
@@ -514,6 +598,17 @@ impl Nv12Encoder {
         path: &Path,
         settings: &Nv12EncoderSettings,
         audio: Option<AacEncoderSettings>,
+    ) -> Result<Self> {
+        Self::new_with_audio_and_color(gpu, path, settings, audio, 8, OutputTransfer::Sdr)
+    }
+
+    pub fn new_with_audio_and_color(
+        gpu: &Gpu,
+        path: &Path,
+        settings: &Nv12EncoderSettings,
+        audio: Option<AacEncoderSettings>,
+        bit_depth: u8,
+        transfer: OutputTransfer,
     ) -> Result<Self> {
         let Nv12EncoderSettings {
             codec,
@@ -567,19 +662,32 @@ impl Nv12Encoder {
             output_type.SetUINT64(&MF_MT_FRAME_RATE, ((fps_num as u64) << 32) | fps_den as u64)?;
             output_type.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, (1u64 << 32) | 1)?;
             output_type.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+            if codec == "hevc" && bit_depth > 8 {
+                output_type.SetUINT32(
+                    &MF_MT_VIDEO_PROFILE,
+                    eAVEncH265VProfile_Main_420_10.0 as u32,
+                )?;
+            }
             output_type.SetUINT32(&MF_MT_AVG_BITRATE, bitrate)?;
-            set_bt709_limited_color_attributes(&output_type)
+            set_limited_color_attributes(&output_type, transfer)
                 .context("set compressed output color attributes")?;
             let stream_index = writer.AddStream(&output_type).context("sink AddStream")?;
 
             let input_type = MFCreateMediaType().context("input media type")?;
             input_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-            input_type.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)?;
+            input_type.SetGUID(
+                &MF_MT_SUBTYPE,
+                if bit_depth > 8 {
+                    &MFVideoFormat_P010
+                } else {
+                    &MFVideoFormat_NV12
+                },
+            )?;
             input_type.SetUINT64(&MF_MT_FRAME_SIZE, ((width as u64) << 32) | height as u64)?;
             input_type.SetUINT64(&MF_MT_FRAME_RATE, ((fps_num as u64) << 32) | fps_den as u64)?;
             input_type.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, (1u64 << 32) | 1)?;
             input_type.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
-            set_bt709_limited_color_attributes(&input_type)
+            set_limited_color_attributes(&input_type, transfer)
                 .context("set NV12 input color attributes")?;
             let mut encoding_params = None;
             MFCreateAttributes(&mut encoding_params, 4).context("encoder parameter attributes")?;
@@ -657,6 +765,7 @@ impl Nv12Encoder {
                 frame_index: 0,
                 fps_num,
                 fps_den,
+                transfer,
             })
         }
     }
@@ -743,14 +852,19 @@ impl Nv12Encoder {
     }
 
     pub fn finalize(self) -> Result<()> {
-        let Self { writer, path, .. } = self;
+        let Self {
+            writer,
+            path,
+            transfer,
+            ..
+        } = self;
         unsafe {
             writer.Finalize().context("sink Finalize")?;
         }
         drop(writer);
-        crate::input::mp4color::ensure_bt709_limited_colr(&path).with_context(|| {
+        crate::input::mp4color::ensure_output_colr(&path, transfer).with_context(|| {
             format!(
-                "write deterministic BT.709 color metadata to {}",
+                "write deterministic output color metadata to {}",
                 path.display()
             )
         })?;

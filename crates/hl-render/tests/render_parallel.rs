@@ -37,6 +37,7 @@ fn editlist(source_path: &Path, seconds: i64) -> EditList {
                 codec: Codec::H264,
                 bitrate: 2_000_000,
                 encoder: EncoderKind::Hardware,
+                ..Default::default()
             },
             audio_policy: AudioPolicy::Keep,
             lut: None,

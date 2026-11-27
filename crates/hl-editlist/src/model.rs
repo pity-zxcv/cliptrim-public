@@ -51,6 +51,41 @@ pub struct OutputSettings {
     pub bitrate: u32,
     #[serde(default)]
     pub encoder: EncoderKind,
+    /// Encoded luma/chroma bit depth. Version-1 documents that predate this
+    /// field are 8-bit SDR BT.709 output.
+    #[serde(default = "default_output_bit_depth")]
+    pub bit_depth: u8,
+    /// Output transfer function. `sdr` is BT.709; `pq` and `hlg` are BT.2020 HDR.
+    #[serde(default)]
+    pub transfer: OutputTransfer,
+}
+
+fn default_output_bit_depth() -> u8 {
+    8
+}
+
+impl Default for OutputSettings {
+    fn default() -> Self {
+        Self {
+            width: 2560,
+            height: 1440,
+            fps: RationalRate::FPS_60,
+            codec: Codec::H264,
+            bitrate: 24_000_000,
+            encoder: EncoderKind::Hardware,
+            bit_depth: default_output_bit_depth(),
+            transfer: OutputTransfer::Sdr,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum OutputTransfer {
+    #[default]
+    Sdr,
+    Pq,
+    Hlg,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

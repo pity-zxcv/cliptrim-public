@@ -1,5 +1,6 @@
 pub mod audio;
 pub mod blend;
+pub mod color;
 pub mod decoder;
 pub mod encoder;
 pub mod framestore;
@@ -10,7 +11,6 @@ pub mod pipeline;
 pub mod render;
 pub(crate) mod render_types;
 
-pub use pipeline::{color, packetmux, parallel, smartrender};
+pub use pipeline::{packetmux, parallel, smartrender};
 pub use render::preview_playback;
 pub use render::synthetic;
-pub mod stream;
