@@ -757,3 +757,114 @@ impl Nv12Encoder {
         Ok(())
     }
 }
+
+/// Standalone AAC encoder used by GOP-bridge smart rendering. Encoding one
+/// continuous output-time audio stream avoids cutting AAC access units at video
+/// GOP bridge boundaries or inventing per-boundary priming packets.
+pub struct AacEncoder {
+    writer: IMFSinkWriter,
+    stream_index: u32,
+    audio_frame_index: i64,
+    sample_rate: u32,
+    channels: u32,
+}
+
+impl AacEncoder {
+    pub fn new(path: &Path, settings: AacEncoderSettings) -> Result<Self> {
+        unsafe {
+            let attrs = {
+                let mut attrs = None;
+                MFCreateAttributes(&mut attrs, 2).context("MFCreateAttributes(AAC)")?;
+                attrs.ok_or_else(|| anyhow!("no AAC sink attributes"))?
+            };
+            attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 0)?;
+            let wide: Vec<u16> = path
+                .to_string_lossy()
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let writer = MFCreateSinkWriterFromURL(
+                windows::core::PCWSTR::from_raw(wide.as_ptr()),
+                None,
+                &attrs,
+            )
+            .context("MFCreateSinkWriterFromURL(AAC)")?;
+
+            let output = MFCreateMediaType().context("AAC output media type")?;
+            output.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
+            output.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_AAC)?;
+            output.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, settings.channels)?;
+            output.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, settings.sample_rate)?;
+            output.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, settings.bitrate / 8)?;
+            output.SetUINT32(&MF_MT_AUDIO_PREFER_WAVEFORMATEX, 1)?;
+            output.SetUINT32(&MF_MT_AAC_PAYLOAD_TYPE, 0)?;
+            let stream_index = writer.AddStream(&output).context("AAC AddStream")?;
+
+            let input = MFCreateMediaType().context("AAC PCM input media type")?;
+            input.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
+            input.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_PCM)?;
+            input.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, settings.channels)?;
+            input.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, settings.sample_rate)?;
+            input.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
+            let block_align = settings.channels * 2;
+            input.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, block_align)?;
+            input.SetUINT32(
+                &MF_MT_AUDIO_AVG_BYTES_PER_SECOND,
+                settings.sample_rate * block_align,
+            )?;
+            input.SetUINT32(&MF_MT_AUDIO_PREFER_WAVEFORMATEX, 1)?;
+            writer
+                .SetInputMediaType(stream_index, &input, None)
+                .context("AAC SetInputMediaType")?;
+            writer.BeginWriting().context("AAC BeginWriting")?;
+            Ok(Self {
+                writer,
+                stream_index,
+                audio_frame_index: 0,
+                sample_rate: settings.sample_rate,
+                channels: settings.channels,
+            })
+        }
+    }
+
+    pub fn write_pcm(&mut self, samples: &[i16]) -> Result<()> {
+        if samples.is_empty() {
+            return Ok(());
+        }
+        if !samples.len().is_multiple_of(self.channels as usize) {
+            bail!("PCM sample count is not divisible by the channel count");
+        }
+        let frames = samples.len() / self.channels as usize;
+        unsafe {
+            let bytes =
+                std::slice::from_raw_parts(samples.as_ptr().cast::<u8>(), samples.len() * 2);
+            let buffer = MFCreateMemoryBuffer(bytes.len() as u32)
+                .context("MFCreateMemoryBuffer(AAC PCM)")?;
+            let mut ptr = std::ptr::null_mut();
+            buffer.Lock(&mut ptr, None, None)?;
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+            buffer.Unlock()?;
+            buffer.SetCurrentLength(bytes.len() as u32)?;
+            let sample = MFCreateSample().context("AAC MFCreateSample")?;
+            sample.AddBuffer(&buffer)?;
+            let rate = self.sample_rate as u128;
+            let start = ((self.audio_frame_index as u128 * 10_000_000 + rate / 2) / rate) as i64;
+            let end_frame = self.audio_frame_index as u128 + frames as u128;
+            let end = ((end_frame * 10_000_000 + rate / 2) / rate) as i64;
+            sample.SetSampleTime(start)?;
+            sample.SetSampleDuration((end - start).max(1))?;
+            self.writer
+                .WriteSample(self.stream_index, &sample)
+                .context("AAC WriteSample")?;
+            self.audio_frame_index += frames as i64;
+        }
+        Ok(())
+    }
+
+    pub fn finalize(self) -> Result<()> {
+        unsafe {
+            self.writer.Finalize().context("AAC sink Finalize")?;
+        }
+        Ok(())
+    }
+}

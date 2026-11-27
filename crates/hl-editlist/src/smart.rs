@@ -49,16 +49,25 @@ pub struct SmartRenderBlock {
     pub message: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SmartRenderClipDecision {
     pub clip_id: String,
     pub source_id: String,
     pub copy: bool,
+    /// Whether the clip can use GOP-bridge partial re-encoding when its cut
+    /// points do not land on keyframes. This is false when a non-keyframe
+    /// prerequisite (codec, size, effects, speed, color, B-frame ordering, or
+    /// frame alignment) already prevents smart rendering, and also when the
+    /// selected range contains no complete copyable GOP span.
+    pub bridge_possible: bool,
+    /// Source-duration seconds that GOP bridging has to re-encode at the two
+    /// edge GOPs. Fully copyable clips report zero.
+    pub bridge_reencode_seconds: f64,
     pub blocks: Vec<SmartRenderBlock>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SmartRenderEvaluation {
     pub mode: SmartRender,
@@ -104,7 +113,7 @@ pub fn evaluate_smart_render(
                     clip.source_id
                 ),
             );
-            decisions.push(decision(clip, blocks));
+            decisions.push(decision(clip, false, 0.0, blocks));
             continue;
         };
 
@@ -173,18 +182,12 @@ pub fn evaluate_smart_render(
                 ),
             );
         }
-        if let Some(expected) = expected_output_profile
-            && !profiles_equal(&probe.profile, expected)
-        {
-            push_block(
-                &mut blocks,
-                SmartRenderBlockReason::ProfileMismatch,
-                format!(
-                    "source profile '{}' does not match output profile '{expected}'",
-                    probe.profile
-                ),
-            );
-        }
+        // Profile and SPS/PPS differences between copied and re-encoded
+        // portions are representable with multiple sample descriptions in the
+        // packet mux. They are not a hard copy/bridge block anymore; keeping
+        // the measured output profile in this function signature preserves
+        // compatibility with callers and older reports.
+        let _ = expected_output_profile;
         if probe.color_space != ColorSpace::Bt709Limited {
             push_block(
                 &mut blocks,
@@ -226,7 +229,14 @@ pub fn evaluate_smart_render(
                 "sourceRange start/duration is not exactly on source frame boundaries",
             );
         }
-        decisions.push(decision(clip, blocks));
+        let (bridge_possible, bridge_reencode_seconds) =
+            bridge_metrics(probe, &blocks, start, duration);
+        decisions.push(decision(
+            clip,
+            bridge_possible,
+            bridge_reencode_seconds,
+            blocks,
+        ));
     }
     let copy_clips = decisions.iter().filter(|d| d.copy).count();
     SmartRenderEvaluation {
@@ -237,13 +247,78 @@ pub fn evaluate_smart_render(
     }
 }
 
-fn decision(clip: &crate::model::Clip, blocks: Vec<SmartRenderBlock>) -> SmartRenderClipDecision {
+fn decision(
+    clip: &crate::model::Clip,
+    bridge_possible: bool,
+    bridge_reencode_seconds: f64,
+    blocks: Vec<SmartRenderBlock>,
+) -> SmartRenderClipDecision {
     SmartRenderClipDecision {
         clip_id: clip.id.clone(),
         source_id: clip.source_id.clone(),
         copy: blocks.is_empty(),
+        bridge_possible,
+        bridge_reencode_seconds,
         blocks,
     }
+}
+
+fn bridge_metrics(
+    probe: &SmartRenderSourceInfo,
+    blocks: &[SmartRenderBlock],
+    start: Option<u64>,
+    duration: Option<u64>,
+) -> (bool, f64) {
+    // GOP bridging only has to answer keyframe-boundary failures. Every other
+    // block means the range must go through the ordinary renderer instead. A
+    // clip with no blocks is already fully copyable and does not need a bridge.
+    if blocks.is_empty() {
+        return (false, 0.0);
+    }
+    if !blocks.iter().all(|block| {
+        matches!(
+            block.code,
+            SmartRenderBlockReason::StartNotKeyframe | SmartRenderBlockReason::EndNotKeyframe
+        )
+    }) {
+        return (false, 0.0);
+    }
+    let (Some(start), Some(duration)) = (start, duration) else {
+        return (false, 0.0);
+    };
+    if duration == 0 {
+        return (false, 0.0);
+    }
+    let end = start.saturating_add(duration);
+    if end > probe.frame_count {
+        return (false, 0.0);
+    }
+    let mut keyframes = probe.keyframes.clone();
+    keyframes.sort_unstable();
+    keyframes.dedup();
+    let copy_start = keyframes
+        .iter()
+        .copied()
+        .find(|keyframe| *keyframe >= start)
+        .unwrap_or(probe.frame_count);
+    // At a keyframe boundary the copy ends before that keyframe. At EOF the
+    // compressed GOP is complete even though no next keyframe exists.
+    let copy_end = if end == probe.frame_count || keyframes.contains(&end) {
+        end
+    } else {
+        keyframes
+            .iter()
+            .copied()
+            .filter(|keyframe| *keyframe <= end)
+            .max()
+            .unwrap_or(0)
+    };
+    let copy_frames = copy_end.saturating_sub(copy_start);
+    if copy_frames == 0 {
+        return (false, 0.0);
+    }
+    let bridge_frames = copy_start.saturating_sub(start) + end.saturating_sub(copy_end);
+    (true, bridge_frames as f64 / probe.fps)
 }
 
 fn push_block(
@@ -267,31 +342,6 @@ fn exact_frame(position: f64) -> Option<u64> {
     } else {
         None
     }
-}
-
-fn profiles_equal(a: &str, b: &str) -> bool {
-    normalize_profile(a) == normalize_profile(b)
-}
-
-fn normalize_profile(profile: &str) -> String {
-    // Codec profile and level are separate concepts. The probes used by the
-    // renderer have the form "profile_idc 66 level 52"; compare the profile
-    // idc here and leave exact SPS/PPS compatibility to the packet mux.
-    let lower = profile.to_ascii_lowercase();
-    if let Some(rest) = lower.strip_prefix("profile_idc")
-        && let Some(idc) = rest
-            .split_whitespace()
-            .next()
-            .and_then(|v| v.trim().parse::<u32>().ok())
-    {
-        return format!("profile_idc:{idc}");
-    }
-    lower
-        .split("level")
-        .next()
-        .unwrap_or(&lower)
-        .replace([' ', '-', '_'], "")
-        .replace("profileidc", "profile")
 }
 
 #[cfg(test)]
@@ -383,6 +433,24 @@ mod tests {
         let codes: Vec<_> = evaluation.clips[0].blocks.iter().map(|b| b.code).collect();
         assert!(codes.contains(&SmartRenderBlockReason::NonUnitSpeed));
         assert!(codes.contains(&SmartRenderBlockReason::EndNotKeyframe));
+    }
+
+    #[test]
+    fn gop_bridge_metrics_are_reported_as_json() {
+        let mut edit = edit(1.0);
+        edit.tracks[0].clips[0].source_range.start = RationalTime::new(20, 60);
+        edit.tracks[0].clips[0].source_range.duration = RationalTime::new(150, 60);
+        let evaluation = evaluate_smart_render(&edit, &[info()], Some("baseline"));
+        let clip = &evaluation.clips[0];
+        assert!(!clip.copy);
+        assert!(clip.bridge_possible);
+        assert!((clip.bridge_reencode_seconds - 1.5).abs() < 1e-9);
+        let json = evaluation.to_json();
+        assert_eq!(json["clips"][0]["bridgePossible"].as_bool(), Some(true));
+        assert_eq!(
+            json["clips"][0]["bridgeReencodeSeconds"].as_f64(),
+            Some(1.5)
+        );
     }
 
     #[test]

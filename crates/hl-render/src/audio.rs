@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use hl_editlist::{AudioPolicy, AudioTrack, EditList};
@@ -386,6 +386,57 @@ pub fn synthetic_click_track(duration_seconds: f64, bpm: f64) -> Vec<i16> {
         onset += beat;
     }
     samples
+}
+
+/// Decode source/music audio and build the complete output-time audio timeline.
+/// This lives outside `render` so smart rendering can use the same timeline
+/// without creating a pipeline/render module cycle.
+pub(crate) fn prepare_audio(
+    edit: &EditList,
+    base_dir: &Path,
+    output_duration: f64,
+) -> Result<Option<AudioTimeline>> {
+    if edit.project.audio_policy != AudioPolicy::Keep && edit.audio_tracks.is_empty() {
+        return Ok(None);
+    }
+    let mut game_audio = HashMap::new();
+    if edit.project.audio_policy == AudioPolicy::Keep {
+        for source in &edit.sources {
+            if !edit.tracks[0]
+                .clips
+                .iter()
+                .any(|clip| clip.source_id == source.id)
+            {
+                continue;
+            }
+            let path = resolve_path(base_dir, &source.path);
+            let pcm = decode_audio_file(&path)
+                .with_context(|| format!("decode game audio for source '{}'", source.id))?;
+            game_audio.insert(source.id.clone(), pcm);
+        }
+    }
+    let mut music_audio = HashMap::new();
+    for track in &edit.audio_tracks {
+        let path = resolve_path(base_dir, &track.path);
+        let pcm = decode_audio_file(&path)
+            .with_context(|| format!("decode audio track '{}' {}", track.id, path.display()))?;
+        music_audio.insert(track.id.clone(), pcm);
+    }
+    Ok(Some(build_audio_timeline(
+        edit,
+        &game_audio,
+        &music_audio,
+        output_duration,
+    )?))
+}
+
+fn resolve_path(base_dir: &Path, raw: &str) -> PathBuf {
+    let path = PathBuf::from(raw);
+    if path.is_absolute() {
+        path
+    } else {
+        base_dir.join(path)
+    }
 }
 
 #[cfg(test)]
