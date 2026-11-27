@@ -24,6 +24,13 @@
         "$ref": "#/$defs/Track"
       }
     },
+    "audioTracks": {
+      "description": "Additional music/audio beds. These are independent of the video clips'\ngame-audio policy and are mixed in the output-time coordinate system.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/AudioTrack"
+      }
+    },
     "delivery": {
       "description": "Reserved for vertical/horizontal delivery layouts. Phase 1 rejects it.",
       "anyOf": [
@@ -62,6 +69,17 @@
         },
         "audioPolicy": {
           "$ref": "#/$defs/AudioPolicy"
+        },
+        "lut": {
+          "description": "Output-wide color LUT, applied after per-clip LUTs.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Lut"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
@@ -148,10 +166,26 @@
           ]
         },
         {
-          "description": "Keep source audio only where instantaneous speed is exactly 1.0;\nsilence elsewhere. Schema-level support only in Phase 1.",
+          "description": "Keep source audio only where instantaneous speed is exactly 1.0;\nsilence elsewhere.",
           "type": "string",
           "const": "keep"
         }
+      ]
+    },
+    "Lut": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "intensity": {
+          "type": "number",
+          "format": "double",
+          "default": 0.6
+        }
+      },
+      "required": [
+        "path"
       ]
     },
     "Source": {
@@ -280,7 +314,7 @@
           "$ref": "#/$defs/FrameSynthesis"
         },
         "effects": {
-          "description": "Reserved for impact/shake/flash presets. Phase 1 rejects non-empty use.",
+          "description": "Impact presets expanded by the renderer into per-tap transforms.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/Effect"
@@ -298,7 +332,7 @@
           ]
         },
         "lut": {
-          "description": "Reserved for color LUTs.",
+          "description": "Per-clip color LUT, applied before the project-wide LUT.",
           "anyOf": [
             {
               "$ref": "#/$defs/Lut"
@@ -536,19 +570,41 @@
     "Effect": {
       "oneOf": [
         {
+          "description": "Kill-event preset. `at` is a clip-local output time. The numeric\npunch/shake/flash fields are strength multipliers, while `intensity`\nscales the whole preset.",
           "type": "object",
           "properties": {
             "kind": {
               "type": "string",
               "const": "impact"
             },
+            "at": {
+              "$ref": "#/$defs/RationalTime",
+              "default": {
+                "value": 0,
+                "rate": 1
+              }
+            },
             "punch": {
               "type": "number",
               "format": "double"
             },
+            "punchKind": {
+              "$ref": "#/$defs/PunchKind",
+              "default": "impact"
+            },
             "shake": {
               "type": "number",
               "format": "double"
+            },
+            "shakeParams": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ShakeParams"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             "flash": {
               "type": "number",
@@ -569,6 +625,67 @@
         }
       ]
     },
+    "PunchKind": {
+      "oneOf": [
+        {
+          "description": "3 output frames in and 4 output frames out.",
+          "type": "string",
+          "const": "impact"
+        },
+        {
+          "description": "Slow push over one second, then hold for the rest of the clip.",
+          "type": "string",
+          "const": "cinematicPush"
+        },
+        {
+          "description": "Reserved for object tracking. Phase 1b rejects this variant.",
+          "type": "string",
+          "const": "trackPunch"
+        }
+      ]
+    },
+    "ShakeParams": {
+      "description": "Deterministic shake generator parameters. `shake` on the parent effect is\nan additional strength multiplier; these values define the base motion.",
+      "type": "object",
+      "properties": {
+        "seed": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 6840227782638526189
+        },
+        "amplitudePx": {
+          "type": "number",
+          "format": "double",
+          "default": 20.0
+        },
+        "frequencyHz": {
+          "type": "number",
+          "format": "double",
+          "default": 12.0
+        },
+        "decaySeconds": {
+          "type": "number",
+          "format": "double",
+          "default": 0.5
+        },
+        "x": {
+          "type": "number",
+          "format": "double",
+          "default": 1.0
+        },
+        "y": {
+          "type": "number",
+          "format": "double",
+          "default": 0.65
+        },
+        "rotation": {
+          "type": "number",
+          "format": "double",
+          "default": 0.12
+        }
+      }
+    },
     "Interpolate": {
       "type": "object",
       "properties": {
@@ -585,22 +702,6 @@
         "factor"
       ]
     },
-    "Lut": {
-      "type": "object",
-      "properties": {
-        "path": {
-          "type": "string"
-        },
-        "intensity": {
-          "type": "number",
-          "format": "double"
-        }
-      },
-      "required": [
-        "path",
-        "intensity"
-      ]
-    },
     "AnalysisRef": {
       "type": "object",
       "properties": {
@@ -610,6 +711,82 @@
       },
       "required": [
         "path"
+      ]
+    },
+    "AudioTrack": {
+      "description": "A music/audio bed placed on the output timeline.\n\n`start` is the output-timeline position. `sourceStart` is the position in\nthe audio file that is heard at `start`. The bed ends at the earlier of the\nfile end and the output end; fade-out is anchored to that effective end.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "start": {
+          "$ref": "#/$defs/RationalTime",
+          "default": {
+            "value": 0,
+            "rate": 1
+          }
+        },
+        "sourceStart": {
+          "$ref": "#/$defs/RationalTime",
+          "default": {
+            "value": 0,
+            "rate": 1
+          }
+        },
+        "volume": {
+          "type": "number",
+          "format": "double",
+          "default": 1.0
+        },
+        "fadeIn": {
+          "$ref": "#/$defs/RationalTime",
+          "default": {
+            "value": 0,
+            "rate": 1
+          }
+        },
+        "fadeOut": {
+          "$ref": "#/$defs/RationalTime",
+          "default": {
+            "value": 0,
+            "rate": 1
+          }
+        },
+        "ducking": {
+          "description": "Simple output-timeline ducking regions. Inside a region the music gain\nis multiplied by `gain` (for example 0.25 under a kill sound).",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/DuckingRegion"
+          }
+        }
+      },
+      "required": [
+        "id",
+        "path"
+      ]
+    },
+    "DuckingRegion": {
+      "type": "object",
+      "properties": {
+        "start": {
+          "$ref": "#/$defs/RationalTime"
+        },
+        "duration": {
+          "$ref": "#/$defs/RationalTime"
+        },
+        "gain": {
+          "type": "number",
+          "format": "double"
+        }
+      },
+      "required": [
+        "start",
+        "duration",
+        "gain"
       ]
     },
     "Delivery": {

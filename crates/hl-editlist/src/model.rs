@@ -16,6 +16,10 @@ pub struct EditList {
     pub project: Project,
     pub sources: Vec<Source>,
     pub tracks: Vec<Track>,
+    /// Additional music/audio beds. These are independent of the video clips'
+    /// game-audio policy and are mixed in the output-time coordinate system.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub audio_tracks: Vec<AudioTrack>,
     /// Reserved for vertical/horizontal delivery layouts. Phase 1 rejects it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery: Option<Delivery>,
@@ -29,6 +33,9 @@ pub struct EditList {
 pub struct Project {
     pub output: OutputSettings,
     pub audio_policy: AudioPolicy,
+    /// Output-wide color LUT, applied after per-clip LUTs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lut: Option<Lut>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -62,7 +69,7 @@ pub enum Codec {
 pub enum AudioPolicy {
     Mute,
     /// Keep source audio only where instantaneous speed is exactly 1.0;
-    /// silence elsewhere. Schema-level support only in Phase 1.
+    /// silence elsewhere.
     Keep,
 }
 
@@ -94,6 +101,44 @@ pub enum SourceType {
     LiveRecording,
     ReplayPov,
     ReplayFreeCamera,
+}
+
+fn default_audio_volume() -> f64 {
+    1.0
+}
+
+/// A music/audio bed placed on the output timeline.
+///
+/// `start` is the output-timeline position. `sourceStart` is the position in
+/// the audio file that is heard at `start`. The bed ends at the earlier of the
+/// file end and the output end; fade-out is anchored to that effective end.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioTrack {
+    pub id: String,
+    pub path: String,
+    #[serde(default)]
+    pub start: RationalTime,
+    #[serde(default)]
+    pub source_start: RationalTime,
+    #[serde(default = "default_audio_volume")]
+    pub volume: f64,
+    #[serde(default)]
+    pub fade_in: RationalTime,
+    #[serde(default)]
+    pub fade_out: RationalTime,
+    /// Simple output-timeline ducking regions. Inside a region the music gain
+    /// is multiplied by `gain` (for example 0.25 under a kill sound).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ducking: Vec<DuckingRegion>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DuckingRegion {
+    pub start: RationalTime,
+    pub duration: RationalTime,
+    pub gain: f64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -132,13 +177,13 @@ pub struct Clip {
     pub source_range: TimeRange,
     pub time_map: TimeMap,
     pub frame_synthesis: FrameSynthesis,
-    /// Reserved for impact/shake/flash presets. Phase 1 rejects non-empty use.
+    /// Impact presets expanded by the renderer into per-tap transforms.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub effects: Vec<Effect>,
     /// Reserved for motion-vector / learned frame interpolation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interpolate: Option<Interpolate>,
-    /// Reserved for color LUTs.
+    /// Per-clip color LUT, applied before the project-wide LUT.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lut: Option<Lut>,
     /// Reserved reference to event/beat analysis.
@@ -159,14 +204,102 @@ pub enum FrameSynthesis {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "kind", rename_all = "camelCase")]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum Effect {
+    /// Kill-event preset. `at` is a clip-local output time. The numeric
+    /// punch/shake/flash fields are strength multipliers, while `intensity`
+    /// scales the whole preset.
     Impact {
+        #[serde(default)]
+        at: RationalTime,
         punch: f64,
+        #[serde(default)]
+        punch_kind: PunchKind,
         shake: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shake_params: Option<ShakeParams>,
         flash: f64,
         intensity: f64,
     },
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum PunchKind {
+    /// 3 output frames in and 4 output frames out.
+    #[default]
+    Impact,
+    /// Slow push over one second, then hold for the rest of the clip.
+    CinematicPush,
+    /// Reserved for object tracking. Phase 1b rejects this variant.
+    TrackPunch,
+}
+
+/// Deterministic shake generator parameters. `shake` on the parent effect is
+/// an additional strength multiplier; these values define the base motion.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ShakeParams {
+    #[serde(default = "default_shake_seed")]
+    pub seed: u64,
+    #[serde(default = "default_shake_amplitude_px")]
+    pub amplitude_px: f64,
+    #[serde(default = "default_shake_frequency_hz")]
+    pub frequency_hz: f64,
+    #[serde(default = "default_shake_decay_seconds")]
+    pub decay_seconds: f64,
+    #[serde(default = "default_shake_x")]
+    pub x: f64,
+    #[serde(default = "default_shake_y")]
+    pub y: f64,
+    #[serde(default = "default_shake_rotation")]
+    pub rotation: f64,
+}
+
+impl Default for ShakeParams {
+    fn default() -> Self {
+        Self {
+            seed: default_shake_seed(),
+            amplitude_px: default_shake_amplitude_px(),
+            frequency_hz: default_shake_frequency_hz(),
+            decay_seconds: default_shake_decay_seconds(),
+            x: default_shake_x(),
+            y: default_shake_y(),
+            rotation: default_shake_rotation(),
+        }
+    }
+}
+
+fn default_shake_seed() -> u64 {
+    0x5eed_5eed_5eed_5eed
+}
+
+fn default_shake_amplitude_px() -> f64 {
+    20.0
+}
+
+fn default_shake_frequency_hz() -> f64 {
+    12.0
+}
+
+fn default_shake_decay_seconds() -> f64 {
+    0.5
+}
+
+fn default_shake_x() -> f64 {
+    1.0
+}
+
+fn default_shake_y() -> f64 {
+    0.65
+}
+
+fn default_shake_rotation() -> f64 {
+    0.12
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -180,7 +313,12 @@ pub struct Interpolate {
 #[serde(rename_all = "camelCase")]
 pub struct Lut {
     pub path: String,
+    #[serde(default = "default_lut_intensity")]
     pub intensity: f64,
+}
+
+fn default_lut_intensity() -> f64 {
+    0.6
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]

@@ -178,6 +178,23 @@ impl<'a> ClipFrameStream<'a> {
         Ok(())
     }
 
+    fn decode_for_timestamp(&self, timestamp: i64) -> Option<usize> {
+        if let Some(decode) = self.timestamp_to_decode.get(&timestamp) {
+            return Some(*decode);
+        }
+        // Hardware decoders occasionally move an output timestamp by a few
+        // 100 ns units while propagating it. Treat that as clock jitter, but
+        // never pair frames across a real presentation-time distance.
+        const TIMESTAMP_JITTER_100NS: u64 = 2_000;
+        self.timestamp_to_decode
+            .range(
+                timestamp.saturating_sub(TIMESTAMP_JITTER_100NS as i64)
+                    ..=timestamp.saturating_add(TIMESTAMP_JITTER_100NS as i64),
+            )
+            .min_by_key(|(input_timestamp, _)| (*input_timestamp).abs_diff(timestamp))
+            .map(|(_, decode)| *decode)
+    }
+
     fn insert_frame(
         &mut self,
         gpu: &Gpu,
@@ -186,13 +203,9 @@ impl<'a> ClipFrameStream<'a> {
     ) -> Result<()> {
         let timestamp = unsafe { frame.sample.GetSampleTime() }
             .map_err(|e| anyhow!("decoded frame has no sample time: {e}"))?;
-        let decode = self
-            .timestamp_to_decode
-            .get(&timestamp)
-            .copied()
-            .ok_or_else(|| {
-                anyhow!("decoded frame timestamp {timestamp} does not match an input packet")
-            })?;
+        let decode = self.decode_for_timestamp(timestamp).ok_or_else(|| {
+            anyhow!("decoded frame timestamp {timestamp} does not match an input packet")
+        })?;
         let presentation = self.input.decode_to_presentation(decode);
         if presentation == usize::MAX {
             return Ok(());

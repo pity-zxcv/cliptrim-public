@@ -11,6 +11,12 @@ pub struct RationalTime {
     pub rate: i64,
 }
 
+impl Default for RationalTime {
+    fn default() -> Self {
+        Self::ZERO
+    }
+}
+
 impl RationalTime {
     pub const ZERO: Self = Self { value: 0, rate: 1 };
 

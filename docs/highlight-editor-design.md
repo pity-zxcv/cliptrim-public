@@ -271,7 +271,7 @@ eguiは毎フレーム描き直す即時モードで、待機中の軽さで劣�
 - **Phase 1**: まず **EditList の JSON スキーマ**を決める(GUIとMCPが同じデータを編集する構造の要)。
   その上でヘッドレスレンダリングエンジン(JSON EditList→動画)。timeMap+フレームブレンディング(blend2 → windowed)含む。
   補間(動き推定)は Phase 1 の後半か Phase 2 と並行。
-  実測結果: [highlight-phase1-results.md](highlight-phase1-results.md)。現状: スキーマとヘッドレス書き出し・合成素材試験・実素材デモは完了。残作業は `audioPolicy=keep`、BT.2020/full range、64 tap 超過、HEVC 出力など(結果文書の一覧)
+  実測結果: [highlight-phase1-results.md](highlight-phase1-results.md)。現状: スキーマとヘッドレス書き出し・合成素材試験・実素材デモは完了。Phase 1b で `audioPolicy=keep`、BGM/ducking、impact（punch/shake/flash）、clip/project LUT も完了。残作業は BT.2020/full range、64 tap 超過、HEVC 出力、音声 range decode など(結果文書の一覧)
 - **Phase 2**: GUI(タイムライン・波形・プレビュー・音楽)
 - **Phase 3**: MCPサーバー+解析ツール群
 - **Phase 4**: スマートレンダリング。キーフレーム位置限定のパケットコピーは前倒し可(ClipTrimの資産で足りる)。

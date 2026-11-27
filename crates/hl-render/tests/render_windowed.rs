@@ -45,6 +45,7 @@ fn editlist(
                 encoder: EncoderKind::Hardware,
             },
             audio_policy: AudioPolicy::Mute,
+            lut: None,
         },
         sources: vec![Source {
             id: "src".into(),
@@ -61,6 +62,7 @@ fn editlist(
             kind: TrackKind::Video,
             clips,
         }],
+        audio_tracks: Vec::new(),
         delivery: None,
         smart_render: None,
     }

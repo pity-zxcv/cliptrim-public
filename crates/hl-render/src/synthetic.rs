@@ -5,13 +5,15 @@ use anyhow::{Context, Result, anyhow, bail};
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
+use crate::audio::{AAC_BITRATE, AUDIO_CHANNELS, AUDIO_SAMPLE_RATE};
 use crate::decoder::Decoder;
-use crate::encoder::{Nv12Encoder, Nv12EncoderSettings};
+use crate::encoder::{AacEncoderSettings, Nv12Encoder, Nv12EncoderSettings};
 use crate::gpu::Gpu;
 use crate::input::VideoInput;
 
 /// CPU copy of one decoded NV12 frame. Intended for small synthetic test
 /// videos only; production rendering never uses this readback path.
+#[derive(Clone, Debug)]
 pub struct CpuNv12Frame {
     pub width: u32,
     pub height: u32,
@@ -62,6 +64,30 @@ pub fn write_synthetic_video_with_offset(
     frame_count: usize,
     frame_offset: usize,
 ) -> Result<()> {
+    write_synthetic_video_impl(path, width, height, fps, frame_count, frame_offset, false)
+}
+
+/// Synthetic input with fixed high-contrast landmarks, used to measure zoom
+/// transforms in rendered output.
+pub fn write_transform_probe_video(
+    path: &Path,
+    width: u32,
+    height: u32,
+    fps: u32,
+    frame_count: usize,
+) -> Result<()> {
+    write_synthetic_video_impl(path, width, height, fps, frame_count, 0, true)
+}
+
+fn write_synthetic_video_impl(
+    path: &Path,
+    width: u32,
+    height: u32,
+    fps: u32,
+    frame_count: usize,
+    frame_offset: usize,
+    landmarks: bool,
+) -> Result<()> {
     if !width.is_multiple_of(16) || !height.is_multiple_of(16) {
         bail!("synthetic dimensions must be multiples of 16")
     }
@@ -93,6 +119,9 @@ pub fn write_synthetic_video_with_offset(
             height as usize,
             frame + frame_offset,
         );
+        if landmarks {
+            add_transform_landmarks(&mut nv12, width as usize, height as usize);
+        }
         encoder.write_nv12_bytes(&nv12)?;
     }
     encoder.finalize()?;
@@ -101,6 +130,85 @@ pub fn write_synthetic_video_with_offset(
         bail!(
             "synthetic output has {} frames, expected {}",
             probe.frame_count,
+            frame_count
+        );
+    }
+    Ok(())
+}
+
+/// Write a deterministic test video with an AAC 48 kHz stereo sine-wave track.
+/// Audio samples are fed in small chunks interleaved with video frames, matching
+/// the production renderer's sink-writer usage.
+pub fn write_synthetic_av_video(
+    path: &Path,
+    width: u32,
+    height: u32,
+    fps: u32,
+    frame_count: usize,
+) -> Result<()> {
+    if !width.is_multiple_of(16) || !height.is_multiple_of(16) {
+        bail!("synthetic dimensions must be multiples of 16")
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    if path.exists() {
+        std::fs::remove_file(path)?;
+    }
+    let gpu = Gpu::create()?;
+    let mut encoder = Nv12Encoder::new_with_audio(
+        &gpu,
+        path,
+        &Nv12EncoderSettings {
+            codec: "h264".into(),
+            width,
+            height,
+            fps_num: fps,
+            fps_den: 1,
+            bitrate: 2_000_000,
+            use_hardware: true,
+        },
+        Some(AacEncoderSettings {
+            sample_rate: AUDIO_SAMPLE_RATE,
+            channels: AUDIO_CHANNELS,
+            bitrate: AAC_BITRATE,
+        }),
+    )?;
+    let audio_frames = (frame_count as u128 * AUDIO_SAMPLE_RATE as u128 + fps as u128 - 1)
+        .div_ceil(fps as u128) as usize;
+    let mut audio = vec![0i16; audio_frames * AUDIO_CHANNELS as usize];
+    for frame in 0..audio_frames {
+        let t = frame as f64 / AUDIO_SAMPLE_RATE as f64;
+        let value = (2.0 * std::f64::consts::PI * 440.0 * t).sin() * 0.2 * 32767.0;
+        let base = frame * AUDIO_CHANNELS as usize;
+        audio[base] = value as i16;
+        audio[base + 1] = value as i16;
+    }
+
+    let mut nv12 = vec![0u8; width as usize * height as usize * 3 / 2];
+    let mut next_audio_frame = 0usize;
+    for frame in 0..frame_count {
+        fill_synthetic_frame(&mut nv12, width as usize, height as usize, frame);
+        encoder.write_nv12_bytes(&nv12)?;
+        let target = ((frame + 1) as u128 * AUDIO_SAMPLE_RATE as u128 / fps as u128) as usize;
+        let target = target.min(audio_frames);
+        if target > next_audio_frame {
+            let start = next_audio_frame * AUDIO_CHANNELS as usize;
+            let end = target * AUDIO_CHANNELS as usize;
+            encoder.write_audio_pcm(&audio[start..end])?;
+            next_audio_frame = target;
+        }
+    }
+    if next_audio_frame < audio_frames {
+        encoder.write_audio_pcm(&audio[next_audio_frame * AUDIO_CHANNELS as usize..])?;
+    }
+    encoder.finalize()?;
+    let probe = VideoInput::open(path).context("synthetic AV output does not probe")?;
+    if probe.frame_count != frame_count || probe.audio_track_count != 1 {
+        bail!(
+            "synthetic AV output has {} video frames and {} audio tracks, expected {} and 1",
+            probe.frame_count,
+            probe.audio_track_count,
             frame_count
         );
     }
@@ -135,6 +243,18 @@ fn fill_synthetic_frame(data: &mut [u8], width: usize, height: usize, frame: usi
         for dx in 0..3 {
             let x = (marker_x + dx) % width;
             data[y * width + x] = 150 + (frame % 40) as u8;
+        }
+    }
+}
+
+fn add_transform_landmarks(data: &mut [u8], width: usize, height: usize) {
+    // A static vertical stripe left of center. Zooming around the center moves
+    // it outward, giving tests a large and directionally meaningful centroid shift.
+    let stripe_x = width / 4;
+    for y in height / 2..height {
+        for dx in 0..3 {
+            let x = (stripe_x + dx).min(width - 1);
+            data[y * width + x] = 226;
         }
     }
 }
