@@ -1,6 +1,7 @@
 use hl_render::audio::PcmAudio;
 use rustfft::Fft;
 use rustfft::num_complex::Complex32;
+use std::sync::OnceLock;
 
 use crate::model::{AudioAnalysis, AudioOnset, Beat, Envelope, SignalSeries, TempoEstimate};
 
@@ -12,7 +13,7 @@ pub fn analyze_pcm(pcm: &PcmAudio) -> AudioAnalysis {
     let mono = mono_samples(pcm);
     let envelope = envelope(&mono, pcm.sample_rate);
     let spectral = spectral_flux(&mono, pcm.sample_rate);
-    let onsets = pick_onsets(&spectral, &envelope);
+    let onsets = pick_onsets(&spectral, &envelope, &mono, pcm.sample_rate);
     let tempo = estimate_tempo(&spectral.values, spectral.hop_seconds);
     let beat_indices = track_beats_ellis(&spectral.values, spectral.hop_seconds, tempo.bpm);
     let beats = beat_indices
@@ -77,6 +78,7 @@ struct SpectralAnalysis {
     spectral_flatness: Vec<f32>,
     spectral_peak_hz: Vec<f32>,
     spectral_peak_fraction: Vec<f32>,
+    tone_pair_scores: Vec<f32>,
 }
 
 fn spectral_flux(mono: &[f32], sample_rate: u32) -> SpectralAnalysis {
@@ -99,6 +101,8 @@ fn spectral_flux(mono: &[f32], sample_rate: u32) -> SpectralAnalysis {
     let mut spectral_flatness = Vec::with_capacity(frame_count);
     let mut spectral_peak_hz = Vec::with_capacity(frame_count);
     let mut spectral_peak_fraction = Vec::with_capacity(frame_count);
+    let mut tone8_prominence = Vec::with_capacity(frame_count);
+    let mut tone11_prominence = Vec::with_capacity(frame_count);
     let mut scratch = vec![Complex32::ZERO; fft.get_inplace_scratch_len()];
     for frame in 0..frame_count {
         let start = frame * FFT_HOP;
@@ -108,6 +112,8 @@ fn spectral_flux(mono: &[f32], sample_rate: u32) -> SpectralAnalysis {
             *slot = Complex32::new(sample * window[index], 0.0);
         }
         fft.process_with_scratch(&mut buffer, &mut scratch);
+        tone8_prominence.push(tone_prominence(&buffer, sample_rate, 8_150.0, 8_550.0));
+        tone11_prominence.push(tone_prominence(&buffer, sample_rate, 11_400.0, 11_900.0));
         let mut magnitudes = vec![0.0f32; bins];
         let mut flux = 0.0f32;
         let mut weighted = 0.0f32;
@@ -213,6 +219,7 @@ fn spectral_flux(mono: &[f32], sample_rate: u32) -> SpectralAnalysis {
             *value /= max;
         }
     }
+    let tone_pair_scores = tone_pair_scores(&tone8_prominence, &tone11_prominence);
     SpectralAnalysis {
         hop_seconds: FFT_HOP as f64 / sample_rate as f64,
         values,
@@ -222,9 +229,51 @@ fn spectral_flux(mono: &[f32], sample_rate: u32) -> SpectralAnalysis {
         spectral_flatness,
         spectral_peak_hz,
         spectral_peak_fraction,
+        tone_pair_scores,
     }
 }
-fn pick_onsets(spectral: &SpectralAnalysis, envelope: &Envelope) -> Vec<AudioOnset> {
+
+fn tone_prominence(spectrum: &[Complex32], sample_rate: u32, low_hz: f32, high_hz: f32) -> f32 {
+    let bin_hz = sample_rate as f32 / FFT_SIZE as f32;
+    let low = (low_hz / bin_hz).floor().max(6.0) as usize;
+    let high = ((high_hz / bin_hz).ceil() as usize).min(FFT_SIZE / 2 - 6);
+    let mut best = 0.0f32;
+    for bin in low..=high {
+        let center = spectrum[bin].norm() + 1e-8;
+        let mut neighbor_sum = 0.0f32;
+        let mut neighbor_count = 0usize;
+        for offset in 2..=5 {
+            neighbor_sum += spectrum[bin - offset].norm() + spectrum[bin + offset].norm();
+            neighbor_count += 2;
+        }
+        let neighbor = neighbor_sum / neighbor_count.max(1) as f32 + 1e-8;
+        best = best.max(20.0 * (center / neighbor).log10());
+    }
+    best
+}
+
+fn tone_pair_scores(tone8: &[f32], tone11: &[f32]) -> Vec<f32> {
+    let len = tone8.len().min(tone11.len());
+    let mut result = vec![0.0f32; len];
+    for index in 0..len {
+        // About 75 ms ahead at the 10.7 ms analysis hop. A hit ding is not a
+        // single impulse: the useful evidence is simultaneous sustained narrow
+        // tones near 8.4 and 11.7 kHz.
+        let end = (index + 8).min(len);
+        let start = (index + 1).min(end);
+        let sustain8 = tone8[start..end].iter().copied().fold(0.0, f32::max);
+        let sustain11 = tone11[start..end].iter().copied().fold(0.0, f32::max);
+        result[index] = sustain8.min(sustain11) + 0.25 * tone8[index].min(tone11[index]);
+    }
+    result
+}
+
+fn pick_onsets(
+    spectral: &SpectralAnalysis,
+    envelope: &Envelope,
+    mono: &[f32],
+    sample_rate: u32,
+) -> Vec<AudioOnset> {
     let values = &spectral.values;
     let hop_seconds = spectral.hop_seconds;
     if values.is_empty() {
@@ -246,52 +295,212 @@ fn pick_onsets(spectral: &SpectralAnalysis, envelope: &Envelope) -> Vec<AudioOns
         {
             continue;
         }
-        let time = index as f64 * hop_seconds;
-        let (attack_ratio, peak_rms, decay_50ms, decay_150ms, duration_ms, attack_time_ms) =
-            onset_envelope_shape(envelope, time);
-        result.push(AudioOnset {
-            time,
-            strength: value as f64,
-            spectral_centroid_hz: spectral
-                .centroids_hz
-                .get(index)
-                .copied()
-                .unwrap_or_default() as f64,
-            band_fractions: spectral
-                .band_fractions
-                .get(index)
-                .map(|v| v.iter().map(|x| f64::from(*x)).collect())
-                .unwrap_or_default(),
-            attack_ratio,
-            peak_rms,
-            decay_50ms,
-            decay_150ms,
-            band_flux_fractions: spectral
-                .band_flux_fractions
-                .get(index)
-                .map(|v| v.iter().map(|x| f64::from(*x)).collect())
-                .unwrap_or_default(),
-            spectral_flatness: spectral
-                .spectral_flatness
-                .get(index)
-                .copied()
-                .unwrap_or_default() as f64,
-            spectral_peak_hz: spectral
-                .spectral_peak_hz
-                .get(index)
-                .copied()
-                .unwrap_or_default() as f64,
-            spectral_peak_fraction: spectral
-                .spectral_peak_fraction
-                .get(index)
-                .copied()
-                .unwrap_or_default() as f64,
-            duration_ms,
-            attack_time_ms,
-        });
+        result.push(build_onset(
+            spectral,
+            envelope,
+            mono,
+            sample_rate,
+            index,
+            value,
+        ));
         last = index;
     }
+
+    // A hit ding is narrowband and often occurs inside the 70 ms refractory
+    // period of the shot that caused it. Add local tonal-pair maxima as their
+    // own candidates even when broadband spectral flux did not produce an
+    // onset there. Ordinary onset candidates still carry fire detection; these
+    // supplemental candidates are normally accepted only by the hit classifier.
+    let mut last_tone = usize::MAX;
+    for index in 4..spectral.tone_pair_scores.len().saturating_sub(1) {
+        let score = spectral.tone_pair_scores[index];
+        let previous = spectral.tone_pair_scores[index - 4..index]
+            .iter()
+            .copied()
+            .fold(0.0f32, f32::max);
+        // Use the onset of the narrowband pair, not the later maximum of its
+        // ringing tail. The score rises sharply as soon as the future-sustain
+        // window first covers the ding.
+        if score < 24.0
+            || score - previous < 3.0
+            || (last_tone != usize::MAX && index < last_tone + 8)
+        {
+            continue;
+        }
+        last_tone = index;
+        let time = index as f64 * hop_seconds;
+        if result
+            .iter()
+            .any(|onset| (onset.time - time).abs() <= 0.025)
+        {
+            continue;
+        }
+        let value = values.get(index).copied().unwrap_or_default();
+        result.push(build_onset(
+            spectral,
+            envelope,
+            mono,
+            sample_rate,
+            index,
+            value,
+        ));
+    }
+    result.sort_by(|a, b| {
+        a.time
+            .partial_cmp(&b.time)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
     result
+}
+
+fn build_onset(
+    spectral: &SpectralAnalysis,
+    envelope: &Envelope,
+    mono: &[f32],
+    sample_rate: u32,
+    index: usize,
+    value: f32,
+) -> AudioOnset {
+    let time = index as f64 * spectral.hop_seconds;
+    let (attack_ratio, peak_rms, decay_50ms, decay_150ms, duration_ms, attack_time_ms) =
+        onset_envelope_shape(envelope, time);
+    let tone_pair_score = spectral
+        .tone_pair_scores
+        .get(index.saturating_sub(1)..=index + 1)
+        .unwrap_or(&[])
+        .iter()
+        .copied()
+        .fold(0.0f32, f32::max);
+    AudioOnset {
+        time,
+        strength: value as f64,
+        spectral_centroid_hz: spectral
+            .centroids_hz
+            .get(index)
+            .copied()
+            .unwrap_or_default() as f64,
+        band_fractions: spectral
+            .band_fractions
+            .get(index)
+            .map(|v| v.iter().map(|x| f64::from(*x)).collect())
+            .unwrap_or_default(),
+        attack_ratio,
+        peak_rms,
+        decay_50ms,
+        decay_150ms,
+        band_flux_fractions: spectral
+            .band_flux_fractions
+            .get(index)
+            .map(|v| v.iter().map(|x| f64::from(*x)).collect())
+            .unwrap_or_default(),
+        spectral_flatness: spectral
+            .spectral_flatness
+            .get(index)
+            .copied()
+            .unwrap_or_default() as f64,
+        spectral_peak_hz: spectral
+            .spectral_peak_hz
+            .get(index)
+            .copied()
+            .unwrap_or_default() as f64,
+        spectral_peak_fraction: spectral
+            .spectral_peak_fraction
+            .get(index)
+            .copied()
+            .unwrap_or_default() as f64,
+        duration_ms,
+        attack_time_ms,
+        tone_pair_score: tone_pair_score as f64,
+        hit_template_correlation: hit_template_correlation(mono, sample_rate, time),
+        kill_template_correlation: kill_template_correlation(mono, sample_rate, time),
+    }
+}
+
+struct OwnTemplates {
+    hit: Vec<f32>,
+    kill: Vec<Vec<f32>>,
+}
+
+fn own_templates() -> &'static OwnTemplates {
+    static TEMPLATES: OnceLock<OwnTemplates> = OnceLock::new();
+    TEMPLATES.get_or_init(|| OwnTemplates {
+        hit: decode_template(include_bytes!("audio_templates/hit_r27_57_245.s16le")),
+        kill: [
+            include_bytes!("audio_templates/kill_r25_120_301.s16le").as_slice(),
+            include_bytes!("audio_templates/kill_r25_125_602.s16le").as_slice(),
+            include_bytes!("audio_templates/kill_r0624_157_658.s16le").as_slice(),
+            include_bytes!("audio_templates/kill_r26_156_575.s16le").as_slice(),
+        ]
+        .iter()
+        .map(|bytes| decode_template(bytes))
+        .collect(),
+    })
+}
+
+fn decode_template(bytes: &[u8]) -> Vec<f32> {
+    bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|chunk| i16::from_le_bytes(*chunk) as f32 / 32768.0)
+        .collect()
+}
+
+fn hit_template_correlation(mono: &[f32], sample_rate: u32, time: f64) -> f64 {
+    max_template_correlation(mono, sample_rate, time, &own_templates().hit)
+}
+
+fn kill_template_correlation(mono: &[f32], sample_rate: u32, time: f64) -> f64 {
+    own_templates()
+        .kill
+        .iter()
+        .map(|template| max_template_correlation(mono, sample_rate, time, template))
+        .fold(0.0, f64::max)
+}
+
+fn max_template_correlation(mono: &[f32], sample_rate: u32, time: f64, template: &[f32]) -> f64 {
+    if template.len() < 32 || mono.len() < template.len() + sample_rate as usize / 20 {
+        return 0.0;
+    }
+    // The detector onset is approximate. Match the short self-recorded template
+    // in a +/-25 ms neighborhood; one ms steps preserve carrier phase and are inside the 50 ms
+    // evaluation tolerance and keep the per-onset cost bounded.
+    let search_radius = (0.025 * sample_rate as f64) as isize;
+    let step = (0.001 * sample_rate as f64).max(1.0) as isize;
+    let center = (time * sample_rate as f64).round() as isize;
+    let template_mean = template.iter().sum::<f32>() / template.len() as f32;
+    let centered_template = template
+        .iter()
+        .map(|value| value - template_mean)
+        .collect::<Vec<_>>();
+    let template_norm = centered_template
+        .iter()
+        .map(|value| value * value)
+        .sum::<f32>()
+        .sqrt();
+    if template_norm <= 1e-8 {
+        return 0.0;
+    }
+    let mut best = 0.0f64;
+    let mut lag = -search_radius;
+    while lag <= search_radius {
+        let start = center + lag;
+        if start >= 0 && start as usize + template.len() <= mono.len() {
+            let segment = &mono[start as usize..start as usize + template.len()];
+            let segment_mean = segment.iter().sum::<f32>() / segment.len() as f32;
+            let mut numerator = 0.0f32;
+            let mut segment_power = 0.0f32;
+            for (sample, template_sample) in segment.iter().zip(centered_template.iter()) {
+                let centered = sample - segment_mean;
+                numerator += centered * template_sample;
+                segment_power += centered * centered;
+            }
+            let denominator = segment_power.sqrt() * template_norm + 1e-8;
+            best = best.max(f64::from(numerator / denominator));
+        }
+        lag += step;
+    }
+    best
 }
 
 fn onset_envelope_shape(envelope: &Envelope, time: f64) -> (f64, f64, f64, f64, f64, f64) {

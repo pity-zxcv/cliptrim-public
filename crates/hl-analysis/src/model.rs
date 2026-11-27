@@ -113,6 +113,12 @@ pub struct AudioOnset {
     pub duration_ms: f64,
     #[serde(default)]
     pub attack_time_ms: f64,
+    #[serde(default)]
+    pub tone_pair_score: f64,
+    #[serde(default)]
+    pub hit_template_correlation: f64,
+    #[serde(default)]
+    pub kill_template_correlation: f64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
