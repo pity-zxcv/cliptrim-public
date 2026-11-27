@@ -218,7 +218,7 @@ pub(crate) fn render_parallel_inner(
     for segment in &mut segments {
         // Independently started encoders must carry their parameter sets at
         // every concat point even when a decoder ignores stsd transitions.
-        segment.inject_h264_parameter_sets = true;
+        segment.inject_video_parameter_sets = true;
     }
     let mux = mux_copy_segments(&inputs, &segments, temp_output_path, false)
         .context("packet-concatenate parallel encode segments")?;

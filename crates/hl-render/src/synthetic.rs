@@ -64,7 +64,16 @@ pub fn write_synthetic_video_with_offset(
     frame_count: usize,
     frame_offset: usize,
 ) -> Result<()> {
-    write_synthetic_video_impl(path, width, height, fps, frame_count, frame_offset, false)
+    write_synthetic_video_impl(
+        path,
+        width,
+        height,
+        fps,
+        frame_count,
+        frame_offset,
+        false,
+        "h264",
+    )
 }
 
 /// Synthetic input with fixed high-contrast landmarks, used to measure zoom
@@ -76,9 +85,30 @@ pub fn write_transform_probe_video(
     fps: u32,
     frame_count: usize,
 ) -> Result<()> {
-    write_synthetic_video_impl(path, width, height, fps, frame_count, 0, true)
+    write_synthetic_video_impl(path, width, height, fps, frame_count, 0, true, "h264")
 }
 
+pub fn write_synthetic_hevc_video_with_offset(
+    path: &Path,
+    width: u32,
+    height: u32,
+    fps: u32,
+    frame_count: usize,
+    frame_offset: usize,
+) -> Result<()> {
+    write_synthetic_video_impl(
+        path,
+        width,
+        height,
+        fps,
+        frame_count,
+        frame_offset,
+        false,
+        "hevc",
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn write_synthetic_video_impl(
     path: &Path,
     width: u32,
@@ -87,6 +117,7 @@ fn write_synthetic_video_impl(
     frame_count: usize,
     frame_offset: usize,
     landmarks: bool,
+    codec: &str,
 ) -> Result<()> {
     if !width.is_multiple_of(16) || !height.is_multiple_of(16) {
         bail!("synthetic dimensions must be multiples of 16")
@@ -102,7 +133,7 @@ fn write_synthetic_video_impl(
         &gpu,
         path,
         &Nv12EncoderSettings {
-            codec: "h264".into(),
+            codec: codec.into(),
             width,
             height,
             fps_num: fps,

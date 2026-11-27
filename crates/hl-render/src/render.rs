@@ -5,16 +5,13 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow, bail};
 use hl_editlist::{
-    AudioPolicy, Clip, ColorSpace, EditList, EncoderKind, FrameSynthesis, Source, evaluate_effects,
+    Clip, ColorSpace, EditList, EncoderKind, FrameSynthesis, Source, evaluate_effects,
     validate_editlist, window_frame_count, window_weights,
 };
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
-use crate::audio::{
-    AAC_BITRATE, AUDIO_CHANNELS, AUDIO_SAMPLE_RATE, AudioTimeline, build_audio_timeline,
-    decode_audio_file,
-};
+use crate::audio::{AAC_BITRATE, AUDIO_CHANNELS, AUDIO_SAMPLE_RATE, AudioTimeline};
 use crate::blend::{Blender, LutBinding, MAX_TAPS};
 use crate::encoder::{AacEncoderSettings, Nv12Converter, Nv12Encoder, Nv12EncoderSettings};
 use crate::framestore::FrameStore;
@@ -171,7 +168,11 @@ pub(crate) fn render_inner(
         None
     };
     if let Some(evaluation) = smart_evaluation.clone()
-        && evaluation.copy_clips > 0
+        && (evaluation.copy_clips > 0
+            || evaluation
+                .clips
+                .iter()
+                .any(|clip| clip.bridge_possible && clip.bridge_reencode_seconds > 0.0))
     {
         match crate::smartrender::try_smart_render(crate::smartrender::SmartRenderRequest {
             edit: &edit,
@@ -192,7 +193,7 @@ pub(crate) fn render_inner(
             }
         }
     }
-    let audio_timeline = prepare_audio(&edit, &base_dir, expected_duration)?;
+    let audio_timeline = crate::audio::prepare_audio(&edit, &base_dir, expected_duration)?;
     let mut encoder = Nv12Encoder::new_with_audio(
         &gpu,
         temp_output_path,
@@ -288,45 +289,6 @@ pub(crate) fn render_inner(
         parallel: None,
         smart_render: smart_evaluation,
     })
-}
-
-fn prepare_audio(
-    edit: &EditList,
-    base_dir: &Path,
-    output_duration: f64,
-) -> Result<Option<AudioTimeline>> {
-    if edit.project.audio_policy != AudioPolicy::Keep && edit.audio_tracks.is_empty() {
-        return Ok(None);
-    }
-    let mut game_audio = HashMap::new();
-    if edit.project.audio_policy == AudioPolicy::Keep {
-        for source in &edit.sources {
-            if !edit.tracks[0]
-                .clips
-                .iter()
-                .any(|clip| clip.source_id == source.id)
-            {
-                continue;
-            }
-            let path = resolve_path(base_dir, &source.path);
-            let pcm = decode_audio_file(&path)
-                .with_context(|| format!("decode game audio for source '{}'", source.id))?;
-            game_audio.insert(source.id.clone(), pcm);
-        }
-    }
-    let mut music_audio = HashMap::new();
-    for track in &edit.audio_tracks {
-        let path = resolve_path(base_dir, &track.path);
-        let pcm = decode_audio_file(&path)
-            .with_context(|| format!("decode audio track '{}' {}", track.id, path.display()))?;
-        music_audio.insert(track.id.clone(), pcm);
-    }
-    Ok(Some(build_audio_timeline(
-        edit,
-        &game_audio,
-        &music_audio,
-        output_duration,
-    )?))
 }
 
 fn load_lut_binding(gpu: &Gpu, base_dir: &Path, lut: &hl_editlist::Lut) -> Result<LutBinding> {
