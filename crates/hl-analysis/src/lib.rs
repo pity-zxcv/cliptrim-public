@@ -1,4 +1,6 @@
 mod audio;
+mod eval;
+mod killfeed;
 mod model;
 mod scaler;
 mod video;
@@ -11,6 +13,10 @@ use hl_render::audio::decode_audio_file;
 use hl_render::input::VideoInput;
 
 pub use audio::analyze_pcm;
+pub use eval::{
+    KillfeedEvaluation, KillfeedLabelDocument, evaluate_killfeed, summarize_evaluations,
+};
+pub use killfeed::{KillfeedFrame, detect_killfeed};
 pub use model::*;
 pub use scaler::RgbFrame;
 pub use video::{

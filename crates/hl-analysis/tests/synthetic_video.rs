@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
-use hl_analysis::{KILL_FEED_ROI, analyze_video_samples, extract_video_frames};
+use hl_analysis::{analyze_video_samples, extract_video_frames};
 use hl_render::encoder::{Nv12Encoder, Nv12EncoderSettings};
 use hl_render::gpu::Gpu;
 
@@ -49,6 +49,21 @@ fn fill_gray(data: &mut [u8], width: usize, height: usize, y_value: u8) {
     data[y_size..].fill(128);
 }
 
+fn paint_rgb_nv12(data: &mut [u8], width: usize, height: usize, x: usize, y: usize, rgb: [u8; 3]) {
+    let r = f64::from(rgb[0]) / 255.0;
+    let g = f64::from(rgb[1]) / 255.0;
+    let b = f64::from(rgb[2]) / 255.0;
+    let full_y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    let limited_y = full_y / 1.16438356 + 0.0625;
+    let u = (b - full_y) / 1.8556;
+    let v = (r - full_y) / 1.5748;
+    data[y * width + x] = (limited_y.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let uv_offset = width * height;
+    let uv_index = uv_offset + (y / 2) * width + (x / 2) * 2;
+    data[uv_index] = ((u + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
+    data[uv_index + 1] = ((v + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
+}
+
 #[test]
 fn synthetic_scene_change_video_is_detected() -> Result<()> {
     let dir = test_dir("scene");
@@ -78,13 +93,21 @@ fn synthetic_roi_rectangle_is_detected() -> Result<()> {
     write_test_video(&video, 35, |frame, data, width, height| {
         fill_gray(data, width, height, 70);
         if (12..30).contains(&frame) {
-            let x0 = ((KILL_FEED_ROI.x + 0.02) * width as f64) as usize;
-            let x1 = ((KILL_FEED_ROI.x + 0.17) * width as f64) as usize;
-            let y0 = ((KILL_FEED_ROI.y + 0.01) * height as f64) as usize;
-            let y1 = ((KILL_FEED_ROI.y + 0.055) * height as f64) as usize;
+            let x0 = (0.755 * width as f64) as usize;
+            let x1 = width - 1;
+            let y0 = (0.113 * height as f64) as usize;
+            let y1 = (0.145 * height as f64) as usize;
+            let middle = x0 + (x1 - x0) / 2;
             for y in y0..y1 {
                 for x in x0..x1 {
-                    data[y * width + x] = 225;
+                    let color = if x < x0 + 3 {
+                        [236, 231, 119]
+                    } else if x < middle {
+                        [102, 192, 167]
+                    } else {
+                        [239, 91, 84]
+                    };
+                    paint_rgb_nv12(data, width, height, x, y, color);
                 }
             }
         }
@@ -102,5 +125,11 @@ fn synthetic_roi_rectangle_is_detected() -> Result<()> {
         "kill events: {kills:?}"
     );
     assert!(kills.iter().all(|event| event.confidence > 0.2));
+    assert!(
+        events
+            .iter()
+            .any(|event| event.kind == "ownKillCandidate" && (event.time - 1.2).abs() < 0.35),
+        "events: {events:?}"
+    );
     Ok(())
 }

@@ -180,7 +180,7 @@ impl Default for AnalyzeOptions {
         Self {
             sample_fps: 2.0,
             max_duration_seconds: None,
-            sample_width: 320,
+            sample_width: 480,
             evidence_dir: None,
             source_type: None,
         }

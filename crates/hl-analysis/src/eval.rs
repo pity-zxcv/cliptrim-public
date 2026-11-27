@@ -1,0 +1,235 @@
+use serde::{Deserialize, Serialize};
+
+use crate::model::AnalysisEvent;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KillfeedLabelDocument {
+    pub schema_version: u32,
+    pub media_file: String,
+    pub media_root: String,
+    pub events: Vec<KillfeedLabel>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KillfeedLabel {
+    pub time: f64,
+    pub kind: String,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DetectionMetric {
+    pub truth_count: usize,
+    pub predicted_count: usize,
+    pub true_positives: usize,
+    pub false_positives: usize,
+    pub false_negatives: usize,
+    pub precision: f64,
+    pub recall: f64,
+    pub f1: f64,
+    pub mean_time_error_seconds: f64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KillfeedEvaluation {
+    pub media_file: String,
+    pub tolerance_seconds: f64,
+    pub all_rows: DetectionMetric,
+    pub own_kills: DetectionMetric,
+}
+
+pub fn evaluate_killfeed(
+    labels: &KillfeedLabelDocument,
+    predictions: &[AnalysisEvent],
+    tolerance_seconds: f64,
+) -> KillfeedEvaluation {
+    let all_truth = labels.events.iter().collect::<Vec<_>>();
+    let all_predictions = predictions
+        .iter()
+        .filter(|event| event.kind == "killFeedLineCandidate")
+        .collect::<Vec<_>>();
+    let own_truth = labels
+        .events
+        .iter()
+        .filter(|label| label.kind == "ownKill")
+        .collect::<Vec<_>>();
+    let own_predictions = predictions
+        .iter()
+        .filter(|event| event.kind == "ownKillCandidate")
+        .collect::<Vec<_>>();
+    KillfeedEvaluation {
+        media_file: labels.media_file.clone(),
+        tolerance_seconds,
+        all_rows: match_metric(&all_truth, &all_predictions, tolerance_seconds),
+        own_kills: match_metric(&own_truth, &own_predictions, tolerance_seconds),
+    }
+}
+
+fn match_metric(
+    truth: &[&KillfeedLabel],
+    predictions: &[&AnalysisEvent],
+    tolerance_seconds: f64,
+) -> DetectionMetric {
+    let mut sorted_truth = truth.to_vec();
+    sorted_truth.sort_by(|a, b| {
+        a.time
+            .partial_cmp(&b.time)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let mut sorted_predictions = predictions.to_vec();
+    sorted_predictions.sort_by(|a, b| {
+        a.time
+            .partial_cmp(&b.time)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let mut used = vec![false; sorted_truth.len()];
+    let mut true_positives = 0usize;
+    let mut time_errors = Vec::new();
+    for prediction in &sorted_predictions {
+        let mut best = None;
+        let mut best_error = f64::INFINITY;
+        for (index, label) in sorted_truth.iter().enumerate() {
+            if used[index] {
+                continue;
+            }
+            let error = (prediction.time - label.time).abs();
+            if error <= tolerance_seconds && error < best_error {
+                best = Some(index);
+                best_error = error;
+            }
+        }
+        if let Some(index) = best {
+            used[index] = true;
+            true_positives += 1;
+            time_errors.push(best_error);
+        }
+    }
+    let false_positives = sorted_predictions.len() - true_positives;
+    let false_negatives = sorted_truth.len() - true_positives;
+    let precision = if sorted_predictions.is_empty() {
+        0.0
+    } else {
+        true_positives as f64 / sorted_predictions.len() as f64
+    };
+    let recall = if sorted_truth.is_empty() {
+        0.0
+    } else {
+        true_positives as f64 / sorted_truth.len() as f64
+    };
+    let f1 = if precision + recall > 0.0 {
+        2.0 * precision * recall / (precision + recall)
+    } else {
+        0.0
+    };
+    DetectionMetric {
+        truth_count: sorted_truth.len(),
+        predicted_count: sorted_predictions.len(),
+        true_positives,
+        false_positives,
+        false_negatives,
+        precision,
+        recall,
+        f1,
+        mean_time_error_seconds: if time_errors.is_empty() {
+            0.0
+        } else {
+            time_errors.iter().sum::<f64>() / time_errors.len() as f64
+        },
+    }
+}
+
+pub fn summarize_evaluations(evaluations: &[KillfeedEvaluation]) -> KillfeedEvaluation {
+    let mut all = DetectionMetric::default();
+    let mut own = DetectionMetric::default();
+    for evaluation in evaluations {
+        accumulate(&mut all, evaluation.all_rows);
+        accumulate(&mut own, evaluation.own_kills);
+    }
+    finalize(&mut all);
+    finalize(&mut own);
+    KillfeedEvaluation {
+        media_file: "aggregate".into(),
+        tolerance_seconds: evaluations
+            .first()
+            .map(|evaluation| evaluation.tolerance_seconds)
+            .unwrap_or(0.5),
+        all_rows: all,
+        own_kills: own,
+    }
+}
+
+fn accumulate(total: &mut DetectionMetric, metric: DetectionMetric) {
+    total.truth_count += metric.truth_count;
+    total.predicted_count += metric.predicted_count;
+    total.true_positives += metric.true_positives;
+    total.false_positives += metric.false_positives;
+    total.false_negatives += metric.false_negatives;
+    total.mean_time_error_seconds += metric.mean_time_error_seconds * metric.true_positives as f64;
+}
+
+fn finalize(metric: &mut DetectionMetric) {
+    metric.precision = if metric.predicted_count == 0 {
+        0.0
+    } else {
+        metric.true_positives as f64 / metric.predicted_count as f64
+    };
+    metric.recall = if metric.truth_count == 0 {
+        0.0
+    } else {
+        metric.true_positives as f64 / metric.truth_count as f64
+    };
+    metric.f1 = if metric.precision + metric.recall > 0.0 {
+        2.0 * metric.precision * metric.recall / (metric.precision + metric.recall)
+    } else {
+        0.0
+    };
+    if metric.true_positives > 0 {
+        metric.mean_time_error_seconds /= metric.true_positives as f64;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn prediction(time: f64, kind: &str) -> AnalysisEvent {
+        AnalysisEvent {
+            time,
+            kind: kind.into(),
+            confidence: 0.5,
+            evidence_frame_path: None,
+            details: serde_json::Map::new(),
+        }
+    }
+
+    #[test]
+    fn duplicate_predictions_match_duplicate_labels_once() {
+        let labels = KillfeedLabelDocument {
+            schema_version: 1,
+            media_file: "x.mp4".into(),
+            media_root: "D:/obs".into(),
+            events: vec![
+                KillfeedLabel {
+                    time: 10.0,
+                    kind: "ownKill".into(),
+                },
+                KillfeedLabel {
+                    time: 10.0,
+                    kind: "ownKill".into(),
+                },
+            ],
+        };
+        let predictions = vec![
+            prediction(10.2, "ownKillCandidate"),
+            prediction(10.3, "ownKillCandidate"),
+            prediction(10.4, "ownKillCandidate"),
+        ];
+        let evaluation = evaluate_killfeed(&labels, &predictions, 0.5);
+        assert_eq!(evaluation.own_kills.true_positives, 2);
+        assert_eq!(evaluation.own_kills.false_positives, 1);
+        assert_eq!(evaluation.own_kills.false_negatives, 0);
+    }
+}
