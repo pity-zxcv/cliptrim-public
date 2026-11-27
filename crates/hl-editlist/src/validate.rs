@@ -53,6 +53,7 @@ pub fn validate_editlist(edit: &EditList) -> ValidationReport {
     validate_project(edit, &mut report);
     validate_reserved_root(edit, &mut report);
     validate_sources(edit, &mut report);
+    validate_markers(edit, &mut report);
     validate_audio_tracks(edit, &mut report);
     validate_tracks(edit, &mut report);
     report
@@ -65,10 +66,10 @@ fn validate_output(edit: &EditList, report: &mut ValidationReport) {
             "project.output.fps",
             "fps denominator and numerator must be positive",
         );
-    } else if (output.fps.fps() - 60.0).abs() > 1e-9 {
+    } else if !(24.0..=240.0).contains(&output.fps.fps()) {
         report.error(
             "project.output.fps",
-            "Phase 1 supports exactly 60 fps output",
+            "output fps must be in the range 24..=240",
         );
     }
     let supported = matches!((output.width, output.height), (1920, 1080) | (2560, 1440));
@@ -107,6 +108,34 @@ fn validate_lut(lut: &Lut, path: &str, report: &mut ValidationReport) {
     }
 }
 
+fn validate_markers(edit: &EditList, report: &mut ValidationReport) {
+    let mut ids = HashSet::new();
+    for (index, marker) in edit.markers.iter().enumerate() {
+        let path = format!("markers[{index}]");
+        if marker.id.is_empty() {
+            report.error(format!("{path}.id"), "marker id must not be empty");
+        }
+        if !ids.insert(marker.id.as_str()) {
+            report.error(
+                format!("{path}.id"),
+                format!("duplicate marker id '{}'", marker.id),
+            );
+        }
+        if !marker.at.is_valid() || marker.at.is_negative() {
+            report.error(
+                format!("{path}.at"),
+                "marker time must be a non-negative rational time",
+            );
+        }
+        if !marker.weight.is_finite() || !(0.0..=4.0).contains(&marker.weight) {
+            report.error(
+                format!("{path}.weight"),
+                "marker weight must be finite and in the range 0.0..=4.0",
+            );
+        }
+    }
+}
+
 fn validate_audio_tracks(edit: &EditList, report: &mut ValidationReport) {
     let mut ids = HashSet::new();
     for (index, track) in edit.audio_tracks.iter().enumerate() {
@@ -135,6 +164,14 @@ fn validate_audio_tracks(edit: &EditList, report: &mut ValidationReport) {
                     "audio track times must be non-negative rational times",
                 );
             }
+        }
+        if let Some(duration) = track.duration
+            && (!duration.is_valid() || !duration.is_positive())
+        {
+            report.error(
+                format!("{path}.duration"),
+                "audio track duration must be a positive rational time",
+            );
         }
         if !track.volume.is_finite() || !(0.0..=4.0).contains(&track.volume) {
             report.error(
@@ -570,6 +607,7 @@ mod tests {
                 color_space: ColorSpace::Bt709Limited,
                 source_type: SourceType::ReplayPov,
             }],
+            markers: Vec::new(),
             tracks: vec![Track {
                 id: "v".into(),
                 kind: TrackKind::Video,
@@ -681,6 +719,7 @@ mod tests {
             path: "bgm.wav".into(),
             start: RationalTime::ZERO,
             source_start: RationalTime::ZERO,
+            duration: None,
             volume: 1.0,
             fade_in: RationalTime::ZERO,
             fade_out: RationalTime::ZERO,
@@ -716,6 +755,7 @@ mod tests {
             path: "bgm.wav".into(),
             start: RationalTime::ZERO,
             source_start: RationalTime::new(1, 2),
+            duration: None,
             volume: 0.5,
             fade_in: RationalTime::new(1, 4),
             fade_out: RationalTime::new(1, 4),

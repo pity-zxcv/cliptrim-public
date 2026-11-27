@@ -283,7 +283,11 @@ fn mix_music_track(track: &AudioTrack, pcm: &PcmAudio, output_duration: f64, mix
     if output_start >= output_duration || source_start >= pcm.duration_seconds() {
         return;
     }
-    let available = pcm.duration_seconds() - source_start;
+    let file_available = pcm.duration_seconds() - source_start;
+    let available = track
+        .duration
+        .map(|duration| duration.seconds().min(file_available))
+        .unwrap_or(file_available);
     let effective_end = (output_start + available).min(output_duration);
     if effective_end <= output_start {
         return;
@@ -431,6 +435,7 @@ mod tests {
                 color_space: ColorSpace::Bt709Limited,
                 source_type: SourceType::LiveRecording,
             }],
+            markers: Vec::new(),
             tracks: vec![Track {
                 id: "video".into(),
                 kind: TrackKind::Video,
@@ -474,6 +479,32 @@ mod tests {
     }
 
     #[test]
+    fn music_duration_trim_silences_samples_after_effective_end() {
+        let mut edit = base_edit(1.0);
+        edit.audio_tracks.push(AudioTrack {
+            id: "bgm".into(),
+            path: "bgm.wav".into(),
+            start: RationalTime::ZERO,
+            source_start: RationalTime::ZERO,
+            duration: Some(RationalTime::new(1, 4)),
+            volume: 1.0,
+            fade_in: RationalTime::ZERO,
+            fade_out: RationalTime::ZERO,
+            ducking: Vec::new(),
+        });
+        let game = HashMap::new();
+        let mut music = HashMap::new();
+        music.insert(
+            "bgm".to_string(),
+            pcm_constant(AUDIO_SAMPLE_RATE as usize * 2, 10_000),
+        );
+        let timeline = build_audio_timeline(&edit, &game, &music, 1.0).unwrap();
+        let at = |seconds: f64| timeline.samples[(seconds * AUDIO_SAMPLE_RATE as f64) as usize * 2];
+        assert_ne!(at(0.2), 0);
+        assert_eq!(at(0.3), 0);
+    }
+
+    #[test]
     fn music_fades_and_ducking_change_gain() {
         let mut edit = base_edit(1.0);
         edit.audio_tracks.push(AudioTrack {
@@ -481,6 +512,7 @@ mod tests {
             path: "bgm.wav".into(),
             start: RationalTime::ZERO,
             source_start: RationalTime::ZERO,
+            duration: None,
             volume: 1.0,
             fade_in: RationalTime::new(1, 2),
             fade_out: RationalTime::ZERO,

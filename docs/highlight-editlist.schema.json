@@ -24,6 +24,13 @@
         "$ref": "#/$defs/Track"
       }
     },
+    "markers": {
+      "description": "Confirmed beat/event markers on the output timeline.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Marker"
+      }
+    },
     "audioTracks": {
       "description": "Additional music/audio beds. These are independent of the video clips'\ngame-audio policy and are mixed in the output-time coordinate system.",
       "type": "array",
@@ -713,8 +720,42 @@
         "path"
       ]
     },
+    "Marker": {
+      "description": "A confirmed output-timeline marker used for beat/event alignment.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "at": {
+          "$ref": "#/$defs/RationalTime"
+        },
+        "kind": {
+          "$ref": "#/$defs/MarkerKind"
+        },
+        "weight": {
+          "type": "number",
+          "format": "double",
+          "default": 1.0
+        }
+      },
+      "required": [
+        "id",
+        "at",
+        "kind"
+      ]
+    },
+    "MarkerKind": {
+      "type": "string",
+      "enum": [
+        "downbeat",
+        "snare",
+        "bassDrop",
+        "manual"
+      ]
+    },
     "AudioTrack": {
-      "description": "A music/audio bed placed on the output timeline.\n\n`start` is the output-timeline position. `sourceStart` is the position in\nthe audio file that is heard at `start`. The bed ends at the earlier of the\nfile end and the output end; fade-out is anchored to that effective end.",
+      "description": "A music/audio bed placed on the output timeline.\n\n`start` is the output-timeline position. `sourceStart` is the position in\nthe audio file that is heard at `start`. The bed ends at the earliest of\nits optional `duration`, the file end, and the output end; fade-out is\nanchored to that effective end.",
       "type": "object",
       "properties": {
         "id": {
@@ -736,6 +777,17 @@
             "value": 0,
             "rate": 1
           }
+        },
+        "duration": {
+          "description": "Optional output-duration trim. When absent, the bed runs until the file\nend or the output end, whichever comes first.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RationalTime"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "volume": {
           "type": "number",

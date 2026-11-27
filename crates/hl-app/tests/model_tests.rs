@@ -139,3 +139,158 @@ fn save_is_json_round_trip_and_cleans_dirty_flag() {
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_dir(&dir);
 }
+
+#[test]
+fn audio_track_edit_ducking_and_undo_are_model_operations() {
+    let mut model = model_with_clip();
+    let index = model.add_audio_track("D:/obs/music.aac", 1.0);
+    assert_eq!(index, 0);
+    assert!(model.move_audio_track(index, 2.0));
+    assert!((model.audio_tracks()[index].start.seconds() - 2.0).abs() < 1e-9);
+    assert!(model.trim_audio_track_edge(index, ClipEdge::Start, 0.5, 10.0));
+    assert!((model.audio_tracks()[index].start.seconds() - 2.5).abs() < 1e-9);
+    assert!((model.audio_tracks()[index].source_start.seconds() - 0.5).abs() < 1e-9);
+    assert!((model.audio_tracks()[index].duration.unwrap().seconds() - 9.5).abs() < 1e-9);
+    assert!(model.trim_audio_track_edge(index, ClipEdge::End, -1.5, 9.5));
+    assert!((model.audio_tracks()[index].duration.unwrap().seconds() - 8.0).abs() < 1e-9);
+    assert!(model.set_audio_source_start(index, 1.25));
+    assert!(model.set_audio_duration(index, Some(6.0)));
+    assert_eq!(model.audio_tracks()[index].duration.unwrap().seconds(), 6.0);
+    assert!(model.set_audio_volume(index, 9.0));
+    assert_eq!(model.audio_tracks()[index].volume, 4.0);
+    assert!(model.set_audio_fades(index, 0.5, 0.75));
+    assert_eq!(model.audio_tracks()[index].fade_in.seconds(), 0.5);
+    assert_eq!(model.audio_tracks()[index].fade_out.seconds(), 0.75);
+
+    let duck = model
+        .add_ducking_region(index, 3.0, 2.0, 0.25)
+        .expect("ducking");
+    assert!(model.update_ducking_region(index, duck, 3.5, 1.5, 0.4));
+    let region = model.audio_tracks()[index].ducking[duck];
+    assert_eq!(region.start.seconds(), 3.5);
+    assert_eq!(region.duration.seconds(), 1.5);
+    assert_eq!(region.gain, 0.4);
+    assert_valid(&model);
+    assert!(model.remove_ducking_region(index, duck));
+    assert!(model.audio_tracks()[index].ducking.is_empty());
+    assert!(model.undo());
+    assert_eq!(model.audio_tracks()[index].ducking.len(), 1);
+    assert!(model.remove_audio_track(index));
+    assert!(model.audio_tracks().is_empty());
+}
+
+#[test]
+fn marker_selection_bulk_move_kind_delete_and_deviation_colors() {
+    use hl_app::model::{MarkerDeviationLevel, marker_deviation_level, marker_deviation_ms};
+    use hl_editlist::MarkerKind;
+
+    let mut model = model_with_clip();
+    let first = model.add_marker(1.0, MarkerKind::Downbeat);
+    let second = model.add_marker(2.0, MarkerKind::Snare);
+    assert_eq!(first, 0);
+    assert_eq!(second, 1);
+    assert!(model.select_marker(0, false));
+    assert!(model.select_marker(1, true));
+    assert_eq!(model.selected_marker_indices(), vec![0, 1]);
+    assert!(model.move_selected_markers_frames(1));
+    let frame = 1.0 / model.output_fps();
+    assert!((model.markers()[0].at.seconds() - (1.0 + frame)).abs() < 1e-6);
+    assert!(model.set_selected_marker_kind(MarkerKind::BassDrop));
+    assert!(
+        model
+            .markers()
+            .iter()
+            .all(|m| m.kind == MarkerKind::BassDrop)
+    );
+    assert_valid(&model);
+    assert!(model.delete_selected_markers());
+    assert!(model.markers().is_empty());
+    assert!(model.undo());
+    assert_eq!(model.markers().len(), 2);
+
+    assert!((marker_deviation_ms(1.02, &[1.0]).unwrap() - 20.0).abs() < 1e-9);
+    assert_eq!(
+        marker_deviation_level(33.0, 60.0),
+        MarkerDeviationLevel::Green
+    );
+    assert_eq!(
+        marker_deviation_level(50.0, 60.0),
+        MarkerDeviationLevel::Yellow
+    );
+    assert_eq!(
+        marker_deviation_level(80.0, 60.0),
+        MarkerDeviationLevel::Red
+    );
+}
+
+#[test]
+fn impact_edit_and_clip_split_move_effects_with_their_output_side() {
+    use hl_editlist::{Effect, PunchKind};
+
+    let mut model = model_with_clip();
+    let first = model.add_impact(0, 0.5).expect("first impact");
+    assert_eq!(first, 0);
+    assert!(model.set_impact_values(0, first, 1.2, 0.8, 0.6, 2.0));
+    assert!(model.set_impact_punch_kind(0, first, PunchKind::CinematicPush));
+    assert!(model.move_impact(0, first, 2.5));
+    let second_effect = model.add_impact(0, 0.7).expect("second impact");
+    assert_eq!(second_effect, 0);
+    assert_eq!(model.video_clips()[0].effects.len(), 2);
+
+    let split = model.split_clip_at(2.0).expect("split");
+    assert_eq!(split, 1);
+    let first_effects = &model.video_clips()[0].effects;
+    let second_effects = &model.video_clips()[1].effects;
+    assert_eq!(first_effects.len(), 1);
+    assert_eq!(second_effects.len(), 1);
+    let Effect::Impact {
+        at,
+        punch,
+        punch_kind,
+        shake,
+        flash,
+        intensity,
+        ..
+    } = &second_effects[0];
+    assert!((at.seconds() - 0.5).abs() < 1e-9);
+    assert_eq!(*punch_kind, PunchKind::CinematicPush);
+    assert_eq!(*punch, 1.2);
+    assert_eq!(*shake, 0.8);
+    assert_eq!(*flash, 0.6);
+    assert_eq!(*intensity, 1.0);
+    assert_valid(&model);
+    assert!(model.effect_density_per_10s() > 0.0);
+}
+
+#[test]
+fn lut_and_output_settings_are_undoable_validated_model_operations() {
+    use hl_app::model::LutTarget;
+    use hl_editlist::{AudioPolicy, EncoderKind};
+
+    let mut model = model_with_clip();
+    assert!(model.set_lut_path(LutTarget::Clip(0), "D:/luts/clip.cube"));
+    assert!(model.set_lut_intensity(LutTarget::Clip(0), 1.4));
+    assert_eq!(model.lut(LutTarget::Clip(0)).unwrap().intensity, 1.0);
+    assert!(model.set_lut_path(LutTarget::Project, "D:/luts/project.cube"));
+    assert!(model.set_lut_intensity(LutTarget::Project, 0.35));
+    assert!((model.lut(LutTarget::Project).unwrap().intensity - 0.35).abs() < 1e-9);
+    assert_valid(&model);
+    assert!(model.undo());
+    assert!((model.lut(LutTarget::Project).unwrap().intensity - 0.6).abs() < 1e-9);
+    assert!(model.clear_lut(LutTarget::Clip(0)));
+    assert!(model.lut(LutTarget::Clip(0)).is_none());
+
+    assert!(model.set_output_resolution(1920, 1080));
+    assert!(!model.set_output_resolution(1280, 720));
+    assert!(model.set_output_fps(120, 1));
+    assert!((model.output_fps() - 120.0).abs() < 1e-9);
+    assert!(!model.set_output_fps(12, 1));
+    assert!(model.set_output_bitrate(48_000_000));
+    assert!(!model.set_output_bitrate(10));
+    assert!(model.set_output_encoder(EncoderKind::Software));
+    assert!(model.set_audio_policy(AudioPolicy::Keep));
+    assert_eq!(model.output_settings().width, 1920);
+    assert_eq!(model.output_settings().encoder, EncoderKind::Software);
+    assert_eq!(model.audio_policy(), AudioPolicy::Keep);
+    assert_valid(&model);
+}

@@ -53,6 +53,7 @@ fn editlist(source_path: &Path, clips: Vec<Clip>) -> EditList {
             color_space: ColorSpace::Bt709Limited,
             source_type: SourceType::LiveRecording,
         }],
+        markers: Vec::new(),
         tracks: vec![Track {
             id: "video".into(),
             kind: TrackKind::Video,

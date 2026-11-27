@@ -36,6 +36,7 @@ fn parse_args() -> Options {
             "--demo" => o.demo = true,
             "--seek" => o.seek = args.next().and_then(|s| s.parse().ok()),
             "--select" => o.select_clip = args.next().and_then(|s| s.parse().ok()),
+            "--panel" => o.panel = args.next(),
             "--export" => o.auto_export = args.next().map(PathBuf::from),
             _ => {}
         }

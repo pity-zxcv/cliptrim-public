@@ -1,13 +1,15 @@
 //! GPUI に依存しない編集モデル。EditList が唯一の正で、ここはその編集操作と
 //! undo/redo だけを持つ。画面はこのモデルを描き、操作をここへ送る。
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
 use hl_editlist::{
-    AudioPolicy, Clip, Codec, ColorSpace, Ease, EditList, EncoderKind, FrameSynthesis,
-    OutputSettings, Project, RationalTime, SCHEMA_VERSION, Source, SourceType, SpeedKeyframe,
-    TimeMap, TimeRange, Track, TrackKind, validate_editlist,
+    AudioPolicy, AudioTrack, Clip, Codec, ColorSpace, DuckingRegion, Ease, EditList, Effect,
+    EncoderKind, FrameSynthesis, Lut, Marker, MarkerKind, OutputSettings, Project, PunchKind,
+    RationalTime, SCHEMA_VERSION, ShakeParams, Source, SourceType, SpeedKeyframe, TimeMap,
+    TimeRange, Track, TrackKind, validate_editlist,
 };
 
 /// JSON に書く時刻の分解能（マイクロ秒）。240fps のフレーム境界を十分に正確に表せる。
@@ -26,6 +28,19 @@ pub enum ClipEdge {
     End,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LutTarget {
+    Clip(usize),
+    Project,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MarkerDeviationLevel {
+    Green,
+    Yellow,
+    Red,
+}
+
 #[derive(Clone, Debug)]
 pub struct SourceMeta {
     pub path: PathBuf,
@@ -42,6 +57,8 @@ pub struct EditorModel {
     dirty: bool,
     selected_clip: Option<usize>,
     selected_source: Option<usize>,
+    selected_audio_track: Option<usize>,
+    selected_marker_ids: HashSet<String>,
     playhead: f64,
     view_start: f64,
     view_len: f64,
@@ -49,6 +66,9 @@ pub struct EditorModel {
     redo: Vec<EditList>,
     next_clip: u32,
     next_source: u32,
+    next_audio: u32,
+    next_marker: u32,
+    revision: u64,
 }
 
 impl Default for EditorModel {
@@ -161,6 +181,7 @@ impl EditorModel {
                 lut: None,
             },
             sources: Vec::new(),
+            markers: Vec::new(),
             tracks: vec![Track {
                 id: "video".into(),
                 kind: TrackKind::Video,
@@ -176,6 +197,8 @@ impl EditorModel {
             dirty: false,
             selected_clip: None,
             selected_source: None,
+            selected_audio_track: None,
+            selected_marker_ids: HashSet::new(),
             playhead: 0.0,
             view_start: 0.0,
             view_len: 1.0,
@@ -183,6 +206,9 @@ impl EditorModel {
             redo: Vec::new(),
             next_clip: 1,
             next_source: 1,
+            next_audio: 1,
+            next_marker: 1,
+            revision: 0,
         }
     }
 
@@ -204,6 +230,8 @@ impl EditorModel {
         let mut model = Self::new();
         model.next_clip = next_number(edit.tracks[0].clips.iter().map(|c| c.id.as_str()), "clip-");
         model.next_source = next_number(edit.sources.iter().map(|s| s.id.as_str()), "src-");
+        model.next_audio = next_number(edit.audio_tracks.iter().map(|t| t.id.as_str()), "audio-");
+        model.next_marker = next_number(edit.markers.iter().map(|m| m.id.as_str()), "marker-");
         model.edit = edit;
         model.file_path = Some(path.to_path_buf());
         model.selected_clip = (!model.edit.tracks[0].clips.is_empty()).then_some(0);
@@ -322,6 +350,15 @@ impl EditorModel {
         self.clamp_view();
     }
 
+    fn mark_dirty(&mut self) {
+        self.dirty = true;
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
     /// 取り消し単位を手動で始める（ドラッグ中の連続変更の直前に 1 回呼ぶ）。
     pub fn record_undo(&mut self) {
         self.undo.push(self.edit.clone());
@@ -349,12 +386,23 @@ impl EditorModel {
     }
 
     fn after_edit_restore(&mut self) {
-        self.dirty = true;
+        self.mark_dirty();
         let len = self.video_clips().len();
         self.selected_clip = self.selected_clip.filter(|i| *i < len);
         if self.selected_clip.is_none() && len > 0 {
             self.selected_clip = Some(len - 1);
         }
+        self.selected_audio_track = self
+            .selected_audio_track
+            .filter(|i| *i < self.edit.audio_tracks.len());
+        let marker_ids: HashSet<&str> = self
+            .edit
+            .markers
+            .iter()
+            .map(|marker| marker.id.as_str())
+            .collect();
+        self.selected_marker_ids
+            .retain(|id| marker_ids.contains(id.as_str()));
         self.seek(self.playhead);
         self.clamp_view();
     }
@@ -386,7 +434,7 @@ impl EditorModel {
             source_type: SourceType::ReplayPov,
         });
         self.selected_source = Some(index);
-        self.dirty = true;
+        self.mark_dirty();
         index
     }
 
@@ -437,7 +485,7 @@ impl EditorModel {
         self.video_clips_mut().push(clip);
         let index = self.video_clips().len() - 1;
         self.selected_clip = Some(index);
-        self.dirty = true;
+        self.mark_dirty();
         self.after_edit_restore();
         Ok(index)
     }
@@ -455,7 +503,7 @@ impl EditorModel {
             return false;
         }
         self.video_clips_mut().remove(index);
-        self.dirty = true;
+        self.mark_dirty();
         self.after_edit_restore();
         true
     }
@@ -477,7 +525,7 @@ impl EditorModel {
         let clip = self.video_clips_mut().remove(from);
         self.video_clips_mut().insert(to, clip);
         self.selected_clip = Some(to);
-        self.dirty = true;
+        self.mark_dirty();
         self.after_edit_restore();
         true
     }
@@ -541,7 +589,7 @@ impl EditorModel {
         let clip = &mut self.video_clips_mut()[index];
         clip.source_range.start = rational(new_start);
         clip.source_range.duration = rational(new_duration);
-        self.dirty = true;
+        self.mark_dirty();
         self.after_edit_restore();
         true
     }
@@ -572,16 +620,19 @@ impl EditorModel {
         let second_id = format!("clip-{}", self.next_clip);
         self.next_clip += 1;
         let mut second = clip.clone();
+        let (first_effects, second_effects) = split_effects(&clip.effects, local_output);
         second.id = second_id;
         second.source_range.start = rational(clip.source_range.start.seconds() + consumed);
         second.source_range.duration = rational(source_duration - consumed);
         second.time_map = second_map;
+        second.effects = second_effects;
         let first = &mut self.video_clips_mut()[index];
         first.source_range.duration = rational(consumed);
         first.time_map = first_map;
+        first.effects = first_effects;
         self.video_clips_mut().insert(index + 1, second);
         self.selected_clip = Some(index + 1);
-        self.dirty = true;
+        self.mark_dirty();
         self.after_edit_restore();
         Some(index + 1)
     }
@@ -626,7 +677,7 @@ impl EditorModel {
             clip.time_map.keyframes.insert(pos, key);
         }
         sort_time_keys(&mut clip.time_map);
-        self.dirty = true;
+        self.mark_dirty();
         self.after_edit_restore();
         clip_index_key_pos(self.video_clips().get(clip_index)?, t)
     }
@@ -664,7 +715,7 @@ impl EditorModel {
         clip.time_map.keyframes[key_index].t = rational(t);
         clip.time_map.keyframes[key_index].speed = speed.clamp(MIN_SPEED, MAX_SPEED);
         sort_time_keys(&mut clip.time_map);
-        self.dirty = true;
+        self.mark_dirty();
         self.after_edit_restore();
         clip_index_key_pos(self.video_clips().get(clip_index)?, t)
     }
@@ -682,7 +733,7 @@ impl EditorModel {
             return false;
         }
         clip.time_map.keyframes.remove(key_index);
-        self.dirty = true;
+        self.mark_dirty();
         self.after_edit_restore();
         true
     }
@@ -697,7 +748,593 @@ impl EditorModel {
         self.record_undo();
         let clip = &mut self.video_clips_mut()[clip_index];
         clip.time_map.keyframes[key_index].ease = ease;
-        self.dirty = true;
+        self.mark_dirty();
+        true
+    }
+
+    pub fn audio_tracks(&self) -> &[AudioTrack] {
+        &self.edit.audio_tracks
+    }
+
+    pub fn selected_audio_track(&self) -> Option<usize> {
+        self.selected_audio_track
+    }
+
+    pub fn set_selected_audio_track(&mut self, index: Option<usize>) {
+        self.selected_audio_track = index.filter(|i| *i < self.edit.audio_tracks.len());
+    }
+
+    pub fn add_audio_track(&mut self, path: &str, start: f64) -> usize {
+        self.record_undo();
+        let index = self.edit.audio_tracks.len();
+        let id = format!("audio-{}", self.next_audio);
+        self.next_audio += 1;
+        self.edit.audio_tracks.push(AudioTrack {
+            id,
+            path: path.replace('\\', "/"),
+            start: rational(start.max(0.0)),
+            source_start: RationalTime::ZERO,
+            duration: None,
+            volume: 1.0,
+            fade_in: RationalTime::ZERO,
+            fade_out: RationalTime::ZERO,
+            ducking: Vec::new(),
+        });
+        self.selected_audio_track = Some(index);
+        self.after_edit_restore();
+        index
+    }
+
+    pub fn remove_audio_track(&mut self, index: usize) -> bool {
+        if index >= self.edit.audio_tracks.len() {
+            return false;
+        }
+        self.record_undo();
+        self.edit.audio_tracks.remove(index);
+        self.after_edit_restore();
+        true
+    }
+
+    pub fn move_audio_track(&mut self, index: usize, start: f64) -> bool {
+        self.record_undo();
+        self.move_audio_track_no_record(index, start)
+    }
+
+    pub fn move_audio_track_no_record(&mut self, index: usize, start: f64) -> bool {
+        let Some(track) = self.edit.audio_tracks.get_mut(index) else {
+            return false;
+        };
+        track.start = rational(start.max(0.0));
+        self.selected_audio_track = Some(index);
+        self.after_edit_restore();
+        true
+    }
+
+    pub fn trim_audio_track_edge(
+        &mut self,
+        index: usize,
+        edge: ClipEdge,
+        delta: f64,
+        effective_duration: f64,
+    ) -> bool {
+        self.record_undo();
+        self.trim_audio_track_edge_no_record(index, edge, delta, effective_duration)
+    }
+
+    pub fn trim_audio_track_edge_no_record(
+        &mut self,
+        index: usize,
+        edge: ClipEdge,
+        delta: f64,
+        effective_duration: f64,
+    ) -> bool {
+        if delta.abs() < 1e-9 {
+            return false;
+        }
+        let Some(track) = self.edit.audio_tracks.get_mut(index) else {
+            return false;
+        };
+        let current_duration = track
+            .duration
+            .map(|d| d.seconds())
+            .unwrap_or(effective_duration)
+            .max(0.1);
+        match edge {
+            ClipEdge::Start => {
+                let start = track.start.seconds();
+                let source_start = track.source_start.seconds();
+                let negative_room = start.min(source_start);
+                let delta = delta.clamp(-negative_room, (current_duration - 0.1).max(0.0));
+                if delta.abs() < 1e-9 {
+                    return false;
+                }
+                track.start = rational(start + delta);
+                track.source_start = rational(source_start + delta);
+                track.duration = Some(rational((current_duration - delta).max(0.1)));
+            }
+            ClipEdge::End => {
+                track.duration = Some(rational((current_duration + delta).max(0.1)));
+            }
+        }
+        self.selected_audio_track = Some(index);
+        self.after_edit_restore();
+        true
+    }
+
+    pub fn set_audio_source_start(&mut self, index: usize, source_start: f64) -> bool {
+        if index >= self.edit.audio_tracks.len() {
+            return false;
+        }
+        self.record_undo();
+        self.edit.audio_tracks[index].source_start = rational(source_start.max(0.0));
+        self.after_edit_restore();
+        true
+    }
+
+    pub fn set_audio_duration(&mut self, index: usize, duration: Option<f64>) -> bool {
+        if index >= self.edit.audio_tracks.len() {
+            return false;
+        }
+        self.record_undo();
+        self.edit.audio_tracks[index].duration = duration.map(|d| rational(d.max(0.1)));
+        self.after_edit_restore();
+        true
+    }
+
+    pub fn set_audio_volume(&mut self, index: usize, volume: f64) -> bool {
+        if index >= self.edit.audio_tracks.len() {
+            return false;
+        }
+        self.record_undo();
+        self.edit.audio_tracks[index].volume = volume.clamp(0.0, 4.0);
+        self.after_edit_restore();
+        true
+    }
+
+    pub fn set_audio_fades(&mut self, index: usize, fade_in: f64, fade_out: f64) -> bool {
+        if index >= self.edit.audio_tracks.len() {
+            return false;
+        }
+        self.record_undo();
+        self.edit.audio_tracks[index].fade_in = rational(fade_in.clamp(0.0, 30.0));
+        self.edit.audio_tracks[index].fade_out = rational(fade_out.clamp(0.0, 30.0));
+        self.after_edit_restore();
+        true
+    }
+
+    pub fn add_ducking_region(
+        &mut self,
+        index: usize,
+        start: f64,
+        duration: f64,
+        gain: f64,
+    ) -> Option<usize> {
+        if index >= self.edit.audio_tracks.len() {
+            return None;
+        }
+        self.record_undo();
+        let duck = DuckingRegion {
+            start: rational(start.max(0.0)),
+            duration: rational(duration.clamp(0.05, 600.0)),
+            gain: gain.clamp(0.0, 1.0),
+        };
+        let track = &mut self.edit.audio_tracks[index];
+        let pos = track
+            .ducking
+            .partition_point(|d| d.start.seconds() < duck.start.seconds());
+        track.ducking.insert(pos, duck);
+        self.after_edit_restore();
+        Some(pos)
+    }
+
+    pub fn update_ducking_region(
+        &mut self,
+        index: usize,
+        duck_index: usize,
+        start: f64,
+        duration: f64,
+        gain: f64,
+    ) -> bool {
+        let Some(track) = self.edit.audio_tracks.get_mut(index) else {
+            return false;
+        };
+        if duck_index >= track.ducking.len() {
+            return false;
+        }
+        self.record_undo();
+        let track = &mut self.edit.audio_tracks[index];
+        track.ducking[duck_index] = DuckingRegion {
+            start: rational(start.max(0.0)),
+            duration: rational(duration.clamp(0.05, 600.0)),
+            gain: gain.clamp(0.0, 1.0),
+        };
+        self.after_edit_restore();
+        true
+    }
+
+    pub fn remove_ducking_region(&mut self, index: usize, duck_index: usize) -> bool {
+        let Some(track) = self.edit.audio_tracks.get_mut(index) else {
+            return false;
+        };
+        if duck_index >= track.ducking.len() {
+            return false;
+        }
+        self.record_undo();
+        self.edit.audio_tracks[index].ducking.remove(duck_index);
+        self.after_edit_restore();
+        true
+    }
+
+    pub fn markers(&self) -> &[Marker] {
+        &self.edit.markers
+    }
+
+    pub fn add_marker(&mut self, time: f64, kind: MarkerKind) -> usize {
+        self.record_undo();
+        let id = format!("marker-{}", self.next_marker);
+        self.next_marker += 1;
+        let marker = Marker {
+            id,
+            at: rational(time.max(0.0)),
+            kind,
+            weight: 1.0,
+        };
+        let pos = self
+            .edit
+            .markers
+            .partition_point(|m| m.at.seconds() < marker.at.seconds());
+        self.edit.markers.insert(pos, marker);
+        self.selected_marker_ids.clear();
+        self.selected_marker_ids
+            .insert(self.edit.markers[pos].id.clone());
+        self.after_edit_restore();
+        pos
+    }
+
+    pub fn select_marker(&mut self, index: usize, additive: bool) -> bool {
+        let Some(marker) = self.edit.markers.get(index) else {
+            return false;
+        };
+        let id = marker.id.clone();
+        if additive {
+            if !self.selected_marker_ids.remove(&id) {
+                self.selected_marker_ids.insert(id);
+            }
+        } else {
+            self.selected_marker_ids.clear();
+            self.selected_marker_ids.insert(id);
+        }
+        true
+    }
+
+    pub fn clear_marker_selection(&mut self) {
+        self.selected_marker_ids.clear();
+    }
+
+    pub fn marker_selected(&self, index: usize) -> bool {
+        self.edit
+            .markers
+            .get(index)
+            .is_some_and(|m| self.selected_marker_ids.contains(&m.id))
+    }
+
+    pub fn selected_marker_indices(&self) -> Vec<usize> {
+        self.edit
+            .markers
+            .iter()
+            .enumerate()
+            .filter_map(|(i, marker)| self.selected_marker_ids.contains(&marker.id).then_some(i))
+            .collect()
+    }
+
+    pub fn delete_selected_markers(&mut self) -> bool {
+        let indices = self.selected_marker_indices();
+        if indices.is_empty() {
+            return false;
+        }
+        self.record_undo();
+        for index in indices.into_iter().rev() {
+            self.edit.markers.remove(index);
+        }
+        self.selected_marker_ids.clear();
+        self.after_edit_restore();
+        true
+    }
+
+    pub fn move_markers_no_record(&mut self, indices: &[usize], delta: f64) -> bool {
+        let mut moved = false;
+        for &index in indices {
+            if let Some(marker) = self.edit.markers.get_mut(index) {
+                marker.at = rational((marker.at.seconds() + delta).max(0.0));
+                moved = true;
+            }
+        }
+        if moved {
+            self.edit
+                .markers
+                .sort_by(|a, b| a.at.seconds().total_cmp(&b.at.seconds()));
+            self.after_edit_restore();
+        }
+        moved
+    }
+
+    pub fn move_markers(&mut self, indices: &[usize], delta: f64) -> bool {
+        self.record_undo();
+        self.move_markers_no_record(indices, delta)
+    }
+
+    pub fn move_selected_markers_frames(&mut self, frames: i32) -> bool {
+        let indices = self.selected_marker_indices();
+        if indices.is_empty() {
+            return false;
+        }
+        self.record_undo();
+        self.move_markers_no_record(&indices, frames as f64 / self.output_fps())
+    }
+
+    pub fn set_selected_marker_kind(&mut self, kind: MarkerKind) -> bool {
+        let indices = self.selected_marker_indices();
+        if indices.is_empty() {
+            return false;
+        }
+        self.record_undo();
+        for index in indices {
+            if let Some(marker) = self.edit.markers.get_mut(index) {
+                marker.kind = kind;
+            }
+        }
+        self.after_edit_restore();
+        true
+    }
+
+    pub fn add_impact(&mut self, clip_index: usize, at: f64) -> Option<usize> {
+        self.record_undo();
+        self.add_impact_no_record(clip_index, at)
+    }
+
+    pub fn add_impact_no_record(&mut self, clip_index: usize, at: f64) -> Option<usize> {
+        let clip = self.video_clips_mut().get_mut(clip_index)?;
+        let duration = Self::clip_output_duration(clip);
+        let effect = Effect::Impact {
+            at: rational(at.clamp(0.0, duration)),
+            punch: 0.9,
+            punch_kind: PunchKind::Impact,
+            shake: 0.7,
+            shake_params: Some(ShakeParams::default()),
+            flash: 0.5,
+            intensity: 0.85,
+        };
+        let pos = clip
+            .effects
+            .partition_point(|effect| effect_time(effect) < at);
+        clip.effects.insert(pos, effect);
+        self.after_edit_restore();
+        Some(pos)
+    }
+
+    pub fn delete_impact(&mut self, clip_index: usize, effect_index: usize) -> bool {
+        let Some(clip) = self.video_clips().get(clip_index) else {
+            return false;
+        };
+        if effect_index >= clip.effects.len() {
+            return false;
+        }
+        self.record_undo();
+        self.video_clips_mut()[clip_index]
+            .effects
+            .remove(effect_index);
+        self.after_edit_restore();
+        true
+    }
+
+    pub fn move_impact(&mut self, clip_index: usize, effect_index: usize, at: f64) -> bool {
+        let Some(clip) = self.video_clips().get(clip_index) else {
+            return false;
+        };
+        if effect_index >= clip.effects.len() {
+            return false;
+        }
+        let duration = Self::clip_output_duration(clip);
+        self.record_undo();
+        let clip = &mut self.video_clips_mut()[clip_index];
+        let Effect::Impact { at: effect_at, .. } = &mut clip.effects[effect_index];
+        *effect_at = rational(at.clamp(0.0, duration));
+        self.after_edit_restore();
+        true
+    }
+
+    pub fn set_impact_values(
+        &mut self,
+        clip_index: usize,
+        effect_index: usize,
+        punch: f64,
+        shake: f64,
+        flash: f64,
+        intensity: f64,
+    ) -> bool {
+        let Some(clip) = self.video_clips().get(clip_index) else {
+            return false;
+        };
+        if effect_index >= clip.effects.len() {
+            return false;
+        }
+        self.record_undo();
+        let clip = &mut self.video_clips_mut()[clip_index];
+        let Effect::Impact {
+            punch: effect_punch,
+            shake: effect_shake,
+            shake_params,
+            flash: effect_flash,
+            intensity: effect_intensity,
+            ..
+        } = &mut clip.effects[effect_index];
+        *effect_punch = punch.clamp(0.0, 4.0);
+        *effect_shake = shake.clamp(0.0, 4.0);
+        if *effect_shake > 0.0 && shake_params.is_none() {
+            *shake_params = Some(ShakeParams::default());
+        }
+        *effect_flash = flash.clamp(0.0, 4.0);
+        *effect_intensity = intensity.clamp(0.0, 1.0);
+        self.after_edit_restore();
+        true
+    }
+
+    pub fn set_impact_punch_kind(
+        &mut self,
+        clip_index: usize,
+        effect_index: usize,
+        kind: PunchKind,
+    ) -> bool {
+        if kind == PunchKind::TrackPunch {
+            return false;
+        }
+        let Some(clip) = self.video_clips().get(clip_index) else {
+            return false;
+        };
+        if effect_index >= clip.effects.len() {
+            return false;
+        }
+        self.record_undo();
+        let clip = &mut self.video_clips_mut()[clip_index];
+        let Effect::Impact { punch_kind, .. } = &mut clip.effects[effect_index];
+        *punch_kind = kind;
+        self.after_edit_restore();
+        true
+    }
+
+    pub fn effect_density_per_10s(&self) -> f64 {
+        let count: usize = self
+            .video_clips()
+            .iter()
+            .map(|clip| clip.effects.len())
+            .sum();
+        count as f64 / self.timeline_duration().max(0.001) * 10.0
+    }
+
+    pub fn lut(&self, target: LutTarget) -> Option<&Lut> {
+        match target {
+            LutTarget::Clip(index) => self.video_clips().get(index)?.lut.as_ref(),
+            LutTarget::Project => self.edit.project.lut.as_ref(),
+        }
+    }
+
+    fn lut_slot(&mut self, target: LutTarget) -> Option<&mut Option<Lut>> {
+        match target {
+            LutTarget::Clip(index) => self
+                .video_clips_mut()
+                .get_mut(index)
+                .map(|clip| &mut clip.lut),
+            LutTarget::Project => Some(&mut self.edit.project.lut),
+        }
+    }
+
+    pub fn set_lut_path(&mut self, target: LutTarget, path: &str) -> bool {
+        if path.trim().is_empty() {
+            return false;
+        }
+        let valid_target = match target {
+            LutTarget::Clip(index) => index < self.video_clips().len(),
+            LutTarget::Project => true,
+        };
+        if !valid_target {
+            return false;
+        }
+        self.record_undo();
+        let intensity = self.lut(target).map(|lut| lut.intensity).unwrap_or(0.6);
+        let Some(slot) = self.lut_slot(target) else {
+            return false;
+        };
+        *slot = Some(Lut {
+            path: path.replace('\\', "/"),
+            intensity,
+        });
+        self.after_edit_restore();
+        true
+    }
+
+    pub fn clear_lut(&mut self, target: LutTarget) -> bool {
+        if self.lut(target).is_none() {
+            return false;
+        }
+        self.record_undo();
+        let Some(slot) = self.lut_slot(target) else {
+            return false;
+        };
+        *slot = None;
+        self.after_edit_restore();
+        true
+    }
+
+    pub fn set_lut_intensity(&mut self, target: LutTarget, intensity: f64) -> bool {
+        if self.lut(target).is_none() {
+            return false;
+        }
+        self.record_undo();
+        self.set_lut_intensity_no_record(target, intensity)
+    }
+
+    pub fn set_lut_intensity_no_record(&mut self, target: LutTarget, intensity: f64) -> bool {
+        let Some(slot) = self.lut_slot(target) else {
+            return false;
+        };
+        let Some(lut) = slot.as_mut() else {
+            return false;
+        };
+        lut.intensity = intensity.clamp(0.0, 1.0);
+        self.after_edit_restore();
+        true
+    }
+
+    pub fn output_settings(&self) -> &OutputSettings {
+        &self.edit.project.output
+    }
+
+    pub fn audio_policy(&self) -> AudioPolicy {
+        self.edit.project.audio_policy
+    }
+
+    pub fn set_output_resolution(&mut self, width: u32, height: u32) -> bool {
+        if !matches!((width, height), (1920, 1080) | (2560, 1440)) {
+            return false;
+        }
+        self.record_undo();
+        self.edit.project.output.width = width;
+        self.edit.project.output.height = height;
+        self.after_edit_restore();
+        true
+    }
+
+    pub fn set_output_fps(&mut self, num: u32, den: u32) -> bool {
+        if num == 0 || den == 0 || !(24.0..=240.0).contains(&(num as f64 / den as f64)) {
+            return false;
+        }
+        self.record_undo();
+        self.edit.project.output.fps = hl_editlist::RationalRate::new(num, den);
+        self.after_edit_restore();
+        true
+    }
+
+    pub fn set_output_bitrate(&mut self, bitrate: u32) -> bool {
+        if !(1_000_000..=200_000_000).contains(&bitrate) {
+            return false;
+        }
+        self.record_undo();
+        self.edit.project.output.bitrate = bitrate;
+        self.after_edit_restore();
+        true
+    }
+
+    pub fn set_output_encoder(&mut self, encoder: EncoderKind) -> bool {
+        self.record_undo();
+        self.edit.project.output.encoder = encoder;
+        self.after_edit_restore();
+        true
+    }
+
+    pub fn set_audio_policy(&mut self, policy: AudioPolicy) -> bool {
+        self.record_undo();
+        self.edit.project.audio_policy = policy;
+        self.after_edit_restore();
         true
     }
 
@@ -715,6 +1352,73 @@ impl EditorModel {
         self.effective_fps_at(clip_index, local_output)
             .is_some_and(|fps| fps < self.output_fps() * 0.5)
     }
+}
+
+fn effect_time(effect: &Effect) -> f64 {
+    let Effect::Impact { at, .. } = effect;
+    at.seconds()
+}
+
+fn split_effects(effects: &[Effect], split: f64) -> (Vec<Effect>, Vec<Effect>) {
+    let mut first = Vec::new();
+    let mut second = Vec::new();
+    for effect in effects {
+        let at = effect_time(effect);
+        if at < split - 1e-7 {
+            first.push(effect.clone());
+        } else {
+            let mut shifted = effect.clone();
+            let Effect::Impact { at, .. } = &mut shifted;
+            *at = rational((at.seconds() - split).max(0.0));
+            second.push(shifted);
+        }
+    }
+    (first, second)
+}
+
+pub fn marker_deviation_ms(time: f64, references: &[f64]) -> Option<f64> {
+    references
+        .iter()
+        .map(|reference| (time - reference) * 1000.0)
+        .min_by(|a, b| a.abs().total_cmp(&b.abs()))
+}
+
+pub fn marker_deviation_level(deviation_ms: f64, output_fps: f64) -> MarkerDeviationLevel {
+    let frame_ms = 1000.0 / output_fps.max(1.0);
+    let abs = deviation_ms.abs();
+    if abs <= frame_ms * 2.0 + 1e-6 {
+        MarkerDeviationLevel::Green
+    } else if abs <= frame_ms * 4.0 + 1e-6 {
+        MarkerDeviationLevel::Yellow
+    } else {
+        MarkerDeviationLevel::Red
+    }
+}
+
+pub fn onset_candidates(peaks: &[f32], duration_seconds: f64) -> Vec<f64> {
+    if peaks.len() < 3 || duration_seconds <= 0.0 {
+        return Vec::new();
+    }
+    let mean = peaks.iter().copied().sum::<f32>() / peaks.len() as f32;
+    let threshold = (mean * 1.35).max(0.16);
+    let bucket_seconds = duration_seconds / peaks.len() as f64;
+    let minimum_separation = 0.08_f64;
+    let mut out: Vec<f64> = Vec::new();
+    for i in 1..peaks.len() - 1 {
+        let peak = peaks[i];
+        if peak < threshold || peak <= peaks[i - 1] || peak < peaks[i + 1] {
+            continue;
+        }
+        let time = (i as f64 + 0.5) * bucket_seconds;
+        if out
+            .last()
+            .is_some_and(|last| time - *last < minimum_separation)
+        {
+            continue;
+        }
+        out.push(time);
+    }
+    out
 }
 
 fn sort_time_keys(map: &mut TimeMap) {

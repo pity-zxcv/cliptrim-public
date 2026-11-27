@@ -55,6 +55,7 @@ fn editlist(source_path: &Path, clips: Vec<Clip>, audio_policy: AudioPolicy) -> 
             color_space: ColorSpace::Bt709Limited,
             source_type: SourceType::LiveRecording,
         }],
+        markers: Vec::new(),
         tracks: vec![Track {
             id: "video".into(),
             kind: TrackKind::Video,
@@ -89,6 +90,19 @@ fn write_and_render(edit: &EditList, dir: &Path, name: &str) -> PathBuf {
     let output = dir.join(format!("{name}.mp4"));
     render_editlist(&edit_path, &output, &RenderOptions::default()).unwrap();
     output
+}
+
+fn write_test_tone(path: &Path) {
+    let frames = AUDIO_SAMPLE_RATE as usize;
+    let mut pcm = vec![0i16; frames * AUDIO_CHANNELS as usize];
+    for frame in 0..frames {
+        let t = frame as f64 / AUDIO_SAMPLE_RATE as f64;
+        let value = (2.0 * std::f64::consts::PI * 220.0 * t).sin() * 0.25 * 32767.0;
+        let base = frame * AUDIO_CHANNELS as usize;
+        pcm[base] = value as i16;
+        pcm[base + 1] = value as i16;
+    }
+    write_wav_pcm16(path, &pcm, AUDIO_SAMPLE_RATE, AUDIO_CHANNELS as u16).unwrap();
 }
 
 fn span_seconds(track: &Mp4SampleTrack) -> (f64, f64) {
@@ -227,16 +241,7 @@ fn music_track_is_mixed_and_ducked() {
     write_synthetic_av_video(&input, 320, 192, 60, 120).unwrap();
 
     let wav = dir.join("bed.wav");
-    let frames = AUDIO_SAMPLE_RATE as usize;
-    let mut pcm = vec![0i16; frames * AUDIO_CHANNELS as usize];
-    for frame in 0..frames {
-        let t = frame as f64 / AUDIO_SAMPLE_RATE as f64;
-        let value = (2.0 * std::f64::consts::PI * 220.0 * t).sin() * 0.25 * 32767.0;
-        let base = frame * AUDIO_CHANNELS as usize;
-        pcm[base] = value as i16;
-        pcm[base + 1] = value as i16;
-    }
-    write_wav_pcm16(&wav, &pcm, AUDIO_SAMPLE_RATE, AUDIO_CHANNELS as u16).unwrap();
+    write_test_tone(&wav);
 
     let mut edit = editlist(&input, vec![clip(1, 1.0)], AudioPolicy::Mute);
     edit.audio_tracks.push(AudioTrack {
@@ -244,6 +249,7 @@ fn music_track_is_mixed_and_ducked() {
         path: wav.file_name().unwrap().to_string_lossy().to_string(),
         start: RationalTime::ZERO,
         source_start: RationalTime::ZERO,
+        duration: None,
         volume: 1.0,
         fade_in: RationalTime::ZERO,
         fade_out: RationalTime::ZERO,
@@ -265,5 +271,43 @@ fn music_track_is_mixed_and_ducked() {
     assert!(
         ducked < normal * 0.45,
         "ducked RMS {ducked} should be much lower than normal RMS {normal}"
+    );
+}
+
+#[test]
+fn music_track_duration_trims_the_effective_end() {
+    let _guard = gpu_test_lock().lock().unwrap();
+    let dir = test_dir("audio-duration");
+    let input = dir.join("input-av.mp4");
+    write_synthetic_av_video(&input, 320, 192, 60, 120).unwrap();
+
+    let wav = dir.join("bed.wav");
+    write_test_tone(&wav);
+    let mut edit = editlist(&input, vec![clip(1, 1.0)], AudioPolicy::Mute);
+    edit.audio_tracks.push(AudioTrack {
+        id: "bgm".into(),
+        path: wav.file_name().unwrap().to_string_lossy().to_string(),
+        start: RationalTime::ZERO,
+        source_start: RationalTime::ZERO,
+        duration: Some(RationalTime::new(2, 5)),
+        volume: 1.0,
+        fade_in: RationalTime::ZERO,
+        fade_out: RationalTime::ZERO,
+        ducking: Vec::new(),
+    });
+    let music_dir = dir.join("music");
+    std::fs::create_dir_all(&music_dir).unwrap();
+    std::fs::copy(&wav, music_dir.join("bed.wav")).unwrap();
+    let output = write_and_render(&edit, &music_dir, "trimmed");
+    let decoded = decode_audio_file(&output).unwrap();
+    let inside = rms(&decoded.samples, 0.08, 0.35);
+    let after = rms(&decoded.samples, 0.50, 0.90);
+    assert!(
+        inside > 0.05,
+        "trimmed music should be audible, RMS {inside}"
+    );
+    assert!(
+        after < 0.005,
+        "music should stop at its 0.4s duration, got RMS {after}"
     );
 }

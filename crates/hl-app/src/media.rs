@@ -56,3 +56,26 @@ pub fn waveform_peaks(path: &Path) -> Option<Arc<[f32]>> {
         .ok()??;
     Some(wave.peaks.into())
 }
+
+/// Media Foundation で音声床を decode し、表示用ピークと正確な尺を返す。
+/// 動画ファイルの音声トラック・wav・mp3 を同じ経路で扱う。失敗しても編集は止めない。
+pub fn audio_peaks_and_duration(path: &Path) -> Option<(Arc<[f32]>, f64)> {
+    let pcm = hl_render::audio::decode_audio_file(path).ok()?;
+    let channels = pcm.channels.max(1) as usize;
+    let frames = pcm.frame_count();
+    if frames == 0 {
+        return None;
+    }
+    let buckets = 1200usize;
+    let mut peaks = vec![0.0f32; buckets];
+    for frame in 0..frames {
+        let bucket = (frame * buckets / frames).min(buckets - 1);
+        let base = frame * channels;
+        let mut amp = 0.0f32;
+        for channel in 0..channels {
+            amp = amp.max((pcm.samples[base + channel] as f32 / 32768.0).abs());
+        }
+        peaks[bucket] = peaks[bucket].max(amp);
+    }
+    Some((peaks.into(), pcm.duration_seconds()))
+}
