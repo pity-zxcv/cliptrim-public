@@ -38,7 +38,11 @@ fn dto(text: &str) -> DateTimeOffset {
 }
 
 fn roundtrip_exe() -> Option<PathBuf> {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    // 実行時の CARGO_MANIFEST_DIR を優先する（共有 target では env! が別 worktree のパスになりうる）。
+    let root = std::env::var_os("CARGO_MANIFEST_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")))
+        .join("../..");
     for config in ["Debug", "Release"] {
         let exe = root
             .join("tools/StorageRoundtrip/bin")

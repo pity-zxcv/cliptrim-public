@@ -28,7 +28,13 @@ const DEFAULT_SAMPLE_PATH: &str = r"D:\obs\Replay 2026-11-07 15-13-25.mp4";
 const VOLATILE_KEYS: &[&str] = &["capturedAt", "elapsedMs"];
 
 fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
+    // 実行時の CARGO_MANIFEST_DIR を優先する。target は全 worktree で共有しているため、
+    // コンパイル時の env! は「最初にビルドした worktree」のパスが焼き込まれ、
+    // その worktree を消すと見つからなくなる（cargo は内容が同じなら再ビルドしない）。
+    let manifest_dir = std::env::var_os("CARGO_MANIFEST_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")));
+    manifest_dir
         .join("../..")
         .canonicalize()
         .expect("repo root")

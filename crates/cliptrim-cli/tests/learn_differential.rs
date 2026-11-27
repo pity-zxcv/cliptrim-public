@@ -32,7 +32,10 @@ const VOLATILE_KEYS: &[&str] = &[
 ];
 
 fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
+    // 実行時の CARGO_MANIFEST_DIR を優先する（共有 target では env! が別 worktree のパスになりうる）。
+    std::env::var_os("CARGO_MANIFEST_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")))
         .join("../..")
         .canonicalize()
         .expect("repo root")
