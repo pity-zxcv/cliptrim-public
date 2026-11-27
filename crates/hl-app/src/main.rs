@@ -1,0 +1,74 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+//! Highlight editor（Phase 2）の GPUI 起動口。
+
+use std::path::PathBuf;
+
+use gpui_kit::component::TitleBar;
+use gpui_kit::*;
+use hl_app::app::{HlAppView, Options};
+
+fn parse_args() -> Options {
+    let mut o = Options {
+        size: (1440., 960.),
+        ..Default::default()
+    };
+    let mut args = std::env::args().skip(1);
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "--theme" => o.dark = args.next().map(|v| v != "light"),
+            "--background" => o.background = true,
+            "--size" => {
+                if let Some((w, h)) = args.next().and_then(|s| {
+                    let (w, h) = s.split_once('x')?;
+                    Some((w.parse().ok()?, h.parse().ok()?))
+                }) {
+                    o.size = (w, h);
+                }
+            }
+            "--pos" => {
+                o.pos = args.next().and_then(|s| {
+                    let (x, y) = s.split_once(',')?;
+                    Some((x.parse().ok()?, y.parse().ok()?))
+                });
+            }
+            "--editlist" => o.editlist = args.next().map(PathBuf::from),
+            "--dir" => o.dir = args.next().map(PathBuf::from),
+            "--demo" => o.demo = true,
+            "--seek" => o.seek = args.next().and_then(|s| s.parse().ok()),
+            "--select" => o.select_clip = args.next().and_then(|s| s.parse().ok()),
+            "--export" => o.auto_export = args.next().map(PathBuf::from),
+            _ => {}
+        }
+    }
+    o
+}
+
+fn main() {
+    let opts = parse_args();
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::Assets)
+        .run(move |cx: &mut App| {
+            gpui_kit::init(cx);
+            let size = size(px(opts.size.0), px(opts.size.1));
+            let bounds = match opts.pos {
+                Some((x, y)) => Bounds::new(point(px(x), px(y)), size),
+                None => Bounds::centered(None, size, cx),
+            };
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(gpui_kit::size(px(960.), px(640.))),
+                focus: !opts.background,
+                ..TitleBar::window_options()
+            };
+            let background = opts.background;
+            let opts = opts.clone();
+            gpui_kit::open_window(options, cx, move |window, cx| {
+                window.set_window_title("Highlight");
+                cx.new(|cx| HlAppView::new(opts, window, cx))
+            })
+            .expect("ウィンドウを開けません");
+            if !background {
+                cx.activate(true);
+            }
+        });
+}

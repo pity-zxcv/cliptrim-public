@@ -1,0 +1,30 @@
+[package]
+name = "hl-app"
+version.workspace = true
+edition.workspace = true
+publish = false
+description = "Highlight editor GUI: GPUI + Frost theme over the JSON EditList"
+
+[lib]
+name = "hl_app"
+path = "src/lib.rs"
+
+[[bin]]
+name = "hl-app"
+path = "src/main.rs"
+
+[dependencies]
+hl-editlist = { workspace = true }
+hl-render = { workspace = true }
+cliptrim-media = { workspace = true }
+gpui-kit = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+uuid = { workspace = true }
+# Renderer preview frames (BGRA) are wrapped in GPUI RenderImage frames.
+image = { version = "0.25", default-features = false }
+# Background media/render work wakes the GPUI foreground through this channel.
+async-channel = "2.5"
+# Simple constant-speed playback of the underlying source while paused frames use hl-render.
+alhazen-core = { git = "https://github.com/pity-zxcv/alhazen-core", rev = "8d86305" }

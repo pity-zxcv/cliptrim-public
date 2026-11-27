@@ -3191,6 +3191,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "hl-app"
+version = "0.1.0"
+dependencies = [
+ "alhazen-core",
+ "anyhow",
+ "async-channel",
+ "cliptrim-media",
+ "gpui-kit",
+ "hl-editlist",
+ "hl-render",
+ "image",
+ "serde",
+ "serde_json",
+ "uuid",
+]
+
+[[package]]
 name = "hl-editlist"
 version = "0.1.0"
 dependencies = [

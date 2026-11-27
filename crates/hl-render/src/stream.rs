@@ -102,6 +102,52 @@ impl<'a> ClipFrameStream<'a> {
             .collect()
     }
 
+    /// Fetch one sparse set of frames for random-access preview. Unlike the
+    /// forward render loop there is no per-output-frame opportunity to release
+    /// old slots, so frames below `min_keep` are returned to the atlas while
+    /// decoding advances. `min_keep` must not be greater than the smallest
+    /// requested presentation frame.
+    pub fn slots_releasing(
+        &mut self,
+        gpu: &Gpu,
+        store: &mut FrameStore,
+        presentations: &[usize],
+        min_keep: usize,
+    ) -> Result<Vec<u32>> {
+        let max = presentations
+            .iter()
+            .copied()
+            .max()
+            .ok_or_else(|| anyhow!("no frame indices requested"))?;
+        let mut guard = 0usize;
+        while !self.cache.contains_key(&max) {
+            guard += 1;
+            if guard > 20_000 {
+                bail!("decoder made no progress while waiting for frame {max}");
+            }
+            if self.feed_one(gpu, store)? {
+                self.release_below(store, min_keep);
+                continue;
+            }
+            self.finish_drain(gpu, store)?;
+            self.release_below(store, min_keep);
+            if !self.cache.contains_key(&max) {
+                bail!(
+                    "source ended before presentation frame {max} was decoded (cached {} frames)",
+                    self.cache.len()
+                );
+            }
+        }
+        presentations
+            .iter()
+            .map(|presentation| {
+                self.cache.get(presentation).copied().ok_or_else(|| {
+                    anyhow!("presentation frame {presentation} is missing from the decode cache")
+                })
+            })
+            .collect()
+    }
+
     /// Drop frames that monotonically advancing synthesis can never need again.
     pub fn release_below(&mut self, store: &mut FrameStore, min_presentation: usize) {
         let keys: Vec<usize> = self

@@ -15,6 +15,7 @@ members = [
     "crates/hl-phase0",
     "crates/hl-editlist",
     "crates/hl-render",
+    "crates/hl-app",
 ]
 
 [workspace.package]
@@ -29,6 +30,7 @@ cliptrim-storage = { path = "crates/cliptrim-storage" }
 cliptrim-learn = { path = "crates/cliptrim-learn" }
 cliptrim-pipeline = { path = "crates/cliptrim-pipeline" }
 hl-editlist = { path = "crates/hl-editlist" }
+hl-render = { path = "crates/hl-render" }
 
 serde = { version = "1", features = ["derive"] }
 # preserve_order: C# 版 CLI・保存 JSON が宣言順で書くため、キー順を合わせる。

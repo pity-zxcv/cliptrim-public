@@ -1,0 +1,130 @@
+# ハイライトエディタ Phase 2 結果（2026-11-27）
+
+Phase 2 として、GPUI / Frost テーマの GUI crate `crates/hl-app` を実装した。EditList JSON を唯一の正として開く・編集する・原子的に保存し、タイムライン、波形、速度グラフ、合成プレビュー、非同期書き出しを 1 画面に置いた。対象機材は Phase 0/1 と同じ RX 9070 XT / Ryzen 9 9900X。
+
+## 実装済み
+
+### EditList 編集モデル（GPUI 非依存）
+
+`crates/hl-app/src/model.rs` に画面へ依存しない編集モデルを置いた。
+
+- EditList JSON の新規作成・開く・保存。保存は一時ファイルへ書いてから rename する
+- 素材の追加（同じパスの二重追加を避ける）とクリップ追加
+- クリップ削除・並べ替え・出力タイムライン秒での端トリム・再生位置での分割
+- timeMap キーフレームの追加・移動・削除・ease 変更
+- EditList 全体スナップショットによる undo/redo
+- 再生位置、ズーム、スクロール範囲のクランプ
+- 実効 fps（素材 fps × 速度）と、出力 fps の半分未満かの判定
+
+GUI から EditList の内部へ直接触れず、編集はこのモデル経由に限定した。バックグラウンドワーカーへ渡すときも JSON スナップショットを経由する。
+
+### GUI（`crates/hl-app`、GPUI / Frost）
+
+- 素材ビン: フォルダーから新しい順に mp4 を読み、`cliptrim-media` / `hl-render` の MP4 読み取りで fps・解像度・尺を表示。クリップをタイムラインへ追加できる
+- タイムライン: 連結クリップ、選択、端ドラッグのトリム、分割、左右ボタンとドラッグによる並べ替え、削除、ズーム、スクロール、再生位置
+- 波形: ClipTrim と同じ symphonia 波形をクリップごとのソース範囲へ写す。timeMap があるクリップでは出力位置→ソース消費時間の写像を通して波形位置を合わせる
+- オンセット/マーカー層: スキーマにマーカー型が無いため表示枠だけ
+- 速度グラフ: 選択クリップの timeMap を対数目盛の折れ線で表示。キーフレーム追加・ドラッグ移動・削除・5 種類の ease 変更ができる
+- 実効 fps: 再生位置の値を常時表示し、出力 fps の半分未満では「低い」を付ける。グラフでは閾値より下の速度帯を赤面で示す
+- キーボード: Space 再生/停止、S 分割、Delete 削除、Ctrl+S 保存、Ctrl+Z / Ctrl+Y undo/redo、左右矢印 1 フレーム移動、+/- ズーム、0 全体表示
+- 書き出し: `hl-render` をバックグラウンドスレッドで呼び、進捗バーと百分率を出す。UI スレッドは止めない。失敗/完了はステータス文字で示す
+- 待機中は `request_animation_frame` を回さない。再生中だけ毎フレーム描画し、停止時は編集・シーク・裏仕事完了通知で再描画する
+
+### プレビュー
+
+停止時は `hl-render::render_preview_frame` をバックグラウンドで呼び、現在クリップの現在出力フレームだけを本物のパイプライン（デコード → temporal synthesis → Video Processor）で合成して表示する。GPUI の公開画像 API は外部 D3D11 テクスチャを受け取れないため、1 フレームだけ NV12 を CPU へ読み戻して BGRA の `RenderImage` にする。プレビュー画質を本番パイプラインと一致させることを優先し、テクスチャ共有は採用しなかった。
+
+再生中は要件どおり簡易版で、alhazen が元素材を復号した最新フレームを GPUI へ描く。timeMap の速度を alhazen の再生速度へ随時反映するが、フレームブレンドや正確な合成結果の連続再生ではない。停止すれば合成プレビューへ戻る。
+
+### `hl-render` への追加（既存型の破壊的変更なし）
+
+GUI のために次を追加した。既存の `hl-editlist` 型は変更していない。
+
+- `render_editlist_with_progress`: 出力フレーム完了数/予定総数を通知するコールバック付き書き出し。従来の `render_editlist` はこれへ委譲するだけ
+- `render_preview_frame`: 1 フレーム合成プレビュー
+- `ClipFrameStream::slots_releasing`: ランダムアクセス気味のプレビューで、目的フレームより前の atlas slot をデコードしながら解放する
+
+この最後の追加で、長 GOP 素材の後ろの時間を合成すると 64 slot のキャッシュが埋まり「decoder ran too far ahead」になった初期不具合を直した。GUI 実行では停止フレームの合成が実素材で表示されることを確認した。
+
+## 証拠
+
+### rust-check
+
+`powershell -File tools/rust-check.ps1` 成功。警告 0、clippy `-D warnings`、fmt、deslop、全テスト成功。
+
+- ワークスペース全体: 81 スイート、**824 passed / 0 failed / 1 ignored**（ignored は既存のベンチ用試験）
+- `hl-app`: 11 件（モデル 7 件 + テーマ 4 件）
+  - クリップ追加と validation
+  - timeMap 付き端トリムが出力秒として効くこと
+  - 先頭トリムでソース終端を保つこと
+  - 分割でソース尺と境界速度が連続すること
+  - 並べ替え・削除・undo/redo
+  - 速度キーの追加/移動/ease/削除/undo
+  - JSON 保存・再読込
+
+rust-check 末尾:
+
+```text
+   Doc-tests hl_app
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests hl_editlist
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests hl_render
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+OK: build / clippy / fmt / deslop / test all passed
+```
+
+### 実アプリ実行
+
+読み取り専用の `D:\obs\sample-15.mp4`（HEVC 2560x1440 240fps）を使い、デモ EditList（等速クリップ、速度が 1.0x → 0.1x → 1.0x へ落ちて戻るクリップ、等速クリップ）を起動時に生成した。
+
+スクリーンショット（Windows.Graphics.Capture、フォーカスを奪わない wincap）:
+
+- `%LOCALAPPDATA%\ClipTrim-dev-artifacts\phase2\timeline.png` — タイムライン・クリップ・波形
+- `%LOCALAPPDATA%\ClipTrim-dev-artifacts\phase2\speed-graph.png` — 速度グラフ、キーフレーム、実効 24.0fps の「低い」表示、低速帯の警告色
+- `%LOCALAPPDATA%\ClipTrim-dev-artifacts\phase2\preview.png` — 停止時の hl-render 合成プレビュー
+- `%LOCALAPPDATA%\ClipTrim-dev-artifacts\phase2\exporting.png` — 書き出し中 57% の進捗表示
+
+書き出し検証用の成果物:
+
+- `%LOCALAPPDATA%\ClipTrim-dev-artifacts\phase2\export-demo.mp4`（約 25.6 MB、GUI からの非同期書き出しが完了したもの）
+
+### 待機 CPU
+
+書き出し完了後の待機状態で 5 秒間測定:
+
+- CPU 時間増分: 0.000 秒
+- 論理プロセッサ: 24
+- 平均待機 CPU: **0.000%**
+
+停止時に毎フレーム再描画しない方針は少なくともこの測定では成立している。
+
+## 未実装・制限（正直な一覧）
+
+- BGM トラックとその波形は未実装。現行スキーマ/Phase 1 renderer は音声 `mute` 中心で、別作業者の音声実装と統合していない
+- オンセット/マーカー層は表示枠だけ。スキーマにマーカー型が無く、追加・削除・±1 フレーム移動はできない
+- 再生中プレビューは元素材を流す簡易版。timeMap の速度は反映するが、フレームブレンド済みの正確な連続プレビューではない。停止時だけ本物の合成結果を表示する
+- クリップ先頭トリムは timeMap の時間原点をずらす表現がスキーマに無いため、先頭速度による近似。等速・浅いカーブでは正確だが、先頭近傍に急な速度変化があると厳密なソース位置ではない
+- 素材ビンはフォルダー走査（新しい順 12 件）中心。個別ファイル追加ダイアログは無い
+- タイムラインのドラッグ並べ替えは 1 クリップずつの入れ替え。確実な操作として左右ボタンも置いた
+- ルーラーは目盛り線中心で、時間数字の表示はまだ少ない
+- マウスホイール横スクロールは横/Shift ホイール、縦ホイールはズーム。トラックパッド細部の扱いは未検証
+- 出力設定（解像度・fps・bitrate）の GUI 編集は無い。EditList の値を使う
+- LUT・effects・audio keep は別作業者の Phase 1 拡張側。GUI からは編集しない
+
+## 次へ
+
+Phase 2 の画面骨格と編集モデルは成立した。次は、音声/BGM のスキーマと renderer 拡張が入った後に、音声トラック・マーカー・音合わせ編集を同じモデル層へ足すこと。プレビューのランダムアクセスは 1 フレーム合成で実用確認できたが、長 GOP 素材では初回デコード待ちが残るため、先読みキャッシュまたはプロキシは引き続き必要。

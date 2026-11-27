@@ -1,0 +1,790 @@
+//! GPUI に依存しない編集モデル。EditList が唯一の正で、ここはその編集操作と
+//! undo/redo だけを持つ。画面はこのモデルを描き、操作をここへ送る。
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, anyhow, bail};
+use hl_editlist::{
+    AudioPolicy, Clip, Codec, ColorSpace, Ease, EditList, EncoderKind, FrameSynthesis,
+    OutputSettings, Project, RationalTime, SCHEMA_VERSION, Source, SourceType, SpeedKeyframe,
+    TimeMap, TimeRange, Track, TrackKind, validate_editlist,
+};
+
+/// JSON に書く時刻の分解能（マイクロ秒）。240fps のフレーム境界を十分に正確に表せる。
+pub const TIME_RATE: i64 = 1_000_000;
+const MIN_CLIP_OUTPUT_SECONDS: f64 = 0.05;
+const MIN_SPEED: f64 = 0.05;
+const MAX_SPEED: f64 = 10.0;
+
+pub fn rational(seconds: f64) -> RationalTime {
+    RationalTime::new((seconds * TIME_RATE as f64).round() as i64, TIME_RATE)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClipEdge {
+    Start,
+    End,
+}
+
+#[derive(Clone, Debug)]
+pub struct SourceMeta {
+    pub path: PathBuf,
+    pub fps: f64,
+    pub width: u32,
+    pub height: u32,
+    pub duration_seconds: f64,
+}
+
+/// EditList と、編集に必要な最小限の UI 状態。undo/redo は EditList 全体のスナップショット。
+pub struct EditorModel {
+    edit: EditList,
+    file_path: Option<PathBuf>,
+    dirty: bool,
+    selected_clip: Option<usize>,
+    selected_source: Option<usize>,
+    playhead: f64,
+    view_start: f64,
+    view_len: f64,
+    undo: Vec<EditList>,
+    redo: Vec<EditList>,
+    next_clip: u32,
+    next_source: u32,
+}
+
+impl Default for EditorModel {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl EditorModel {
+    /// ワーカーへ渡すためのスナップショット JSON。GUI/裏仕事は EditList 内部へ直接触れず、
+    /// 編集はこのモデルの操作だけが行う。
+    pub fn editlist_json(&self) -> Result<String> {
+        Ok(serde_json::to_string_pretty(&self.edit)?)
+    }
+
+    pub fn source_count(&self) -> usize {
+        self.edit.sources.len()
+    }
+
+    pub fn source_path(&self, index: usize) -> Option<&str> {
+        self.edit.sources.get(index).map(|s| s.path.as_str())
+    }
+
+    pub fn source_path_by_id(&self, id: &str) -> Option<&str> {
+        self.edit
+            .sources
+            .iter()
+            .find(|s| s.id == id)
+            .map(|s| s.path.as_str())
+    }
+
+    pub fn source_info(&self, index: usize) -> Option<(String, f64, u32, u32, f64)> {
+        self.edit.sources.get(index).map(|s| {
+            (
+                s.path.clone(),
+                s.fps,
+                s.width,
+                s.height,
+                s.duration.seconds(),
+            )
+        })
+    }
+
+    pub fn file_path(&self) -> Option<&Path> {
+        self.file_path.as_deref()
+    }
+
+    pub fn dirty(&self) -> bool {
+        self.dirty
+    }
+
+    pub fn selected_clip(&self) -> Option<usize> {
+        self.selected_clip
+    }
+
+    pub fn selected_source(&self) -> Option<usize> {
+        self.selected_source
+    }
+
+    pub fn set_selected_clip(&mut self, index: Option<usize>) {
+        self.selected_clip = index.filter(|i| *i < self.video_clips().len());
+    }
+
+    pub fn playhead(&self) -> f64 {
+        self.playhead
+    }
+
+    pub fn view_start(&self) -> f64 {
+        self.view_start
+    }
+
+    pub fn view_len(&self) -> f64 {
+        self.view_len
+    }
+
+    pub fn set_view_start(&mut self, start: f64) {
+        self.view_start = start;
+        self.clamp_view();
+    }
+
+    pub fn set_view_len(&mut self, len: f64) {
+        self.view_len = len;
+        self.clamp_view();
+    }
+
+    pub fn pan_view_seconds(&mut self, delta: f64) {
+        self.view_start += delta;
+        self.clamp_view();
+    }
+
+    pub fn fit_view(&mut self) {
+        self.view_start = 0.0;
+        self.view_len = self.timeline_duration();
+        self.clamp_view();
+    }
+
+    pub fn new() -> Self {
+        let edit = EditList {
+            schema_version: SCHEMA_VERSION,
+            project: Project {
+                output: OutputSettings {
+                    width: 2560,
+                    height: 1440,
+                    fps: hl_editlist::RationalRate::FPS_60,
+                    codec: Codec::H264,
+                    bitrate: 24_000_000,
+                    encoder: EncoderKind::Hardware,
+                },
+                audio_policy: AudioPolicy::Mute,
+            },
+            sources: Vec::new(),
+            tracks: vec![Track {
+                id: "video".into(),
+                kind: TrackKind::Video,
+                clips: Vec::new(),
+            }],
+            delivery: None,
+            smart_render: None,
+        };
+        Self {
+            edit,
+            file_path: None,
+            dirty: false,
+            selected_clip: None,
+            selected_source: None,
+            playhead: 0.0,
+            view_start: 0.0,
+            view_len: 1.0,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            next_clip: 1,
+            next_source: 1,
+        }
+    }
+
+    pub fn open(path: &Path) -> Result<Self> {
+        let text = std::fs::read_to_string(path)
+            .with_context(|| format!("EditList を読めません: {}", path.display()))?;
+        let edit: EditList = serde_json::from_str(&text)
+            .with_context(|| format!("EditList を解釈できません: {}", path.display()))?;
+        let report = validate_editlist(&edit);
+        if !report.errors.is_empty() {
+            let details = report
+                .errors
+                .iter()
+                .map(|e| format!("{}: {}", e.path, e.message))
+                .collect::<Vec<_>>()
+                .join("\n");
+            bail!("EditList の検証に失敗しました:\n{details}");
+        }
+        let mut model = Self::new();
+        model.next_clip = next_number(edit.tracks[0].clips.iter().map(|c| c.id.as_str()), "clip-");
+        model.next_source = next_number(edit.sources.iter().map(|s| s.id.as_str()), "src-");
+        model.edit = edit;
+        model.file_path = Some(path.to_path_buf());
+        model.selected_clip = (!model.edit.tracks[0].clips.is_empty()).then_some(0);
+        model.view_len = model.timeline_duration().max(1.0);
+        model.clamp_view();
+        Ok(model)
+    }
+
+    /// EditList を原子的に近い手順で保存する（完成した一時ファイルを rename）。
+    pub fn save(&mut self) -> Result<()> {
+        let path = self
+            .file_path
+            .clone()
+            .ok_or_else(|| anyhow!("保存先が決まっていません"))?;
+        self.save_to(&path)
+    }
+
+    pub fn save_to(&mut self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("保存先を作れません: {}", parent.display()))?;
+        }
+        let json = serde_json::to_string_pretty(&self.edit)?;
+        let tmp = temp_path_for(path);
+        std::fs::write(&tmp, json)
+            .with_context(|| format!("一時ファイルを書けません: {}", tmp.display()))?;
+        std::fs::rename(&tmp, path).with_context(|| {
+            format!(
+                "保存済みファイルを置けません: {} -> {}",
+                tmp.display(),
+                path.display()
+            )
+        })?;
+        self.file_path = Some(path.to_path_buf());
+        self.dirty = false;
+        Ok(())
+    }
+
+    pub fn base_dir(&self) -> PathBuf {
+        self.file_path
+            .as_ref()
+            .and_then(|p| p.parent().map(Path::to_path_buf))
+            .unwrap_or_else(|| PathBuf::from("."))
+    }
+
+    pub fn video_clips(&self) -> &[Clip] {
+        &self.edit.tracks[0].clips
+    }
+
+    fn video_clips_mut(&mut self) -> &mut Vec<Clip> {
+        &mut self.edit.tracks[0].clips
+    }
+
+    pub fn source_of(&self, clip_index: usize) -> Option<&Source> {
+        let clip = self.video_clips().get(clip_index)?;
+        self.edit.sources.iter().find(|s| s.id == clip.source_id)
+    }
+
+    pub fn clip_output_duration(clip: &Clip) -> f64 {
+        clip.time_map
+            .output_duration_for_source_duration(clip.source_range.duration.seconds())
+    }
+
+    pub fn clip_start_time(&self, index: usize) -> f64 {
+        self.video_clips()
+            .iter()
+            .take(index)
+            .map(Self::clip_output_duration)
+            .sum()
+    }
+
+    pub fn clip_span(&self, index: usize) -> Option<(f64, f64)> {
+        let clip = self.video_clips().get(index)?;
+        let start = self.clip_start_time(index);
+        Some((start, Self::clip_output_duration(clip)))
+    }
+
+    pub fn timeline_duration(&self) -> f64 {
+        self.video_clips()
+            .iter()
+            .map(Self::clip_output_duration)
+            .sum::<f64>()
+            .max(0.001)
+    }
+
+    pub fn clip_at_time(&self, time: f64) -> Option<(usize, f64, f64, f64)> {
+        let mut start = 0.0;
+        for (index, clip) in self.video_clips().iter().enumerate() {
+            let duration = Self::clip_output_duration(clip);
+            if time < start + duration || index + 1 == self.video_clips().len() {
+                return Some((index, start, (time - start).clamp(0.0, duration), duration));
+            }
+            start += duration;
+        }
+        None
+    }
+
+    pub fn seek(&mut self, time: f64) {
+        self.playhead = time.clamp(0.0, self.timeline_duration());
+    }
+
+    pub fn clamp_view(&mut self) {
+        let duration = self.timeline_duration().max(0.001);
+        let min_len = (duration / 400.0).max(0.1).min(duration);
+        self.view_len = self.view_len.clamp(min_len, duration);
+        self.view_start = self
+            .view_start
+            .clamp(0.0, (duration - self.view_len).max(0.0));
+    }
+
+    pub fn zoom_at(&mut self, factor: f64, anchor: f64) {
+        let frac = ((anchor - self.view_start) / self.view_len).clamp(0.0, 1.0);
+        self.view_len *= factor;
+        self.clamp_view();
+        self.view_start = anchor - frac * self.view_len;
+        self.clamp_view();
+    }
+
+    /// 取り消し単位を手動で始める（ドラッグ中の連続変更の直前に 1 回呼ぶ）。
+    pub fn record_undo(&mut self) {
+        self.undo.push(self.edit.clone());
+        self.redo.clear();
+    }
+
+    pub fn undo(&mut self) -> bool {
+        let Some(previous) = self.undo.pop() else {
+            return false;
+        };
+        self.redo.push(self.edit.clone());
+        self.edit = previous;
+        self.after_edit_restore();
+        true
+    }
+
+    pub fn redo(&mut self) -> bool {
+        let Some(next) = self.redo.pop() else {
+            return false;
+        };
+        self.undo.push(self.edit.clone());
+        self.edit = next;
+        self.after_edit_restore();
+        true
+    }
+
+    fn after_edit_restore(&mut self) {
+        self.dirty = true;
+        let len = self.video_clips().len();
+        self.selected_clip = self.selected_clip.filter(|i| *i < len);
+        if self.selected_clip.is_none() && len > 0 {
+            self.selected_clip = Some(len - 1);
+        }
+        self.seek(self.playhead);
+        self.clamp_view();
+    }
+
+    /// 素材を足す。同じパスは二重に足さず、既存の index を返す。
+    pub fn add_source(&mut self, meta: SourceMeta) -> usize {
+        let path_text = meta.path.to_string_lossy().replace('\\', "/");
+        if let Some(index) = self
+            .edit
+            .sources
+            .iter()
+            .position(|s| s.path == path_text || s.path == meta.path.to_string_lossy().as_ref())
+        {
+            self.selected_source = Some(index);
+            return index;
+        }
+        let index = self.edit.sources.len();
+        let id = format!("src-{}", self.next_source);
+        self.next_source += 1;
+        self.record_undo();
+        self.edit.sources.push(Source {
+            id,
+            path: path_text,
+            fps: meta.fps,
+            width: meta.width,
+            height: meta.height,
+            duration: rational(meta.duration_seconds),
+            color_space: ColorSpace::Bt709Limited,
+            source_type: SourceType::ReplayPov,
+        });
+        self.selected_source = Some(index);
+        self.dirty = true;
+        index
+    }
+
+    /// 素材からクリップを末尾へ足す。`duration` が None なら残り 5 秒まで。
+    pub fn add_clip_from_source(
+        &mut self,
+        source_index: usize,
+        source_start: f64,
+        duration: Option<f64>,
+    ) -> Result<usize> {
+        self.record_undo();
+        self.add_clip_from_source_no_record(source_index, source_start, duration)
+    }
+
+    pub fn add_clip_from_source_no_record(
+        &mut self,
+        source_index: usize,
+        source_start: f64,
+        duration: Option<f64>,
+    ) -> Result<usize> {
+        let Some(source) = self.edit.sources.get(source_index).cloned() else {
+            bail!("素材がありません");
+        };
+        let source_duration = source.duration.seconds();
+        let start = source_start.clamp(0.0, source_duration);
+        let len = duration
+            .unwrap_or_else(|| (source_duration - start).min(5.0))
+            .clamp(0.1, (source_duration - start).max(0.1));
+        if len <= 0.0 {
+            bail!("素材の末尾です");
+        }
+        let id = format!("clip-{}", self.next_clip);
+        self.next_clip += 1;
+        let clip = Clip {
+            id,
+            source_id: source.id,
+            source_range: TimeRange {
+                start: rational(start),
+                duration: rational(len),
+            },
+            time_map: TimeMap::constant(1.0),
+            frame_synthesis: FrameSynthesis::Blend2,
+            effects: Vec::new(),
+            interpolate: None,
+            lut: None,
+            analysis_ref: None,
+        };
+        self.video_clips_mut().push(clip);
+        let index = self.video_clips().len() - 1;
+        self.selected_clip = Some(index);
+        self.dirty = true;
+        self.after_edit_restore();
+        Ok(index)
+    }
+
+    pub fn delete_clip(&mut self, index: usize) -> bool {
+        if index >= self.video_clips().len() {
+            return false;
+        }
+        self.record_undo();
+        self.delete_clip_no_record(index)
+    }
+
+    pub fn delete_clip_no_record(&mut self, index: usize) -> bool {
+        if index >= self.video_clips().len() {
+            return false;
+        }
+        self.video_clips_mut().remove(index);
+        self.dirty = true;
+        self.after_edit_restore();
+        true
+    }
+
+    pub fn reorder_clip(&mut self, from: usize, to: usize) -> bool {
+        let len = self.video_clips().len();
+        if from >= len || to >= len || from == to {
+            return false;
+        }
+        self.record_undo();
+        self.reorder_clip_no_record(from, to)
+    }
+
+    pub fn reorder_clip_no_record(&mut self, from: usize, to: usize) -> bool {
+        let len = self.video_clips().len();
+        if from >= len || to >= len || from == to {
+            return false;
+        }
+        let clip = self.video_clips_mut().remove(from);
+        self.video_clips_mut().insert(to, clip);
+        self.selected_clip = Some(to);
+        self.dirty = true;
+        self.after_edit_restore();
+        true
+    }
+
+    /// 出力タイムライン上の delta 秒だけ端を動かす。クリップは連結なので、
+    /// 先頭側の変更は後続全体の開始位置へ波及する。
+    pub fn trim_clip_output_edge(
+        &mut self,
+        index: usize,
+        edge: ClipEdge,
+        delta_output: f64,
+    ) -> bool {
+        self.record_undo();
+        self.trim_clip_output_edge_no_record(index, edge, delta_output)
+    }
+
+    pub fn trim_clip_output_edge_no_record(
+        &mut self,
+        index: usize,
+        edge: ClipEdge,
+        delta_output: f64,
+    ) -> bool {
+        if delta_output.abs() < 1e-9 || index >= self.video_clips().len() {
+            return false;
+        }
+        let Some((clip, source)) = self.video_clips().get(index).cloned().and_then(|clip| {
+            self.edit
+                .sources
+                .iter()
+                .find(|s| s.id == clip.source_id)
+                .cloned()
+                .map(|source| (clip, source))
+        }) else {
+            return false;
+        };
+        let output_duration = Self::clip_output_duration(&clip);
+        let source_start = clip.source_range.start.seconds();
+        let source_end = clip.source_range.end_seconds();
+        let source_limit = source.duration.seconds();
+        let (new_start, new_duration) = match edge {
+            ClipEdge::End => {
+                let new_output = (output_duration + delta_output).max(MIN_CLIP_OUTPUT_SECONDS);
+                let wanted_source = clip.time_map.map_output_time(new_output);
+                let max_source = (source_limit - source_start).max(0.0);
+                (source_start, wanted_source.min(max_source))
+            }
+            ClipEdge::Start => {
+                let new_output = (output_duration - delta_output).max(MIN_CLIP_OUTPUT_SECONDS);
+                let actual_delta = output_duration - new_output;
+                // 先頭付近では現在の先頭速度でソース時間へ換算する。timeMap を厳密に
+                // ずらす表現はスキーマ上不可なので、近似であることを結果文書へ書く。
+                let speed0 = clip.time_map.speed_at(0.0);
+                let wanted_start = source_start + actual_delta * speed0;
+                let start = wanted_start.clamp(0.0, source_end - 0.01);
+                (start, source_end - start)
+            }
+        };
+        if new_duration < 0.01 {
+            return false;
+        }
+        let clip = &mut self.video_clips_mut()[index];
+        clip.source_range.start = rational(new_start);
+        clip.source_range.duration = rational(new_duration);
+        self.dirty = true;
+        self.after_edit_restore();
+        true
+    }
+
+    /// 再生位置でクリップを 2 つに分ける。timeMap の分割点速度は連続だが、
+    /// 分割点が easing 区間の途中にあるときの残り区間のカーブ形状は近似になる。
+    pub fn split_clip_at(&mut self, timeline_time: f64) -> Option<usize> {
+        let (index, _, local, duration) = self.clip_at_time(timeline_time)?;
+        if local <= 0.01 || local >= duration - 0.01 {
+            return None;
+        }
+        self.record_undo();
+        self.split_clip_no_record(index, local)
+    }
+
+    pub fn split_clip_no_record(&mut self, index: usize, local_output: f64) -> Option<usize> {
+        let clip = self.video_clips().get(index)?.clone();
+        let duration = Self::clip_output_duration(&clip);
+        if local_output <= 0.01 || local_output >= duration - 0.01 {
+            return None;
+        }
+        let consumed = clip.time_map.map_output_time(local_output);
+        let source_duration = clip.source_range.duration.seconds();
+        if consumed <= 0.0 || consumed >= source_duration {
+            return None;
+        }
+        let (first_map, second_map) = split_timemap(&clip.time_map, local_output);
+        let second_id = format!("clip-{}", self.next_clip);
+        self.next_clip += 1;
+        let mut second = clip.clone();
+        second.id = second_id;
+        second.source_range.start = rational(clip.source_range.start.seconds() + consumed);
+        second.source_range.duration = rational(source_duration - consumed);
+        second.time_map = second_map;
+        let first = &mut self.video_clips_mut()[index];
+        first.source_range.duration = rational(consumed);
+        first.time_map = first_map;
+        self.video_clips_mut().insert(index + 1, second);
+        self.selected_clip = Some(index + 1);
+        self.dirty = true;
+        self.after_edit_restore();
+        Some(index + 1)
+    }
+
+    pub fn add_speed_key(&mut self, clip_index: usize, t: f64, speed: f64) -> Option<usize> {
+        self.record_undo();
+        self.add_speed_key_no_record(clip_index, t, speed)
+    }
+
+    pub fn add_speed_key_no_record(
+        &mut self,
+        clip_index: usize,
+        t: f64,
+        speed: f64,
+    ) -> Option<usize> {
+        let clip = self.video_clips_mut().get_mut(clip_index)?;
+        let duration = Self::clip_output_duration(clip);
+        let t = t.clamp(0.0, duration);
+        let speed = speed.clamp(MIN_SPEED, MAX_SPEED);
+        let key = SpeedKeyframe {
+            t: rational(t),
+            speed,
+            ease: Ease::Linear,
+        };
+        let pos = clip
+            .time_map
+            .keyframes
+            .iter()
+            .position(|k| (k.t.seconds() - t).abs() < 0.005)
+            .or_else(|| {
+                let pos = clip
+                    .time_map
+                    .keyframes
+                    .partition_point(|k| k.t.seconds() < t);
+                Some(pos)
+            })?;
+        if pos < clip.time_map.keyframes.len()
+            && (clip.time_map.keyframes[pos].t.seconds() - t).abs() < 0.005
+        {
+            clip.time_map.keyframes[pos].speed = speed;
+        } else {
+            clip.time_map.keyframes.insert(pos, key);
+        }
+        sort_time_keys(&mut clip.time_map);
+        self.dirty = true;
+        self.after_edit_restore();
+        clip_index_key_pos(self.video_clips().get(clip_index)?, t)
+    }
+
+    pub fn move_speed_key(
+        &mut self,
+        clip_index: usize,
+        key_index: usize,
+        t: f64,
+        speed: f64,
+    ) -> Option<usize> {
+        self.record_undo();
+        self.move_speed_key_no_record(clip_index, key_index, t, speed)
+    }
+
+    pub fn move_speed_key_no_record(
+        &mut self,
+        clip_index: usize,
+        key_index: usize,
+        t: f64,
+        speed: f64,
+    ) -> Option<usize> {
+        let clip = self.video_clips_mut().get_mut(clip_index)?;
+        if key_index >= clip.time_map.keyframes.len() {
+            return None;
+        }
+        sort_time_keys(&mut clip.time_map);
+        let duration = Self::clip_output_duration(clip);
+        let mut t = t.clamp(0.0, duration);
+        if key_index == 0 {
+            t = 0.0;
+        } else {
+            t = t.max(0.005);
+        }
+        clip.time_map.keyframes[key_index].t = rational(t);
+        clip.time_map.keyframes[key_index].speed = speed.clamp(MIN_SPEED, MAX_SPEED);
+        sort_time_keys(&mut clip.time_map);
+        self.dirty = true;
+        self.after_edit_restore();
+        clip_index_key_pos(self.video_clips().get(clip_index)?, t)
+    }
+
+    pub fn delete_speed_key(&mut self, clip_index: usize, key_index: usize) -> bool {
+        self.record_undo();
+        self.delete_speed_key_no_record(clip_index, key_index)
+    }
+
+    pub fn delete_speed_key_no_record(&mut self, clip_index: usize, key_index: usize) -> bool {
+        let Some(clip) = self.video_clips_mut().get_mut(clip_index) else {
+            return false;
+        };
+        if key_index == 0 || key_index >= clip.time_map.keyframes.len() {
+            return false;
+        }
+        clip.time_map.keyframes.remove(key_index);
+        self.dirty = true;
+        self.after_edit_restore();
+        true
+    }
+
+    pub fn set_speed_key_ease(&mut self, clip_index: usize, key_index: usize, ease: Ease) -> bool {
+        let Some(clip) = self.video_clips().get(clip_index) else {
+            return false;
+        };
+        if key_index >= clip.time_map.keyframes.len() {
+            return false;
+        }
+        self.record_undo();
+        let clip = &mut self.video_clips_mut()[clip_index];
+        clip.time_map.keyframes[key_index].ease = ease;
+        self.dirty = true;
+        true
+    }
+
+    pub fn effective_fps_at(&self, clip_index: usize, local_output: f64) -> Option<f64> {
+        let clip = self.video_clips().get(clip_index)?;
+        let source = self.source_of(clip_index)?;
+        Some(source.fps * clip.time_map.speed_at(local_output))
+    }
+
+    pub fn output_fps(&self) -> f64 {
+        self.edit.project.output.fps.fps()
+    }
+
+    pub fn low_fps_at(&self, clip_index: usize, local_output: f64) -> bool {
+        self.effective_fps_at(clip_index, local_output)
+            .is_some_and(|fps| fps < self.output_fps() * 0.5)
+    }
+}
+
+fn sort_time_keys(map: &mut TimeMap) {
+    map.keyframes
+        .sort_by(|a, b| a.t.seconds().total_cmp(&b.t.seconds()));
+}
+
+fn clip_index_key_pos(clip: &Clip, t: f64) -> Option<usize> {
+    clip.time_map
+        .keyframes
+        .iter()
+        .position(|k| (k.t.seconds() - t).abs() < 0.006)
+}
+
+fn split_timemap(map: &TimeMap, split: f64) -> (TimeMap, TimeMap) {
+    let mut keys = map.keyframes.clone();
+    keys.sort_by(|a, b| a.t.seconds().total_cmp(&b.t.seconds()));
+    let split_speed = map.speed_at(split);
+    let mut first = Vec::new();
+    for key in keys.iter().filter(|k| k.t.seconds() < split - 1e-7) {
+        first.push(*key);
+    }
+    if first.is_empty() {
+        first.push(SpeedKeyframe {
+            t: RationalTime::ZERO,
+            speed: split_speed,
+            ease: Ease::Linear,
+        });
+    }
+    first.push(SpeedKeyframe {
+        t: rational(split),
+        speed: split_speed,
+        ease: Ease::Linear,
+    });
+
+    let mut second = vec![SpeedKeyframe {
+        t: RationalTime::ZERO,
+        speed: split_speed,
+        ease: Ease::Linear,
+    }];
+    for key in keys.iter().filter(|k| k.t.seconds() > split + 1e-7) {
+        second.push(SpeedKeyframe {
+            t: rational(key.t.seconds() - split),
+            speed: key.speed,
+            ease: key.ease,
+        });
+    }
+    (TimeMap { keyframes: first }, TimeMap { keyframes: second })
+}
+
+fn next_number<'a>(ids: impl Iterator<Item = &'a str>, prefix: &str) -> u32 {
+    ids.filter_map(|id| id.strip_prefix(prefix)?.parse::<u32>().ok())
+        .max()
+        .unwrap_or(0)
+        + 1
+}
+
+fn temp_path_for(path: &Path) -> PathBuf {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "editlist.json".into());
+    path.with_file_name(format!("{name}.tmp"))
+}
+
+pub fn format_time(seconds: f64, millis: bool) -> String {
+    let seconds = seconds.max(0.0);
+    let minutes = (seconds / 60.0).floor() as u64;
+    let rest = seconds - minutes as f64 * 60.0;
+    if millis {
+        format!("{minutes}:{rest:06.3}")
+    } else {
+        format!("{minutes}:{:02}", rest.floor() as u64)
+    }
+}

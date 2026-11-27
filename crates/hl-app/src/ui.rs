@@ -1,0 +1,370 @@
+//! GPUI の描画補助。状態遷移は持たず、model から作った描画データを受け取る。
+
+use std::sync::Arc;
+
+use gpui_kit::*;
+use hl_editlist::TimeMap;
+
+use crate::theme::{self, Palette};
+
+pub const TIMELINE_H: f32 = 224.0;
+pub const TL_HEADER_H: f32 = 32.0;
+pub const RULER_H: f32 = 24.0;
+pub const CLIP_Y: f32 = 32.0;
+pub const CLIP_H: f32 = 44.0;
+pub const WAVE_Y: f32 = 84.0;
+pub const WAVE_H: f32 = 48.0;
+pub const MARKER_Y: f32 = 140.0;
+pub const MARKER_H: f32 = 28.0;
+pub const SCROLL_Y: f32 = 176.0;
+pub const SPEED_H: f32 = 168.0;
+
+pub const SPEED_MIN: f64 = 0.05;
+pub const SPEED_MAX: f64 = 10.0;
+
+#[derive(Clone)]
+pub struct TimelineClipPaint {
+    pub index: usize,
+    pub start: f64,
+    pub duration: f64,
+    pub source_start: f64,
+    pub source_end: f64,
+    pub source_duration: f64,
+    pub selected: bool,
+    pub label: String,
+    pub peaks: Option<Arc<[f32]>>,
+    pub time_map: TimeMap,
+}
+
+pub struct TimelinePaint {
+    pub duration: f64,
+    pub view_start: f64,
+    pub view_len: f64,
+    pub playhead: f64,
+    pub clips: Vec<TimelineClipPaint>,
+}
+
+#[derive(Clone, Copy)]
+pub struct SpeedKeyPaint {
+    pub t: f64,
+    pub speed: f64,
+    pub selected: bool,
+}
+
+pub struct SpeedPaint {
+    pub duration: f64,
+    pub samples: Vec<(f64, f64)>,
+    pub keys: Vec<SpeedKeyPaint>,
+    pub source_fps: f64,
+    pub output_fps: f64,
+    pub playhead_local: Option<f64>,
+}
+
+/// Frost のすりガラス面。親は `relative` にし、最初の子に置く。
+pub fn glass_surface(pal: Palette, radius: Pixels, enabled: bool) -> impl IntoElement {
+    canvas(
+        |b, _, _| b,
+        move |_, bounds, window, _| paint_glass_surface(window, bounds, &pal, radius, enabled),
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+}
+
+fn paint_glass_surface(
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    p: &Palette,
+    radius: Pixels,
+    enabled: bool,
+) {
+    let corners = Corners::all(radius);
+    if enabled {
+        window.paint_backdrop(
+            bounds,
+            corners,
+            BackdropFilter {
+                blur: 34.0,
+                saturation: 1.3,
+                ..Default::default()
+            },
+        );
+    }
+    let fill = if enabled { p.glass } else { p.glass_2 };
+    window.paint_quad(PaintQuad {
+        bounds,
+        corner_radii: corners,
+        background: fill.into(),
+        border_widths: Edges::all(px(1.)),
+        border_color: p.glass_line,
+        border_style: BorderStyle::Solid,
+    });
+    let w = f32::from(bounds.size.width);
+    let r = f32::from(radius);
+    let inset = (r * 0.8).min(w / 3.0);
+    let lw = w - inset * 2.0;
+    if lw > 2.0 {
+        let hi = if p.dark {
+            theme::rgba(255, 255, 255, 0.22)
+        } else {
+            theme::rgba(255, 255, 255, 0.95)
+        };
+        window.paint_quad(PaintQuad {
+            bounds: Bounds::new(
+                point(bounds.origin.x + px(inset), bounds.origin.y + px(0.5)),
+                size(px(lw), px(1.)),
+            ),
+            corner_radii: Corners::default(),
+            background: linear_gradient(
+                90.,
+                linear_color_stop(theme::alpha(hi, 0.0), 0.),
+                linear_color_stop(hi, 0.28),
+            ),
+            border_widths: Edges::default(),
+            border_color: Hsla::default(),
+            border_style: BorderStyle::Solid,
+        });
+    }
+}
+
+fn rect(x: f32, y: f32, w: f32, h: f32, origin: Point<Pixels>) -> Bounds<Pixels> {
+    Bounds::new(
+        point(origin.x + px(x), origin.y + px(y)),
+        size(px(w), px(h)),
+    )
+}
+
+pub fn paint_timeline(window: &mut Window, b: Bounds<Pixels>, d: &TimelinePaint, p: &Palette) {
+    let w = f32::from(b.size.width);
+    if w <= 0.0 {
+        return;
+    }
+    let x_of = |t: f64| (((t - d.view_start) / d.view_len) as f32) * w;
+    // 目盛り線。間隔は表示幅から粗く選ぶ。
+    let target_px = 96.0f32;
+    let steps = [0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0];
+    let step = steps
+        .iter()
+        .copied()
+        .find(|s| ((*s / d.view_len) as f32) * w >= target_px)
+        .unwrap_or(120.0);
+    let first = (d.view_start / step).floor() as i64;
+    let last = ((d.view_start + d.view_len) / step).ceil() as i64;
+    for k in first..=last {
+        let x = x_of(k as f64 * step);
+        if x >= 0.0 && x <= w {
+            window.paint_quad(fill(rect(x, 0.0, 1.0, RULER_H, b.origin), p.sep));
+        }
+    }
+    window.paint_quad(fill(rect(0.0, RULER_H - 1.0, w, 1.0, b.origin), p.sep));
+
+    // クリップ本体。選択だけが黄色（Frost のしるし）。
+    for clip in &d.clips {
+        let x0 = x_of(clip.start);
+        let x1 = x_of(clip.start + clip.duration);
+        let cw = (x1 - x0).max(4.0);
+        let body = rect(x0, CLIP_Y, cw, CLIP_H, b.origin);
+        window.paint_quad(
+            fill(body, if clip.selected { p.fill_3 } else { p.fill_2 }).corner_radii(theme::R8),
+        );
+        window.paint_quad(quad(
+            body,
+            theme::R8,
+            theme::alpha(p.trim, 0.0),
+            px(if clip.selected { 2.0 } else { 1.0 }),
+            if clip.selected { p.trim } else { p.sep },
+            BorderStyle::Solid,
+        ));
+        // 端のつまみ。選択中だけ示す。
+        if clip.selected {
+            for x in [x0, x1 - 4.0] {
+                window.paint_quad(
+                    fill(rect(x, CLIP_Y, 4.0, CLIP_H, b.origin), p.trim).corner_radii(px(2.)),
+                );
+            }
+        }
+    }
+
+    // 波形。各クリップの参照するソース区間を、そのクリップ幅へ写す。
+    window.paint_quad(fill(
+        rect(0.0, WAVE_Y + WAVE_H / 2.0, w, 1.0, b.origin),
+        p.sep,
+    ));
+    for clip in &d.clips {
+        let Some(peaks) = &clip.peaks else { continue };
+        if peaks.is_empty() || clip.source_duration <= 0.0 {
+            continue;
+        }
+        let x0 = x_of(clip.start);
+        let x1 = x_of(clip.start + clip.duration);
+        let cw = x1 - x0;
+        if cw < 2.0 {
+            continue;
+        }
+        let col = 3.0f32;
+        let mut x = x0;
+        while x < x1.min(w) {
+            if x + col < 0.0 {
+                x += col;
+                continue;
+            }
+            let u0 = ((x - x0) / cw).clamp(0.0, 1.0) as f64;
+            let u1 = ((x + col - x0) / cw).clamp(0.0, 1.0) as f64;
+            let st0 = clip.source_start + clip.time_map.map_output_time(u0 * clip.duration);
+            let st1 = clip.source_start + clip.time_map.map_output_time(u1 * clip.duration);
+            let n = peaks.len();
+            let i0 = ((st0 / clip.source_duration) * n as f64).floor() as usize;
+            let i1 = (((st1 / clip.source_duration) * n as f64).ceil() as usize).clamp(i0 + 1, n);
+            if i0 < n {
+                let a = peaks[i0.min(n - 1)..i1]
+                    .iter()
+                    .copied()
+                    .fold(0.0f32, f32::max);
+                let hh = (a * (WAVE_H - 8.0)).max(2.0);
+                window.paint_quad(
+                    fill(
+                        rect(x, WAVE_Y + WAVE_H / 2.0 - hh / 2.0, 2.0, hh, b.origin),
+                        p.wave_in,
+                    )
+                    .corner_radii(px(1.)),
+                );
+            }
+            x += col;
+        }
+    }
+
+    // オンセット / マーカーの層。スキーマにマーカー型が無いため、Phase 2 は表示枠だけ。
+    let marker = rect(0.0, MARKER_Y, w, MARKER_H, b.origin);
+    window.paint_quad(fill(marker, p.fill).corner_radii(theme::R8));
+    window.paint_quad(quad(
+        marker,
+        theme::R8,
+        theme::alpha(p.sep, 0.0),
+        px(1.),
+        p.sep,
+        BorderStyle::Solid,
+    ));
+
+    // スクロールバー。
+    let sb = rect(0.0, SCROLL_Y, w, 8.0, b.origin);
+    window.paint_quad(fill(sb, p.fill).corner_radii(px(4.)));
+    let dur = d.duration.max(0.001);
+    if d.view_len < dur - 1e-6 {
+        let sx = ((d.view_start / dur) as f32) * w;
+        let sw = (((d.view_len / dur) as f32) * w).max(24.0);
+        window
+            .paint_quad(fill(rect(sx, SCROLL_Y, sw, 8.0, b.origin), p.fill_3).corner_radii(px(4.)));
+    }
+
+    // 再生位置（線 2px、頭 12px）。
+    let xp = x_of(d.playhead);
+    if xp >= -8.0 && xp <= w + 8.0 {
+        window.paint_quad(
+            fill(rect(xp - 1.0, 8.0, 2.0, SCROLL_Y - 8.0, b.origin), p.label).corner_radii(px(1.)),
+        );
+        window.paint_quad(
+            fill(rect(xp - 6.0, 4.0, 12.0, 12.0, b.origin), p.label).corner_radii(px(6.)),
+        );
+    }
+}
+
+pub fn speed_to_y(speed: f64, height: f32) -> f32 {
+    let min = SPEED_MIN.log2();
+    let max = SPEED_MAX.log2();
+    let k = ((speed.clamp(SPEED_MIN, SPEED_MAX)).log2() - min) / (max - min);
+    height - (k as f32) * height
+}
+
+pub fn y_to_speed(y: f32, height: f32) -> f64 {
+    let min = SPEED_MIN.log2();
+    let max = SPEED_MAX.log2();
+    let k = (1.0 - (y / height.max(1.0)).clamp(0.0, 1.0)) as f64;
+    2f64.powf(min + k * (max - min))
+}
+
+pub fn paint_speed_graph(window: &mut Window, b: Bounds<Pixels>, d: &SpeedPaint, p: &Palette) {
+    let w = f32::from(b.size.width);
+    let h = f32::from(b.size.height);
+    if w <= 0.0 || h <= 0.0 || d.duration <= 0.0 {
+        return;
+    }
+    let x_of = |t: f64| ((t / d.duration).clamp(0.0, 1.0) as f32) * w;
+
+    // 1x の線と、実効 fps が出力 fps の半分を下回る速度帯。
+    let threshold_speed = d.output_fps * 0.5 / d.source_fps.max(0.001);
+    let y_threshold = speed_to_y(threshold_speed, h);
+    if y_threshold < h {
+        window.paint_quad(fill(
+            rect(0.0, y_threshold, w, h - y_threshold, b.origin),
+            theme::alpha(p.red, 0.12),
+        ));
+    }
+    let y1 = speed_to_y(1.0, h);
+    window.paint_quad(fill(rect(0.0, y1, w, 1.0, b.origin), p.sep));
+    for x in (0..=4).map(|i| i as f32 * w / 4.0) {
+        window.paint_quad(fill(
+            rect(x, 0.0, 1.0, h, b.origin),
+            theme::alpha(p.sep, 0.55),
+        ));
+    }
+
+    // 速度カーブ（timeMap.speed_at をサンプルしたもの）。
+    if d.samples.len() >= 2 {
+        let mut pb = PathBuilder::stroke(px(2.));
+        for (i, (t, speed)) in d.samples.iter().enumerate() {
+            let pt = point(
+                b.origin.x + px(x_of(*t)),
+                b.origin.y + px(speed_to_y(*speed, h)),
+            );
+            if i == 0 {
+                pb.move_to(pt);
+            } else {
+                pb.line_to(pt);
+            }
+        }
+        if let Ok(path) = pb.build() {
+            window.paint_path(path, p.trim);
+        }
+    }
+
+    if let Some(t) = d.playhead_local {
+        let x = x_of(t);
+        window.paint_quad(fill(rect(x - 1.0, 0.0, 2.0, h, b.origin), p.label));
+    }
+
+    for key in &d.keys {
+        let x = x_of(key.t);
+        let y = speed_to_y(key.speed, h);
+        let r = if key.selected { 6.0 } else { 5.0 };
+        window.paint_quad(
+            fill(
+                rect(x - r, y - r, r * 2.0, r * 2.0, b.origin),
+                p.playhead_ring,
+            )
+            .corner_radii(px(r)),
+        );
+        window.paint_quad(
+            fill(
+                rect(
+                    x - r + 1.0,
+                    y - r + 1.0,
+                    r * 2.0 - 2.0,
+                    r * 2.0 - 2.0,
+                    b.origin,
+                ),
+                if key.selected { p.trim } else { p.label },
+            )
+            .corner_radii(px(r - 1.0)),
+        );
+    }
+}
+
+pub fn paint_image_cover(
+    window: &mut Window,
+    b: Bounds<Pixels>,
+    radius: f32,
+    img: &Arc<RenderImage>,
+) {
+    let _ = window.paint_image(b, b, Corners::all(px(radius)), img.clone(), 0, false);
+}

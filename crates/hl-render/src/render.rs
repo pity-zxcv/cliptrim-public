@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -50,10 +51,22 @@ pub struct RenderReport {
     pub warnings: Vec<String>,
 }
 
+/// Progress callback: `(completed_output_frames, expected_total_output_frames)`.
+pub type RenderProgressCallback = Arc<dyn Fn(usize, usize) + Send + Sync>;
+
 pub fn render_editlist(
     editlist_path: &Path,
     output_path: &Path,
     options: &RenderOptions,
+) -> Result<RenderReport> {
+    render_editlist_with_progress(editlist_path, output_path, options, None)
+}
+
+pub fn render_editlist_with_progress(
+    editlist_path: &Path,
+    output_path: &Path,
+    options: &RenderOptions,
+    progress: Option<RenderProgressCallback>,
 ) -> Result<RenderReport> {
     if output_path.exists() {
         bail!(
@@ -66,7 +79,7 @@ pub fn render_editlist(
         std::fs::remove_file(&temp_path)
             .with_context(|| format!("remove stale temporary file {}", temp_path.display()))?;
     }
-    let result = render_inner(editlist_path, &temp_path, output_path, options);
+    let result = render_inner(editlist_path, &temp_path, output_path, options, progress);
     match result {
         Ok(report) => {
             std::fs::rename(&temp_path, output_path).with_context(|| {
@@ -90,6 +103,7 @@ fn render_inner(
     temp_output_path: &Path,
     final_output_path: &Path,
     options: &RenderOptions,
+    progress: Option<RenderProgressCallback>,
 ) -> Result<RenderReport> {
     let wall = Instant::now();
     let edit_text = std::fs::read_to_string(editlist_path)
@@ -149,6 +163,17 @@ fn render_inner(
     )?;
     let encoder_name = encoder.encoder_name.clone();
     let output_fps = output.fps.fps();
+    let total_expected_frames = edit.tracks[0]
+        .clips
+        .iter()
+        .map(|clip| {
+            let source_duration = clip.source_range.duration.seconds();
+            let output_duration = clip
+                .time_map
+                .output_duration_for_source_duration(source_duration);
+            (output_duration * output_fps).round().max(1.0) as usize
+        })
+        .sum::<usize>();
     let mut total_frames = 0usize;
 
     for (clip_index, clip) in edit.tracks[0].clips.iter().enumerate() {
@@ -164,6 +189,8 @@ fn render_inner(
                 encoder: &mut encoder,
                 options,
                 total_frames: &mut total_frames,
+                progress: &progress,
+                total_expected_frames,
             },
             clip,
             clip_index,
@@ -201,6 +228,8 @@ struct ClipRenderContext<'a> {
     encoder: &'a mut Nv12Encoder,
     options: &'a RenderOptions,
     total_frames: &'a mut usize,
+    progress: &'a Option<RenderProgressCallback>,
+    total_expected_frames: usize,
 }
 
 fn render_clip(context: &mut ClipRenderContext<'_>, clip: &Clip, clip_index: usize) -> Result<()> {
@@ -271,6 +300,9 @@ fn render_clip(context: &mut ClipRenderContext<'_>, clip: &Clip, clip_index: usi
         }
         context.encoder.write_frame(&nv12)?;
         *context.total_frames += 1;
+        if let Some(progress) = context.progress.as_ref() {
+            progress(*context.total_frames, context.total_expected_frames);
+        }
         let minimum = indices.iter().copied().min().unwrap_or(start_frame);
         stream.release_below(&mut store, minimum);
     }
@@ -443,6 +475,158 @@ fn temporary_output_path(output: &Path) -> PathBuf {
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| "render".to_string());
     output.with_file_name(format!("{stem}.tmp.mp4"))
+}
+
+/// One composited preview frame in BGRA byte order.
+///
+/// This intentionally uses the same decode -> temporal synthesis -> Video
+/// Processor conversion pipeline as final rendering. The pixels are read back
+/// to CPU memory because GPUI's public image API does not accept an external
+/// D3D11 texture; keeping the conversion identical matters more for preview
+/// fidelity than avoiding this one-frame copy.
+pub struct PreviewFrame {
+    pub width: u32,
+    pub height: u32,
+    pub bgra: Vec<u8>,
+}
+
+/// Composite one clip-local output frame through the renderer pipeline.
+///
+/// `output_time` is local to `clip_index` (not the concatenated timeline time).
+/// `base_dir` is the directory used to resolve relative source paths in the
+/// EditList; pass the EditList file's parent directory.
+pub fn render_preview_frame(
+    edit: &EditList,
+    base_dir: &Path,
+    clip_index: usize,
+    output_time: f64,
+) -> Result<PreviewFrame> {
+    let validation = validate_editlist(edit);
+    if !validation.errors.is_empty() {
+        let details = validation
+            .errors
+            .iter()
+            .map(|e| format!("{}: {}", e.path, e.message))
+            .collect::<Vec<_>>()
+            .join("\n");
+        bail!("EditList validation failed:\n{details}");
+    }
+    let clip = edit
+        .tracks
+        .first()
+        .and_then(|track| track.clips.get(clip_index))
+        .ok_or_else(|| anyhow!("clip index {clip_index} is out of range"))?;
+    let source = edit
+        .sources
+        .iter()
+        .find(|source| source.id == clip.source_id)
+        .ok_or_else(|| anyhow!("missing source '{}'", clip.source_id))?;
+    let input = VideoInput::open(&resolve_source_path(base_dir, source))?;
+    let gpu = Gpu::create()?;
+    let output = &edit.project.output;
+    let output_fps = output.fps.fps();
+    let source_duration = clip.source_range.duration.seconds();
+    let output_duration = clip
+        .time_map
+        .output_duration_for_source_duration(source_duration);
+    if output_duration <= 0.0 {
+        bail!("clip output duration is zero");
+    }
+    let output_time = output_time.clamp(0.0, (output_duration - 1e-9).max(0.0));
+    let input_fps = input.fps;
+    let start_frame = (clip.source_range.start.seconds() * input_fps + 1e-7).floor() as usize;
+    let range_frames = (source_duration * input_fps).round().max(1.0) as usize;
+    let end_frame = (start_frame + range_frames - 1).min(input.frame_count.saturating_sub(1));
+    if start_frame >= input.frame_count || end_frame < start_frame {
+        bail!(
+            "clip source range resolves to invalid frame span {}..={} of {} frames",
+            start_frame,
+            end_frame,
+            input.frame_count
+        );
+    }
+
+    let mapped_seconds = clip.time_map.map_output_time(output_time);
+    let source_time = clip.source_range.start.seconds() + mapped_seconds;
+    let source_position = source_time * input_fps;
+    let speed = clip.time_map.speed_at(output_time);
+    let wanted = tap_indices(
+        &clip.frame_synthesis,
+        source_position,
+        speed,
+        input_fps,
+        output_fps,
+        start_frame,
+        end_frame,
+    )?;
+    let indices: Vec<usize> = wanted.iter().map(|(index, _)| *index).collect();
+    let mut store = FrameStore::new(&gpu, input.width, input.height, CACHE_SLOTS)?;
+    let blender = Blender::new(&gpu, input.width, input.height)?;
+    let mut converter = Nv12Converter::new(
+        &gpu,
+        &blender.float_texture(),
+        (input.width, input.height),
+        (output.width, output.height),
+    )?;
+    let mut stream = ClipFrameStream::new(&gpu, &input, start_frame)?;
+    let minimum = indices.iter().copied().min().unwrap_or(start_frame);
+    let slots = stream.slots_releasing(&gpu, &mut store, &indices, minimum)?;
+    let taps: Vec<(u32, f64)> = slots
+        .iter()
+        .copied()
+        .zip(wanted.iter().map(|(_, weight)| *weight))
+        .collect();
+    blender.blend(&gpu, &store, &taps)?;
+    let nv12 = converter.convert(&gpu)?;
+    read_nv12_bgra(&gpu, &nv12)
+}
+
+fn read_nv12_bgra(gpu: &Gpu, texture: &ID3D11Texture2D) -> Result<PreviewFrame> {
+    unsafe {
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        texture.GetDesc(&mut desc);
+        let staging = create_texture(
+            gpu,
+            desc.Width,
+            desc.Height,
+            D3D11_USAGE_STAGING,
+            0,
+            D3D11_CPU_ACCESS_READ.0 as u32,
+        )?;
+        gpu.context().CopyResource(&staging, texture);
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        gpu.context()
+            .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+        let width = desc.Width as usize;
+        let height = desc.Height as usize;
+        let pitch = mapped.RowPitch as usize;
+        let base = mapped.pData.cast::<u8>();
+        let mut bgra = vec![0u8; width * height * 4];
+        for y in 0..height {
+            for x in 0..width {
+                let yy = *base.add(y * pitch + x) as f32;
+                let uvx = x / 2 * 2;
+                let uvy = height + y / 2;
+                let u = *base.add(uvy * pitch + uvx) as f32 - 128.0;
+                let v = *base.add(uvy * pitch + uvx + 1) as f32 - 128.0;
+                let c = 1.164 * (yy - 16.0);
+                let r = (c + 1.5748 * v).clamp(0.0, 255.0) as u8;
+                let g = (c - 0.1873 * u - 0.4681 * v).clamp(0.0, 255.0) as u8;
+                let b = (c + 1.8556 * u).clamp(0.0, 255.0) as u8;
+                let p = (y * width + x) * 4;
+                bgra[p] = b;
+                bgra[p + 1] = g;
+                bgra[p + 2] = r;
+                bgra[p + 3] = 255;
+            }
+        }
+        gpu.context().Unmap(&staging, 0);
+        Ok(PreviewFrame {
+            width: desc.Width,
+            height: desc.Height,
+            bgra,
+        })
+    }
 }
 
 fn create_texture(
