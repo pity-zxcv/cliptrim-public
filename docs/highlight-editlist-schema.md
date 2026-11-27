@@ -9,7 +9,8 @@ EditList は、ハイライト編集の「編集内容そのもの」を表す J
 - `project.audioPolicy`: `mute` または `keep`。`keep` は「速度がちょうど 1.0 の区間だけソース音声を残し、それ以外を無音」として、出力時刻に合わせて AAC で再配置する
 - `sources[]`: 素材。`fps`・解像度・尺・色空間・`sourceType` を持つ。`sourceType` は `liveRecording` / `replayPov` / `replayFreeCamera`
 - `tracks[].clips[]`: 素材上の半開区間 `[start, start + duration)` を参照するクリップ。Phase 1/1b は先頭ビデオトラックのクリップを順に連結する
-- `audioTracks[]`: 省略可。出力時間軸に置く BGM・効果音などの音声床。`start` は出力時刻、`sourceStart` は音声ファイル内時刻、`volume` は 0〜4、`fadeIn` / `fadeOut` は秒を RationalTime で表す
+- `markers[]`: 省略可。出力時間軸に置く確定済みの拍・イベント位置。`id`・`at`・`kind`（`downbeat` / `snare` / `bassDrop` / `manual`）・重み `weight`（0〜4）を持つ
+- `audioTracks[]`: 省略可。出力時間軸に置く BGM・効果音などの音声床。`start` は出力時刻、`sourceStart` は音声ファイル内時刻、`volume` は 0〜4、`fadeIn` / `fadeOut` は秒を RationalTime で表す。`duration` を省略するとファイル終端か出力終端まで鳴り、指定すると出力時間軸の長さとしてトリムできる
 - `project.lut`: 省略可。出力全体に掛ける 3D `.cube` LUT。`intensity` は 0〜1（設計既定は 0.6）
 - 時間は OTIO の RationalTime 相当で `{ "value": 分子, "rate": 分母 }` とし、秒は `value / rate`。フレーム境界を浮動小数点誤差なく表せる
 
@@ -38,11 +39,15 @@ blur_frames が偶数なら +1
 
 ## audioTracks とダッキング
 
-`audioTracks[]` はゲーム音とは独立した音声床である。ミックスは出力時間軸で行い、動画クリップ側の timeMap には追従しない。ファイル内の `sourceStart` にある音が出力時刻 `start` に聞こえる。
+`audioTracks[]` はゲーム音とは独立した音声床である。ミックスは出力時間軸で行い、動画クリップ側の timeMap には追従しない。ファイル内の `sourceStart` にある音が出力時刻 `start` に聞こえる。`duration` は音声床の出力時間上の長さで、省略時はファイル終端または出力終端までを使う。フェードアウトはこの実効終端に合わせる。
 
 `ducking[]` は簡易ダッキングで、`start` から `duration` の間だけその音声床の gain に `gain`（0〜1）を掛ける。キル音・銃声を残したい区間で BGM だけを下げる用途を想定する。区間は出力時間軸。複数区間が重なれば gain は乗算される。
 
 ゲーム音と BGM は加算ミックスし、最後に -1..+1 にクリップする。ゲーム音の `keep` は瞬間速度がちょうど 1.0 の区間だけ元音声を配置し、スロー・倍速・速度遷移中は無音にする。
+
+## markers
+
+`markers[]` は、自動解析の候補を人が確定した拍・イベント位置を保持する。時間座標は完成品の出力時間軸であり、個々のクリップの timeMap には追従しない。GUI はオンセット候補とのずれをミリ秒で表示し、出力 60fps では ±2 フレーム以内を緑、±3〜4 フレームを黄、それ以上を赤として扱う。`kind` は音合わせや自動配置の意味付けに使い、`manual` は手動追加を表す。
 
 ## effects（impact）
 
@@ -99,7 +104,7 @@ blur_frames が偶数なら +1
 - RationalTime / fps / 解像度 / ビットレートの形式
 - 素材 ID 参照、クリップ範囲の素材尺からのはみ出し
 - timeMap の先頭・単調性・速度範囲
-- audioTracks の時刻・音量・ダッキング範囲、LUT パスと intensity
+- markers の ID 一意性・時刻・weight、audioTracks の時刻・任意 duration・音量・ダッキング範囲、LUT パスと intensity
 - impact の時刻・強さ、shake パラメータ範囲、予約済み `trackPunch`
 - 予約機能の使用（`analysisRef` は Phase 3 で実装済み）
 - 実効 fps（素材 fps × speed）が出力 fps の半分を下回る区間の警告

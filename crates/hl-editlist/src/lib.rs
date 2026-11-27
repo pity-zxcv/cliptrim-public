@@ -8,9 +8,9 @@ mod weights;
 pub use effects::{TransformSample, evaluate_effect, evaluate_effects};
 pub use model::{
     AnalysisRef, AudioPolicy, AudioTrack, Clip, Codec, ColorSpace, Delivery, DuckingRegion,
-    EditList, Effect, EncoderKind, FrameSynthesis, Interpolate, Lut, OutputSettings, Project,
-    PunchKind, SCHEMA_VERSION, ShakeParams, SmartRender, Source, SourceType, TimeRange, Track,
-    TrackKind,
+    EditList, Effect, EncoderKind, FrameSynthesis, Interpolate, Lut, Marker, MarkerKind,
+    OutputSettings, Project, PunchKind, SCHEMA_VERSION, ShakeParams, SmartRender, Source,
+    SourceType, TimeRange, Track, TrackKind,
 };
 pub use rational::{RationalRate, RationalTime};
 pub use timemap::{Ease, SpeedKeyframe, TimeMap};

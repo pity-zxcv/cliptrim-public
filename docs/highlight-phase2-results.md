@@ -134,3 +134,105 @@ OK: build / clippy / fmt / deslop / test all passed
 ## 次へ
 
 Phase 2 の画面骨格と編集モデルは成立し、Phase 1b の音声・impact・LUT renderer とも統合できた。次は BGM/音声トラック、マーカー、impact/LUT の編集 UI を同じモデル層へ足すこと。プレビューのランダムアクセスは 1 フレーム合成で実用確認できたが、長 GOP 素材では初回デコード待ちが残るため、先読みキャッシュまたはプロキシは引き続き必要。
+
+## Phase 2b: 音声・マーカー・演出・LUT・出力設定 GUI（2026-11-27）
+
+### 実装
+
+- `EditorModel` に GPUI 非依存の編集操作を追加した。音声床の追加/削除/移動/両端トリム/音量/フェード/ダッキング、マーカーの追加/複数選択/一括移動/±1 フレーム移動/種類変更/削除、impact の追加/移動/強さ変更/削除、clip/project LUT、出力設定はすべて undo/redo 対象で単体試験できる
+- EditList には additive な変更だけを足した。root `markers[]`（`id`/`at`/`kind`/`weight`）と `audioTracks[].duration`（省略時は従来どおり）を追加し、schema version は 1 のまま。`docs/highlight-editlist.schema.json` も再生成した
+- `hl-render` の音楽床ミックスは `audioTracks[].duration` を実効終端に使い、フェードアウトもその終端へ合わせる。映像・演出・LUT パイプラインへの変更は無い
+- タイムラインに音声床 lane（波形・ducking 帯・trim ハンドル）と marker lane（オンセット候補・確定マーカー）を追加した。impact はクリップ内に黄色い菱形で表示する
+- 右側 panel を音声・マーカー・演出・設定へ分けた。音声床の数値編集、マーカーずれの ms と色分け、impact 密度（10 秒あたり）、clip/project LUT 選択と強さ、解像度/fps/bitrate/HW/SW/audioPolicy を編集できる
+- 素材ビンへ個別ファイルを追加できる。音声床もファイル dialog から追加し、probe で正確な尺・波形・オンセット候補をバックグラウンド取得する。probe 失敗は編集を止めない
+- クリップ分割では impact の `at` を分割後の clip-local 時刻へ引き直す。後半へ移る演出は後半クリップへ移す
+
+### rust-check
+
+`powershell -File tools/rust-check.ps1` 成功。警告 0、clippy `-D warnings`、fmt、deslop、全テスト成功。
+
+- ワークスペース全体: 84 スイート、**849 passed / 0 failed / 1 ignored**
+- `hl-app`: 15 件（モデル 11 件 + テーマ 4 件）
+  - 既存のクリップ・timeMap・undo・保存試験に加え、音声床/ダッキング、マーカー一括移動と色分け、impact と分割時の引き直し、LUT/出力設定を試験した
+- `hl-render/tests/render_audio.rs`: 4 件。`music_track_duration_trims_the_effective_end` で 0.4 秒にトリムした音楽床が 0.4 秒後に止まり、0.5〜0.9 秒が無音になることを確認した
+
+rust-check 末尾:
+
+```text
+   Doc-tests cliptrim_app
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests cliptrim_core
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests cliptrim_learn
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests cliptrim_media
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests cliptrim_pipeline
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests cliptrim_storage
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests hl_app
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests hl_editlist
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests hl_render
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+OK: build / clippy / fmt / deslop / test all passed
+```
+
+### 実アプリ実行と証拠
+
+読み取り専用の `D:\obs\sample-15.mp4` と、同梱した合成 WAV 音楽床を使う `phase2b-demo.json` を起動時に生成した。スクリーンショットはフォーカスを奪わない Windows.Graphics.Capture で採取した。
+
+- `%LOCALAPPDATA%\ClipTrim-dev-artifacts\phase2b\audio.png` — 音声床 lane、BGM 波形、ducking 帯、音量・フェード・ダッキング編集
+- `%LOCALAPPDATA%\ClipTrim-dev-artifacts\phase2b\markers.png` — marker lane、オンセット候補、複数選択 UI、ずれ `+209.1ms` の赤表示
+- `%LOCALAPPDATA%\ClipTrim-dev-artifacts\phase2b\effects.png` — impact 編集、punch/shake/flash/intensity、密度表示、タイムライン上の impact マーカー
+- `%LOCALAPPDATA%\ClipTrim-dev-artifacts\phase2b\settings.png` — clip/project LUT 選択と強さ、解像度・fps・bitrate・HW/SW・音声ポリシー
+- `%LOCALAPPDATA%\ClipTrim-dev-artifacts\phase2b\preview-impact-lut.png` — 停止プレビュー 1.050 秒。impact の punch で minimap と HUD が画面端から欠けるほど拡大され、clip/project LUT の暖色が停止フレームへ反映されていることを目視確認した
+
+待機 CPU は停止状態で 5 秒間測定し、CPU 時間増分 0.000 秒、論理プロセッサ 24、平均 **0.000%** だった。
+
+### 残る制限
+
+- オンセット候補は音声床 waveform peak からの簡易抽出で、Phase 3 側の本格 beat/onset 解析ではない
+- 再生中プレビューは引き続き簡易版。停止時だけ LUT/impact を含む本物の合成フレームを表示する
+- 音声床のトリムは編集精度として frame 単位ではなく秒スライダ/ドラッグ中心。waveform は表示用の 1200 bucket へ間引く
+- 出力設定 UI は 1080p/1440p、30/60/120fps、12/24/48/80Mbps の選択式。schema validation は fps 24〜240 を許す
+- マーカーずれの色分け基準は 60fps 換算の frame 幅を使う。出力 fps を変えても比較用の候補間隔は簡易 onset 抽出依存である

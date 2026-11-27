@@ -16,6 +16,9 @@ pub struct EditList {
     pub project: Project,
     pub sources: Vec<Source>,
     pub tracks: Vec<Track>,
+    /// Confirmed beat/event markers on the output timeline.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub markers: Vec<Marker>,
     /// Additional music/audio beds. These are independent of the video clips'
     /// game-audio policy and are mixed in the output-time coordinate system.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -110,8 +113,9 @@ fn default_audio_volume() -> f64 {
 /// A music/audio bed placed on the output timeline.
 ///
 /// `start` is the output-timeline position. `sourceStart` is the position in
-/// the audio file that is heard at `start`. The bed ends at the earlier of the
-/// file end and the output end; fade-out is anchored to that effective end.
+/// the audio file that is heard at `start`. The bed ends at the earliest of
+/// its optional `duration`, the file end, and the output end; fade-out is
+/// anchored to that effective end.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct AudioTrack {
@@ -121,6 +125,10 @@ pub struct AudioTrack {
     pub start: RationalTime,
     #[serde(default)]
     pub source_start: RationalTime,
+    /// Optional output-duration trim. When absent, the bed runs until the file
+    /// end or the output end, whichever comes first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration: Option<RationalTime>,
     #[serde(default = "default_audio_volume")]
     pub volume: f64,
     #[serde(default)]
@@ -139,6 +147,30 @@ pub struct DuckingRegion {
     pub start: RationalTime,
     pub duration: RationalTime,
     pub gain: f64,
+}
+
+fn default_marker_weight() -> f64 {
+    1.0
+}
+
+/// A confirmed output-timeline marker used for beat/event alignment.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct Marker {
+    pub id: String,
+    pub at: RationalTime,
+    pub kind: MarkerKind,
+    #[serde(default = "default_marker_weight")]
+    pub weight: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum MarkerKind {
+    Downbeat,
+    Snare,
+    BassDrop,
+    Manual,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]

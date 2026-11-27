@@ -3,24 +3,34 @@
 use std::sync::Arc;
 
 use gpui_kit::*;
-use hl_editlist::TimeMap;
+use hl_editlist::{MarkerKind, TimeMap};
 
+use crate::model::MarkerDeviationLevel;
 use crate::theme::{self, Palette};
 
-pub const TIMELINE_H: f32 = 224.0;
+pub const TIMELINE_H: f32 = 276.0;
 pub const TL_HEADER_H: f32 = 32.0;
 pub const RULER_H: f32 = 24.0;
 pub const CLIP_Y: f32 = 32.0;
 pub const CLIP_H: f32 = 44.0;
 pub const WAVE_Y: f32 = 84.0;
-pub const WAVE_H: f32 = 48.0;
-pub const MARKER_Y: f32 = 140.0;
+pub const WAVE_H: f32 = 40.0;
+pub const AUDIO_Y: f32 = 132.0;
+pub const AUDIO_H: f32 = 40.0;
+pub const MARKER_Y: f32 = 180.0;
 pub const MARKER_H: f32 = 28.0;
-pub const SCROLL_Y: f32 = 176.0;
+pub const SCROLL_Y: f32 = 216.0;
 pub const SPEED_H: f32 = 168.0;
 
 pub const SPEED_MIN: f64 = 0.05;
 pub const SPEED_MAX: f64 = 10.0;
+
+#[derive(Clone)]
+pub struct ImpactPaint {
+    pub t: f64,
+    pub selected: bool,
+    pub intensity: f64,
+}
 
 #[derive(Clone)]
 pub struct TimelineClipPaint {
@@ -34,6 +44,30 @@ pub struct TimelineClipPaint {
     pub label: String,
     pub peaks: Option<Arc<[f32]>>,
     pub time_map: TimeMap,
+    pub impacts: Vec<ImpactPaint>,
+}
+
+#[derive(Clone)]
+pub struct AudioTrackPaint {
+    pub index: usize,
+    pub start: f64,
+    pub duration: f64,
+    pub source_start: f64,
+    pub source_duration: f64,
+    pub selected: bool,
+    pub label: String,
+    pub peaks: Option<Arc<[f32]>>,
+    pub ducking: Vec<(f64, f64, f64)>,
+}
+
+#[derive(Clone)]
+pub struct MarkerPaint {
+    pub index: usize,
+    pub time: f64,
+    pub kind: MarkerKind,
+    pub selected: bool,
+    pub deviation_ms: Option<f64>,
+    pub deviation_level: Option<MarkerDeviationLevel>,
 }
 
 pub struct TimelinePaint {
@@ -42,6 +76,9 @@ pub struct TimelinePaint {
     pub view_len: f64,
     pub playhead: f64,
     pub clips: Vec<TimelineClipPaint>,
+    pub audio_tracks: Vec<AudioTrackPaint>,
+    pub markers: Vec<MarkerPaint>,
+    pub onset_candidates: Vec<f64>,
 }
 
 #[derive(Clone, Copy)]
@@ -184,6 +221,34 @@ pub fn paint_timeline(window: &mut Window, b: Bounds<Pixels>, d: &TimelinePaint,
                 );
             }
         }
+        for impact in &clip.impacts {
+            if clip.duration <= 0.0 {
+                continue;
+            }
+            let ix = x0 + ((impact.t / clip.duration).clamp(0.0, 1.0) as f32) * cw;
+            let color = if impact.selected { p.trim } else { p.label };
+            window.paint_quad(
+                fill(
+                    rect(ix - 1.0, CLIP_Y + 5.0, 2.0, CLIP_H - 10.0, b.origin),
+                    color,
+                )
+                .corner_radii(px(1.)),
+            );
+            let radius = if impact.selected { 5.0 } else { 4.0 };
+            window.paint_quad(
+                fill(
+                    rect(
+                        ix - radius,
+                        CLIP_Y + 18.0 - radius,
+                        radius * 2.0,
+                        radius * 2.0,
+                        b.origin,
+                    ),
+                    theme::alpha(color, (0.35 + impact.intensity * 0.65) as f32),
+                )
+                .corner_radii(px(radius)),
+            );
+        }
     }
 
     // 波形。各クリップの参照するソース区間を、そのクリップ幅へ写す。
@@ -234,7 +299,77 @@ pub fn paint_timeline(window: &mut Window, b: Bounds<Pixels>, d: &TimelinePaint,
         }
     }
 
-    // オンセット / マーカーの層。スキーマにマーカー型が無いため、Phase 2 は表示枠だけ。
+    let audio_lane = rect(0.0, AUDIO_Y, w, AUDIO_H, b.origin);
+    window.paint_quad(fill(audio_lane, theme::alpha(p.fill, 0.65)).corner_radii(theme::R8));
+    window.paint_quad(fill(
+        rect(0.0, AUDIO_Y + AUDIO_H / 2.0, w, 1.0, b.origin),
+        p.sep,
+    ));
+    for track in &d.audio_tracks {
+        let x0 = x_of(track.start);
+        let x1 = x_of(track.start + track.duration);
+        let tw = (x1 - x0).max(4.0);
+        let body = rect(x0, AUDIO_Y + 4.0, tw, AUDIO_H - 8.0, b.origin);
+        window.paint_quad(
+            fill(body, if track.selected { p.fill_3 } else { p.fill_2 }).corner_radii(theme::R8),
+        );
+        window.paint_quad(quad(
+            body,
+            theme::R8,
+            theme::alpha(p.trim, 0.0),
+            px(if track.selected { 2.0 } else { 1.0 }),
+            if track.selected { p.trim } else { p.sep },
+            BorderStyle::Solid,
+        ));
+        if let Some(peaks) = &track.peaks
+            && !peaks.is_empty()
+            && track.source_duration > 0.0
+            && tw > 2.0
+        {
+            let col = 3.0f32;
+            let mut x = x0;
+            while x < x1.min(w) {
+                if x + col < 0.0 {
+                    x += col;
+                    continue;
+                }
+                let u0 = ((x - x0) / tw).clamp(0.0, 1.0) as f64;
+                let u1 = ((x + col - x0) / tw).clamp(0.0, 1.0) as f64;
+                let st0 = track.source_start + u0 * track.duration;
+                let st1 = track.source_start + u1 * track.duration;
+                let n = peaks.len();
+                let i0 = ((st0 / track.source_duration) * n as f64).floor() as usize;
+                let i1 =
+                    (((st1 / track.source_duration) * n as f64).ceil() as usize).clamp(i0 + 1, n);
+                if i0 < n {
+                    let a = peaks[i0.min(n - 1)..i1]
+                        .iter()
+                        .copied()
+                        .fold(0.0f32, f32::max);
+                    let hh = (a * (AUDIO_H - 14.0)).max(2.0);
+                    window.paint_quad(
+                        fill(
+                            rect(x, AUDIO_Y + AUDIO_H / 2.0 - hh / 2.0, 2.0, hh, b.origin),
+                            p.wave,
+                        )
+                        .corner_radii(px(1.)),
+                    );
+                }
+                x += col;
+            }
+        }
+        for (start, duration, gain) in &track.ducking {
+            let dx0 = x_of(*start).max(x0);
+            let dx1 = x_of(*start + *duration).min(x1);
+            if dx1 > dx0 {
+                window.paint_quad(fill(
+                    rect(dx0, AUDIO_Y + 4.0, dx1 - dx0, AUDIO_H - 8.0, b.origin),
+                    theme::alpha(p.trim, (0.08 + (1.0 - gain) * 0.16) as f32),
+                ));
+            }
+        }
+    }
+
     let marker = rect(0.0, MARKER_Y, w, MARKER_H, b.origin);
     window.paint_quad(fill(marker, p.fill).corner_radii(theme::R8));
     window.paint_quad(quad(
@@ -245,6 +380,63 @@ pub fn paint_timeline(window: &mut Window, b: Bounds<Pixels>, d: &TimelinePaint,
         p.sep,
         BorderStyle::Solid,
     ));
+    for onset in &d.onset_candidates {
+        let x = x_of(*onset);
+        if x >= 0.0 && x <= w {
+            window.paint_quad(fill(
+                rect(x, MARKER_Y + MARKER_H - 9.0, 1.0, 7.0, b.origin),
+                theme::alpha(p.label_3, 0.65),
+            ));
+        }
+    }
+    for marker in &d.markers {
+        let x = x_of(marker.time);
+        if x < -8.0 || x > w + 8.0 {
+            continue;
+        }
+        let color = match marker.deviation_level {
+            Some(MarkerDeviationLevel::Green) => p.green,
+            Some(MarkerDeviationLevel::Yellow) => p.trim,
+            Some(MarkerDeviationLevel::Red) => p.red,
+            None => p.label_2,
+        };
+        let height = match marker.kind {
+            MarkerKind::Downbeat => 24.0,
+            MarkerKind::Snare => 18.0,
+            MarkerKind::BassDrop => 21.0,
+            MarkerKind::Manual => 14.0,
+        };
+        let width = if marker.selected { 3.0 } else { 2.0 };
+        window.paint_quad(
+            fill(
+                rect(
+                    x - width / 2.0,
+                    MARKER_Y + MARKER_H - height - 2.0,
+                    width,
+                    height,
+                    b.origin,
+                ),
+                color,
+            )
+            .corner_radii(px(1.)),
+        );
+        if marker.kind == MarkerKind::BassDrop {
+            window.paint_quad(fill(
+                rect(x + 3.0, MARKER_Y + 6.0, 2.0, height - 4.0, b.origin),
+                theme::alpha(color, 0.65),
+            ));
+        }
+        if marker.selected {
+            window.paint_quad(quad(
+                rect(x - 5.0, MARKER_Y + 1.0, 10.0, 10.0, b.origin),
+                px(5.),
+                theme::alpha(p.trim, 0.0),
+                px(1.5),
+                p.trim,
+                BorderStyle::Solid,
+            ));
+        }
+    }
 
     // スクロールバー。
     let sb = rect(0.0, SCROLL_Y, w, 8.0, b.origin);

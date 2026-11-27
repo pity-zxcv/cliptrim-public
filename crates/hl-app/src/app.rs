@@ -9,17 +9,24 @@ use std::sync::Arc;
 
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::*;
-use hl_editlist::Ease;
+use hl_editlist::{AudioPolicy, Ease, EncoderKind, MarkerKind, PunchKind};
 use hl_render::render::{RenderOptions, render_editlist_with_progress, render_preview_frame};
 
 use crate::media;
-use crate::model::{ClipEdge, EditorModel, SourceMeta, format_time};
+use crate::model::{
+    ClipEdge, EditorModel, LutTarget, SourceMeta, format_time, marker_deviation_level,
+    marker_deviation_ms, onset_candidates,
+};
 use crate::player::Alhazen;
 use crate::theme::{self, Palette};
 use crate::ui::{
-    self, CLIP_H, CLIP_Y, MARKER_Y, SCROLL_Y, SPEED_H, SpeedKeyPaint, SpeedPaint, TIMELINE_H,
-    TimelineClipPaint, TimelinePaint,
+    self, AUDIO_H, AUDIO_Y, AudioTrackPaint, CLIP_H, CLIP_Y, ImpactPaint, MARKER_H, MARKER_Y,
+    MarkerPaint, SCROLL_Y, SPEED_H, SpeedKeyPaint, SpeedPaint, TIMELINE_H, TimelineClipPaint,
+    TimelinePaint,
 };
+
+mod panels;
+mod view;
 
 #[derive(Clone, Debug, Default)]
 pub struct Options {
@@ -32,10 +39,25 @@ pub struct Options {
     pub demo: bool,
     pub seek: Option<f64>,
     pub select_clip: Option<usize>,
+    pub panel: Option<String>,
     pub auto_export: Option<PathBuf>,
 }
 
-type PreviewKey = (usize, u64);
+type PreviewKey = (usize, u64, u64);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PanelTab {
+    Audio,
+    Markers,
+    Effects,
+    Settings,
+}
+
+struct AudioBedInfo {
+    peaks: Arc<[f32]>,
+    duration_seconds: f64,
+    onsets: Vec<f64>,
+}
 
 enum WorkEvent {
     ScanDone,
@@ -45,6 +67,10 @@ enum WorkEvent {
     Waveform {
         key: String,
         peaks: Option<Arc<[f32]>>,
+    },
+    AudioBed {
+        key: String,
+        info: Option<(Arc<[f32]>, f64)>,
     },
     Preview {
         key: PreviewKey,
@@ -60,7 +86,7 @@ enum WorkEvent {
     },
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 enum Drag {
     SeekTimeline,
     ScrollTimeline {
@@ -78,6 +104,22 @@ enum Drag {
     SpeedKey {
         clip: usize,
         key: usize,
+    },
+    MoveAudio {
+        index: usize,
+        grab_offset: f64,
+    },
+    TrimAudio {
+        index: usize,
+        edge: ClipEdge,
+        last_t: f64,
+        effective_duration: f64,
+    },
+    MoveMarkers {
+        last_t: f64,
+    },
+    LutIntensity {
+        target: LutTarget,
     },
 }
 
@@ -99,6 +141,8 @@ pub struct HlAppView {
     notice: String,
     waveforms: HashMap<String, Arc<[f32]>>,
     waveform_pending: HashSet<String>,
+    audio_beds: HashMap<String, AudioBedInfo>,
+    audio_bed_pending: HashSet<String>,
     preview_img: Option<Arc<RenderImage>>,
     preview_key: Option<PreviewKey>,
     preview_pending: HashSet<PreviewKey>,
@@ -113,6 +157,12 @@ pub struct HlAppView {
     drag: Option<Drag>,
     speed_focus: bool,
     selected_speed_key: Option<usize>,
+    panel_tab: PanelTab,
+    marker_kind: MarkerKind,
+    selected_impact: Option<(usize, usize)>,
+    selected_ducking: usize,
+    clip_lut_bounds: Rc<Cell<Bounds<Pixels>>>,
+    project_lut_bounds: Rc<Cell<Bounds<Pixels>>>,
     tl_bounds: Rc<Cell<Bounds<Pixels>>>,
     speed_bounds: Rc<Cell<Bounds<Pixels>>>,
     preview_generation: u64,
@@ -148,7 +198,26 @@ impl HlAppView {
             model.seek(t);
         }
         model.fit_view();
+        if !model.audio_tracks().is_empty() {
+            model.set_selected_audio_track(Some(0));
+        }
+        if !model.markers().is_empty() {
+            model.select_marker(0, false);
+        }
+        let initial_impact = model.selected_clip().and_then(|clip| {
+            model
+                .video_clips()
+                .get(clip)
+                .filter(|clip| !clip.effects.is_empty())
+                .map(|_| (clip, 0))
+        });
 
+        let initial_panel = match opts.panel.as_deref() {
+            Some("markers") => PanelTab::Markers,
+            Some("effects") => PanelTab::Effects,
+            Some("settings") => PanelTab::Settings,
+            _ => PanelTab::Audio,
+        };
         let (wake_tx, wake_rx) = async_channel::unbounded();
         let mut this = Self {
             model,
@@ -161,6 +230,8 @@ impl HlAppView {
             notice: "素材を足すとここに表示します".into(),
             waveforms: HashMap::new(),
             waveform_pending: HashSet::new(),
+            audio_beds: HashMap::new(),
+            audio_bed_pending: HashSet::new(),
             preview_img: None,
             preview_key: None,
             preview_pending: HashSet::new(),
@@ -175,6 +246,12 @@ impl HlAppView {
             drag: None,
             speed_focus: false,
             selected_speed_key: None,
+            panel_tab: initial_panel,
+            marker_kind: MarkerKind::Downbeat,
+            selected_impact: initial_impact,
+            selected_ducking: 0,
+            clip_lut_bounds: Rc::new(Cell::new(Bounds::default())),
+            project_lut_bounds: Rc::new(Cell::new(Bounds::default())),
             tl_bounds: Rc::new(Cell::new(Bounds::default())),
             speed_bounds: Rc::new(Cell::new(Bounds::default())),
             preview_generation: 0,
@@ -189,6 +266,11 @@ impl HlAppView {
         for i in 0..this.model.source_count() {
             if let Some(path) = this.model.source_path(i).map(str::to_owned) {
                 this.request_waveform(&path);
+            }
+        }
+        for i in 0..this.model.audio_tracks().len() {
+            if let Some(path) = this.model.audio_tracks().get(i).map(|t| t.path.clone()) {
+                this.request_audio_bed(&path);
             }
         }
         if let Some(dir) = this.opts.dir.clone() {
@@ -266,6 +348,28 @@ impl HlAppView {
         });
     }
 
+    fn request_audio_bed(&mut self, track_path: &str) {
+        let key = source_key(track_path);
+        if self.audio_beds.contains_key(&key) || !self.audio_bed_pending.insert(key.clone()) {
+            return;
+        }
+        let path = resolve_path(&self.model.base_dir(), track_path);
+        let tx = self.wake_tx.clone();
+        std::thread::spawn(move || {
+            let info = media::audio_peaks_and_duration(&path);
+            let _ = tx.send_blocking(WorkEvent::AudioBed { key, info });
+        });
+    }
+
+    fn probe_media_file(&mut self, path: PathBuf) {
+        self.notice = "素材を読んでいます".into();
+        let tx = self.wake_tx.clone();
+        std::thread::spawn(move || {
+            let result = media::probe_source(&path).map_err(|e| format!("{e:#}"));
+            let _ = tx.send_blocking(WorkEvent::Probe { result });
+        });
+    }
+
     fn handle_work_event(&mut self, ev: WorkEvent, cx: &mut Context<Self>) {
         match ev {
             WorkEvent::ScanDone => {
@@ -287,6 +391,20 @@ impl HlAppView {
                 self.waveform_pending.remove(&key);
                 if let Some(peaks) = peaks {
                     self.waveforms.insert(key, peaks);
+                }
+            }
+            WorkEvent::AudioBed { key, info } => {
+                self.audio_bed_pending.remove(&key);
+                if let Some((peaks, duration_seconds)) = info {
+                    let onsets = onset_candidates(&peaks, duration_seconds);
+                    self.audio_beds.insert(
+                        key,
+                        AudioBedInfo {
+                            peaks,
+                            duration_seconds,
+                            onsets,
+                        },
+                    );
                 }
             }
             WorkEvent::Preview {
@@ -336,7 +454,7 @@ impl HlAppView {
     fn preview_request_key(&self) -> Option<PreviewKey> {
         let (clip, _, local, _) = self.model.clip_at_time(self.model.playhead())?;
         let frame = (local * self.model.output_fps()).round().max(0.0) as u64;
-        Some((clip, frame))
+        Some((clip, frame, self.model.revision()))
     }
 
     fn request_preview(&mut self) {
@@ -543,6 +661,15 @@ impl HlAppView {
                         self.request_waveform(&p);
                     }
                 }
+                let beds: Vec<String> = self
+                    .model
+                    .audio_tracks()
+                    .iter()
+                    .map(|track| track.path.clone())
+                    .collect();
+                for path in beds {
+                    self.request_audio_bed(&path);
+                }
                 self.preview_key = None;
                 self.player.unload();
                 self.player_clip = None;
@@ -652,6 +779,80 @@ impl HlAppView {
         .detach();
     }
 
+    fn media_file_dialog(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("素材ファイルを選ぶ".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let _ = this.update(cx, |v, cx| {
+                v.probe_media_file(path);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn audio_file_dialog(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("音声ファイルを選ぶ".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let _ = this.update(cx, |v, cx| {
+                let text = path.to_string_lossy().replace('\\', "/");
+                let index = v.model.add_audio_track(&text, v.model.playhead());
+                v.model.set_selected_audio_track(Some(index));
+                v.request_audio_bed(&text);
+                v.notice = "音声トラックを追加しました".into();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn lut_file_dialog(&mut self, target: LutTarget, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(".cube LUT を選ぶ".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let _ = this.update(cx, |v, cx| {
+                let text = path.to_string_lossy().replace('\\', "/");
+                if v.model.set_lut_path(target, &text) {
+                    v.notice = "LUT を設定しました".into();
+                    v.request_preview();
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn timeline_time_at(&self, x: f32) -> f64 {
         let b = self.tl_bounds.get();
         let w = f32::from(b.size.width).max(1.0) as f64;
@@ -683,6 +884,42 @@ impl HlAppView {
         None
     }
 
+    fn hit_audio(&self, x: f32, y: f32, w: f32) -> Option<(usize, bool, bool, f64)> {
+        if !(AUDIO_Y..AUDIO_Y + AUDIO_H).contains(&y) {
+            return None;
+        }
+        for (index, track) in self.model.audio_tracks().iter().enumerate() {
+            let duration = self.audio_effective_duration(index);
+            let start = track.start.seconds();
+            let x0 = self.x_of_timeline(start, w);
+            let x1 = self.x_of_timeline(start + duration, w);
+            if (x - x0).abs() <= 6.0 {
+                return Some((index, true, false, duration));
+            }
+            if (x - x1).abs() <= 6.0 {
+                return Some((index, false, true, duration));
+            }
+            if x > x0 && x < x1 {
+                return Some((index, false, false, duration));
+            }
+        }
+        None
+    }
+
+    fn hit_marker(&self, x: f32, y: f32, w: f32) -> Option<usize> {
+        if !(MARKER_Y..MARKER_Y + MARKER_H).contains(&y) {
+            return None;
+        }
+        self.model
+            .markers()
+            .iter()
+            .enumerate()
+            .find_map(|(index, marker)| {
+                let mx = self.x_of_timeline(marker.at.seconds(), w);
+                ((x - mx).abs() <= 7.0).then_some(index)
+            })
+    }
+
     fn on_timeline_down(
         &mut self,
         ev: &MouseDownEvent,
@@ -710,6 +947,31 @@ impl HlAppView {
             self.drag = Some(Drag::ScrollTimeline { grab_offset: grab });
             self.model.set_view_start(abs - grab);
             self.model.clamp_view();
+        } else if let Some(marker) = self.hit_marker(x, y, w) {
+            let additive = ev.modifiers.control;
+            self.model.select_marker(marker, additive);
+            let mut indices = self.model.selected_marker_indices();
+            if indices.is_empty() {
+                indices.push(marker);
+            }
+            self.model.record_undo();
+            self.drag = Some(Drag::MoveMarkers { last_t: t });
+        } else if let Some((i, left, right, duration)) = self.hit_audio(x, y, w) {
+            self.model.set_selected_audio_track(Some(i));
+            self.model.record_undo();
+            self.drag = Some(if left || right {
+                Drag::TrimAudio {
+                    index: i,
+                    edge: if left { ClipEdge::Start } else { ClipEdge::End },
+                    last_t: t,
+                    effective_duration: duration,
+                }
+            } else {
+                Drag::MoveAudio {
+                    index: i,
+                    grab_offset: t - self.model.audio_tracks()[i].start.seconds(),
+                }
+            });
         } else if let Some((i, left, right)) = self.hit_clip(x, y, w) {
             self.model.set_selected_clip(Some(i));
             if left || right {
@@ -742,7 +1004,9 @@ impl HlAppView {
     }
 
     fn on_drag_move(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
-        let Some(drag) = self.drag else { return };
+        let Some(drag) = self.drag.clone() else {
+            return;
+        };
         match drag {
             Drag::SeekTimeline => {
                 let b = self.tl_bounds.get();
@@ -842,6 +1106,53 @@ impl HlAppView {
                         self.selected_speed_key = Some(new_key);
                     }
                 }
+            }
+            Drag::MoveAudio { index, grab_offset } => {
+                let b = self.tl_bounds.get();
+                let x = f32::from(pos.x - b.origin.x);
+                let t = self.timeline_time_at(x);
+                self.model
+                    .move_audio_track_no_record(index, t - grab_offset);
+            }
+            Drag::TrimAudio {
+                index,
+                edge,
+                last_t,
+                effective_duration,
+            } => {
+                let b = self.tl_bounds.get();
+                let t = self.timeline_time_at(f32::from(pos.x - b.origin.x));
+                if self.model.trim_audio_track_edge_no_record(
+                    index,
+                    edge,
+                    t - last_t,
+                    effective_duration,
+                ) {
+                    self.drag = Some(Drag::TrimAudio {
+                        index,
+                        edge,
+                        last_t: t,
+                        effective_duration,
+                    });
+                }
+            }
+            Drag::MoveMarkers { last_t } => {
+                let b = self.tl_bounds.get();
+                let t = self.timeline_time_at(f32::from(pos.x - b.origin.x));
+                let indices = self.model.selected_marker_indices();
+                if self.model.move_markers_no_record(&indices, t - last_t) {
+                    self.drag = Some(Drag::MoveMarkers { last_t: t });
+                }
+            }
+            Drag::LutIntensity { target } => {
+                let cell = match target {
+                    LutTarget::Clip(_) => &self.clip_lut_bounds,
+                    LutTarget::Project => &self.project_lut_bounds,
+                };
+                let b = cell.get();
+                let x = f32::from(pos.x - b.origin.x);
+                let value = (x / f32::from(b.size.width).max(1.0)).clamp(0.0, 1.0) as f64;
+                self.model.set_lut_intensity_no_record(target, value);
             }
         }
         cx.notify();
@@ -974,870 +1285,6 @@ impl HlAppView {
         cx.stop_propagation();
         cx.notify();
     }
-
-    fn button(
-        &self,
-        id: &'static str,
-        label: impl Into<SharedString>,
-        primary: bool,
-        enabled: bool,
-        cx: &mut Context<Self>,
-        on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
-    ) -> Stateful<Div> {
-        let p = self.pal;
-        let mut el = div()
-            .id(id)
-            .h(px(32.))
-            .px(px(12.))
-            .rounded(theme::R8)
-            .flex()
-            .items_center()
-            .justify_center()
-            .flex_shrink_0()
-            .text_size(theme::T12)
-            .font_weight(theme::W500)
-            .whitespace_nowrap()
-            .bg(if primary { p.primary_bg } else { p.fill_2 })
-            .text_color(if primary { p.primary_fg } else { p.label })
-            .child(label.into());
-        if enabled {
-            el = el
-                .cursor_pointer()
-                .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)));
-        } else {
-            el = el.opacity(0.4);
-        }
-        el
-    }
-
-    fn render_toolbar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = self.pal;
-        let file = self
-            .model
-            .file_path()
-            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-            .unwrap_or_else(|| "新規 EditList".into());
-        let dirty = if self.model.dirty() {
-            "・未保存"
-        } else {
-            ""
-        };
-        let export_text = self.export.as_ref().map(|e| {
-            if e.running {
-                let pct = if e.total > 0 {
-                    e.done as f64 / e.total as f64 * 100.0
-                } else {
-                    0.0
-                };
-                format!("書き出し中 {:.0}%", pct)
-            } else {
-                e.status.clone()
-            }
-        });
-        h_flex()
-            .h(px(48.))
-            .px(px(12.))
-            .gap(px(8.))
-            .items_center()
-            .child(
-                div()
-                    .text_size(theme::T14)
-                    .font_weight(theme::W500)
-                    .child("Highlight"),
-            )
-            .child(self.button("new", "新規", false, true, cx, |this, _, cx| {
-                this.model = EditorModel::new();
-                this.player.unload();
-                this.player_clip = None;
-                this.preview_img = None;
-                this.preview_key = None;
-                this.notice = "新規 EditList".into();
-                cx.notify();
-            }))
-            .child(self.button("open", "開く", false, true, cx, |this, _, cx| {
-                this.open_dialog(cx)
-            }))
-            .child(self.button("save", "保存", false, true, cx, |this, _, cx| {
-                this.save_current(cx)
-            }))
-            .child(
-                div()
-                    .ml(px(8.))
-                    .text_size(theme::T12)
-                    .text_color(p.label_2)
-                    .text_ellipsis()
-                    .child(format!("{file}{dirty}")),
-            )
-            .child(div().flex_1())
-            .children(export_text.map(|text| {
-                let export = self.export.as_ref().unwrap();
-                let frac = if export.total > 0 {
-                    export.done as f32 / export.total as f32
-                } else {
-                    0.0
-                };
-                h_flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .w(px(120.))
-                            .h(px(4.))
-                            .rounded(px(2.))
-                            .bg(p.fill_2)
-                            .child(
-                                div()
-                                    .h_full()
-                                    .w(relative(frac.clamp(0.0, 1.0)))
-                                    .rounded(px(2.))
-                                    .bg(p.trim),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_size(theme::T12)
-                            .text_color(p.label_2)
-                            .child(text),
-                    )
-                    .into_any_element()
-            }))
-            .child(self.button(
-                "export",
-                "書き出し",
-                true,
-                !self.model.video_clips().is_empty(),
-                cx,
-                |this, _, cx| this.export_dialog(cx),
-            ))
-    }
-
-    fn render_bin(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = self.pal;
-        let rows: Vec<AnyElement> = self
-            .bin
-            .iter()
-            .enumerate()
-            .map(|(i, meta)| {
-                let selected = self.selected_bin == Some(i);
-                let name = meta
-                    .path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| meta.path.display().to_string());
-                div()
-                    .id(("source", i))
-                    .mx(px(8.))
-                    .mb(px(4.))
-                    .p(px(8.))
-                    .rounded(theme::R12)
-                    .bg(if selected { p.inv } else { p.fill })
-                    .text_color(if selected { p.inv_fg } else { p.label })
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.selected_bin = Some(i);
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .text_size(theme::T13)
-                            .font_weight(theme::W500)
-                            .text_ellipsis()
-                            .child(name),
-                    )
-                    .child(
-                        div()
-                            .mt(px(4.))
-                            .font_family(theme::MONO)
-                            .text_size(theme::T12)
-                            .text_color(if selected { p.inv_fg } else { p.label_2 })
-                            .child(format!(
-                                "{}x{}・{:.0}fps・{}",
-                                meta.width,
-                                meta.height,
-                                meta.fps,
-                                format_time(meta.duration_seconds, false)
-                            )),
-                    )
-                    .into_any_element()
-            })
-            .collect();
-        self.panel(
-            v_flex()
-                .size_full()
-                .child(
-                    h_flex()
-                        .h(px(48.))
-                        .px(px(12.))
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_size(theme::T14)
-                                .font_weight(theme::W500)
-                                .child("素材"),
-                        )
-                        .child(
-                            div()
-                                .text_size(theme::T12)
-                                .text_color(p.label_3)
-                                .child(if self.scanning { "読み込み中" } else { "" }),
-                        ),
-                )
-                .child(div().px(px(12.)).pb(px(8.)).child(self.button(
-                    "pick-folder",
-                    "フォルダー",
-                    false,
-                    true,
-                    cx,
-                    |this, _, cx| this.folder_dialog(cx),
-                )))
-                .child(v_flex().flex_1().min_h_0().children(rows))
-                .child(div().p(px(12.)).child(self.button(
-                    "add-clip",
-                    "タイムラインに追加",
-                    true,
-                    self.selected_bin.is_some(),
-                    cx,
-                    |this, _, cx| {
-                        this.add_selected_clip();
-                        cx.notify();
-                    },
-                )))
-                .into_any_element(),
-        )
-    }
-
-    fn panel(&self, content: AnyElement) -> Div {
-        div()
-            .relative()
-            .size_full()
-            .rounded(theme::R20)
-            .overflow_hidden()
-            .child(ui::glass_surface(self.pal, theme::R20, true))
-            .child(content)
-    }
-
-    fn current_player_image(&mut self) -> Option<Arc<RenderImage>> {
-        let frame = self.player.frame()?;
-        if self.player_img_pts == Some(frame.pts) {
-            return self.player_img.clone();
-        }
-        let buf = image::RgbaImage::from_raw(frame.width, frame.height, frame.bgra.to_vec())?;
-        let img = Arc::new(RenderImage::new(vec![image::Frame::new(buf)]));
-        if let Some(old) = self.player_img.replace(img.clone()) {
-            self.retired_images.push(old);
-        }
-        self.player_img_pts = Some(frame.pts);
-        Some(img)
-    }
-
-    fn render_preview(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = self.pal;
-        let img = if self.playing {
-            self.current_player_image()
-        } else {
-            self.preview_img
-                .clone()
-                .or_else(|| self.current_player_image())
-        };
-        let status = if self.playing {
-            "簡易再生・素材を等速で流しています".to_string()
-        } else if let Some(e) = &self.preview_error {
-            format!("合成プレビュー: {e}")
-        } else if self.preview_pending.is_empty() {
-            "停止フレームは hl-render の合成です".to_string()
-        } else {
-            "合成プレビューを作っています".to_string()
-        };
-        let time = format_time(self.model.playhead(), true);
-        let total = format_time(self.model.timeline_duration(), true);
-        let canvas_img = img.clone();
-        let video = div()
-            .relative()
-            .flex_1()
-            .min_h_0()
-            .m(px(12.))
-            .rounded(theme::R16)
-            .overflow_hidden()
-            .bg(p.video_bg)
-            .child(
-                canvas(
-                    move |_, _, _| {},
-                    move |b, _, window, _| {
-                        window.paint_quad(fill(b, theme::hex(0x000000)));
-                        if let Some(img) = &canvas_img {
-                            let size0 = img.size(0);
-                            let iw = i32::from(size0.width).max(1) as f32;
-                            let ih = i32::from(size0.height).max(1) as f32;
-                            let bw = f32::from(b.size.width);
-                            let bh = f32::from(b.size.height);
-                            let scale = (bw / iw).min(bh / ih);
-                            let tw = iw * scale;
-                            let th = ih * scale;
-                            let x = f32::from(b.origin.x) + (bw - tw) / 2.0;
-                            let y = f32::from(b.origin.y) + (bh - th) / 2.0;
-                            let target = Bounds::new(point(px(x), px(y)), size(px(tw), px(th)));
-                            let _ = window.paint_image(
-                                target,
-                                target,
-                                Corners::all(theme::R16),
-                                img.clone(),
-                                0,
-                                false,
-                            );
-                        }
-                    },
-                )
-                .size_full(),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .left(px(12.))
-                    .bottom(px(12.))
-                    .px(px(8.))
-                    .h(px(24.))
-                    .rounded(theme::R8)
-                    .bg(theme::alpha(p.glass_2, 0.85))
-                    .flex()
-                    .items_center()
-                    .font_family(theme::MONO)
-                    .text_size(theme::T12)
-                    .text_color(p.label)
-                    .child(format!("{time} / {total}")),
-            );
-        let play_label = if self.playing { "停止" } else { "再生" };
-        self.panel(
-            v_flex()
-                .size_full()
-                .child(video.into_any_element())
-                .child(
-                    h_flex()
-                        .h(px(52.))
-                        .px(px(12.))
-                        .pb(px(12.))
-                        .gap(px(8.))
-                        .items_center()
-                        .child(self.button(
-                            "play",
-                            play_label,
-                            false,
-                            !self.model.video_clips().is_empty(),
-                            cx,
-                            |this, _, cx| {
-                                this.toggle_play();
-                                cx.notify();
-                            },
-                        ))
-                        .child(
-                            div()
-                                .text_size(theme::T12)
-                                .text_color(p.label_2)
-                                .text_ellipsis()
-                                .child(status),
-                        )
-                        .child(div().flex_1())
-                        .child(self.effective_fps_label().into_any_element()),
-                )
-                .into_any_element(),
-        )
-    }
-
-    fn effective_fps_label(&self) -> Div {
-        let p = self.pal;
-        let text = if let Some((clip, _, local, _)) = self.model.clip_at_time(self.model.playhead())
-        {
-            match self.model.effective_fps_at(clip, local) {
-                Some(fps) => {
-                    let warn = self.model.low_fps_at(clip, local);
-                    format!("実効 {:.1} fps{}", fps, if warn { "・低い" } else { "" })
-                }
-                None => "実効 fps なし".into(),
-            }
-        } else {
-            "実効 fps なし".into()
-        };
-        div()
-            .h(px(24.))
-            .px(px(8.))
-            .rounded(theme::R8)
-            .bg(p.fill)
-            .flex()
-            .items_center()
-            .font_family(theme::MONO)
-            .text_size(theme::T12)
-            .text_color(p.label_2)
-            .child(text)
-    }
-
-    fn timeline_paint_data(&self) -> TimelinePaint {
-        let mut clips = Vec::new();
-        for (index, clip) in self.model.video_clips().iter().enumerate() {
-            let Some((start, duration)) = self.model.clip_span(index) else {
-                continue;
-            };
-            let Some(source) = self.model.source_of(index) else {
-                continue;
-            };
-            let peaks = self.waveforms.get(&source_key(&source.path)).cloned();
-            clips.push(TimelineClipPaint {
-                index,
-                start,
-                duration,
-                source_start: clip.source_range.start.seconds(),
-                source_end: clip.source_range.end_seconds(),
-                source_duration: source.duration.seconds(),
-                selected: self.model.selected_clip() == Some(index),
-                label: clip.id.clone(),
-                peaks,
-                time_map: clip.time_map.clone(),
-            });
-        }
-        TimelinePaint {
-            duration: self.model.timeline_duration(),
-            view_start: self.model.view_start(),
-            view_len: self.model.view_len(),
-            playhead: self.model.playhead(),
-            clips,
-        }
-    }
-
-    fn render_timeline(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = self.pal;
-        let data = self.timeline_paint_data();
-        let label_data = data.clips.clone();
-        let view_start = self.model.view_start();
-        let view_len = self.model.view_len();
-        let entity = cx.entity();
-        let tl_cell = self.tl_bounds.clone();
-        let ent_move = entity.clone();
-        let canvas_el = canvas(
-            move |b, window, _| {
-                let old = tl_cell.replace(b);
-                if old.size != b.size {
-                    window.refresh();
-                }
-                b
-            },
-            move |_, bounds, window, _| {
-                ui::paint_timeline(window, bounds, &data, &p);
-                let ent = ent_move.clone();
-                window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
-                    if phase != DispatchPhase::Bubble
-                        || ev.pressed_button != Some(MouseButton::Left)
-                    {
-                        return;
-                    }
-                    ent.update(cx, |this, cx| this.on_drag_move(ev.position, cx));
-                });
-                let ent = ent_move.clone();
-                window.on_mouse_event(move |ev: &MouseUpEvent, phase, _, cx| {
-                    if phase != DispatchPhase::Bubble || ev.button != MouseButton::Left {
-                        return;
-                    }
-                    ent.update(cx, |this, cx| this.on_drag_up(cx));
-                });
-            },
-        )
-        .absolute()
-        .size_full();
-
-        let labels: Vec<AnyElement> = label_data
-            .iter()
-            .filter_map(|clip| {
-                let f0 = ((clip.start - view_start) / view_len) as f32;
-                let f1 = ((clip.start + clip.duration - view_start) / view_len) as f32;
-                if f1 < 0.0 || f0 > 1.0 {
-                    return None;
-                }
-                Some(
-                    div()
-                        .absolute()
-                        .left(relative(f0.max(0.0)))
-                        .top(px(CLIP_Y + 12.0))
-                        .ml(px(12.))
-                        .text_size(theme::T12)
-                        .font_family(theme::MONO)
-                        .text_color(p.label)
-                        .child(clip.label.clone())
-                        .into_any_element(),
-                )
-            })
-            .collect();
-
-        let marker_label = div()
-            .absolute()
-            .left(px(12.))
-            .top(px(MARKER_Y + 5.0))
-            .text_size(theme::T12)
-            .text_color(p.label_3)
-            .child("オンセット / マーカー（表示枠）")
-            .into_any_element();
-        let header = h_flex()
-            .h(px(32.))
-            .px(px(12.))
-            .gap(px(8.))
-            .items_center()
-            .child(
-                div()
-                    .text_size(theme::T14)
-                    .font_weight(theme::W500)
-                    .child("タイムライン"),
-            )
-            .child(div().flex_1())
-            .child(self.mini_button(
-                "clip-left",
-                "←",
-                self.model.selected_clip().is_some_and(|i| i > 0),
-                cx,
-                |this, _, cx| {
-                    if let Some(i) = this.model.selected_clip() {
-                        this.model.reorder_clip(i, i - 1);
-                    }
-                    cx.notify();
-                },
-            ))
-            .child(
-                self.mini_button(
-                    "clip-right",
-                    "→",
-                    self.model
-                        .selected_clip()
-                        .is_some_and(|i| i + 1 < self.model.video_clips().len()),
-                    cx,
-                    |this, _, cx| {
-                        if let Some(i) = this.model.selected_clip() {
-                            this.model.reorder_clip(i, i + 1);
-                        }
-                        cx.notify();
-                    },
-                ),
-            )
-            .child(self.mini_button(
-                "split",
-                "分割",
-                self.model.clip_at_time(self.model.playhead()).is_some(),
-                cx,
-                |this, _, cx| {
-                    this.model.split_clip_at(this.model.playhead());
-                    this.request_preview();
-                    cx.notify();
-                },
-            ))
-            .child(self.mini_button("zoom-out", "−", true, cx, |this, _, cx| {
-                this.model.zoom_at(2.0, this.model.playhead());
-                cx.notify();
-            }))
-            .child(self.mini_button("zoom-in", "+", true, cx, |this, _, cx| {
-                this.model.zoom_at(0.5, this.model.playhead());
-                cx.notify();
-            }))
-            .into_any_element();
-
-        self.panel(
-            v_flex()
-                .size_full()
-                .child(header)
-                .child(
-                    div().flex_1().min_h_0().px(px(12.)).pb(px(12.)).child(
-                        div()
-                            .id("timeline-body")
-                            .relative()
-                            .size_full()
-                            .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
-                                let delta = ev.delta.pixel_delta(px(16.));
-                                let (dx, dy) = (f32::from(delta.x), f32::from(delta.y));
-                                if ev.modifiers.shift || dx.abs() > dy.abs() {
-                                    let w =
-                                        f32::from(this.tl_bounds.get().size.width).max(1.0) as f64;
-                                    let amount = if dx.abs() > dy.abs() { dx } else { dy } as f64;
-                                    this.model
-                                        .pan_view_seconds(-amount / w * this.model.view_len());
-                                    this.model.clamp_view();
-                                } else {
-                                    let b = this.tl_bounds.get();
-                                    let x = f32::from(ev.position.x - b.origin.x);
-                                    let t = this.timeline_time_at(x);
-                                    this.model.zoom_at((1.0015f64).powf(-dy as f64), t);
-                                }
-                                cx.notify();
-                            }))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, ev, window, cx| {
-                                    this.on_timeline_down(ev, window, cx)
-                                }),
-                            )
-                            .child(canvas_el)
-                            .children(labels)
-                            .child(marker_label)
-                            .into_any_element(),
-                    ),
-                )
-                .into_any_element(),
-        )
-    }
-
-    fn mini_button(
-        &self,
-        id: &'static str,
-        label: impl Into<SharedString>,
-        enabled: bool,
-        cx: &mut Context<Self>,
-        on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
-    ) -> Stateful<Div> {
-        let p = self.pal;
-        let mut el = div()
-            .id(id)
-            .h(px(24.))
-            .px(px(8.))
-            .rounded(theme::R8)
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_size(theme::T12)
-            .text_color(p.label)
-            .bg(p.fill)
-            .child(label.into());
-        if enabled {
-            el = el
-                .cursor_pointer()
-                .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)));
-        } else {
-            el = el.opacity(0.4);
-        }
-        el
-    }
-
-    fn speed_paint_data(&self) -> Option<SpeedPaint> {
-        let clip_index = self.model.selected_clip()?;
-        let clip = self.model.video_clips().get(clip_index)?;
-        let duration = EditorModel::clip_output_duration(clip);
-        let mut samples = Vec::new();
-        for i in 0..=120 {
-            let t = duration * i as f64 / 120.0;
-            samples.push((t, clip.time_map.speed_at(t)));
-        }
-        let keys = clip
-            .time_map
-            .keyframes
-            .iter()
-            .enumerate()
-            .map(|(i, k)| SpeedKeyPaint {
-                t: k.t.seconds(),
-                speed: k.speed,
-                selected: self.selected_speed_key == Some(i),
-            })
-            .collect();
-        let local = self
-            .model
-            .clip_at_time(self.model.playhead())
-            .and_then(|(i, _, local, _)| (i == clip_index).then_some(local));
-        Some(SpeedPaint {
-            duration,
-            samples,
-            keys,
-            source_fps: self.model.source_of(clip_index)?.fps,
-            output_fps: self.model.output_fps(),
-            playhead_local: local,
-        })
-    }
-
-    fn render_speed(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = self.pal;
-        let data = self.speed_paint_data();
-        let entity = cx.entity();
-        let speed_cell = self.speed_bounds.clone();
-        let content: AnyElement = if let Some(data) = data {
-            let duration = data.duration;
-            let canvas_el = canvas(
-                move |b, window, _| {
-                    let old = speed_cell.replace(b);
-                    if old.size != b.size {
-                        window.refresh();
-                    }
-                    b
-                },
-                move |_, bounds, window, _| {
-                    ui::paint_speed_graph(window, bounds, &data, &p);
-                    let ent = entity.clone();
-                    window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
-                        if phase != DispatchPhase::Bubble
-                            || ev.pressed_button != Some(MouseButton::Left)
-                        {
-                            return;
-                        }
-                        ent.update(cx, |this, cx| this.on_drag_move(ev.position, cx));
-                    });
-                    let ent = entity.clone();
-                    window.on_mouse_event(move |ev: &MouseUpEvent, phase, _, cx| {
-                        if phase != DispatchPhase::Bubble || ev.button != MouseButton::Left {
-                            return;
-                        }
-                        ent.update(cx, |this, cx| this.on_drag_up(cx));
-                    });
-                },
-            )
-            .absolute()
-            .size_full();
-            let key_count = self
-                .model
-                .selected_clip()
-                .and_then(|i| self.model.video_clips().get(i))
-                .map(|c| c.time_map.keyframes.len())
-                .unwrap_or(0);
-            let can_delete = self
-                .selected_speed_key
-                .is_some_and(|i| i > 0 && i < key_count);
-            let ease_row = h_flex()
-                .h(px(32.))
-                .px(px(12.))
-                .gap(px(4.))
-                .items_center()
-                .child(self.mini_button(
-                    "key-add",
-                    "再生位置にキー",
-                    true,
-                    cx,
-                    |this, _, cx| {
-                        if let Some(clip_index) = this.model.selected_clip()
-                            && let Some((i, _, local, _)) =
-                                this.model.clip_at_time(this.model.playhead())
-                            && i == clip_index
-                        {
-                            let speed = this.model.video_clips()[i].time_map.speed_at(local);
-                            this.selected_speed_key = this.model.add_speed_key(i, local, speed);
-                        }
-                        cx.notify();
-                    },
-                ))
-                .child(self.mini_button(
-                    "key-del",
-                    "キーを削除",
-                    can_delete,
-                    cx,
-                    |this, _, cx| {
-                        if let (Some(c), Some(k)) =
-                            (this.model.selected_clip(), this.selected_speed_key)
-                        {
-                            this.model.delete_speed_key(c, k);
-                            this.selected_speed_key = None;
-                            this.request_preview();
-                        }
-                        cx.notify();
-                    },
-                ))
-                .child(div().w(px(8.)))
-                .children(self.ease_buttons(cx))
-                .child(div().flex_1())
-                .child(
-                    div()
-                        .font_family(theme::MONO)
-                        .text_size(theme::T12)
-                        .text_color(p.label_3)
-                        .child(format!("クリップ {:.2} 秒", duration)),
-                )
-                .into_any_element();
-            v_flex()
-                .size_full()
-                .child(
-                    h_flex()
-                        .h(px(32.))
-                        .px(px(12.))
-                        .items_center()
-                        .gap(px(8.))
-                        .child(
-                            div()
-                                .text_size(theme::T14)
-                                .font_weight(theme::W500)
-                                .child("速度"),
-                        )
-                        .child(self.effective_fps_label()),
-                )
-                .child(ease_row)
-                .child(
-                    div().flex_1().min_h_0().px(px(12.)).pb(px(12.)).child(
-                        div()
-                            .id("speed-body")
-                            .relative()
-                            .size_full()
-                            .rounded(theme::R12)
-                            .overflow_hidden()
-                            .bg(p.fill)
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, ev, window, cx| {
-                                    this.on_speed_down(ev, window, cx)
-                                }),
-                            )
-                            .child(canvas_el)
-                            .into_any_element(),
-                    ),
-                )
-                .into_any_element()
-        } else {
-            v_flex()
-                .size_full()
-                .items_center()
-                .justify_center()
-                .child(
-                    div()
-                        .text_color(p.label_3)
-                        .child("クリップを選ぶと速度グラフを表示します"),
-                )
-                .into_any_element()
-        };
-        self.panel(content)
-    }
-
-    fn ease_buttons(&self, cx: &mut Context<Self>) -> Vec<Stateful<Div>> {
-        const ITEMS: [(&str, &str, Ease); 5] = [
-            ("ease-hold", "hold", Ease::Hold),
-            ("ease-linear", "linear", Ease::Linear),
-            ("ease-smooth", "smooth", Ease::Smooth),
-            ("ease-in", "easeIn", Ease::EaseIn),
-            ("ease-out", "easeOut", Ease::EaseOut),
-        ];
-        ITEMS
-            .into_iter()
-            .map(|(id, label, ease)| {
-                self.mini_button(
-                    id,
-                    label,
-                    self.selected_speed_key.is_some(),
-                    cx,
-                    move |this, _, cx| {
-                        if let (Some(c), Some(k)) =
-                            (this.model.selected_clip(), this.selected_speed_key)
-                        {
-                            this.model.set_speed_key_ease(c, k, ease);
-                            this.request_preview();
-                        }
-                        cx.notify();
-                    },
-                )
-            })
-            .collect()
-    }
-
-    fn render_center(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        v_flex()
-            .size_full()
-            .gap(px(12.))
-            .child(div().flex_1().min_h_0().child(self.render_preview(cx)))
-            .child(
-                div()
-                    .h(px(SPEED_H))
-                    .flex_shrink_0()
-                    .child(self.render_speed(cx)),
-            )
-            .child(
-                div()
-                    .h(px(TIMELINE_H))
-                    .flex_shrink_0()
-                    .child(self.render_timeline(cx)),
-            )
-    }
 }
 
 impl Render for HlAppView {
@@ -1884,6 +1331,13 @@ impl Render for HlAppView {
                                 .min_w_0()
                                 .h_full()
                                 .child(self.render_center(cx)),
+                        )
+                        .child(
+                            div()
+                                .w(px(300.))
+                                .h_full()
+                                .flex_shrink_0()
+                                .child(self.render_side_panel(cx)),
                         ),
                 ),
             )
