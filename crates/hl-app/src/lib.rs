@@ -7,5 +7,6 @@ pub mod app;
 pub mod media;
 pub mod model;
 pub mod player;
+pub mod preview_audio;
 pub mod theme;
 pub mod ui;

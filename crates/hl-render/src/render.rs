@@ -23,6 +23,9 @@ use crate::input::VideoInput;
 use crate::lut::{GpuLut, load_cube_lut};
 use crate::stream::ClipFrameStream;
 
+pub mod preview_playback;
+pub mod synthetic;
+
 const CACHE_SLOTS: u32 = 64;
 
 pub(crate) use crate::render_types::clip_output_frame_count;
@@ -318,7 +321,11 @@ fn prepare_audio(
     )?))
 }
 
-fn load_lut_binding(gpu: &Gpu, base_dir: &Path, lut: &hl_editlist::Lut) -> Result<LutBinding> {
+pub(crate) fn load_lut_binding(
+    gpu: &Gpu,
+    base_dir: &Path,
+    lut: &hl_editlist::Lut,
+) -> Result<LutBinding> {
     let path = resolve_path(base_dir, &lut.path);
     let cube = load_cube_lut(&path)?;
     Ok(LutBinding {
@@ -537,7 +544,7 @@ fn synthesis_lookback_frames(
     }
 }
 
-fn tap_transforms(
+pub(crate) fn tap_transforms(
     clip: &Clip,
     taps: &[(usize, f64)],
     input_fps: f64,
@@ -560,7 +567,7 @@ fn tap_transforms(
         .collect()
 }
 
-fn tap_indices(
+pub(crate) fn tap_indices(
     synthesis: &FrameSynthesis,
     source_position: f64,
     speed: f64,
@@ -653,7 +660,7 @@ fn resolve_path(base_dir: &Path, raw: &str) -> PathBuf {
     }
 }
 
-fn resolve_source_path(base_dir: &Path, source: &Source) -> PathBuf {
+pub(crate) fn resolve_source_path(base_dir: &Path, source: &Source) -> PathBuf {
     resolve_path(base_dir, &source.path)
 }
 

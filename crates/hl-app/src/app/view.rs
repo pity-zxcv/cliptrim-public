@@ -73,8 +73,7 @@ impl HlAppView {
             )
             .child(self.button("new", "新規", false, true, cx, |this, _, cx| {
                 this.model = EditorModel::new();
-                this.player.unload();
-                this.player_clip = None;
+                this.stop_playback();
                 this.preview_img = None;
                 this.preview_key = None;
                 this.notice = "新規 EditList".into();
@@ -258,17 +257,7 @@ impl HlAppView {
     }
 
     pub(super) fn current_player_image(&mut self) -> Option<Arc<RenderImage>> {
-        let frame = self.player.frame()?;
-        if self.player_img_pts == Some(frame.pts) {
-            return self.player_img.clone();
-        }
-        let buf = image::RgbaImage::from_raw(frame.width, frame.height, frame.bgra.to_vec())?;
-        let img = Arc::new(RenderImage::new(vec![image::Frame::new(buf)]));
-        if let Some(old) = self.player_img.replace(img.clone()) {
-            self.retired_images.push(old);
-        }
-        self.player_img_pts = Some(frame.pts);
-        Some(img)
+        self.player_img.clone()
     }
 
     pub(super) fn render_preview(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -281,7 +270,22 @@ impl HlAppView {
                 .or_else(|| self.current_player_image())
         };
         let status = if self.playing {
-            "簡易再生・素材を等速で流しています".to_string()
+            let quality = if self.playback_fast {
+                "1/2・少tap"
+            } else {
+                "フル"
+            };
+            let audio = if self.playback_audio_error.is_some() {
+                "・音声なし"
+            } else {
+                ""
+            };
+            format!(
+                "合成再生・{quality}・{:.1} fps・落 {} fr{}",
+                self.playback_fps, self.playback_skipped_frames, audio
+            )
+        } else if let Some(e) = &self.playback_error {
+            format!("再生プレビュー: {e}")
         } else if let Some(e) = &self.preview_error {
             format!("合成プレビュー: {e}")
         } else if self.preview_pending.is_empty() {
@@ -377,6 +381,36 @@ impl HlAppView {
                                 .child(status),
                         )
                         .child(div().flex_1())
+                        .child(self.button(
+                            "playback-quality",
+                            if self.playback_fast {
+                                "画質 1/2"
+                            } else {
+                                "画質 フル"
+                            },
+                            false,
+                            true,
+                            cx,
+                            |this, _, cx| {
+                                this.toggle_playback_quality();
+                                cx.notify();
+                            },
+                        ))
+                        .child(self.button(
+                            "playback-prefetch",
+                            if self.playback_prefetch {
+                                "先読み あり"
+                            } else {
+                                "先読み なし"
+                            },
+                            false,
+                            true,
+                            cx,
+                            |this, _, cx| {
+                                this.toggle_playback_prefetch();
+                                cx.notify();
+                            },
+                        ))
                         .child(self.effective_fps_label().into_any_element()),
                 )
                 .into_any_element(),
@@ -385,8 +419,12 @@ impl HlAppView {
 
     pub(super) fn effective_fps_label(&self) -> Div {
         let p = self.pal;
-        let text = if let Some((clip, _, local, _)) = self.model.clip_at_time(self.model.playhead())
-        {
+        let text = if self.playing {
+            format!(
+                "再生 {:.1} fps・落 {}",
+                self.playback_fps, self.playback_skipped_frames
+            )
+        } else if let Some((clip, _, local, _)) = self.model.clip_at_time(self.model.playhead()) {
             match self.model.effective_fps_at(clip, local) {
                 Some(fps) => {
                     let warn = self.model.low_fps_at(clip, local);

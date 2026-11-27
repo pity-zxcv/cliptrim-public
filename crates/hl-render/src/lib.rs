@@ -11,5 +11,6 @@ pub mod render;
 pub(crate) mod render_types;
 
 pub use pipeline::{packetmux, parallel, smartrender};
+pub use render::preview_playback;
+pub use render::synthetic;
 pub mod stream;
-pub mod synthetic;

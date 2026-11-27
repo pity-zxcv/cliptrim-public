@@ -3246,6 +3246,7 @@ dependencies = [
  "anyhow",
  "async-channel",
  "cliptrim-media",
+ "cpal",
  "gpui-kit",
  "hl-editlist",
  "hl-render",

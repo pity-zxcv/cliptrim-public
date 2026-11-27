@@ -6,10 +6,16 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::*;
 use hl_editlist::{AudioPolicy, Ease, EncoderKind, MarkerKind, PunchKind};
+use hl_render::preview_playback::{
+    PlaybackPreviewFrame, PlaybackPreviewQuality, TimelinePreviewRenderer,
+    build_preview_audio_timeline,
+};
 use hl_render::render::{RenderOptions, render_editlist_with_progress, render_preview_frame};
 
 use crate::media;
@@ -17,7 +23,7 @@ use crate::model::{
     ClipEdge, EditorModel, LutTarget, SourceMeta, format_time, marker_deviation_level,
     marker_deviation_ms, onset_candidates,
 };
-use crate::player::Alhazen;
+use crate::preview_audio::PreviewAudioPlayer;
 use crate::theme::{self, Palette};
 use crate::ui::{
     self, AUDIO_H, AUDIO_Y, AudioTrackPaint, CLIP_H, CLIP_Y, ImpactPaint, MARKER_H, MARKER_Y,
@@ -38,6 +44,7 @@ pub struct Options {
     pub dir: Option<PathBuf>,
     pub demo: bool,
     pub seek: Option<f64>,
+    pub play: bool,
     pub select_clip: Option<usize>,
     pub panel: Option<String>,
     pub auto_export: Option<PathBuf>,
@@ -77,6 +84,18 @@ enum WorkEvent {
         generation: u64,
         result: Result<hl_render::render::PreviewFrame, String>,
     },
+    PlaybackFrame {
+        generation: u64,
+        result: Result<PlaybackFramePayload, String>,
+    },
+    PlaybackAudio {
+        generation: u64,
+        result: Result<(), String>,
+    },
+    PlaybackFinished {
+        generation: u64,
+        error: Option<String>,
+    },
     ExportProgress {
         done: usize,
         total: usize,
@@ -84,6 +103,14 @@ enum WorkEvent {
     ExportDone {
         result: Result<String, String>,
     },
+}
+
+struct PlaybackFramePayload {
+    timeline_frame: usize,
+    output_time: f64,
+    frame: hl_render::render::PreviewFrame,
+    effective_fps: f64,
+    skipped_frames: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -150,9 +177,15 @@ pub struct HlAppView {
     player_img: Option<Arc<RenderImage>>,
     player_img_pts: Option<f64>,
     retired_images: Vec<Arc<RenderImage>>,
-    player: Alhazen,
     playing: bool,
-    player_clip: Option<usize>,
+    playback_stop: Option<Arc<AtomicBool>>,
+    playback_generation: u64,
+    playback_fast: bool,
+    playback_prefetch: bool,
+    playback_fps: f64,
+    playback_skipped_frames: usize,
+    playback_error: Option<String>,
+    playback_audio_error: Option<String>,
     export: Option<ExportState>,
     drag: Option<Drag>,
     speed_focus: bool,
@@ -239,9 +272,15 @@ impl HlAppView {
             player_img: None,
             player_img_pts: None,
             retired_images: Vec::new(),
-            player: Alhazen::new(),
             playing: false,
-            player_clip: None,
+            playback_stop: None,
+            playback_generation: 0,
+            playback_fast: true,
+            playback_prefetch: true,
+            playback_fps: 0.0,
+            playback_skipped_frames: 0,
+            playback_error: None,
+            playback_audio_error: None,
             export: None,
             drag: None,
             speed_focus: false,
@@ -277,6 +316,9 @@ impl HlAppView {
             this.scan_folder(dir);
         }
         this.request_preview();
+        if this.opts.play {
+            this.toggle_play();
+        }
         if let Some(out) = this.opts.auto_export.clone() {
             this.start_export(out);
         }
@@ -432,6 +474,42 @@ impl HlAppView {
                     Err(e) => self.preview_error = Some(e),
                 }
             }
+            WorkEvent::PlaybackFrame { generation, result } => {
+                if generation != self.playback_generation {
+                    return;
+                }
+                match result {
+                    Ok(payload) => {
+                        record_playback_stats(&payload);
+                        if let Some(img) = preview_render_image(payload.frame) {
+                            if let Some(old) = self.player_img.replace(img) {
+                                self.retired_images.push(old);
+                            }
+                            self.player_img_pts = Some(payload.timeline_frame as f64);
+                        }
+                        self.model.seek(payload.output_time);
+                        self.playback_fps = payload.effective_fps;
+                        self.playback_skipped_frames = payload.skipped_frames;
+                        self.playback_error = None;
+                    }
+                    Err(e) => self.playback_error = Some(e),
+                }
+            }
+            WorkEvent::PlaybackAudio { generation, result } => {
+                if generation == self.playback_generation {
+                    self.playback_audio_error = result.err();
+                }
+            }
+            WorkEvent::PlaybackFinished { generation, error } => {
+                if generation == self.playback_generation {
+                    self.playing = false;
+                    self.playback_stop = None;
+                    if let Some(error) = error {
+                        self.playback_error = Some(error);
+                    }
+                    self.request_preview();
+                }
+            }
             WorkEvent::ExportProgress { done, total } => {
                 if let Some(export) = &mut self.export {
                     export.done = done;
@@ -494,78 +572,75 @@ impl HlAppView {
         });
     }
 
-    fn resolve_clip_source(&self, clip_index: usize) -> Option<PathBuf> {
-        let clip = self.model.video_clips().get(clip_index)?;
-        let path = self.model.source_path_by_id(&clip.source_id)?;
-        Some(resolve_path(&self.model.base_dir(), path))
-    }
-
-    fn load_player_clip(&mut self, index: usize, local_output: f64) {
-        let Some(path) = self.resolve_clip_source(index) else {
-            return;
-        };
-        let Some(clip) = self.model.video_clips().get(index).cloned() else {
-            return;
-        };
-        if self.player_clip != Some(index) {
-            self.player.load(&path);
-            self.player_clip = Some(index);
+    fn stop_playback(&mut self) {
+        self.playing = false;
+        self.playback_generation += 1;
+        if let Some(stop) = self.playback_stop.take() {
+            stop.store(true, Ordering::Relaxed);
         }
-        let source_t =
-            clip.source_range.start.seconds() + clip.time_map.map_output_time(local_output);
-        self.player.seek(source_t);
-        self.player.set_speed(clip.time_map.speed_at(local_output));
     }
 
     fn toggle_play(&mut self) {
         if self.playing {
-            self.playing = false;
-            self.player.play(false);
+            self.stop_playback();
             self.request_preview();
             return;
         }
-        let Some((index, _, local, _)) = self.model.clip_at_time(self.model.playhead()) else {
+        if self.model.clip_at_time(self.model.playhead()).is_none() {
+            return;
+        }
+        self.playback_generation += 1;
+        let generation = self.playback_generation;
+        let Ok(edit_json) = self.model.editlist_json() else {
             return;
         };
-        self.load_player_clip(index, local);
-        self.player.play(true);
+        let base = self.model.base_dir();
+        let start_time = self.model.playhead();
+        let quality = if self.playback_fast {
+            PlaybackPreviewQuality::fast()
+        } else {
+            PlaybackPreviewQuality::full()
+        };
+        let prefetch = self.playback_prefetch;
+        let stop = Arc::new(AtomicBool::new(false));
+        self.playback_stop = Some(stop.clone());
         self.playing = true;
         self.preview_error = None;
+        self.playback_error = None;
+        self.playback_audio_error = None;
+        self.playback_fps = 0.0;
+        self.playback_skipped_frames = 0;
+        let tx = self.wake_tx.clone();
+        std::thread::spawn(move || {
+            playback_worker(PlaybackWorkerParams {
+                edit_json,
+                base,
+                start_time,
+                quality,
+                prefetch,
+                generation,
+                stop,
+                tx,
+            });
+        });
     }
 
-    fn advance_playback(&mut self) {
-        if !self.playing {
-            return;
+    fn toggle_playback_quality(&mut self) {
+        self.playback_fast = !self.playback_fast;
+        self.restart_playback_if_needed();
+    }
+
+    fn toggle_playback_prefetch(&mut self) {
+        self.playback_prefetch = !self.playback_prefetch;
+        self.restart_playback_if_needed();
+    }
+
+    fn restart_playback_if_needed(&mut self) {
+        let restart = self.playing;
+        if restart {
+            self.stop_playback();
+            self.toggle_play();
         }
-        let Some(index) = self.player_clip else {
-            return;
-        };
-        let Some(clip) = self.model.video_clips().get(index).cloned() else {
-            self.playing = false;
-            return;
-        };
-        let Some(source_t) = self.player.time() else {
-            return;
-        };
-        let consumed = source_t - clip.source_range.start.seconds();
-        let local = clip.time_map.invert(consumed.max(0.0));
-        let duration = EditorModel::clip_output_duration(&clip);
-        let start = self.model.clip_start_time(index);
-        if local >= duration - 0.004 {
-            if index + 1 < self.model.video_clips().len() {
-                self.load_player_clip(index + 1, 0.0);
-                self.player.play(true);
-                self.model.seek(self.model.clip_start_time(index + 1));
-            } else {
-                self.playing = false;
-                self.player.play(false);
-                self.model.seek(start + duration);
-                self.request_preview();
-            }
-            return;
-        }
-        self.model.seek(start + local);
-        self.player.set_speed(clip.time_map.speed_at(local));
     }
 
     fn start_export(&mut self, output: PathBuf) {
@@ -671,9 +746,7 @@ impl HlAppView {
                     self.request_audio_bed(&path);
                 }
                 self.preview_key = None;
-                self.player.unload();
-                self.player_clip = None;
-                self.playing = false;
+                self.stop_playback();
                 self.notice = "EditList を開きました".into();
                 self.request_preview();
             }
@@ -998,8 +1071,7 @@ impl HlAppView {
 
     fn stop_playback_for_seek(&mut self) {
         if self.playing {
-            self.playing = false;
-            self.player.play(false);
+            self.stop_playback();
         }
     }
 
@@ -1258,8 +1330,7 @@ impl HlAppView {
                 } else if let Some(index) = self.model.selected_clip()
                     && self.model.delete_clip(index)
                 {
-                    self.player.unload();
-                    self.player_clip = None;
+                    self.stop_playback();
                     self.request_preview();
                 }
             }
@@ -1287,15 +1358,294 @@ impl HlAppView {
     }
 }
 
+fn record_playback_stats(payload: &PlaybackFramePayload) {
+    if !payload.timeline_frame.is_multiple_of(30) {
+        return;
+    }
+    let Ok(path) = std::env::var("HL_PLAYBACK_STATS") else {
+        return;
+    };
+    let line = format!(
+        "frame={},time={:.3},fps={:.3},skipped={}
+",
+        payload.timeline_frame, payload.output_time, payload.effective_fps, payload.skipped_frames
+    );
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        use std::io::Write;
+        let _ = file.write_all(line.as_bytes());
+    }
+}
+
+fn preview_render_image(frame: hl_render::render::PreviewFrame) -> Option<Arc<RenderImage>> {
+    let buf = image::RgbaImage::from_raw(frame.width, frame.height, frame.bgra)?;
+    Some(Arc::new(RenderImage::new(vec![image::Frame::new(buf)])))
+}
+
+struct PlaybackWorkerParams {
+    edit_json: String,
+    base: PathBuf,
+    start_time: f64,
+    quality: PlaybackPreviewQuality,
+    prefetch: bool,
+    generation: u64,
+    stop: Arc<AtomicBool>,
+    tx: async_channel::Sender<WorkEvent>,
+}
+
+fn playback_worker(params: PlaybackWorkerParams) {
+    let result = run_playback_worker(&params);
+    let error = result.err().map(|e| format!("{e:#}"));
+    let _ = params.tx.send_blocking(WorkEvent::PlaybackFinished {
+        generation: params.generation,
+        error,
+    });
+}
+
+fn deliver_playback_frame(
+    frame: PlaybackPreviewFrame,
+    fps: f64,
+    skipped_frames: usize,
+    produced_times: &mut std::collections::VecDeque<Instant>,
+    generation: u64,
+    tx: &async_channel::Sender<WorkEvent>,
+) -> bool {
+    let now = Instant::now();
+    produced_times.push_back(now);
+    while produced_times
+        .front()
+        .is_some_and(|time| now.duration_since(*time) > Duration::from_secs(2))
+    {
+        produced_times.pop_front();
+    }
+    let effective_fps = if produced_times.len() > 1 {
+        let span = now
+            .duration_since(*produced_times.front().unwrap())
+            .as_secs_f64();
+        if span > 0.0 {
+            (produced_times.len() - 1) as f64 / span
+        } else {
+            0.0
+        }
+    } else {
+        fps
+    };
+    let payload = PlaybackFramePayload {
+        timeline_frame: frame.timeline_frame,
+        output_time: frame.timeline_frame as f64 / fps,
+        frame: frame.frame,
+        effective_fps,
+        skipped_frames,
+    };
+    tx.send_blocking(WorkEvent::PlaybackFrame {
+        generation,
+        result: Ok(payload),
+    })
+    .is_ok()
+}
+
+fn run_playback_worker(params: &PlaybackWorkerParams) -> anyhow::Result<()> {
+    let PlaybackWorkerParams {
+        edit_json,
+        base,
+        start_time,
+        quality,
+        prefetch,
+        generation,
+        stop,
+        tx,
+    } = params;
+    let start_time = *start_time;
+    let quality = *quality;
+    let prefetch = *prefetch;
+    let generation = *generation;
+    let edit = serde_json::from_str::<hl_editlist::EditList>(edit_json)
+        .map_err(|e| anyhow::anyhow!("EditList を解釈できません: {e}"))?;
+    let mut renderer = TimelinePreviewRenderer::new(&edit, base, quality)?;
+    let fps = renderer.output_fps();
+    let total_frames = renderer.total_frames();
+    if total_frames == 0 {
+        return Ok(());
+    }
+    let start_frame = ((start_time * fps).round() as usize).min(total_frames - 1);
+    renderer.seek_output_frame(start_frame);
+
+    // Decode and mix audio off the video playback thread. Source videos can be
+    // several minutes long, so doing this synchronously delayed the first
+    // composited frame far beyond one output-frame interval. When the mix is
+    // ready, its stream starts at the playback clock's current output time.
+    let (audio_tx, audio_rx) = std::sync::mpsc::channel();
+    let audio_edit = edit.clone();
+    let audio_base = base.to_path_buf();
+    std::thread::spawn(move || {
+        let result =
+            build_preview_audio_timeline(&audio_edit, &audio_base).map_err(|e| format!("{e:#}"));
+        let _ = audio_tx.send(result);
+    });
+    let mut audio_player = None;
+    let mut audio_launch_attempted = false;
+
+    let mut skipped_frames = 0usize;
+    let mut produced_times = std::collections::VecDeque::new();
+    let mut cache = std::collections::BTreeMap::new();
+    // Keep the lookahead small. A deep queue is counterproductive here: when
+    // rendering is close to realtime, frames near the front of a deep queue go
+    // stale before the clock reaches them and the renderer wastes most of its
+    // throughput replacing them. A few frames absorb jitter without wasting work.
+    let lookahead = if quality.resolution_denominator > 1 {
+        4usize
+    } else {
+        3usize
+    };
+    // Decoder creation, shader compilation, and the first compressed-frame
+    // walk are pipeline startup costs rather than playback latency. Prime the
+    // first frame and the small lookahead before starting the output clock so
+    // they do not appear as spurious dropped frames.
+    let Some(first_frame) = renderer.render_next()? else {
+        return Ok(());
+    };
+    if prefetch {
+        for _ in 1..lookahead {
+            let Some(frame) = renderer.render_next()? else {
+                break;
+            };
+            cache.insert(frame.timeline_frame, frame);
+        }
+    }
+    let started = Instant::now();
+    if !deliver_playback_frame(
+        first_frame,
+        fps,
+        skipped_frames,
+        &mut produced_times,
+        generation,
+        tx,
+    ) {
+        return Ok(());
+    }
+    while !stop.load(Ordering::Relaxed) {
+        if !audio_launch_attempted {
+            match audio_rx.try_recv() {
+                Ok(result) => {
+                    audio_launch_attempted = true;
+                    match result {
+                        Ok(Some(timeline)) => {
+                            let position = start_time + started.elapsed().as_secs_f64();
+                            match PreviewAudioPlayer::start(Arc::new(timeline), position) {
+                                Ok(player) => {
+                                    audio_player = Some(player);
+                                    let _ = tx.send_blocking(WorkEvent::PlaybackAudio {
+                                        generation,
+                                        result: Ok(()),
+                                    });
+                                }
+                                Err(e) => {
+                                    let _ = tx.send_blocking(WorkEvent::PlaybackAudio {
+                                        generation,
+                                        result: Err(e),
+                                    });
+                                }
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            let _ = tx.send_blocking(WorkEvent::PlaybackAudio {
+                                generation,
+                                result: Err(e),
+                            });
+                        }
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    audio_launch_attempted = true;
+                    let _ = tx.send_blocking(WorkEvent::PlaybackAudio {
+                        generation,
+                        result: Err("音声ミックス処理が途中で終了しました".into()),
+                    });
+                }
+            }
+        }
+        let elapsed = started.elapsed().as_secs_f64();
+        let target = start_frame + (elapsed * fps).floor() as usize;
+        if target >= total_frames {
+            break;
+        }
+
+        // Frames that were pre-rendered but are already behind the output
+        // clock are dropped without touching the GPU again.
+        loop {
+            let oldest = cache.first_key_value().map(|(frame, _)| *frame);
+            if oldest.is_some_and(|frame| frame < target) {
+                cache.pop_first();
+                skipped_frames += 1;
+            } else {
+                break;
+            }
+        }
+        if let Some(frame) = cache.remove(&target) {
+            if !deliver_playback_frame(
+                frame,
+                fps,
+                skipped_frames,
+                &mut produced_times,
+                generation,
+                tx,
+            ) {
+                break;
+            }
+            continue;
+        }
+
+        if renderer.next_output_frame() < target {
+            match renderer.skip_next()? {
+                Some(_) => skipped_frames += 1,
+                None => return Ok(()),
+            }
+            continue;
+        }
+        if renderer.next_output_frame() == target {
+            let Some(frame) = renderer.render_next()? else {
+                return Ok(());
+            };
+            if !deliver_playback_frame(
+                frame,
+                fps,
+                skipped_frames,
+                &mut produced_times,
+                generation,
+                tx,
+            ) {
+                break;
+            }
+            continue;
+        }
+
+        let can_prefetch = prefetch
+            && renderer.next_output_frame() < target + lookahead
+            && cache.len() < lookahead;
+        if can_prefetch {
+            let Some(frame) = renderer.render_next()? else {
+                return Ok(());
+            };
+            cache.insert(frame.timeline_frame, frame);
+        } else {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    drop(audio_player);
+    Ok(())
+}
+
 impl Render for HlAppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         for img in self.retired_images.drain(..) {
             let _ = window.drop_image(img);
         }
-        self.advance_playback();
-        if self.playing {
-            window.request_animation_frame();
-        } else if !self.preview_pending.is_empty() {
+        if !self.preview_pending.is_empty() {
             // 裏仕事の完了通知で再描画する。ここでは毎フレーム回さない。
         }
         let p = self.pal;

@@ -236,3 +236,53 @@ OK: build / clippy / fmt / deslop / test all passed
 - 音声床のトリムは編集精度として frame 単位ではなく秒スライダ/ドラッグ中心。waveform は表示用の 1200 bucket へ間引く
 - 出力設定 UI は 1080p/1440p、30/60/120fps、12/24/48/80Mbps の選択式。schema validation は fps 24〜240 を許す
 - マーカーずれの色分け基準は 60fps 換算の frame 幅を使う。出力 fps を変えても比較用の候補間隔は簡易 onset 抽出依存である
+
+
+## 2026-11-27 再生中合成プレビュー
+
+### 実装
+
+再生中プレビューを alhazen の元素材再生から、`hl-render` と同じ合成パイプラインを使う専用経路へ置き換えた。`TimelinePreviewRenderer` は出力時刻ごとに timeMap・windowed frame synthesis・impact effect・clip/project LUT を評価し、D3D11 上で FP16 に合成する。GPUI の公開画像 API は CPU 画像ベースで、DirectX 共有テクスチャや内部 atlas をアプリ側から差し込む口がないため、再生表示だけは GPU 上で小さい BGRA に変換して staging texture から読み戻す。書き出し用 NV12 パイプラインは従来どおり D3D11 テクスチャのままである。
+
+再生ワーカーは出力時刻基準で進行し、遅れたら圧縮フレームだけを読み進めて合成を飛ばす。decoder は source ごとに保持し、clip 境界では別 keyframe からの preroll を short-lived decoder に任せる。品質は `フル`（出力解像度、最大 64 taps）と `1/2`（半解像度、最大 3 taps）を切り替えられる。`先読み` は 1/2 で最大 4 フレーム、フルで最大 3 フレームの小さい先読み窓を有効/無効化する。UI には 2 秒窓の実効 fps と累計ドロップ数を表示する。再生イベント到着時だけ再描画し、停止・待機中の連続 animation frame は行わない。
+
+音声は CPAL 出力で、書き出しと同じ出力時刻のミックス規則を使う。timeMap の瞬時速度が 1.0 の範囲だけゲーム音を出し、速度変更区間は無音、音楽床はフェードと ducking を反映する。現在はゲーム音を source path ごとに一度だけ decode して共有する。開始時は既に decode 済みの位置から再生するが、長い source では最初の数秒だけ音声準備を待つ場合がある。実機で映像と音のズレを聴覚的に定量確認したわけではない。
+
+### 自動試験
+
+- `playback_preview_sequences_frames_and_applies_luts` — 出力順、skip、半解像度、clip LUT
+- `playback_preview_windowed_slow_motion_differs_from_nearest_neighbor` — windowed synthesis が nearest neighbor と異なること
+- `playback_preview_applies_impact_effects` — punch impact が再生合成へ乗ること
+- `playback_preview_full_quality_matches_still_preview` — フル品質再生が静止プレビューと画質一致すること
+
+`powershell -File tools/rust-check.ps1` は `CARGO_TARGET_DIR` 未設定で実行した。最終結果: build / clippy / fmt / deslop / test all passed、テスト **879 passed / 0 failed**。
+
+### 実測
+
+対象は読み取り専用 `D:/obs/sample-15.mp4`（2560x1440, 240fps）を使う 18 秒・1080p60 タイムライン。0.5x 区間、impact、clip/project LUT、音楽床、ducking を含む。実アプリ測定は `playback-composite/measure-playback.ps1` で 0.5 秒から約 14.5 秒まで行い、1/2 品質・先読みありで測った。
+
+- CPU 時間増分 1.625 秒 / wall 7.231 秒 / 24 論理プロセッサ = 平均 **0.936%**（全コア合計利用率。約 0.22 コア）
+- GPU utilization 平均 **14.60%** / 最大 **15.34%**
+- GPU video engine 平均 **12.68%** / 最大 **13.20%**
+- GPU 3D engine 平均 **1.92%** / 最大 **2.14%**
+- 表示上の実効 fps 標本平均 **55.46fps**、終了時 **60.005fps**
+- 累計ドロップ **81 frame**。開始直後と 6〜8 秒付近で瞬間低下があり、その後はおおむね 58〜60fps に戻った
+
+UI/音声/schedule を外した `playback_bench` では、同じ 600 frame を連続合成して fast **268.67fps**（3.72ms/frame）、full **173.92fps**（5.75ms/frame）だった。合成器自体は 60fps を上回るため、実アプリ側の瞬間低下は主に再生 schedule・clip 切替・音声準備・UI 更新との直列化側に残っている。
+
+したがって 1/2 品質では定常区間を 60fps へ追従できる一方、全時間完全な 60fps ではなかった。ドロップの集中箇所は decoder/preroll・音声ミックス準備・readback の直列依存が残る箇所と考えられるが、CPU/GPU 全体は飽和していない。完全な因果関係は未切り分けである。
+
+### 実アプリ証拠
+
+- `%LOCALAPPDATA%\ClipTrim-dev-artifacts\playback-composite\playback-slow.png` — 0.5x 区間の再生中。`合成再生` と実効 fps/ドロップ表示を含む
+- `%LOCALAPPDATA%\ClipTrim-dev-artifacts\playback-composite\playback-effect.png` — impact 適用中の再生中
+- `%LOCALAPPDATA%\ClipTrim-dev-artifacts\playback-composite\final2.mid.png` — 最終ビルドでの再生中。速度 1.0 区間で `58.0 fps・落 81`、画質 1/2・先読みありの UI を確認できる
+- `%LOCALAPPDATA%\ClipTrim-dev-artifacts\playback-composite\final2.stats.csv` / `final2.stdout.txt` / `final2.stderr.txt` — 上記測定の生データ
+- `%LOCALAPPDATA%\ClipTrim-dev-artifacts\playback-composite\rust-check-final.log` — 最終 rust-check ログ
+
+### 残作業
+
+- 音声 decode を必要範囲だけ行う ranged decode にし、長い source での初期無音をなくす
+- clip 境界前から並行 preroll し、境界付近の残りドロップを減らす
+- GPUI が外部 D3D11 共有テクスチャを受けられる拡張を用意できれば、BGRA readback をなくす
+- 実機で音声の聴覚的同期を確認し、必要なら output clock 補正を入れる

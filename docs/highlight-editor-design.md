@@ -69,7 +69,7 @@ ClipTrimは2026-11-25時点でffmpeg/ffprobeを配布物から外し、すべて
 | 検証・強検証 | sample_table + rust_h265(GOP並列の全復号) |
 | サムネイル・HWデコード | Media Foundation(NV12/P010、BT.709/BT.2020) |
 | 波形・音声特徴 | symphonia-codec-aac |
-| プレビュー再生 | alhazen(フォーク)。復号フレームをGPUIが直接描く |
+| プレビュー再生 | `hl-render` の再生プレビュー。D3D11 で合成し、GPUI 用に小さい BGRA フレームだけ読み戻す |
 | GUI基盤 | GPUI(vendor: 待機中vsync停止パッチ・GPU backdrop-filter)、Frostテーマ |
 
 ## レンダリングパイプライン
@@ -81,9 +81,9 @@ ClipTrimは2026-11-25時点でffmpeg/ffprobeを配布物から外し、すべて
   → HWエンコード(Media Foundation のHWエンコーダーMFT。AMDではAMFが裏で動く)
 ```
 
-**GPUはD3D11にそろえる。** MFのHWデコード出力・GPUIのWindows描画(DirectX 11)・MFのHWエンコーダーが
-同じD3D11デバイスに乗るので、デコード→合成→プレビュー表示→エンコードがテクスチャのまま流れる。
+**GPUはD3D11にそろえる。** MFのHWデコード出力とMFのHWエンコーダーはD3D11テクスチャのまま流す。
 wgpu(DX12)を挟まないことで、D3D11↔DX12の相互運用という難所そのものが消える。
+2026-11-27のプレビュー実装では、GPUI の公開 `RenderImage` が CPU 画像入力で、アプリ側から DirectX 共有テクスチャや内部 atlas を差し込めないことを確認した。そのため再生プレビューだけは合成済み FP16 を GPU 上で小さい BGRA へ変換し、staging 経由で読み戻す。書き出しパイプラインは従来どおりテクスチャのまま HW エンコードへ渡す。
 ffmpegのAMFも使わない(ClipTrimと同じくプロセス内で完結させる)。
 
 **Phase 0 で分かったボトルネック**: GPU の映像エンジン(AMD はデコードとエンコードが同じエンジン)。
@@ -273,7 +273,7 @@ eguiは毎フレーム描き直す即時モードで、待機中の軽さで劣�
   補間(動き推定)は Phase 1 の後半か Phase 2 と並行。
   実測結果: [highlight-phase1-results.md](highlight-phase1-results.md)。現状: スキーマとヘッドレス書き出し・合成素材試験・実素材デモは完了。Phase 1b で `audioPolicy=keep`、BGM/ducking、impact（punch/shake/flash）、clip/project LUT も完了。残作業は BT.2020/full range、64 tap 超過、HEVC 出力、音声 range decode など(結果文書の一覧)
 - **Phase 2**: GUI(タイムライン・波形・プレビュー・音楽)
-  実測結果: [highlight-phase2-results.md](highlight-phase2-results.md)。現状: GPUI/Frost の `hl-app`、タイムライン・波形・速度グラフ・停止時合成プレビュー・非同期書き出しは完了。Phase 2b で音声トラック・BGM 波形・マーカー(±1 フレーム・ずれの色分け)・impact/LUT・出力設定・個別ファイル追加の編集 UI も完了。残作業は解析(Phase 3)との接続、再生中の完全合成プレビュー、先読みキャッシュなど(結果文書の一覧)
+  実測結果: [highlight-phase2-results.md](highlight-phase2-results.md)。現状: GPUI/Frost の `hl-app`、タイムライン・波形・速度グラフ・停止時合成プレビュー・非同期書き出しは完了。Phase 2b で音声トラック・BGM 波形・マーカー(±1 フレーム・ずれの色分け)・impact/LUT・出力設定・個別ファイル追加の編集 UI も完了。残作業は解析(Phase 3)との接続、音声 range decode・クリップ境界プリロールなど再生プレビュー品質の底上げなど(結果文書の一覧)
 - **Phase 3**: MCPサーバー+解析ツール群
   実測結果: [highlight-phase3-results.md](highlight-phase3-results.md)。現状: `hl-analysis`（メディア情報・音声オンセット/ビート・シーンチェンジ・動き量・Valorant イベント候補）と `hl-mcp`（stdio、7 ツール、validation、取引 receipt、proxy render）が動く。`analysisRef` は実装済み。Phase 3b で手付けラベル 3 本と評価器を作り、自分のキルは precision 0.846 / recall 0.786(目標 0.8)。残作業は行の同一性追跡による recall 改善と全行の重複除去、音声イベントの実音検証、timeMap を通した厳密な音合わせ差分など(結果文書の一覧)
 - **Phase 4**: スマートレンダリングと書き出し並列化。

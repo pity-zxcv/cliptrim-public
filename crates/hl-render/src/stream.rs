@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs::File;
+use std::ops::Deref;
 
 use anyhow::{Context, Result, anyhow, bail};
 
@@ -13,8 +14,24 @@ use crate::input::VideoInput;
 /// Packets are fed in decode order from the closest preceding keyframe. The
 /// small presentation-ordered cache is backed by NV12 atlas slots and is
 /// enough for decoder reordering plus the temporal synthesis window.
+enum StreamInput<'a> {
+    Borrowed(&'a VideoInput),
+    Owned(Box<VideoInput>),
+}
+
+impl Deref for StreamInput<'_> {
+    type Target = VideoInput;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Borrowed(input) => input,
+            Self::Owned(input) => input,
+        }
+    }
+}
+
 pub struct ClipFrameStream<'a> {
-    input: &'a VideoInput,
+    input: StreamInput<'a>,
     decoder: Decoder,
     file: File,
     read_buffer: Vec<u8>,
@@ -27,36 +44,55 @@ pub struct ClipFrameStream<'a> {
     drained: bool,
 }
 
+fn create_stream<'a>(
+    gpu: &Gpu,
+    input: StreamInput<'a>,
+    start_presentation: usize,
+) -> Result<ClipFrameStream<'a>> {
+    let target_decode = input.presentation_to_decode(start_presentation);
+    let key_decode = input.keyframe_decode_before(target_decode);
+    let decoder = Decoder::new(
+        gpu,
+        &input.codec(),
+        input.width,
+        input.height,
+        input.fps.round().max(1.0) as u32,
+    )?;
+    let file =
+        File::open(input.path()).with_context(|| format!("open {}", input.path().display()))?;
+    Ok(ClipFrameStream {
+        input,
+        decoder,
+        file,
+        read_buffer: Vec::new(),
+        packet: Vec::new(),
+        next_decode: key_decode,
+        timestamp_to_decode: BTreeMap::new(),
+        cache: BTreeMap::new(),
+        // Frames decoded while walking forward from a keyframe to the clip
+        // start can never be referenced by the edit: taps are clamped to
+        // the clip range. Dropping them avoids overflowing the fixed-size
+        // atlas when the keyframe is a long GOP behind the clip start.
+        drop_before: start_presentation,
+        drain_started: false,
+        drained: false,
+    })
+}
+
 impl<'a> ClipFrameStream<'a> {
     pub fn new(gpu: &Gpu, input: &'a VideoInput, start_presentation: usize) -> Result<Self> {
-        let target_decode = input.presentation_to_decode(start_presentation);
-        let key_decode = input.keyframe_decode_before(target_decode);
-        let decoder = Decoder::new(
-            gpu,
-            &input.codec(),
-            input.width,
-            input.height,
-            input.fps.round().max(1.0) as u32,
-        )?;
-        let file =
-            File::open(input.path()).with_context(|| format!("open {}", input.path().display()))?;
-        Ok(Self {
-            input,
-            decoder,
-            file,
-            read_buffer: Vec::new(),
-            packet: Vec::new(),
-            next_decode: key_decode,
-            timestamp_to_decode: BTreeMap::new(),
-            cache: BTreeMap::new(),
-            // Frames decoded while walking forward from a keyframe to the clip
-            // start can never be referenced by the edit: taps are clamped to
-            // the clip range. Dropping them avoids overflowing the fixed-size
-            // atlas when the keyframe is a long GOP behind the clip start.
-            drop_before: start_presentation,
-            drain_started: false,
-            drained: false,
-        })
+        create_stream(gpu, StreamInput::Borrowed(input), start_presentation)
+    }
+
+    /// Own the probed input inside the stream. Playback preview uses this so a
+    /// clip decoder, its metadata, and its forward-only cache move together;
+    /// rendering keeps the borrowed constructor above.
+    pub fn new_owned(
+        gpu: &Gpu,
+        input: VideoInput,
+        start_presentation: usize,
+    ) -> Result<ClipFrameStream<'static>> {
+        create_stream(gpu, StreamInput::Owned(Box::new(input)), start_presentation)
     }
 
     pub fn ensure(&mut self, gpu: &Gpu, store: &mut FrameStore, presentation: usize) -> Result<()> {

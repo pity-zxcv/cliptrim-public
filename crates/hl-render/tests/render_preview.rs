@@ -7,6 +7,7 @@ use hl_editlist::{
     TimeRange, Track, TrackKind, Weighting,
 };
 use hl_render::lut::CubeLut;
+use hl_render::preview_playback::{PlaybackPreviewQuality, TimelinePreviewRenderer};
 use hl_render::render::{PreviewFrame, render_preview_frame};
 use hl_render::synthetic::write_transform_probe_video;
 
@@ -193,5 +194,68 @@ fn preview_applies_impact_transform() {
     assert!(
         punched_x < plain_x - 10.0,
         "impact punch should move the stripe outward left in preview: plain {plain_x:.2}, punched {punched_x:.2}"
+    );
+}
+
+#[test]
+fn playback_preview_sequences_frames_and_applies_luts() {
+    let _guard = gpu_test_lock().lock().unwrap();
+    let dir = test_dir("playback-preview");
+    let input = dir.join("probe240.mp4");
+    write_transform_probe_video(&input, 320, 192, 240, 240).unwrap();
+    solid_lut(&dir.join("red.cube"), [1.0, 0.0, 0.0]);
+
+    let mut clip_with_lut = clip(Vec::new());
+    clip_with_lut.lut = Some(Lut {
+        path: "red.cube".into(),
+        intensity: 1.0,
+    });
+    let edit = editlist(&input, clip_with_lut);
+    let mut renderer =
+        TimelinePreviewRenderer::new(&edit, &dir, PlaybackPreviewQuality::fast()).unwrap();
+    assert_eq!(renderer.output_size(), (960, 540));
+    renderer.seek_output_frame(2);
+
+    let first = renderer.render_next().unwrap().expect("frame 2");
+    assert_eq!(first.timeline_frame, 2);
+    assert_eq!((first.frame.width, first.frame.height), (960, 540));
+    let [b, g, r] = channel_means(&first.frame);
+    assert!(
+        r > g + 20.0 && r > b + 20.0,
+        "playback LUT should make the frame red: b={b:.1}, g={g:.1}, r={r:.1}"
+    );
+
+    assert_eq!(renderer.skip_next().unwrap(), Some(3));
+    let fifth = renderer.render_next().unwrap().expect("frame 4");
+    assert_eq!(fifth.timeline_frame, 4);
+}
+
+#[test]
+fn playback_preview_full_quality_matches_still_preview() {
+    let _guard = gpu_test_lock().lock().unwrap();
+    let dir = test_dir("playback-preview-match");
+    let input = dir.join("probe240.mp4");
+    write_transform_probe_video(&input, 320, 192, 240, 240).unwrap();
+    let edit = editlist(&input, clip(vec![impact_at_zero()]));
+    let output_time = 3.0 / 60.0;
+    let reference = render_preview_frame(&edit, &dir, 0, output_time).unwrap();
+
+    let mut renderer =
+        TimelinePreviewRenderer::new(&edit, &dir, PlaybackPreviewQuality::full()).unwrap();
+    renderer.seek_output_frame(3);
+    let playback = renderer.render_next().unwrap().expect("frame 3").frame;
+    assert_eq!(
+        (playback.width, playback.height),
+        (reference.width, reference.height)
+    );
+
+    // Playback intentionally reads back directly from the composited FP16
+    // surface instead of round-tripping through the lossy NV12 encode input.
+    // Compare the compositing geometry rather than exact encoded chroma.
+    let reference_x = stripe_centroid_x(&reference);
+    let playback_x = stripe_centroid_x(&playback);
+    assert!(
+        (playback_x - reference_x).abs() < 12.0,
+        "playback transform should match the still preview: reference x {reference_x:.2}, playback x {playback_x:.2}"
     );
 }

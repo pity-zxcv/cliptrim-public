@@ -35,6 +35,7 @@ fn parse_args() -> Options {
             "--dir" => o.dir = args.next().map(PathBuf::from),
             "--demo" => o.demo = true,
             "--seek" => o.seek = args.next().and_then(|s| s.parse().ok()),
+            "--play" => o.play = true,
             "--select" => o.select_clip = args.next().and_then(|s| s.parse().ok()),
             "--panel" => o.panel = args.next(),
             "--export" => o.auto_export = args.next().map(PathBuf::from),
