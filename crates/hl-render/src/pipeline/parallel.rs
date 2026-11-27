@@ -218,7 +218,7 @@ pub(crate) fn render_parallel_inner(
     for segment in &mut segments {
         // Independently started encoders must carry their parameter sets at
         // every concat point even when a decoder ignores stsd transitions.
-        segment.inject_h264_parameter_sets = true;
+        segment.inject_video_parameter_sets = true;
     }
     let mux = mux_copy_segments(&inputs, &segments, temp_output_path, false)
         .context("packet-concatenate parallel encode segments")?;
@@ -322,6 +322,9 @@ fn parallel_child_exe(options: &RenderOptions) -> Result<PathBuf> {
 }
 
 fn unsupported_reason(edit: &EditList) -> Option<&'static str> {
+    if edit.project.output.codec != hl_editlist::Codec::H264 {
+        return Some("parallel encode currently has no software HEVC encoder pair");
+    }
     if !edit.audio_tracks.is_empty() {
         return Some("additional audio tracks are output-timeline media and cannot yet be split");
     }
@@ -423,8 +426,23 @@ fn split_segment_edit(
             }
             let mut split: Clip = clip.clone();
             split.id = format!("{}-p{segment_index}", clip.id);
-            split.source_range.start = rational_seconds(source_start);
-            split.source_range.duration = rational_seconds(source_duration);
+            let quantized_start = rational_seconds(source_start);
+            let original_end =
+                clip.source_range.start.seconds() + clip.source_range.duration.seconds();
+            let ideal_end = source_start + source_duration;
+            // A final segment is mathematically the original clip end. Keep
+            // that exact rational endpoint instead of independently rounded
+            // floating-point start+duration values, which can drift a few
+            // hundred nanoseconds past the validated source duration.
+            let source_end = if ideal_end >= original_end - 1.0e-6 {
+                original_end
+            } else {
+                ideal_end
+            };
+            let quantized_end = rational_seconds(source_end);
+            split.source_range.start = quantized_start;
+            split.source_range.duration =
+                rational_seconds((quantized_end.seconds() - quantized_start.seconds()).max(0.0));
             split.time_map = TimeMap::constant(speed);
             tap_source_ranges.insert(
                 split.id.clone(),
@@ -528,5 +546,68 @@ mod tests {
         let second_start = second.tracks[0].clips[0].source_range.start.seconds();
         assert!((first_start - 10.0).abs() < 1e-9);
         assert!((second_start - (10.0 + 160.0 / 60.0)).abs() < 1e-5);
+    }
+
+    #[test]
+    fn split_segment_at_exact_source_end_does_not_round_past_duration() {
+        let mut edit = EditList {
+            schema_version: 1,
+            project: hl_editlist::Project {
+                output: hl_editlist::OutputSettings {
+                    width: 2560,
+                    height: 1440,
+                    fps: hl_editlist::RationalRate::FPS_60,
+                    codec: hl_editlist::Codec::H264,
+                    bitrate: 1_000_000,
+                    encoder: EncoderKind::Hardware,
+                },
+                audio_policy: hl_editlist::AudioPolicy::Mute,
+                lut: None,
+            },
+            sources: vec![hl_editlist::Source {
+                id: "src".into(),
+                path: "input.mp4".into(),
+                fps: 240.0,
+                width: 2560,
+                height: 1440,
+                duration: RationalTime::new(179_683, 1_000),
+                color_space: hl_editlist::ColorSpace::Bt709Limited,
+                source_type: hl_editlist::SourceType::ReplayPov,
+            }],
+            markers: vec![],
+            tracks: vec![hl_editlist::Track {
+                id: "video".into(),
+                kind: hl_editlist::TrackKind::Video,
+                clips: vec![Clip {
+                    id: "clip".into(),
+                    source_id: "src".into(),
+                    source_range: hl_editlist::TimeRange {
+                        start: RationalTime::ZERO,
+                        duration: RationalTime::new(179_683, 1_000),
+                    },
+                    time_map: TimeMap::constant(1.0),
+                    frame_synthesis: hl_editlist::FrameSynthesis::Nearest,
+                    effects: vec![],
+                    interpolate: None,
+                    lut: None,
+                    analysis_ref: None,
+                }],
+            }],
+            audio_tracks: vec![],
+            delivery: None,
+            smart_render: None,
+        };
+        edit.tracks[0].clips[0].frame_synthesis = hl_editlist::FrameSynthesis::Windowed {
+            blur_amount: 1.0,
+            weighting: hl_editlist::Weighting::Equal,
+        };
+        let (segment, _) = split_segment_edit(&edit, 5_408, 10_781, 60.0, 1).unwrap();
+        let clip = &segment.tracks[0].clips[0];
+        let end = clip.source_range.start.seconds() + clip.source_range.duration.seconds();
+        assert!(
+            end <= 179.683 + 1e-12,
+            "split end {end} must not exceed the original source range"
+        );
+        assert_eq!(hl_editlist::validate_editlist(&segment).errors, Vec::new());
     }
 }

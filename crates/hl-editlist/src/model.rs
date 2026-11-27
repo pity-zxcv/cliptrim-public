@@ -65,6 +65,8 @@ pub enum EncoderKind {
 pub enum Codec {
     #[serde(rename = "h264")]
     H264,
+    #[serde(rename = "hevc")]
+    Hevc,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

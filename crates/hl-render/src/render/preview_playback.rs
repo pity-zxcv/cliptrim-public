@@ -22,8 +22,8 @@ use crate::framestore::FrameStore;
 use crate::gpu::Gpu;
 use crate::input::VideoInput;
 use crate::render::{
-    PreviewFrame, clip_output_frame_count, load_lut_binding, resolve_source_path, tap_indices,
-    tap_transforms,
+    PreviewFrame, clip_output_frame_count, effective_color_space, load_lut_binding,
+    resolve_source_path, tap_indices, tap_transforms,
 };
 use crate::stream::ClipFrameStream;
 
@@ -41,11 +41,13 @@ void main(uint3 id : SV_DispatchThreadID) {
         return;
     }
     float2 uv = (float2(id.xy) + 0.5) / float2(w, h);
-    float3 linear_rgb = max(src.SampleLevel(linear_sampler, uv, 0).rgb, 0.0);
-    float3 gamma_rgb = pow(linear_rgb, 1.0 / 2.2);
+    // The compositor already outputs nonlinear BT.709 RGB. Applying another
+    // gamma curve here brightens the noise floor and does not match the
+    // deterministic NV12 still-preview path.
+    float3 rgb = saturate(src.SampleLevel(linear_sampler, uv, 0).rgb);
     // GPUI expects BGRA bytes. This is an R8G8B8A8 resource, so write the
     // channels in reverse order and let the memory layout supply the swap.
-    dst[id.xy] = float4(gamma_rgb.b, gamma_rgb.g, gamma_rgb.r, 1.0);
+    dst[id.xy] = float4(rgb.b, rgb.g, rgb.r, 1.0);
 }
 "#;
 
@@ -549,6 +551,7 @@ impl TimelinePreviewRenderer {
             .map(|(index, _)| *index)
             .min()
             .unwrap_or(start_frame);
+        let source_color_space = effective_color_space(source, &input, None);
         let stream = ClipFrameStream::new_owned(&self.gpu, input, decode_start)?;
         let cache_slots = (self.quality.max_taps + 12).clamp(16, MAX_TAPS) as u32;
         let store = FrameStore::new(&self.gpu, input_width, input_height, cache_slots)?;
@@ -562,6 +565,7 @@ impl TimelinePreviewRenderer {
             &self.gpu,
             blend_width,
             blend_height,
+            source_color_space,
             clip_lut,
             self.project_lut.clone(),
         )?;

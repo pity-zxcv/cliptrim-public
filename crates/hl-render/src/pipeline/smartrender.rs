@@ -2,17 +2,21 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use hl_editlist::{
-    AudioPolicy, Clip, EditList, SmartRenderEvaluation, SmartRenderSourceInfo,
-    evaluate_smart_render,
+    AudioPolicy, Clip, EditList, EncoderKind, RationalTime, SmartRenderClipDecision,
+    SmartRenderEvaluation, SmartRenderSourceInfo, evaluate_smart_render,
 };
 
-use crate::encoder::{Nv12Encoder, Nv12EncoderSettings};
+use crate::audio::prepare_audio;
+use crate::audio::{AAC_BITRATE, AUDIO_CHANNELS, AUDIO_SAMPLE_RATE, AudioTimeline};
+use crate::encoder::{AacEncoder, AacEncoderSettings, Nv12Encoder, Nv12EncoderSettings};
 use crate::gpu::Gpu;
 use crate::input::VideoInput;
-use crate::packetmux::validate_packet_output;
-use crate::packetmux::{PacketCopySegment, PacketMuxInput, mux_copy_segments, whole_file_segments};
+use crate::packetmux::{
+    PacketAudioCopySegment, PacketCopySegment, PacketMuxInput, VideoParameterSets,
+    mux_copy_segments, mux_copy_segments_with_audio, validate_packet_output,
+};
 use crate::render_types::{RenderOptions, RenderReport, SerialRenderFn, clip_output_frame_count};
 
 pub(crate) enum SmartRenderOutcome {
@@ -65,12 +69,13 @@ pub(crate) fn evaluate_sources(
 }
 
 pub(crate) fn try_smart_render(request: SmartRenderRequest<'_>) -> Result<SmartRenderOutcome> {
-    if request.evaluation.copy_clips == 0 {
+    let has_smart_work =
+        request.evaluation.copy_clips > 0 || request.evaluation.clips.iter().any(needs_gop_bridge);
+    if !has_smart_work {
         return Ok(SmartRenderOutcome::FallBack(
-            "no clip satisfies the packet-copy prerequisites".to_string(),
+            "no clip satisfies the packet-copy or GOP-bridge prerequisites".to_string(),
         ));
     }
-    let mixed = request.evaluation.copy_clips != request.evaluation.total_clips;
     let work_dir = request
         .temp_output_path
         .parent()
@@ -89,7 +94,7 @@ pub(crate) fn try_smart_render(request: SmartRenderRequest<'_>) -> Result<SmartR
     }
     std::fs::create_dir_all(&work_dir)?;
 
-    let result = smart_render_inner(&request, mixed, &work_dir);
+    let result = smart_render_inner(&request, &work_dir);
     let _ = std::fs::remove_dir_all(&work_dir);
     match result {
         Ok(report) => Ok(SmartRenderOutcome::Rendered(Box::new(report))),
@@ -100,11 +105,11 @@ pub(crate) fn try_smart_render(request: SmartRenderRequest<'_>) -> Result<SmartR
     }
 }
 
-fn smart_render_inner(
-    request: &SmartRenderRequest<'_>,
-    mixed: bool,
-    work_dir: &Path,
-) -> Result<RenderReport> {
+fn needs_gop_bridge(decision: &SmartRenderClipDecision) -> bool {
+    !decision.copy && decision.bridge_possible && decision.bridge_reencode_seconds > 0.0
+}
+
+fn smart_render_inner(request: &SmartRenderRequest<'_>, work_dir: &Path) -> Result<RenderReport> {
     let edit = request.edit;
     let inputs = request.inputs;
     let base_dir = request.base_dir;
@@ -116,94 +121,194 @@ fn smart_render_inner(
     let gpu = Gpu::create()?;
     let output = &edit.project.output;
     let output_fps = output.fps.fps();
+    let expected_frames: usize = edit.tracks[0]
+        .clips
+        .iter()
+        .map(|clip| clip_output_frame_count(clip, output_fps))
+        .sum();
+    let expected_duration = expected_frames as f64 / output_fps;
+    let any_bridge = evaluation.clips.iter().any(needs_gop_bridge);
+    let continuous_audio = any_bridge && edit.project.audio_policy == AudioPolicy::Keep;
+
     let mut packet_inputs: Vec<PacketMuxInput> = Vec::new();
     let mut source_packet_input: HashMap<String, usize> = HashMap::new();
-    let mut rendered_input: HashMap<String, usize> = HashMap::new();
     let mut segments = Vec::new();
     let mut rendered_reports = Vec::new();
+    let mut warnings = Vec::new();
+    let mut rendered_any = false;
 
-    // When re-encoded clips are mixed with copied clips, first measure the
-    // platform encoder's actual H.264 parameter sets. A mismatch is not papered
-    // over: the caller falls back to a full re-encode.
-    let reencode_parameters = if mixed {
-        Some(probe_reencode_parameters(&gpu, edit, work_dir)?)
+    // Probe both encoder implementations before rendering bridge pieces. When
+    // one of them happens to produce parameter sets identical to the source,
+    // prefer that single-description output; otherwise the preferred encoder is
+    // used and the mux carries/injects the differing parameter sets explicitly.
+    let hardware_parameters =
+        probe_reencode_parameters(&gpu, edit, work_dir, EncoderKind::Hardware)
+            .map_err(|error| {
+                warnings.push(format!(
+                    "hardware encoder parameter probe failed: {error:#}"
+                ));
+                error
+            })
+            .ok();
+    let software_parameters =
+        probe_reencode_parameters(&gpu, edit, work_dir, EncoderKind::Software)
+            .map_err(|error| {
+                warnings.push(format!(
+                    "software encoder parameter probe failed: {error:#}"
+                ));
+                error
+            })
+            .ok();
+
+    let continuous_audio_path = if continuous_audio {
+        let timeline = prepare_audio(edit, base_dir, expected_duration)?
+            .ok_or_else(|| anyhow!("GOP bridge expected an output audio timeline"))?;
+        let path = work_dir.join("continuous-audio.mp4");
+        encode_continuous_audio(&timeline, &path)?;
+        Some(path)
     } else {
         None
     };
 
     for (clip, decision) in edit.tracks[0].clips.iter().zip(evaluation.clips.iter()) {
         if decision.copy {
+            let input_index = open_source_input(
+                edit,
+                inputs,
+                base_dir,
+                &mut packet_inputs,
+                &mut source_packet_input,
+                clip,
+            )?;
             let input = inputs
                 .get(&clip.source_id)
                 .ok_or_else(|| anyhow!("missing input '{}'", clip.source_id))?;
-            let source = edit
-                .sources
-                .iter()
-                .find(|source| source.id == clip.source_id)
-                .ok_or_else(|| anyhow!("missing source '{}'", clip.source_id))?;
-            let input_index = match source_packet_input.get(&clip.source_id) {
-                Some(index) => *index,
-                None => {
-                    let path = resolve_source_path(base_dir, source);
-                    packet_inputs.push(PacketMuxInput::open(&path)?);
-                    let index = packet_inputs.len() - 1;
-                    source_packet_input.insert(clip.source_id.clone(), index);
-                    index
-                }
-            };
-            if let Some(expected) = &reencode_parameters {
-                let actual = packet_inputs[input_index]
-                    .h264_parameter_sets()?
-                    .ok_or_else(|| anyhow!("copied input is not H.264"))?;
-                if actual.avcc_key() != expected.avcc_key() {
-                    bail!(
-                        "re-encoded H.264 SPS/PPS do not match copied source '{}'; full re-encode is required",
-                        clip.source_id
-                    );
-                }
-            }
             segments.push(copy_segment_for_clip(
                 input,
                 &packet_inputs[input_index],
                 input_index,
                 clip,
                 edit.project.audio_policy,
+                !continuous_audio,
             )?);
-        } else {
-            let rendered_path = work_dir.join(format!("reencode-{}.mp4", segments.len()));
-            if !rendered_input.contains_key(&clip.id) {
-                let mut child_edit = edit.clone();
-                child_edit.smart_render = None;
-                child_edit.tracks[0].clips = vec![clip.clone()];
-                let child_edit_path = work_dir.join(format!("reencode-{}.json", segments.len()));
-                std::fs::write(&child_edit_path, serde_json::to_string_pretty(&child_edit)?)?;
-                let mut child_options = options.clone();
-                child_options.parallel_encode = false;
-                child_options.frames_png_dir = None;
-                rendered_reports.push((request.serial_render)(
-                    &child_edit_path,
-                    &rendered_path,
-                    &rendered_path,
-                    &child_options,
-                    None,
-                )?);
-                packet_inputs.push(PacketMuxInput::open(&rendered_path)?);
-                rendered_input.insert(clip.id.clone(), packet_inputs.len() - 1);
-            }
-            let input_index = rendered_input[&clip.id];
-            let mut whole = whole_file_segments(&packet_inputs[input_index..input_index + 1]);
-            let mut segment = whole.remove(0);
-            segment.input = input_index;
-            segments.push(segment);
+            continue;
         }
+
+        if needs_gop_bridge(decision) {
+            let input = inputs
+                .get(&clip.source_id)
+                .ok_or_else(|| anyhow!("missing input '{}'", clip.source_id))?;
+            if let Some(plan) = bridge_plan(input, clip)? {
+                let input_index = open_source_input(
+                    edit,
+                    inputs,
+                    base_dir,
+                    &mut packet_inputs,
+                    &mut source_packet_input,
+                    clip,
+                )?;
+                let source_parameters = packet_inputs[input_index].video_parameter_sets()?;
+                let encoder_kind = choose_bridge_encoder(
+                    output.encoder,
+                    source_parameters.as_ref(),
+                    hardware_parameters.as_ref(),
+                    software_parameters.as_ref(),
+                );
+                if plan.start < plan.copy_start {
+                    rendered_any = true;
+                    let index = render_bridge_piece(
+                        edit,
+                        clip,
+                        input,
+                        plan.start,
+                        plan.copy_start - plan.start,
+                        encoder_kind,
+                        options,
+                        request.serial_render,
+                        work_dir,
+                        &mut packet_inputs,
+                        &mut rendered_reports,
+                        segments.len(),
+                    )?;
+                    segments.push(rendered_packet_segment(index, plan.copy_start - plan.start));
+                }
+                segments.push(copy_segment_for_frames(
+                    input,
+                    &packet_inputs[input_index],
+                    input_index,
+                    plan.copy_start,
+                    plan.copy_end - plan.copy_start,
+                    false,
+                    AudioPolicy::Mute,
+                )?);
+                if plan.copy_end < plan.end {
+                    rendered_any = true;
+                    let index = render_bridge_piece(
+                        edit,
+                        clip,
+                        input,
+                        plan.copy_end,
+                        plan.end - plan.copy_end,
+                        encoder_kind,
+                        options,
+                        request.serial_render,
+                        work_dir,
+                        &mut packet_inputs,
+                        &mut rendered_reports,
+                        segments.len(),
+                    )?;
+                    segments.push(rendered_packet_segment(index, plan.end - plan.copy_end));
+                }
+                continue;
+            }
+        }
+
+        // Processed clips (and tiny ranges with no copyable GOP) still render
+        // through the normal renderer, exactly as in the keyframe-only implementation.
+        rendered_any = true;
+        let index = render_whole_clip(
+            edit,
+            clip,
+            options,
+            request.serial_render,
+            work_dir,
+            &mut packet_inputs,
+            &mut rendered_reports,
+            segments.len(),
+            continuous_audio,
+        )?;
+        let count = packet_inputs[index].video_track().sample_count();
+        segments.push(rendered_packet_segment(index, count));
     }
 
-    let _mux = mux_copy_segments(&packet_inputs, &segments, temp_output_path, mixed)?;
-    let expected_frames: usize = edit.tracks[0]
-        .clips
-        .iter()
-        .map(|clip| clip_output_frame_count(clip, output_fps))
-        .sum();
+    let mux = if let Some(audio_path) = continuous_audio_path {
+        packet_inputs.push(PacketMuxInput::open(&audio_path)?);
+        let audio_input = packet_inputs.len() - 1;
+        let audio_count = packet_inputs[audio_input]
+            .audio_track()
+            .ok_or_else(|| anyhow!("continuous AAC output has no audio track"))?
+            .sample_count();
+        let audio_segments = vec![PacketAudioCopySegment {
+            input: audio_input,
+            audio_first: 0,
+            audio_count,
+        }];
+        mux_copy_segments_with_audio(
+            &packet_inputs,
+            &segments,
+            &audio_segments,
+            temp_output_path,
+            !rendered_any,
+        )?
+    } else {
+        mux_copy_segments(&packet_inputs, &segments, temp_output_path, !rendered_any)?
+    };
+    if mux.video_samples != expected_frames {
+        bail!(
+            "smart mux wrote {} video samples, expected {expected_frames}",
+            mux.video_samples
+        );
+    }
     validate_packet_output(
         temp_output_path,
         expected_frames,
@@ -211,32 +316,301 @@ fn smart_render_inner(
         edit.project.audio_policy == AudioPolicy::Keep,
     )?;
     let elapsed = wall.elapsed().as_secs_f64();
-    let output_duration = expected_frames as f64 / output_fps;
+    warnings.extend(
+        rendered_reports
+            .iter()
+            .flat_map(|report| report.warnings.clone()),
+    );
     Ok(RenderReport {
         output_path: final_output_path.to_string_lossy().to_string(),
         frames: expected_frames,
-        output_duration_seconds: output_duration,
+        output_duration_seconds: expected_duration,
         elapsed_seconds: elapsed,
         realtime_multiplier: if elapsed > 0.0 {
-            output_duration / elapsed
+            expected_duration / elapsed
         } else {
             0.0
         },
         width: output.width,
         height: output.height,
         fps: output_fps,
-        encoder_name: if mixed {
+        encoder_name: if any_bridge {
+            "smart-copy+gop-bridge".to_string()
+        } else if rendered_any {
             "smart-copy+reencode".to_string()
         } else {
             "smart-copy".to_string()
         },
-        warnings: rendered_reports
-            .iter()
-            .flat_map(|report| report.warnings.clone())
-            .collect(),
+        warnings,
         parallel: None,
         smart_render: Some(evaluation.clone()),
     })
+}
+
+fn open_source_input(
+    edit: &EditList,
+    inputs: &HashMap<String, VideoInput>,
+    base_dir: &Path,
+    packet_inputs: &mut Vec<PacketMuxInput>,
+    source_packet_input: &mut HashMap<String, usize>,
+    clip: &Clip,
+) -> Result<usize> {
+    if let Some(index) = source_packet_input.get(&clip.source_id) {
+        return Ok(*index);
+    }
+    if !inputs.contains_key(&clip.source_id) {
+        bail!("missing input '{}'", clip.source_id);
+    }
+    let source = edit
+        .sources
+        .iter()
+        .find(|source| source.id == clip.source_id)
+        .ok_or_else(|| anyhow!("missing source '{}'", clip.source_id))?;
+    let path = resolve_source_path(base_dir, source);
+    packet_inputs.push(PacketMuxInput::open(&path)?);
+    let index = packet_inputs.len() - 1;
+    source_packet_input.insert(clip.source_id.clone(), index);
+    Ok(index)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct BridgePlan {
+    start: usize,
+    end: usize,
+    copy_start: usize,
+    copy_end: usize,
+}
+
+fn bridge_plan(input: &VideoInput, clip: &Clip) -> Result<Option<BridgePlan>> {
+    let fps = input.fps;
+    let start = (clip.source_range.start.seconds() * fps).round() as usize;
+    let count = (clip.source_range.duration.seconds() * fps).round() as usize;
+    if count == 0 || start + count > input.frame_count {
+        return Ok(None);
+    }
+    let end = start + count;
+    let mut keyframes: Vec<usize> = input
+        .keyframe_presentation_ordinals()
+        .into_iter()
+        .map(|frame| frame as usize)
+        .collect();
+    keyframes.sort_unstable();
+    keyframes.dedup();
+    let copy_start = keyframes
+        .iter()
+        .copied()
+        .find(|frame| *frame >= start)
+        .unwrap_or(input.frame_count);
+    let copy_end = if end == input.frame_count || keyframes.contains(&end) {
+        end
+    } else {
+        keyframes
+            .iter()
+            .copied()
+            .filter(|frame| *frame <= end)
+            .max()
+            .unwrap_or(0)
+    };
+    if copy_end <= copy_start {
+        return Ok(None);
+    }
+    Ok(Some(BridgePlan {
+        start,
+        end,
+        copy_start,
+        copy_end,
+    }))
+}
+
+fn choose_bridge_encoder(
+    preferred: EncoderKind,
+    source: Option<&VideoParameterSets>,
+    hardware: Option<&VideoParameterSets>,
+    software: Option<&VideoParameterSets>,
+) -> EncoderKind {
+    let matches = |candidate: Option<&VideoParameterSets>| matches!((source, candidate), (Some(source), Some(candidate)) if source.key() == candidate.key());
+    let alternate = match preferred {
+        EncoderKind::Hardware => EncoderKind::Software,
+        EncoderKind::Software => EncoderKind::Hardware,
+    };
+    let preferred_parameters = match preferred {
+        EncoderKind::Hardware => hardware,
+        EncoderKind::Software => software,
+    };
+    let alternate_parameters = match alternate {
+        EncoderKind::Hardware => hardware,
+        EncoderKind::Software => software,
+    };
+    if matches(preferred_parameters) {
+        preferred
+    } else if matches(alternate_parameters) {
+        alternate
+    } else {
+        preferred
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_bridge_piece(
+    edit: &EditList,
+    clip: &Clip,
+    input: &VideoInput,
+    start_frame: usize,
+    frame_count: usize,
+    encoder_kind: EncoderKind,
+    options: &RenderOptions,
+    serial_render: SerialRenderFn,
+    work_dir: &Path,
+    packet_inputs: &mut Vec<PacketMuxInput>,
+    rendered_reports: &mut Vec<RenderReport>,
+    tag: usize,
+) -> Result<usize> {
+    let mut child_edit = edit.clone();
+    child_edit.smart_render = None;
+    child_edit.project.audio_policy = AudioPolicy::Mute;
+    child_edit.project.output.encoder = encoder_kind;
+    // LosslessCut uses 1.2x for the same reason: the bridge is a second
+    // generation, so do not make it lower quality than the surrounding copy.
+    let source_bitrate = (input.bitrate_mbps * 1_000_000.0 * 1.2).round() as u32;
+    child_edit.project.output.bitrate = child_edit.project.output.bitrate.max(source_bitrate);
+    let mut child_clip = clip.clone();
+    child_clip.source_range.start = frame_time(
+        start_frame,
+        edit.project.output.fps.num,
+        edit.project.output.fps.den,
+    );
+    child_clip.source_range.duration = frame_time(
+        frame_count,
+        edit.project.output.fps.num,
+        edit.project.output.fps.den,
+    );
+    child_edit.tracks[0].clips = vec![child_clip];
+    render_child_edit(
+        &child_edit,
+        options,
+        serial_render,
+        work_dir,
+        packet_inputs,
+        rendered_reports,
+        tag,
+        frame_count,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_whole_clip(
+    edit: &EditList,
+    clip: &Clip,
+    options: &RenderOptions,
+    serial_render: SerialRenderFn,
+    work_dir: &Path,
+    packet_inputs: &mut Vec<PacketMuxInput>,
+    rendered_reports: &mut Vec<RenderReport>,
+    tag: usize,
+    continuous_audio: bool,
+) -> Result<usize> {
+    let mut child_edit = edit.clone();
+    child_edit.smart_render = None;
+    if continuous_audio {
+        child_edit.project.audio_policy = AudioPolicy::Mute;
+    }
+    child_edit.tracks[0].clips = vec![clip.clone()];
+    let frame_count = clip_output_frame_count(clip, edit.project.output.fps.fps());
+    render_child_edit(
+        &child_edit,
+        options,
+        serial_render,
+        work_dir,
+        packet_inputs,
+        rendered_reports,
+        tag,
+        frame_count,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_child_edit(
+    child_edit: &EditList,
+    options: &RenderOptions,
+    serial_render: SerialRenderFn,
+    work_dir: &Path,
+    packet_inputs: &mut Vec<PacketMuxInput>,
+    rendered_reports: &mut Vec<RenderReport>,
+    tag: usize,
+    expected_frames: usize,
+) -> Result<usize> {
+    let rendered_path = work_dir.join(format!("reencode-{tag}.mp4"));
+    let child_edit_path = work_dir.join(format!("reencode-{tag}.json"));
+    // Top-level tests may use RenderOptions::output_size_override with small
+    // synthetic frames. Validation happens before that override inside the
+    // recursive renderer, so the serialized child needs a schema-supported
+    // size; the override below restores the actual bridge dimensions before
+    // probing/rendering.
+    let mut serialized_edit = child_edit.clone();
+    if options.output_size_override.is_some() {
+        serialized_edit.project.output.width = 1920;
+        serialized_edit.project.output.height = 1080;
+    }
+    std::fs::write(
+        &child_edit_path,
+        serde_json::to_string_pretty(&serialized_edit)?,
+    )?;
+    let mut child_options = options.clone();
+    child_options.parallel_encode = false;
+    child_options.frames_png_dir = None;
+    rendered_reports.push(serial_render(
+        &child_edit_path,
+        &rendered_path,
+        &rendered_path,
+        &child_options,
+        None,
+    )?);
+    crate::input::mp4color::ensure_bt709_limited_colr(&rendered_path).with_context(|| {
+        format!(
+            "write deterministic BT.709 color metadata to smart-render segment {}",
+            rendered_path.display()
+        )
+    })?;
+    packet_inputs.push(PacketMuxInput::open(&rendered_path)?);
+    let index = packet_inputs.len() - 1;
+    let actual = packet_inputs[index].video_track().sample_count();
+    if actual != expected_frames {
+        bail!("bridge piece has {actual} frames, expected {expected_frames}");
+    }
+    Ok(index)
+}
+
+fn frame_time(frames: usize, fps_num: u32, fps_den: u32) -> RationalTime {
+    RationalTime::new(frames as i64 * i64::from(fps_den), i64::from(fps_num))
+}
+
+fn rendered_packet_segment(input: usize, frame_count: usize) -> PacketCopySegment {
+    PacketCopySegment {
+        input,
+        video_first: 0,
+        video_count: frame_count,
+        audio_first: None,
+        audio_count: 0,
+        inject_video_parameter_sets: true,
+    }
+}
+
+fn encode_continuous_audio(timeline: &AudioTimeline, path: &Path) -> Result<()> {
+    let mut encoder = AacEncoder::new(
+        path,
+        AacEncoderSettings {
+            sample_rate: AUDIO_SAMPLE_RATE,
+            channels: AUDIO_CHANNELS,
+            bitrate: AAC_BITRATE,
+        },
+    )?;
+    let chunk_frames = AUDIO_SAMPLE_RATE as usize / 2;
+    let chunk_len = chunk_frames * timeline.channels as usize;
+    for chunk in timeline.samples.chunks(chunk_len.max(1)) {
+        encoder.write_pcm(chunk)?;
+    }
+    encoder.finalize()?;
+    Ok(())
 }
 
 /// Encode one black frame with the exact output settings and return the H.264
@@ -249,13 +623,17 @@ pub(crate) fn probe_output_profile(gpu: &Gpu, edit: &EditList, work_dir: &Path) 
         gpu,
         &probe_path,
         &Nv12EncoderSettings {
-            codec: "h264".into(),
+            codec: match output.codec {
+                hl_editlist::Codec::H264 => "h264",
+                hl_editlist::Codec::Hevc => "hevc",
+            }
+            .into(),
             width: output.width,
             height: output.height,
             fps_num: output.fps.num,
             fps_den: output.fps.den,
             bitrate: output.bitrate,
-            use_hardware: output.encoder == hl_editlist::EncoderKind::Hardware,
+            use_hardware: output.encoder == EncoderKind::Hardware,
         },
     )?;
     encoder.write_nv12_bytes(&vec![
@@ -271,20 +649,25 @@ fn probe_reencode_parameters(
     gpu: &Gpu,
     edit: &EditList,
     work_dir: &Path,
-) -> Result<crate::packetmux::H264ParameterSets> {
+    encoder_kind: EncoderKind,
+) -> Result<VideoParameterSets> {
     let output = &edit.project.output;
-    let probe_path = work_dir.join("encoder-probe.mp4");
+    let probe_path = work_dir.join(format!("encoder-probe-{encoder_kind:?}.mp4"));
     let mut encoder = Nv12Encoder::new(
         gpu,
         &probe_path,
         &Nv12EncoderSettings {
-            codec: "h264".into(),
+            codec: match output.codec {
+                hl_editlist::Codec::H264 => "h264",
+                hl_editlist::Codec::Hevc => "hevc",
+            }
+            .into(),
             width: output.width,
             height: output.height,
             fps_num: output.fps.num,
             fps_den: output.fps.den,
             bitrate: output.bitrate,
-            use_hardware: output.encoder == hl_editlist::EncoderKind::Hardware,
+            use_hardware: encoder_kind == EncoderKind::Hardware,
         },
     )?;
     encoder.write_nv12_bytes(&vec![
@@ -294,8 +677,8 @@ fn probe_reencode_parameters(
     encoder.finalize()?;
     let probe = PacketMuxInput::open(&probe_path)?;
     probe
-        .h264_parameter_sets()?
-        .ok_or_else(|| anyhow!("platform output encoder did not produce H.264"))
+        .video_parameter_sets()?
+        .ok_or_else(|| anyhow!("platform output encoder did not produce H.264/HEVC parameters"))
 }
 
 fn copy_segment_for_clip(
@@ -304,12 +687,35 @@ fn copy_segment_for_clip(
     input_index: usize,
     clip: &Clip,
     audio_policy: AudioPolicy,
+    include_audio: bool,
 ) -> Result<PacketCopySegment> {
     let fps = input.fps;
     let first = (clip.source_range.start.seconds() * fps).round() as usize;
     let count = (clip.source_range.duration.seconds() * fps).round() as usize;
+    copy_segment_for_frames(
+        input,
+        packet_input,
+        input_index,
+        first,
+        count,
+        include_audio,
+        audio_policy,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn copy_segment_for_frames(
+    input: &VideoInput,
+    packet_input: &PacketMuxInput,
+    input_index: usize,
+    first: usize,
+    count: usize,
+    include_audio: bool,
+    audio_policy: AudioPolicy,
+) -> Result<PacketCopySegment> {
+    let fps = input.fps;
     if first + count > input.frame_count || count == 0 {
-        bail!("copy range {} + {count} exceeds input frames", first);
+        bail!("copy range {first} + {count} exceeds input frames");
     }
     let decode_first = input.presentation_to_decode(first);
     let decode_end = input.presentation_to_decode(first + count - 1);
@@ -317,7 +723,7 @@ fn copy_segment_for_clip(
         bail!("copy range is reordered and cannot be represented as one decode range");
     }
     let video_count = decode_end + 1 - decode_first;
-    let (audio_first, audio_count) = if audio_policy == AudioPolicy::Keep {
+    let (audio_first, audio_count) = if include_audio && audio_policy == AudioPolicy::Keep {
         match packet_input.audio_track() {
             Some(track) => audio_range(track, first as f64 / fps, (first + count) as f64 / fps),
             None => (None, 0),
@@ -331,7 +737,7 @@ fn copy_segment_for_clip(
         video_count,
         audio_first,
         audio_count,
-        inject_h264_parameter_sets: false,
+        inject_video_parameter_sets: false,
     })
 }
 

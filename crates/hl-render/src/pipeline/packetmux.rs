@@ -7,9 +7,9 @@ use cliptrim_media::export::sample_table::{self, Mp4SampleTable, Mp4SampleTrack}
 use cliptrim_media::native::mp4::{self, Mp4Header};
 use shiguredo_mp4::boxes::{
     Brand, Co64Box, CttsBox, CttsEntry, DinfBox, EdtsBox, ElstBox, ElstEntry, FtypBox, HdlrBox,
-    MdhdBox, MdiaBox, MediaHeader, MinfBox, MoovBox, MvhdBox, SampleEntry, SmhdBox, StblBox,
-    StcoBox, StscBox, StscEntry, StsdBox, StssBox, StszBox, SttsBox, TkhdBox, TrakBox, UnknownBox,
-    VmhdBox,
+    Hvc1Box, MdhdBox, MdiaBox, MediaHeader, MinfBox, MoovBox, MvhdBox, SampleEntry, SmhdBox,
+    StblBox, StcoBox, StscBox, StscEntry, StsdBox, StssBox, StszBox, SttsBox, TkhdBox, TrakBox,
+    UnknownBox, VmhdBox,
 };
 use shiguredo_mp4::{BoxSize, BoxType, Either, Encode, FixedPointNumber, Mp4FileTime};
 
@@ -20,7 +20,7 @@ pub struct PacketMuxInput {
     path: PathBuf,
     header: Mp4Header,
     table: Mp4SampleTable,
-    video_trak: usize,
+    video_trak: Option<usize>,
     audio_trak: Option<usize>,
 }
 
@@ -42,7 +42,9 @@ impl PacketMuxInput {
                 _ => {}
             }
         }
-        let video_trak = video_trak.ok_or_else(|| anyhow!("no video track: {}", path.display()))?;
+        if video_trak.is_none() && audio_trak.is_none() {
+            bail!("no video or audio track: {}", path.display());
+        }
         Ok(Self {
             path,
             header,
@@ -57,7 +59,7 @@ impl PacketMuxInput {
     }
 
     pub fn video_track(&self) -> &Mp4SampleTrack {
-        &self.table.tracks[self.video_trak]
+        &self.table.tracks[self.video_trak.expect("packet input has no video track")]
     }
 
     pub fn audio_track(&self) -> Option<&Mp4SampleTrack> {
@@ -65,7 +67,7 @@ impl PacketMuxInput {
     }
 
     pub fn video_sample_entry(&self) -> &SampleEntry {
-        &self.header.moov.trak_boxes[self.video_trak]
+        &self.header.moov.trak_boxes[self.video_trak.expect("packet input has no video track")]
             .mdia_box
             .minf_box
             .stbl_box
@@ -85,20 +87,39 @@ impl PacketMuxInput {
     }
 
     pub fn h264_parameter_sets(&self) -> Result<Option<H264ParameterSets>> {
-        let Some(SampleEntry::Avc1(avc1)) = self
+        match self.video_parameter_sets()? {
+            Some(VideoParameterSets::H264(sets)) => Ok(Some(sets)),
+            _ => Ok(None),
+        }
+    }
+
+    pub fn video_parameter_sets(&self) -> Result<Option<VideoParameterSets>> {
+        let Some(video_trak) = self.video_trak else {
+            return Ok(None);
+        };
+        let Some(entry) = self
             .header
             .moov
             .trak_boxes
-            .get(self.video_trak)
+            .get(video_trak)
             .and_then(|trak| trak.mdia_box.minf_box.stbl_box.stsd_box.entries.first())
         else {
             return Ok(None);
         };
-        Ok(Some(H264ParameterSets {
-            sps: avc1.avcc_box.sps_list.clone(),
-            pps: avc1.avcc_box.pps_list.clone(),
-            length_size: usize::from(avc1.avcc_box.length_size_minus_one.get()) + 1,
-        }))
+        match entry {
+            SampleEntry::Avc1(avc1) => Ok(Some(VideoParameterSets::H264(H264ParameterSets {
+                sps: avc1.avcc_box.sps_list.clone(),
+                pps: avc1.avcc_box.pps_list.clone(),
+                length_size: usize::from(avc1.avcc_box.length_size_minus_one.get()) + 1,
+            }))),
+            SampleEntry::Hev1(hev1) => Ok(Some(VideoParameterSets::Hevc(
+                HevcParameterSets::from_hvcc(&hev1.hvcc_box),
+            ))),
+            SampleEntry::Hvc1(hvc1) => Ok(Some(VideoParameterSets::Hevc(
+                HevcParameterSets::from_hvcc(&hvc1.hvcc_box),
+            ))),
+            _ => Ok(None),
+        }
     }
 
     pub fn video_profile_name(&self) -> String {
@@ -143,6 +164,68 @@ impl H264ParameterSets {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HevcParameterSets {
+    pub nalus: Vec<Vec<u8>>,
+    pub length_size: usize,
+}
+
+impl HevcParameterSets {
+    fn from_hvcc(hvcc: &shiguredo_mp4::boxes::HvccBox) -> Self {
+        let mut nalus = Vec::new();
+        for array in &hvcc.nalu_arrays {
+            nalus.extend(array.nalus.iter().cloned());
+        }
+        Self {
+            nalus,
+            length_size: usize::from(hvcc.length_size_minus_one.get()) + 1,
+        }
+    }
+
+    pub fn length_prefixed(&self) -> Result<Vec<u8>> {
+        if self.length_size != 4 {
+            bail!("HEVC parameter injection currently requires 4-byte NAL lengths");
+        }
+        let mut out = Vec::new();
+        for nalu in &self.nalus {
+            out.extend_from_slice(&(nalu.len() as u32).to_be_bytes());
+            out.extend_from_slice(nalu);
+        }
+        Ok(out)
+    }
+
+    pub fn hvcc_key(&self) -> Vec<u8> {
+        let mut key = Vec::new();
+        for nalu in &self.nalus {
+            key.extend_from_slice(&(nalu.len() as u32).to_be_bytes());
+            key.extend_from_slice(nalu);
+        }
+        key
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VideoParameterSets {
+    H264(H264ParameterSets),
+    Hevc(HevcParameterSets),
+}
+
+impl VideoParameterSets {
+    pub fn length_prefixed(&self) -> Result<Vec<u8>> {
+        match self {
+            Self::H264(sets) => sets.length_prefixed(),
+            Self::Hevc(sets) => sets.length_prefixed(),
+        }
+    }
+
+    pub fn key(&self) -> Vec<u8> {
+        match self {
+            Self::H264(sets) => sets.avcc_key(),
+            Self::Hevc(sets) => sets.hvcc_key(),
+        }
+    }
+}
+
 /// A contiguous compressed packet range in one input.
 #[derive(Clone, Debug)]
 pub struct PacketCopySegment {
@@ -151,10 +234,20 @@ pub struct PacketCopySegment {
     pub video_count: usize,
     pub audio_first: Option<usize>,
     pub audio_count: usize,
-    /// Prefix this segment's first packet with its own SPS/PPS. This is used
-    /// only for concatenating independently encoded H.264 segments, never for
-    /// lossless smart-copy verification.
-    pub inject_h264_parameter_sets: bool,
+    /// Prefix this segment's first packet with its own codec parameter sets.
+    /// This is used only for concatenating independently encoded segments,
+    /// never for lossless smart-copy verification.
+    pub inject_video_parameter_sets: bool,
+}
+
+/// A contiguous compressed audio packet range. Unlike [`PacketCopySegment`],
+/// this is independent of video segment boundaries, so one continuously encoded
+/// AAC stream can accompany a video track assembled from several GOP pieces.
+#[derive(Clone, Debug)]
+pub struct PacketAudioCopySegment {
+    pub input: usize,
+    pub audio_first: usize,
+    pub audio_count: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -202,10 +295,52 @@ impl TrackOut {
 }
 
 /// Concatenate compressed packets into a non-fragmented MP4. Video is always
-/// present. Audio is present only when every segment supplies it.
+/// present. Audio is present only when every segment supplies it. This is the
+/// compatibility form whose audio ranges travel inside each video segment.
 pub fn mux_copy_segments(
     inputs: &[PacketMuxInput],
     segments: &[PacketCopySegment],
+    output_path: &Path,
+    require_single_video_description: bool,
+) -> Result<PacketMuxReport> {
+    if segments.is_empty() {
+        bail!("packet mux needs at least one segment");
+    }
+    let has_audio = segments[0].audio_first.is_some();
+    if segments
+        .iter()
+        .any(|s| s.audio_first.is_some() != has_audio)
+    {
+        bail!("packet mux segments disagree about audio presence");
+    }
+    let audio_segments: Vec<_> = if has_audio {
+        segments
+            .iter()
+            .map(|segment| PacketAudioCopySegment {
+                input: segment.input,
+                audio_first: segment.audio_first.expect("checked audio presence"),
+                audio_count: segment.audio_count,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    mux_copy_segments_with_audio(
+        inputs,
+        segments,
+        &audio_segments,
+        output_path,
+        require_single_video_description,
+    )
+}
+
+/// Concatenate video packet ranges while taking audio from independent packet
+/// ranges. The audio ranges may come from a different input and do not have to
+/// align with GOP or video segment boundaries.
+pub fn mux_copy_segments_with_audio(
+    inputs: &[PacketMuxInput],
+    segments: &[PacketCopySegment],
+    audio_segments: &[PacketAudioCopySegment],
     output_path: &Path,
     require_single_video_description: bool,
 ) -> Result<PacketMuxReport> {
@@ -220,13 +355,15 @@ pub fn mux_copy_segments(
             bail!("packet mux video segments must not be empty");
         }
     }
-    let has_audio = segments[0].audio_first.is_some();
-    if segments
-        .iter()
-        .any(|s| s.audio_first.is_some() != has_audio)
-    {
-        bail!("packet mux segments disagree about audio presence");
+    for segment in audio_segments {
+        if segment.input >= inputs.len() {
+            bail!("audio segment references missing input {}", segment.input);
+        }
+        if segment.audio_count == 0 {
+            bail!("packet mux audio segments must not be empty");
+        }
     }
+    let has_audio = !audio_segments.is_empty();
 
     let video_entries = collect_entries(inputs, segments, true)?;
     if require_single_video_description && video_entries.len() != 1 {
@@ -245,9 +382,9 @@ pub fn mux_copy_segments(
 
     let mut tracks = vec![video];
     if has_audio {
-        let audio_entries = collect_entries(inputs, segments, false)?;
+        let audio_entries = collect_audio_entries(inputs, audio_segments)?;
         let audio_timescale = lcm_timescale(
-            &segments
+            &audio_segments
                 .iter()
                 .map(|s| {
                     inputs[s.input]
@@ -259,7 +396,7 @@ pub fn mux_copy_segments(
         )?;
         tracks.push(build_audio_track(
             inputs,
-            segments,
+            audio_segments,
             audio_timescale,
             &audio_entries,
         )?);
@@ -295,7 +432,7 @@ pub fn whole_file_segments(inputs: &[PacketMuxInput]) -> Vec<PacketCopySegment> 
                 .audio_track()
                 .map(|track| track.sample_count())
                 .unwrap_or(0),
-            inject_h264_parameter_sets: false,
+            inject_video_parameter_sets: false,
         })
         .collect()
 }
@@ -315,22 +452,32 @@ pub fn mux_whole_files(
     )
 }
 
+fn canonical_video_sample_entry(entry: &SampleEntry) -> SampleEntry {
+    match entry {
+        // FFmpeg's MOV demuxer does not reliably expose packets whose sample
+        // description alternates between hev1 and hvc1. The two entry layouts
+        // are identical; when the source hev1 entry carries a non-empty hvcC,
+        // represent it as hvc1 in our output so all HEVC descriptions have the
+        // same coding type while retaining their distinct decoder configuration.
+        SampleEntry::Hev1(hev1) => SampleEntry::Hvc1(Hvc1Box {
+            visual: hev1.visual.clone(),
+            hvcc_box: hev1.hvcc_box.clone(),
+            unknown_boxes: hev1.unknown_boxes.clone(),
+        }),
+        other => other.clone(),
+    }
+}
+
 fn collect_entries(
     inputs: &[PacketMuxInput],
     segments: &[PacketCopySegment],
     video: bool,
 ) -> Result<Vec<EntryRef>> {
+    debug_assert!(video);
     let mut entries: Vec<EntryRef> = Vec::new();
     for segment in segments {
         let input = &inputs[segment.input];
-        let entry = if video {
-            input.video_sample_entry().clone()
-        } else {
-            input
-                .audio_sample_entry()
-                .ok_or_else(|| anyhow!("segment input has no audio sample entry"))?
-                .clone()
-        };
+        let entry = canonical_video_sample_entry(input.video_sample_entry());
         let key = entry
             .encode_to_vec()
             .map_err(|e| anyhow!("encode sample entry for comparison: {e}"))?;
@@ -340,6 +487,30 @@ fn collect_entries(
     }
     if entries.is_empty() {
         bail!("no sample descriptions collected");
+    }
+    Ok(entries)
+}
+
+fn collect_audio_entries(
+    inputs: &[PacketMuxInput],
+    segments: &[PacketAudioCopySegment],
+) -> Result<Vec<EntryRef>> {
+    let mut entries: Vec<EntryRef> = Vec::new();
+    for segment in segments {
+        let input = &inputs[segment.input];
+        let entry = input
+            .audio_sample_entry()
+            .ok_or_else(|| anyhow!("segment input has no audio sample entry"))?
+            .clone();
+        let key = entry
+            .encode_to_vec()
+            .map_err(|e| anyhow!("encode audio sample entry for comparison: {e}"))?;
+        if !entries.iter().any(|existing| existing.key == key) {
+            entries.push(EntryRef { entry, key });
+        }
+    }
+    if entries.is_empty() {
+        bail!("no audio sample descriptions collected");
     }
     Ok(entries)
 }
@@ -401,8 +572,7 @@ fn build_video_track(
         if segment.video_first + segment.video_count > track.sample_count() {
             bail!("video segment range exceeds input sample count");
         }
-        let input_key = input
-            .video_sample_entry()
+        let input_key = canonical_video_sample_entry(input.video_sample_entry())
             .encode_to_vec()
             .map_err(|e| anyhow!("encode video sample entry: {e}"))?;
         let description_index = entries
@@ -450,9 +620,9 @@ fn build_video_track(
                 "video segment is not a closed presentation range (presentation {presentation_span}, decode {decode_span})"
             );
         }
-        let injection = if segment.inject_h264_parameter_sets {
+        let injection = if segment.inject_video_parameter_sets {
             input
-                .h264_parameter_sets()?
+                .video_parameter_sets()?
                 .map(|sets| sets.length_prefixed())
                 .transpose()?
                 .unwrap_or_default()
@@ -497,7 +667,9 @@ fn build_video_track(
     let first_input = segments[0].input;
     Ok(TrackOut {
         input: first_input,
-        trak_index: inputs[first_input].video_trak,
+        trak_index: inputs[first_input]
+            .video_trak
+            .expect("video segment input has no video track"),
         timescale: output_timescale,
         is_video: true,
         samples,
@@ -507,7 +679,7 @@ fn build_video_track(
 
 fn build_audio_track(
     inputs: &[PacketMuxInput],
-    segments: &[PacketCopySegment],
+    segments: &[PacketAudioCopySegment],
     output_timescale: u32,
     entries: &[EntryRef],
 ) -> Result<TrackOut> {
@@ -524,9 +696,7 @@ fn build_audio_track(
                 input.path.display()
             );
         }
-        let first = segment
-            .audio_first
-            .ok_or_else(|| anyhow!("segment is missing an audio range"))?;
+        let first = segment.audio_first;
         if first + segment.audio_count > track.sample_count() {
             bail!("audio segment range exceeds input sample count");
         }
@@ -615,8 +785,9 @@ pub(crate) fn validate_packet_output(
             "-v",
             "error",
             "-count_packets",
+            "-count_frames",
             "-show_entries",
-            "stream=codec_type,nb_read_packets,duration",
+            "stream=codec_type,nb_read_packets,nb_read_frames,duration",
             "-of",
             "json",
         ])
@@ -660,6 +831,16 @@ pub(crate) fn validate_packet_output(
     if packets != expected_frames {
         bail!("parallel output video packet count {packets} != expected {expected_frames}");
     }
+    let decoded_frames = videos[0]
+        .get("nb_read_frames")
+        .and_then(|value| value.as_str())
+        .and_then(|value| value.parse::<usize>().ok())
+        .ok_or_else(|| anyhow!("ffprobe did not report a decoded video frame count"))?;
+    if decoded_frames != expected_frames {
+        bail!(
+            "parallel output decoded video frame count {decoded_frames} != expected {expected_frames}"
+        );
+    }
     let duration = videos[0]
         .get("duration")
         .and_then(|value| value.as_str())
@@ -669,6 +850,22 @@ pub(crate) fn validate_packet_output(
     if (duration - expected_duration).abs() > 0.12 {
         bail!("parallel output duration {duration:.6}s != expected {expected_duration:.6}s");
     }
+    if expect_audio {
+        let audio_duration = audios[0]
+            .get("duration")
+            .and_then(|value| value.as_str())
+            .and_then(|value| value.parse::<f64>().ok())
+            .ok_or_else(|| anyhow!("ffprobe did not report an audio duration"))?;
+        if (audio_duration - expected_duration).abs() > 0.12 {
+            bail!(
+                "parallel output audio duration {audio_duration:.6}s != expected {expected_duration:.6}s"
+            );
+        }
+    }
+    // `ffprobe -count_frames` is already a full decoder pass over the
+    // output. Do not pay for a second ffmpeg decode here: GOP-bridge outputs
+    // are validated end-to-end, but validation must not dominate the time saved
+    // by packet copying.
     Ok(())
 }
 
@@ -787,6 +984,7 @@ fn write_file(
     let mut position = ftyp_bytes.len() as u64 + header_len;
     let mut chunk_list: Vec<Vec<(u64, u32, u32)>> = tracks.iter().map(|_| Vec::new()).collect();
     let mut last_track = None;
+    let mut last_description = vec![None::<u32>; tracks.len()];
     let mut buffer = vec![0u8; 256 * 1024];
     for item in &schedule {
         let track_index = item.track;
@@ -794,9 +992,12 @@ fn write_file(
         if sample.output_size <= 0 || sample.source_size < 0 {
             bail!("packet mux encountered a non-positive sample size");
         }
-        if last_track != Some(track_index) {
+        if last_track != Some(track_index)
+            || last_description[track_index] != Some(sample.description_index)
+        {
             chunk_list[track_index].push((position, 0, sample.description_index));
             last_track = Some(track_index);
+            last_description[track_index] = Some(sample.description_index);
         }
         if !sample.prefix.is_empty() {
             output.write_all(&sample.prefix)?;

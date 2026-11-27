@@ -1,27 +1,114 @@
-use std::mem::ManuallyDrop;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
 use windows::Win32::Foundation::PROPERTYKEY;
-use windows::Win32::Foundation::RECT;
+use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, PSCreateMemoryPropertyStore};
-use windows::core::Interface;
+use windows::core::{Interface, PCSTR};
 
 use crate::gpu::Gpu;
 
 pub struct Nv12Converter {
-    video_device: ID3D11VideoDevice,
-    video_context: ID3D11VideoContext1,
-    enumerator: ID3D11VideoProcessorEnumerator,
-    processor: ID3D11VideoProcessor,
-    input_view: ID3D11VideoProcessorInputView,
-    _src: (u32, u32),
+    shader: ID3D11ComputeShader,
+    sampler: ID3D11SamplerState,
+    constants: ID3D11Buffer,
+    input_srv: ID3D11ShaderResourceView,
+    src: (u32, u32),
     dst: (u32, u32),
+}
+
+const CONVERT_SHADER: &str = r#"
+cbuffer ConvertParams : register(b0) {
+    float4 src_size;
+    float4 dst_size; // width, height, source pixels per output x/y
+};
+
+Texture2D<float4> src_texture : register(t0);
+RWTexture2D<float> dst_y : register(u0);
+RWTexture2D<float2> dst_uv : register(u1);
+SamplerState linear_sampler : register(s0);
+
+float3 rgb_to_bt709_limited(float3 rgb) {
+    rgb = saturate(rgb);
+    float y = dot(rgb, float3(0.2126, 0.7152, 0.0722));
+    float cb = (rgb.b - y) / 1.8556;
+    float cr = (rgb.r - y) / 1.5748;
+    return float3(
+        (16.0 + 219.0 * y) / 255.0,
+        (128.0 + 224.0 * cb) / 255.0,
+        (128.0 + 224.0 * cr) / 255.0);
+}
+
+float3 sample_bilinear(float2 normalized) {
+    return src_texture.SampleLevel(linear_sampler, normalized, 0).rgb;
+}
+
+float overlap1(float a0, float a1, float b0, float b1) {
+    return max(min(a1, b1) - max(a0, b0), 0.0);
+}
+
+float3 sample_area(float2 normalized) {
+    float2 scale = dst_size.zw;
+    if (scale.x <= 1.0 && scale.y <= 1.0) {
+        return sample_bilinear(normalized);
+    }
+    float2 center = normalized * src_size.xy;
+    float2 lo = center - 0.5 * scale;
+    float2 hi = center + 0.5 * scale;
+    int x0 = max((int)floor(lo.x), 0);
+    int y0 = max((int)floor(lo.y), 0);
+    int x1 = min((int)ceil(hi.x), (int)src_size.x);
+    int y1 = min((int)ceil(hi.y), (int)src_size.y);
+    float3 acc = float3(0.0, 0.0, 0.0);
+    float weight_sum = 0.0;
+    [loop]
+    for (int y = y0; y < y1; y++) {
+        float wy = overlap1(lo.y, hi.y, (float)y, (float)(y + 1));
+        [loop]
+        for (int x = x0; x < x1; x++) {
+            float wx = overlap1(lo.x, hi.x, (float)x, (float)(x + 1));
+            float w = wx * wy;
+            acc += src_texture.Load(int3(x, y, 0)).rgb * w;
+            weight_sum += w;
+        }
+    }
+    return weight_sum > 0.0 ? acc / weight_sum : sample_bilinear(normalized);
+}
+
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    uint width;
+    uint height;
+    dst_y.GetDimensions(width, height);
+    if (id.x < width && id.y < height) {
+        float2 normalized = (float2(id.xy) + 0.5) / float2(width, height);
+        float3 yuv = rgb_to_bt709_limited(sample_area(normalized));
+        dst_y[id.xy] = yuv.x;
+    }
+    uint uv_width;
+    uint uv_height;
+    dst_uv.GetDimensions(uv_width, uv_height);
+    if (id.x < uv_width && id.y < uv_height) {
+        // MPEG-style 4:2:0 chroma siting: horizontally co-sited with the
+        // left luma column and vertically centered between the two lines.
+        float2 normalized = float2(
+            (2.0 * id.x + 0.5) / width,
+            (2.0 * id.y + 1.0) / height);
+        float3 yuv = rgb_to_bt709_limited(sample_area(normalized));
+        dst_uv[id.xy] = yuv.yz;
+    }
+}
+"#;
+
+#[repr(C)]
+struct ConvertConstants {
+    src_size: [f32; 4],
+    dst_size: [f32; 4],
 }
 
 impl Nv12Converter {
@@ -32,94 +119,42 @@ impl Nv12Converter {
         dst: (u32, u32),
     ) -> Result<Self> {
         unsafe {
-            let video_device: ID3D11VideoDevice =
-                gpu.device().cast().context("no ID3D11VideoDevice")?;
-            let video_context: ID3D11VideoContext1 = gpu
-                .context()
-                .cast::<ID3D11VideoContext>()
-                .and_then(|c| c.cast::<ID3D11VideoContext1>())
-                .context("no ID3D11VideoContext1")?;
-            let desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
-                InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
-                InputFrameRate: DXGI_RATIONAL {
-                    Numerator: 60,
-                    Denominator: 1,
-                },
-                InputWidth: src.0,
-                InputHeight: src.1,
-                OutputFrameRate: DXGI_RATIONAL {
-                    Numerator: 60,
-                    Denominator: 1,
-                },
-                OutputWidth: dst.0,
-                OutputHeight: dst.1,
-                Usage: D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
+            let shader = compile_convert_shader(&gpu.device())?;
+            let mut input_srv = None;
+            gpu.device()
+                .CreateShaderResourceView(input, None, Some(&mut input_srv))
+                .context("create FP16 conversion input SRV")?;
+            let sampler_desc = D3D11_SAMPLER_DESC {
+                Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+                AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+                AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+                AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+                ComparisonFunc: D3D11_COMPARISON_NEVER,
+                MaxLOD: f32::MAX,
+                ..Default::default()
             };
-            let enumerator = video_device
-                .CreateVideoProcessorEnumerator(&desc)
-                .context("CreateVideoProcessorEnumerator")?;
-            let in_caps = enumerator
-                .CheckVideoProcessorFormat(DXGI_FORMAT_R16G16B16A16_FLOAT)
-                .context("check FP16 video-processor input")?;
-            if in_caps & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT.0 as u32 == 0 {
-                bail!("video processor does not accept R16G16B16A16_FLOAT input");
-            }
-            let out_caps = enumerator
-                .CheckVideoProcessorFormat(DXGI_FORMAT_NV12)
-                .context("check NV12 video-processor output")?;
-            if out_caps & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT.0 as u32 == 0 {
-                bail!("video processor does not write NV12 output");
-            }
-            let processor = video_device
-                .CreateVideoProcessor(&enumerator, 0)
-                .context("CreateVideoProcessor")?;
-            let view_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
-                FourCC: 0,
-                ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
-                Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
-                    Texture2D: D3D11_TEX2D_VPIV {
-                        MipSlice: 0,
-                        ArraySlice: 0,
-                    },
-                },
+            let mut sampler = None;
+            gpu.device()
+                .CreateSamplerState(&sampler_desc, Some(&mut sampler))
+                .context("create conversion sampler")?;
+            let constant_desc = D3D11_BUFFER_DESC {
+                ByteWidth: size_of::<ConvertConstants>() as u32,
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+                StructureByteStride: 0,
             };
-            let mut input_view = None;
-            video_device
-                .CreateVideoProcessorInputView(
-                    input,
-                    &enumerator,
-                    &view_desc,
-                    Some(&mut input_view),
-                )
-                .context("CreateVideoProcessorInputView(FP16)")?;
-            let input_view = input_view.ok_or_else(|| anyhow!("no FP16 input view"))?;
-            video_context.VideoProcessorSetStreamFrameFormat(
-                &processor,
-                0,
-                D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
-            );
-            video_context.VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
-            video_context.VideoProcessorSetStreamColorSpace1(
-                &processor,
-                0,
-                DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709,
-            );
-            video_context.VideoProcessorSetOutputColorSpace1(
-                &processor,
-                DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
-            );
-            let src_rect = rect(src);
-            let dst_rect = rect(dst);
-            video_context.VideoProcessorSetStreamSourceRect(&processor, 0, true, Some(&src_rect));
-            video_context.VideoProcessorSetStreamDestRect(&processor, 0, true, Some(&dst_rect));
-            video_context.VideoProcessorSetOutputTargetRect(&processor, true, Some(&dst_rect));
+            let mut constants = None;
+            gpu.device()
+                .CreateBuffer(&constant_desc, None, Some(&mut constants))
+                .context("create conversion constant buffer")?;
             Ok(Self {
-                video_device,
-                video_context,
-                enumerator,
-                processor,
-                input_view,
-                _src: src,
+                shader,
+                sampler: sampler.ok_or_else(|| anyhow!("no conversion sampler"))?,
+                constants: constants.ok_or_else(|| anyhow!("no conversion constants"))?,
+                input_srv: input_srv.ok_or_else(|| anyhow!("no FP16 conversion input SRV"))?,
+                src,
                 dst,
             })
         }
@@ -130,21 +165,47 @@ impl Nv12Converter {
         // silently rewrites queued frames (the synthetic barcode test catches
         // this), so each frame gets a fresh surface. Nv12Encoder drops them as
         // sink-writer statistics report completion, bounding live memory.
-        let (output, output_view) = self.create_surface(gpu)?;
+        let (output, y_uav, uv_uav) = self.create_surface(gpu)?;
+        let constants = ConvertConstants {
+            src_size: [
+                self.src.0 as f32,
+                self.src.1 as f32,
+                1.0 / self.src.0 as f32,
+                1.0 / self.src.1 as f32,
+            ],
+            dst_size: [
+                self.dst.0 as f32,
+                self.dst.1 as f32,
+                self.src.0 as f32 / self.dst.0 as f32,
+                self.src.1 as f32 / self.dst.1 as f32,
+            ],
+        };
         unsafe {
-            let mut stream = D3D11_VIDEO_PROCESSOR_STREAM {
-                Enable: true.into(),
-                pInputSurface: ManuallyDrop::new(Some(self.input_view.clone())),
-                ..Default::default()
-            };
-            let result = self.video_context.VideoProcessorBlt(
-                &self.processor,
-                &output_view,
+            gpu.context().UpdateSubresource(
+                &self.constants,
                 0,
-                std::slice::from_ref(&stream),
+                None,
+                (&constants as *const ConvertConstants).cast(),
+                0,
+                0,
             );
-            ManuallyDrop::drop(&mut stream.pInputSurface);
-            result.context("VideoProcessorBlt RGBA16F -> NV12")?;
+            gpu.context().CSSetShader(&self.shader, None);
+            gpu.context()
+                .CSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
+            gpu.context()
+                .CSSetShaderResources(0, Some(&[Some(self.input_srv.clone())]));
+            gpu.context()
+                .CSSetConstantBuffers(0, Some(&[Some(self.constants.clone())]));
+            let uavs = [Some(y_uav), Some(uv_uav)];
+            gpu.context()
+                .CSSetUnorderedAccessViews(0, 2, Some(uavs.as_ptr()), None);
+            gpu.context()
+                .Dispatch(self.dst.0.div_ceil(8), self.dst.1.div_ceil(8), 1);
+            let none_uavs: [Option<ID3D11UnorderedAccessView>; 2] = [None, None];
+            gpu.context()
+                .CSSetUnorderedAccessViews(0, 2, Some(none_uavs.as_ptr()), None);
+            let none_srvs: [Option<ID3D11ShaderResourceView>; 1] = [None];
+            gpu.context().CSSetShaderResources(0, Some(&none_srvs));
         }
         Ok(output)
     }
@@ -152,7 +213,11 @@ impl Nv12Converter {
     fn create_surface(
         &self,
         gpu: &Gpu,
-    ) -> Result<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)> {
+    ) -> Result<(
+        ID3D11Texture2D,
+        ID3D11UnorderedAccessView,
+        ID3D11UnorderedAccessView,
+    )> {
         unsafe {
             let desc = D3D11_TEXTURE2D_DESC {
                 Width: self.dst.0,
@@ -165,7 +230,7 @@ impl Nv12Converter {
                     Quality: 0,
                 },
                 Usage: D3D11_USAGE_DEFAULT,
-                BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_VIDEO_ENCODER.0) as u32,
+                BindFlags: (D3D11_BIND_UNORDERED_ACCESS.0 | D3D11_BIND_VIDEO_ENCODER.0) as u32,
                 CPUAccessFlags: 0,
                 MiscFlags: 0,
             };
@@ -174,36 +239,82 @@ impl Nv12Converter {
                 .CreateTexture2D(&desc, None, Some(&mut output))
                 .context("create NV12 encoder texture")?;
             let output = output.ok_or_else(|| anyhow!("no NV12 encoder texture"))?;
-            let view_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
-                ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
-                Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
-                    Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
-                },
-            };
-            let mut output_view = None;
-            self.video_device
-                .CreateVideoProcessorOutputView(
-                    &output,
-                    &self.enumerator,
-                    &view_desc,
-                    Some(&mut output_view),
-                )
-                .context("CreateVideoProcessorOutputView(NV12)")?;
-            Ok((
-                output,
-                output_view.ok_or_else(|| anyhow!("no NV12 output view"))?,
-            ))
+            let y_uav = create_plane_uav(gpu, &output, DXGI_FORMAT_R8_UNORM)?;
+            let uv_uav = create_plane_uav(gpu, &output, DXGI_FORMAT_R8G8_UNORM)?;
+            Ok((output, y_uav, uv_uav))
         }
     }
 }
 
-fn rect((w, h): (u32, u32)) -> RECT {
-    RECT {
-        left: 0,
-        top: 0,
-        right: w as i32,
-        bottom: h as i32,
+fn create_plane_uav(
+    gpu: &Gpu,
+    texture: &ID3D11Texture2D,
+    format: DXGI_FORMAT,
+) -> Result<ID3D11UnorderedAccessView> {
+    unsafe {
+        let mut desc = D3D11_UNORDERED_ACCESS_VIEW_DESC {
+            Format: format,
+            ViewDimension: D3D11_UAV_DIMENSION_TEXTURE2D,
+            ..Default::default()
+        };
+        desc.Anonymous.Texture2D = D3D11_TEX2D_UAV { MipSlice: 0 };
+        let mut view = None;
+        gpu.device()
+            .CreateUnorderedAccessView(texture, Some(&desc), Some(&mut view))
+            .with_context(|| format!("create NV12 plane UAV {format:?}"))?;
+        view.ok_or_else(|| anyhow!("no NV12 plane UAV"))
     }
+}
+
+fn compile_convert_shader(device: &ID3D11Device) -> Result<ID3D11ComputeShader> {
+    unsafe {
+        let mut code = None;
+        let mut errors = None;
+        let result = D3DCompile(
+            CONVERT_SHADER.as_ptr().cast(),
+            CONVERT_SHADER.len(),
+            PCSTR::null(),
+            None,
+            None,
+            PCSTR::from_raw(c"main".as_ptr().cast()),
+            PCSTR::from_raw(c"cs_5_0".as_ptr().cast()),
+            0,
+            0,
+            &mut code,
+            Some(&mut errors),
+        );
+        if let Err(e) = result {
+            if let Some(blob) = errors {
+                let text = std::slice::from_raw_parts(
+                    blob.GetBufferPointer().cast::<u8>(),
+                    blob.GetBufferSize(),
+                );
+                bail!(
+                    "NV12 conversion shader compile failed: {}",
+                    String::from_utf8_lossy(text)
+                );
+            }
+            return Err(anyhow!("NV12 conversion shader compile failed: {e}"));
+        }
+        let code = code.ok_or_else(|| anyhow!("shader compiler returned no bytecode"))?;
+        let bytes =
+            std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
+        let mut shader = None;
+        device
+            .CreateComputeShader(bytes, None, Some(&mut shader))
+            .context("CreateComputeShader(NV12 conversion)")?;
+        shader.ok_or_else(|| anyhow!("CreateComputeShader returned none"))
+    }
+}
+
+fn set_bt709_limited_color_attributes(media_type: &IMFMediaType) -> Result<()> {
+    unsafe {
+        media_type.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32)?;
+        media_type.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32)?;
+        media_type.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32)?;
+        media_type.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32)?;
+    }
+    Ok(())
 }
 
 fn encoder_property_store(bitrate: u32) -> Result<IPropertyStore> {
@@ -379,6 +490,7 @@ pub struct AacEncoderSettings {
 
 pub struct Nv12Encoder {
     writer: IMFSinkWriter,
+    path: PathBuf,
     pub encoder_name: String,
     pub codec_api_log: String,
     stream_index: u32,
@@ -456,6 +568,8 @@ impl Nv12Encoder {
             output_type.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, (1u64 << 32) | 1)?;
             output_type.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
             output_type.SetUINT32(&MF_MT_AVG_BITRATE, bitrate)?;
+            set_bt709_limited_color_attributes(&output_type)
+                .context("set compressed output color attributes")?;
             let stream_index = writer.AddStream(&output_type).context("sink AddStream")?;
 
             let input_type = MFCreateMediaType().context("input media type")?;
@@ -465,6 +579,8 @@ impl Nv12Encoder {
             input_type.SetUINT64(&MF_MT_FRAME_RATE, ((fps_num as u64) << 32) | fps_den as u64)?;
             input_type.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, (1u64 << 32) | 1)?;
             input_type.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+            set_bt709_limited_color_attributes(&input_type)
+                .context("set NV12 input color attributes")?;
             let mut encoding_params = None;
             MFCreateAttributes(&mut encoding_params, 4).context("encoder parameter attributes")?;
             let encoding_params =
@@ -528,6 +644,7 @@ impl Nv12Encoder {
             writer.BeginWriting().context("sink BeginWriting")?;
             Ok(Self {
                 writer,
+                path: path.to_path_buf(),
                 encoder_name,
                 codec_api_log,
                 stream_index,
@@ -626,8 +743,127 @@ impl Nv12Encoder {
     }
 
     pub fn finalize(self) -> Result<()> {
+        let Self { writer, path, .. } = self;
         unsafe {
-            self.writer.Finalize().context("sink Finalize")?;
+            writer.Finalize().context("sink Finalize")?;
+        }
+        drop(writer);
+        crate::input::mp4color::ensure_bt709_limited_colr(&path).with_context(|| {
+            format!(
+                "write deterministic BT.709 color metadata to {}",
+                path.display()
+            )
+        })?;
+        Ok(())
+    }
+}
+
+/// Standalone AAC encoder used by GOP-bridge smart rendering. Encoding one
+/// continuous output-time audio stream avoids cutting AAC access units at video
+/// GOP bridge boundaries or inventing per-boundary priming packets.
+pub struct AacEncoder {
+    writer: IMFSinkWriter,
+    stream_index: u32,
+    audio_frame_index: i64,
+    sample_rate: u32,
+    channels: u32,
+}
+
+impl AacEncoder {
+    pub fn new(path: &Path, settings: AacEncoderSettings) -> Result<Self> {
+        unsafe {
+            let attrs = {
+                let mut attrs = None;
+                MFCreateAttributes(&mut attrs, 2).context("MFCreateAttributes(AAC)")?;
+                attrs.ok_or_else(|| anyhow!("no AAC sink attributes"))?
+            };
+            attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 0)?;
+            let wide: Vec<u16> = path
+                .to_string_lossy()
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let writer = MFCreateSinkWriterFromURL(
+                windows::core::PCWSTR::from_raw(wide.as_ptr()),
+                None,
+                &attrs,
+            )
+            .context("MFCreateSinkWriterFromURL(AAC)")?;
+
+            let output = MFCreateMediaType().context("AAC output media type")?;
+            output.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
+            output.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_AAC)?;
+            output.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, settings.channels)?;
+            output.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, settings.sample_rate)?;
+            output.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, settings.bitrate / 8)?;
+            output.SetUINT32(&MF_MT_AUDIO_PREFER_WAVEFORMATEX, 1)?;
+            output.SetUINT32(&MF_MT_AAC_PAYLOAD_TYPE, 0)?;
+            let stream_index = writer.AddStream(&output).context("AAC AddStream")?;
+
+            let input = MFCreateMediaType().context("AAC PCM input media type")?;
+            input.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
+            input.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_PCM)?;
+            input.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, settings.channels)?;
+            input.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, settings.sample_rate)?;
+            input.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
+            let block_align = settings.channels * 2;
+            input.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, block_align)?;
+            input.SetUINT32(
+                &MF_MT_AUDIO_AVG_BYTES_PER_SECOND,
+                settings.sample_rate * block_align,
+            )?;
+            input.SetUINT32(&MF_MT_AUDIO_PREFER_WAVEFORMATEX, 1)?;
+            writer
+                .SetInputMediaType(stream_index, &input, None)
+                .context("AAC SetInputMediaType")?;
+            writer.BeginWriting().context("AAC BeginWriting")?;
+            Ok(Self {
+                writer,
+                stream_index,
+                audio_frame_index: 0,
+                sample_rate: settings.sample_rate,
+                channels: settings.channels,
+            })
+        }
+    }
+
+    pub fn write_pcm(&mut self, samples: &[i16]) -> Result<()> {
+        if samples.is_empty() {
+            return Ok(());
+        }
+        if !samples.len().is_multiple_of(self.channels as usize) {
+            bail!("PCM sample count is not divisible by the channel count");
+        }
+        let frames = samples.len() / self.channels as usize;
+        unsafe {
+            let bytes =
+                std::slice::from_raw_parts(samples.as_ptr().cast::<u8>(), samples.len() * 2);
+            let buffer = MFCreateMemoryBuffer(bytes.len() as u32)
+                .context("MFCreateMemoryBuffer(AAC PCM)")?;
+            let mut ptr = std::ptr::null_mut();
+            buffer.Lock(&mut ptr, None, None)?;
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+            buffer.Unlock()?;
+            buffer.SetCurrentLength(bytes.len() as u32)?;
+            let sample = MFCreateSample().context("AAC MFCreateSample")?;
+            sample.AddBuffer(&buffer)?;
+            let rate = self.sample_rate as u128;
+            let start = ((self.audio_frame_index as u128 * 10_000_000 + rate / 2) / rate) as i64;
+            let end_frame = self.audio_frame_index as u128 + frames as u128;
+            let end = ((end_frame * 10_000_000 + rate / 2) / rate) as i64;
+            sample.SetSampleTime(start)?;
+            sample.SetSampleDuration((end - start).max(1))?;
+            self.writer
+                .WriteSample(self.stream_index, &sample)
+                .context("AAC WriteSample")?;
+            self.audio_frame_index += frames as i64;
+        }
+        Ok(())
+    }
+
+    pub fn finalize(self) -> Result<()> {
+        unsafe {
+            self.writer.Finalize().context("AAC sink Finalize")?;
         }
         Ok(())
     }

@@ -4,8 +4,9 @@ use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::PCSTR;
 
-use hl_editlist::TransformSample;
+use hl_editlist::{ColorSpace, TransformSample};
 
+use crate::color::{YuvShaderParams, yuv_shader_params};
 use crate::framestore::FrameStore;
 use crate::gpu::Gpu;
 use crate::lut::GpuLut;
@@ -19,6 +20,11 @@ cbuffer BlendParams : register(b0) {
     float clip_lut_enabled;
     float4 lut_params0; // project enabled, clip intensity, project intensity, unused
     float4 lut_params1; // clip size, project size, spatial transforms enabled, unused
+    float4 color_range; // y offset, y scale, chroma center, chroma scale
+    float4 color_coefficients; // Cr->R, Cb->G, Cr->G, Cb->B
+    float4 gamut0; // BT.2020 -> BT.709 row 0; w enables conversion
+    float4 gamut1;
+    float4 gamut2;
     float4 weights[16];
     float4 origins_x[16];
     float4 origins_y[16];
@@ -33,14 +39,47 @@ Texture3D project_lut : register(t3);
 RWTexture2D<float4> dst : register(u0);
 SamplerState linear_sampler : register(s0);
 
-float3 yuv_to_rgb(float y, float2 uv) {
-    float yy = 1.16438356 * (y - 0.0625);
-    float u = uv.r - 0.5;
-    float v = uv.g - 0.5;
+float bt709_inverse_transfer(float encoded) {
+    if (encoded <= 0.081) {
+        return max(encoded / 4.5, 0.0);
+    }
+    return pow((encoded + 0.099) / 1.099, 1.0 / 0.45);
+}
+
+float bt709_transfer(float linear_value) {
+    if (linear_value <= 0.018) {
+        return 4.5 * max(linear_value, 0.0);
+    }
+    return 1.099 * pow(linear_value, 0.45) - 0.099;
+}
+
+float3 bt709_transfer3(float3 linear_value) {
     return float3(
-        yy + 1.5748 * v,
-        yy - 0.1873 * u - 0.4681 * v,
-        yy + 1.8556 * u);
+        bt709_transfer(linear_value.x),
+        bt709_transfer(linear_value.y),
+        bt709_transfer(linear_value.z));
+}
+
+float3 yuv_to_rgb(float y, float2 uv) {
+    float yy = saturate((y - color_range.x) * color_range.y);
+    float u = (uv.r - color_range.z) * color_range.w;
+    float v = (uv.g - color_range.z) * color_range.w;
+    float3 rgb = float3(
+        yy + color_coefficients.x * v,
+        yy - color_coefficients.y * u - color_coefficients.z * v,
+        yy + color_coefficients.w * u);
+    if (gamut0.w < 0.5) {
+        return saturate(rgb);
+    }
+    float3 linear_rgb = float3(
+        bt709_inverse_transfer(rgb.r),
+        bt709_inverse_transfer(rgb.g),
+        bt709_inverse_transfer(rgb.b));
+    float3 converted = float3(
+        dot(gamut0.xyz, linear_rgb),
+        dot(gamut1.xyz, linear_rgb),
+        dot(gamut2.xyz, linear_rgb));
+    return bt709_transfer3(saturate(converted));
 }
 
 float3 sample_rgb(float2 origin, float2 p) {
@@ -108,11 +147,10 @@ void main(uint3 id : SV_DispatchThreadID) {
         acc = lerp(acc, mapped, lut_params0.z);
     }
 
-    // AMD's video processor treats FP16 input as linear. Phase 0 measured
-    // correct output when gamma-space averaging is followed by conversion to
-    // linear here, rather than when the gamma value is passed through.
-    float3 linear_rgb = pow(max(acc, 0.0), 2.2);
-    dst[id.xy] = float4(linear_rgb, 1.0);
+    // The compositor works in nonlinear BT.709 RGB. The deterministic NV12
+    // converter consumes that encoding directly; unlike AMD's FP16 video
+    // processor path it does not apply HDR tone mapping to bright colors.
+    dst[id.xy] = float4(saturate(acc), 1.0);
 }
 "#;
 
@@ -123,6 +161,11 @@ struct BlendConstants {
     clip_lut_enabled: f32,
     lut_params0: [f32; 4],
     lut_params1: [f32; 4],
+    color_range: [f32; 4],
+    color_coefficients: [f32; 4],
+    gamut0: [f32; 4],
+    gamut1: [f32; 4],
+    gamut2: [f32; 4],
     weights: [[f32; 4]; 16],
     origins_x: [[f32; 4]; 16],
     origins_y: [[f32; 4]; 16],
@@ -146,6 +189,7 @@ pub struct Blender {
     project_lut: LutBinding,
     clip_lut_enabled: bool,
     project_lut_enabled: bool,
+    color_params: YuvShaderParams,
 }
 
 impl Blender {
@@ -153,6 +197,7 @@ impl Blender {
         gpu: &Gpu,
         width: u32,
         height: u32,
+        source_color_space: ColorSpace,
         clip_lut: Option<LutBinding>,
         project_lut: Option<LutBinding>,
     ) -> Result<Self> {
@@ -226,6 +271,7 @@ impl Blender {
                 project_lut,
                 clip_lut_enabled,
                 project_lut_enabled,
+                color_params: yuv_shader_params(source_color_space),
             })
         }
     }
@@ -278,6 +324,11 @@ impl Blender {
                 if spatial_transforms_enabled { 1.0 } else { 0.0 },
                 0.0,
             ],
+            color_range: self.color_params.range,
+            color_coefficients: self.color_params.coefficients,
+            gamut0: self.color_params.gamut_rows[0],
+            gamut1: self.color_params.gamut_rows[1],
+            gamut2: self.color_params.gamut_rows[2],
             weights: [[0.0; 4]; 16],
             origins_x: [[0.0; 4]; 16],
             origins_y: [[0.0; 4]; 16],

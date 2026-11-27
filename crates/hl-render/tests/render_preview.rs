@@ -144,7 +144,7 @@ fn impact_at_zero() -> Effect {
 
 #[test]
 fn preview_applies_clip_and_project_luts() {
-    let _guard = gpu_test_lock().lock().unwrap();
+    let _guard = gpu_test_lock().lock().unwrap_or_else(|e| e.into_inner());
     let dir = test_dir("preview-lut");
     let input = dir.join("probe240.mp4");
     write_transform_probe_video(&input, 320, 192, 240, 240).unwrap();
@@ -179,7 +179,7 @@ fn preview_applies_clip_and_project_luts() {
 
 #[test]
 fn preview_applies_impact_transform() {
-    let _guard = gpu_test_lock().lock().unwrap();
+    let _guard = gpu_test_lock().lock().unwrap_or_else(|e| e.into_inner());
     let dir = test_dir("preview-impact");
     let input = dir.join("probe240.mp4");
     write_transform_probe_video(&input, 320, 192, 240, 240).unwrap();
@@ -199,7 +199,7 @@ fn preview_applies_impact_transform() {
 
 #[test]
 fn playback_preview_sequences_frames_and_applies_luts() {
-    let _guard = gpu_test_lock().lock().unwrap();
+    let _guard = gpu_test_lock().lock().unwrap_or_else(|e| e.into_inner());
     let dir = test_dir("playback-preview");
     let input = dir.join("probe240.mp4");
     write_transform_probe_video(&input, 320, 192, 240, 240).unwrap();
@@ -232,7 +232,7 @@ fn playback_preview_sequences_frames_and_applies_luts() {
 
 #[test]
 fn playback_preview_full_quality_matches_still_preview() {
-    let _guard = gpu_test_lock().lock().unwrap();
+    let _guard = gpu_test_lock().lock().unwrap_or_else(|e| e.into_inner());
     let dir = test_dir("playback-preview-match");
     let input = dir.join("probe240.mp4");
     write_transform_probe_video(&input, 320, 192, 240, 240).unwrap();

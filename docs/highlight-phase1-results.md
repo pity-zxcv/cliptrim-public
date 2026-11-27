@@ -89,9 +89,9 @@ Phase 1 として、EditList の純粋な JSON スキーマ crate `crates/hl-edi
 
 - `audioPolicy=keep` は未実装。速度 1.0 区間の音声を残す設計はスキーマに入っているが、Phase 1 renderer は `mute` のみ書き出す。MF の音声デコード・再タイムスタンプ・AAC エンコードと、速度区間外の無音生成が必要
 - 予約型（effects / delivery / interpolate / smartRender / analysisRef / LUT）は validation までで、レンダリングしない
-- 出力コーデックは H.264 のみ。HEVC 出力は未対応
-- 色は事実上 BT.709 limited を仮定している。BT.2020 / full range の変換は未実装
-- AMD Video Processor の FP16→NV12 変換は理想的な BT.709 往復と一致しない挙動がある。見た目は Phase 0 同様おおむね正常だが、数値キャリブレーションを入れた色精度検証は次の課題
+- 出力コーデックは H.264 のみ。HEVC 出力は未対応（この項目は 2026-11-27 追記で解消）
+- 色は事実上 BT.709 limited を仮定している。BT.2020 / full range の変換は未実装（この項目は 2026-11-27 追記で解消）
+- AMD Video Processor の FP16→NV12 変換は理想的な BT.709 往復と一致しない挙動がある。見た目は Phase 0 同様おおむね正常だが、数値キャリブレーションを入れた色精度検証は次の課題（この項目は 2026-11-27 追記で較正し、compute shader 変換へ置き換えて解消）
 - windowed は最大 64 tap。それを超える高 fps・高 blurAmount・低速組み合わせはエラーにする
 - デコードは前進のみで、クリップ頭はキーフレームから読む。長 GOP 素材ではクリップ開始までのデコード時間が残る
 - CPU/SW エンコード経路はあるが、Phase 1 の性能検証は HW 中心。ソフトウェア 240fps 入力生成は MF ソフトウェアエンコーダが受け付けず、合成素材生成には HW を使った
@@ -189,10 +189,59 @@ Phase 1 と同じ読み取り専用素材 `D:\obs\sample-15.mp4`（HEVC 2560x144
 ### 残作業・制限（Phase 1b 後）
 
 - `trackPunch`、motion interpolation、delivery、smartRender、analysisRef は予約のまま
-- 出力コーデックは H.264 のみ。HEVC 出力は未対応
-- 色は引き続き事実上 BT.709 limited。BT.2020/full range と、AMD Video Processor 変換の数値キャリブレーションは未解決
+- 出力コーデックは H.264 のみ。HEVC 出力は未対応（この項目は 2026-11-27 追記で解消）
+- 色は引き続き事実上 BT.709 limited。BT.2020/full range と、AMD Video Processor 変換の数値キャリブレーションは未解決（この項目は 2026-11-27 追記で解消）
 - windowed は最大 64 tap
 - 音声は素材全体を一旦 PCM へデコードする。長尺・多素材ではメモリと事前デコード時間が増えるので、必要区間だけの range decode が次の最適化候補
 - `keep` は「瞬間速度がちょうど 1.0」だけを残す仕様なので、1.0 に近い遷移中も無音になる。クロスフェードや微小区間の保持は未実装
 - ducking は手動指定区間の簡易版で、銃声・キル音の自動検出ではない
 - エンコーダ名の取得が AMF で `unknown encoder` になる。書き出し自体は成功している
+
+## 2026-11-27 追記: 色空間と HEVC 出力
+
+### 色空間変換
+
+- 入力は MP4 `colr` nclx（matrix / primaries / transfer / full-range flag）を読み、BT.709 / BT.2020 と limited / full を区別する。コンテナに色情報がない場合だけ EditList の `colorSpace` を使い、両者が矛盾する場合は probe したコンテナ値を優先して warning に残す
+- 合成器内部は nonlinear BT.709 RGB に統一した。入力 YUV→RGB は limited/full の量子化範囲を正しくスケールし、BT.2020 は linear light で BT.2020 primaries から BT.709 primaries へ gamut conversion する。BT.2020 の HDR transfer（PQ/HLG）トーンマップはまだ扱わず、現行スキーマの色空間は SDR BT.2020 として扱う
+- 出力は引き続き 8bit 4:2:0 BT.709 limited。`MF_MT_VIDEO_PRIMARIES=BT709`、`MF_MT_TRANSFER_FUNCTION=BT709`、`MF_MT_YUV_MATRIX=BT709`、`MF_MT_VIDEO_NOMINAL_RANGE=16_235` を圧縮側・入力側 media type の両方へ設定した
+- H.264 / HEVC 出力とも、ネイティブ probe が読む MP4 `colr` が `bt709Limited` になることを統合試験で確認した。HEVC 出力は ffmpeg `trace_headers` で bitstream VUI も `video_full_range_flag=0`、`colour_primaries=1`、`transfer_characteristics=1`、`matrix_coefficients=1` だった
+
+### AMD Video Processor の FP16→NV12 較正と置き換え
+
+固定 FP16 入力を 1 枚ずつ作り、NV12 plane を直接読み戻して較正した。`roundtrip_max_error` は変換後 YUV を理想 BT.709 limited で RGB に戻したときの 8bit 最大誤差。旧 AMD Video Processor パスは gray ramp が圧縮され、彩度の高い色では大きな hue/saturation error があった。
+
+| 入力 | VP 出力 Y/U/V | 理想 Y/U/V | VP roundtrip max |
+|---|---:|---:|---:|
+| black | 0/128/128 | 16/128/128 | 0.0 |
+| gray25 | 117/128/128 | 70.75/128/128 | 53.9 |
+| white | 185/128/128 | 235/128/128 | 58.2 |
+| red | 54/99/249 | 62.6/102.3/240 | 0.0 |
+| green | 151/53/48 | 172.6/41.7/26.3 | 39.2 |
+| cyan | 161/147/46 | 188.4/153.7/16 | 46.5 |
+| yellow | 177/41/135 | 219.2/16/138.3 | 55.0 |
+| skin-ish | 153/112/146 | 130.1/106.2/156.3 | 39.0 |
+
+このずれは係数較正では除去できない非線形処理を含んでいたため、Video Processor を使う経路をやめ、D3D11 compute shader で RGB→BT.709 limited NV12 を直接書く変換器に置き換えた。NV12 texture を R8 / R8G8 UAV plane として書けることを AMD GPU 上で確認済み。4:2:0 chroma siting は horizontally co-sited / vertically centered、downscale 時は面積加重平均を使う。新変換器の測定は次のとおりで、輝度・色差とも量子化 1 LSB 以内、roundtrip 誤差は全パターン 1.1/255 以下だった。
+
+| 入力 | 新変換 Y/U/V | 理想 Y/U/V | roundtrip max |
+|---|---:|---:|---:|
+| black | 16/128/128 | 16/128/128 | 0.0 |
+| gray25 | 71/128/128 | 70.75/128/128 | 0.3 |
+| white | 235/128/128 | 235/128/128 | 0.0 |
+| red | 63/102/240 | 62.6/102.3/240 | 0.6 |
+| green | 173/42/26 | 172.6/41.7/26.3 | 1.1 |
+| cyan | 188/154/16 | 188.4/153.7/16 | 0.6 |
+| yellow | 219/16/138 | 219.2/16/138.3 | 0.7 |
+| skin-ish | 130/106/156 | 130.1/106.2/156.3 | 0.7 |
+
+較正 CSV は `%LOCALAPPDATA%\ClipTrim-dev-artifacts\color-hevc-parallel\vp-calibration-fullout.csv`（旧 VP）と `shader-nv12-calibration.csv`（新 compute）にある。
+
+### HEVC 出力
+
+- EditList schema の `codec` に `"hevc"` を追加し、renderer / smart-render probe の encoder 設定へ配線した
+- AMD Media Foundation hardware HEVC で 2 秒 / 1440p60 / CBR 24Mbps を書いた。出力は `hevc` / `Main` / `yuv420p`（8bit）/ 120 frame。実ビットレートは 25.42Mbps（2 秒のファイル全体・container overhead込み）で、目標 24Mbps に対し約 +6% だった。Phase 0 で見られた指定値との大きな乖離は再現していない
+- Main10 / 10bit 出力は未対応。現行 pipeline は decode・blend・encode とも NV12 / 8bit 前提で、P010 テクスチャと 10bit 量子化、Main10 media type/decoder validation が必要。今回は 8bit HEVC を検証済みとして正直に残す
+- parallel encode は HW H.264 + MF software H.264 の対構成のままなので、`codec=hevc` では serial に fallback する。HEVC 用の software pair や HW 同時エンコードの有効性は未検証
+
+残る色関連の制限: BT.2020 HDR transfer（PQ/HLG）の tone mapping、10bit P010/Main10、chromatic adaptation の white point 設定をユーザーが変える機能はない。BT.709/BT.2020 SDR と limited/full の入力判別、BT.709 limited への出力変換、出力タグは実装済みである。
+

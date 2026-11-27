@@ -10,7 +10,7 @@ Phase 4 として、キーフレーム境界限定のスマートレンダリン
 - `hl_editlist::evaluate_smart_render` は Windows や MP4 parser に依存しない純粋関数で、probe 済みの `SmartRenderSourceInfo` を受け取り、クリップごとの `copy` と不可理由 `blocks[]` を返す。結果は serde JSON にでき、renderer の report JSONにも入る。GUI/MCP は同じ関数を使える
 - 判定条件は次のとおり:
   - `frameSynthesis=nearest`、timeMap の速度が全キーフレームでちょうど 1.0、effects / interpolate / clip LUT / project LUT なし
-  - 素材と出力の fps・解像度・コーデック・プロファイルが一致し、素材色が renderer 出力の BT.709 limited と一致する
+  - 素材と出力の fps・解像度・コーデックが一致し、素材色が renderer 出力の BT.709 limited と一致する。プロファイル/SPS/PPS の差は後述の複数 sample description で表現する
   - B フレーム並べ替えがなく、開始・終了がソースフレーム境界かつキーフレーム境界に乗っている
 - プロファイルは platform encoder で 1 フレームだけ実際に書いて probe し、推測ではなく出力側の実値を使う。profile idc と level を混同しないよう、ここでは profile を比較し、混在出力では後述の SPS/PPS 完全一致を別途要求する
 - スキーマ文書と `docs/highlight-editlist.schema.json` を更新した
@@ -23,7 +23,7 @@ Phase 4 として、キーフレーム境界限定のスマートレンダリン
   - `ctts` v0/v1、audio interleave、複数 H.264 sample description に対応する
   - 非キーフレーム開始、非 no-op edit list、開かれた presentation range などは fail-closed に拒否する
 - 全区間がコピー可なら再エンコードせずに連結する。混在時は再エンコード区間だけ通常 renderer で書き、コピー区間と packet concatenation する
-- 混在時はまず platform encoder の H.264 SPS/PPS を probe し、コピー元の avcC と完全一致しない場合は **全体を通常の全再エンコードへ自動で落とす**。検証なしにコピーとは呼ばない
+- 混在時は platform encoder の H.264/HEVC parameter set を probe し、コピー元と一致しない場合でも **複数 sample description と independent segment 先頭への parameter set 挿入**で表現する。mux・全デコード検証に失敗した場合だけ、全体を通常の全再エンコードへ自動で落とす
 - 連結後は ffprobe で video packet 数・duration・音声ストリーム有無を検査する。複数 sample description は MP4 として有効だが、ClipTrim の `sample_table` は無劣化検証を fail-closed にするため複数 `stsd` entry を拒否する。その制限を緩めず、hl-render 側では ffprobe による検査に分けた
 
 ### 3. HW + CPU エンコードの並列化
@@ -45,7 +45,7 @@ Phase 4 として、キーフレーム境界限定のスマートレンダリン
 2. 全区間コピーで AAC packet 数・各 payload が元と byte-for-byte 一致
 3. copy + reencode 混在で、先頭 30 packet が元と一致し、後段が再エンコードされる
 4. 240fps 素材を 60fps 出力すると `outputFpsMismatch` でコピーしない
-5. x264 baseline 素材と MF encoder の SPS/PPS が一致しない混在では smart render を止め、全再エンコードへ落ちる
+5. x264 baseline 素材と MF encoder の SPS/PPS が一致しない混在でも、複数 sample description の smart render として連結できる
 
 ### packet mux（3 件）
 
@@ -117,7 +117,76 @@ parallel encode の各 segment を scoped thread ではなく独立した `hl-re
 - HW/SW encoder の SPS/PPS を一致させる方法は見つけられていない。現状は複数 sample description の合法な MP4 にしている。ClipTrim の fail-closed `sample_table` は複数 `stsd` entry を読めないため、parallel 出力を再入力する workflow が必要なら別途対応が必要
 - parallel は一定速度かつ追加音声床なしに限る。speed curve、time-dependent effects、interpolation、複雑な音声床は serial fallback
 - parallel の画質は HW/SW encoder が区間ごとに切り替わる。同じ bitrate だが quantization の癖は同一ではない。seam PNG と再生可能性は確認したが、PSNR/VMAF などの定量画質比較は未実施
-- parallel encode の AMD driver crash は上記のとおり子プロセス化で回避し、結合試験の `#[ignore]` は外した。ドライバ本体の race そのものは AMD 側の不具合であり、アプリ側は process isolation で回避している。長尺実素材ベンチマークは scoped thread 実装時の値なので、子プロセス化後の性能再測定は残課題である
-- smart render はキーフレーム境界限定で、GOP 途中の部分再エンコードは未実装。B フレーム並べ替え素材もコピーしない
-- smart render の音声は packet copy だが、混在時の無音/フェードをまたぐ高度な音声編集は対象外。追加音声床は parallel fallback と同様に制限される
+- parallel encode の AMD driver crash は上記のとおり子プロセス化で回避し、結合試験の `#[ignore]` は外した。ドライバ本体の race そのものは AMD 側の不具合であり、アプリ側は process isolation で回避している。子プロセス化後の実測では parallel は 240fps 単一素材で serial より低速だった（下の 2026-11-27 追記）。なお本タスクで VideoProcessorBlt 自体を使わない deterministic NV12 converter に置き換えたため、当時の crash 経路は production render から消えている
+- GOP bridge は実装済み（下の 2026-11-30 追記）。B フレーム並べ替え素材はコピーしない
+- smart render の音声は、キーフレーム境界のみの単純連結では packet copy、GOP bridge では出力時間に連続した 1 本の AAC を再エンコードする。無音/フェードをまたぐ高度な音声編集は対象外。追加音声床は parallel fallback と同様に制限される
 - 実素材の現行録画は HEVC 240fps で、H.264 60fps 出力では smart copy は構造的に効かない。60fps H.264 素材を 60fps H.264 で出す場合に効く
+
+## 2026-11-27 追記: 子プロセス parallel encode の再測定
+
+Phase 0/4 と同じ `Replay 2026-11-20 20-35-00.mp4`、240fps→60fps windowed(equal, blurAmount=1)、1440p60 H.264 CBR 36Mbps、mute で測り直した。converter は AMD Video Processor ではなく compute shader の deterministic NV12 変換。`wall` は PowerShell プロセス計測、`realtime` は renderer report。GPU counter は子 PID も拾う拡張を入れたが、CPU counter は親プロセスのみなので parallel の CPU 値は使わない。
+
+| 条件 | realtime | wall | unified video avg/max | GPU total avg |
+|---|---:|---:|---:|---:|
+| 60s serial HW | **2.042x** | **30.82s** | 86.8% / 98.7% | 92.0% |
+| 60s parallel 2seg | 1.290x | 50.04s | 59.8% / 98.9% | 64.9% |
+| 60s parallel 4seg | 1.088x | 55.87s | 40.6% / 98.9% | 44.3% |
+| full 179.683s serial HW | **2.154x** | **85.06s** | 90.8% / 99.6% | 95.4% |
+| full 179.683s parallel 2seg | 1.931x | 95.25s | 74.7% / 98.5% | 81.6% |
+
+full parallel の report 内訳は HW segment 1.736x、MF software segment 1.009x、10781 video samples、2 video sample descriptions。60s でも full でも parallel は serial を上回らず、現時点で既定化する根拠はない。原因は encode 以上に decode が支配的なことにある: 240fps 素材を各子プロセスが独立に HW decode するため、segment 数だけ unified video engine の decode 需要が増える。HW encoder の仕事を software へ逃がしても、serial ですでに 90% 前後へ達している decode/encode 共有エンジンに重複 decode を追加する構造では効かない。並列化が有効になるには decode の共有、または低 fps/軽い decode 素材といった条件が必要である。
+
+測定中に full source end で parallel split の sourceRange が丸め誤差により 0.000333s だけ素材長を超えて validation に落ちる不具合を見つけ、最終 segment の端点を元クリップの exact rational end に揃える修正と regression test を追加した。
+
+成果物は `%LOCALAPPDATA%\ClipTrim-dev-artifacts\color-hevc-parallel\` の `serial-60s*`、`parallel2-60s*`、`parallel4-60s*`、`serial-full*`、`parallel2-full*`。`measure-one.ps1` は子 PID を GPU counter に含めるよう複製・拡張したもので、CPU は親プロセスのみという caveat が残る。
+
+
+
+## 2026-11-30 追記: GOP bridge 部分再エンコード
+
+GOP の途中で始まる/終わる無加工カットについて、両端の partial GOP だけを再エンコードし、中央の complete GOP span を packet copy する GOP bridge を `hl-render` に実装した。例えば keyframe が 0/60/120/180 にある素材の source frames `[20,170)` なら、head `[20,60)`、copy `[60,120)`、tail `[120,170)` に分ける。copy span が 1 GOP も取れないほど短い range では bridge を作らず、そのクリップは従来どおり通常 renderer に落とす。
+
+### 実装
+
+- `hl-editlist` の smart-render 判定 JSON に `bridgePossible` と `bridgeReencodeSeconds` を追加した。`bridgeReencodeSeconds` は両端 GOP で再エンコードされる source-duration 秒数で、完全にキーフレーム境界へ乗る clip は bridge 不要として false/0 を返す
+- `SmartRenderEvaluation` は従来どおり codec/fps/size/color/effects/speed/frame alignment/B-frame reordering を純粋関数で判定し、StartNotKeyframe/EndNotKeyframe だけが残る場合に bridge 計画を許可する
+- `packetmux` の video segment と audio segment を独立させ、video を bridge/copy/bridge に分けながら audio は別 input・別 packet range から 1 本連続で供給できるようにした
+- GOP bridge の音声は、video boundary で AAC packet を切らない。代わりに `prepare_audio` が作る出力時間全体の PCM を standalone MF AAC encoder で 1 本の AAC stream として書き、それを packetmux へ copy する。これにより AAC frame boundary/priming を境界ごとに合成せず、priming は通常の単一エンコード stream だけになる。合成試験では video/audio duration の差が 1 frame 未満であることを確認した
+- AMD HW encoder と MF software encoder の両方を 1 フレーム probe し、source と parameter set key が一致する方を優先する。一致しなくても複数 sample description にし、独立エンコード piece の先頭 packet にはその piece の VPS/SPS/PPS または SPS/PPS を length-prefixed bitstream として挿入する
+- HEVC では OBS 実素材が `hev1`、MF 出力が `hvc1` だった。ffmpeg の MOV demuxer は `hev1`/`hvc1` が交互する複数 sample description の packet を正しく expose しなかったため、non-empty `hvcC` を持つ `hev1` entry は出力内で構造的に同一な `hvc1` へ正規化した。これは parameter set を out-of-band に持つ合法な表現で、ffmpeg/ffprobe は 480/480 packet を読めるようになった
+- profile/SPS/PPS が一致しないこと自体は hard block にしない。複数 sample description で表現できるためで、mux か full-decode validation が失敗した場合のみ全再エンコードへ fallback する。HW/SW encoder の SPS/PPS を source と一致させる手段は見つからなかった
+- packetmux 後の validation は `ffprobe -count_packets -count_frames` による全デコードで packet 数・decoded frame 数・video/audio duration を検査する。ClipTrim の fail-closed `sample_table` は複数 `stsd` entry を拒否する設計のままなので、複数 description を持つ出力の強検証は ffmpeg 系で行う
+
+### 合成素材試験
+
+`render_smart` は 9 件になり、次を検証した。
+
+1. keyframe-aligned copy は従来どおり video/audio packet が byte-for-byte 一致する
+2. copy/reencode 混在で x264 source と MF output の SPS/PPS が違っても複数 sample description で出力できる
+3. 60fps H.264・GOP 60 の合成素材で `[20,170)` を切ると head 40 frame + copy 60 frame + tail 50 frame になり、copy 60 packet が全て byte-for-byte 一致する
+4. 同じ出力を ffmpeg rawvideo decode し、焼き込んだ frame number barcode が全 150 frame で source frame 20..169 と一致する
+5. AAC 付き GOP bridge で audio stream が切れず、video/audio duration がそろう
+6. MF software H.264 encoder でも GOP bridge が動く
+7. HEVC でも VPS/SPS/PPS 抽出・複数 description・packet copy・frame number が正しい
+
+`hl-editlist` 側には `bridgePossible` / `bridgeReencodeSeconds` の JSON serialization test を追加した。
+
+### 実素材比較（D:\obs）
+
+`D:\obs\sample-15.mp4`（HEVC Main 8bit、2560x1440、240fps、GOP 250、AAC 48kHz、BT.709）を 240fps HEVC のまま使った。出力とログは `%LOCALAPPDATA%\ClipTrim-dev-artifacts\gop-bridge\` にある。
+
+代表条件は source frames `[240,1010)`（770 frame = 3.208333s）で、head 10 frame + copy 750 frame + tail 10 frame。smart render の `bridgeReencodeSeconds` は 0.083333s（20/240fps）だった。
+
+- copy 対象 750/750 packet が source と byte-for-byte 一致し、28,740,075 byte は再エンコードされていない（無劣化）
+- 出力は video 770 frame / 3.208000s、audio 3.221000s、両方 start 0 で、ffprobe の全デコード validation を通った
+- smart 出力 29,804,810 byte、full re-encode 出力 32,172,137 byte
+- 計測は smart 7.492s、full 6.512s（どちらも `audioPolicy=keep`、debug build、同一マシン）。この短い条件では smart の方が遅かった。理由は GOP bridge が独立 piece renderer 起動・packet copy・全デコード validation を行い、さらに音声タイムライン構築が source 全体の AAC decode を伴うためで、encode 省略益より固定/検証コストが大きい。画質面では copy span は bitstream レベルで無劣化であり、速度ではなく品質保証が主たる利点という結果になった
+- 短い `[240,510)`（270 frame）では warm rerun で smart 3.460s / full 3.232s。最初の cold run は smart 62.107s / full 9.233s と外れ値が大きく、cache/ディスク状態の影響が残る。代表値としては同一条件の warm rerun と長い 770 frame 条件を残す
+- MF software HEVC encoder はこの環境では `SetInputMediaType` が 0xC00D36B4 で失敗した。実機では AMD HW HEVC を使い、software probe 失敗は warning に残る。H.264 software は合成素材試験どおり動く
+
+### 残作業・制限（GOP bridge）
+
+- B-frame reordering のある source は引き続き copy/bridge しない。対応には decode-order cutting と presentation closed range のより詳細な検証が必要
+- 音声は copy ではなく出力全体を AAC 再エンコードするため、video は無劣化でも audio は再エンコードである。bit-exact な AAC join を目指すなら priming/edit-list を packetmux 側で実装する必要がある
+- `prepare_audio` は source audio を全文 decode する。長尺実素材ではこれが smart render の固定コストになっており、range decode は Phase 1 からの残課題でもある
+- 複数 `stsd` entry を ClipTrim `sample_table` が読めない制限は残る。今回は仕様どおり複数 description を使ったため、ffmpeg 系の全デコードを強検証代わりにしている

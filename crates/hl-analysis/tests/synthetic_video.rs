@@ -93,10 +93,10 @@ fn synthetic_roi_rectangle_is_detected() -> Result<()> {
     write_test_video(&video, 35, |frame, data, width, height| {
         fill_gray(data, width, height, 70);
         if (12..30).contains(&frame) {
-            let x0 = (0.755 * width as f64) as usize;
+            let x0 = (0.68 * width as f64) as usize;
             let x1 = width - 1;
-            let y0 = (0.113 * height as f64) as usize;
-            let y1 = (0.145 * height as f64) as usize;
+            let y0 = (0.088 * height as f64) as usize;
+            let y1 = (0.119 * height as f64) as usize;
             let middle = x0 + (x1 - x0) / 2;
             for y in y0..y1 {
                 for x in x0..x1 {
@@ -113,7 +113,7 @@ fn synthetic_roi_rectangle_is_detected() -> Result<()> {
         }
     })?;
     let times = (0..35).map(|i| i as f64 / 10.0 + 0.02).collect::<Vec<_>>();
-    let frames = extract_video_frames(&video, &times, 160)?;
+    let frames = extract_video_frames(&video, &times, 480)?;
     let (_, events) = analyze_video_samples(&frames, 10.0, None, None)?;
     let kills = events
         .iter()

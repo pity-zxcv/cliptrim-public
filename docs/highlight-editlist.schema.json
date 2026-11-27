@@ -154,7 +154,8 @@
     "Codec": {
       "type": "string",
       "enum": [
-        "h264"
+        "h264",
+        "hevc"
       ]
     },
     "EncoderKind": {

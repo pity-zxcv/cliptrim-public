@@ -5,16 +5,13 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow, bail};
 use hl_editlist::{
-    AudioPolicy, Clip, EditList, EncoderKind, FrameSynthesis, Source, evaluate_effects,
+    Clip, ColorSpace, EditList, EncoderKind, FrameSynthesis, Source, evaluate_effects,
     validate_editlist, window_frame_count, window_weights,
 };
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
-use crate::audio::{
-    AAC_BITRATE, AUDIO_CHANNELS, AUDIO_SAMPLE_RATE, AudioTimeline, build_audio_timeline,
-    decode_audio_file,
-};
+use crate::audio::{AAC_BITRATE, AUDIO_CHANNELS, AUDIO_SAMPLE_RATE, AudioTimeline};
 use crate::blend::{Blender, LutBinding, MAX_TAPS};
 use crate::encoder::{AacEncoderSettings, Nv12Converter, Nv12Encoder, Nv12EncoderSettings};
 use crate::framestore::FrameStore;
@@ -61,6 +58,17 @@ pub fn render_editlist_with_progress(
     let result = render_inner(editlist_path, &temp_path, output_path, options, progress);
     match result {
         Ok(report) => {
+            let color_result = crate::input::mp4color::ensure_bt709_limited_colr(&temp_path)
+                .with_context(|| {
+                    format!(
+                        "write deterministic BT.709 color metadata to {}",
+                        temp_path.display()
+                    )
+                });
+            if let Err(error) = color_result {
+                let _ = std::fs::remove_file(&temp_path);
+                return Err(error);
+            }
             std::fs::rename(&temp_path, output_path).with_context(|| {
                 format!(
                     "rename completed temporary output {} to {}",
@@ -174,7 +182,11 @@ pub(crate) fn render_inner(
         None
     };
     if let Some(evaluation) = smart_evaluation.clone()
-        && evaluation.copy_clips > 0
+        && (evaluation.copy_clips > 0
+            || evaluation
+                .clips
+                .iter()
+                .any(|clip| clip.bridge_possible && clip.bridge_reencode_seconds > 0.0))
     {
         match crate::smartrender::try_smart_render(crate::smartrender::SmartRenderRequest {
             edit: &edit,
@@ -195,12 +207,16 @@ pub(crate) fn render_inner(
             }
         }
     }
-    let audio_timeline = prepare_audio(&edit, &base_dir, expected_duration)?;
+    let audio_timeline = crate::audio::prepare_audio(&edit, &base_dir, expected_duration)?;
     let mut encoder = Nv12Encoder::new_with_audio(
         &gpu,
         temp_output_path,
         &Nv12EncoderSettings {
-            codec: "h264".into(),
+            codec: match output.codec {
+                hl_editlist::Codec::H264 => "h264",
+                hl_editlist::Codec::Hevc => "hevc",
+            }
+            .into(),
             width: output.width,
             height: output.height,
             fps_num: output.fps.num,
@@ -226,6 +242,12 @@ pub(crate) fn render_inner(
         let input = inputs
             .get(&clip.source_id)
             .ok_or_else(|| anyhow!("missing probed source '{}'", clip.source_id))?;
+        let source = edit
+            .sources
+            .iter()
+            .find(|source| source.id == clip.source_id)
+            .ok_or_else(|| anyhow!("missing source '{}'", clip.source_id))?;
+        let source_color_space = effective_color_space(source, input, Some(&mut warnings));
         render_clip(
             &mut ClipRenderContext {
                 gpu: &gpu,
@@ -239,6 +261,7 @@ pub(crate) fn render_inner(
                 total_expected_frames: expected_frames,
                 base_dir: &base_dir,
                 project_lut: project_lut.clone(),
+                source_color_space,
             },
             clip,
             clip_index,
@@ -280,45 +303,6 @@ pub(crate) fn render_inner(
         parallel: None,
         smart_render: smart_evaluation,
     })
-}
-
-fn prepare_audio(
-    edit: &EditList,
-    base_dir: &Path,
-    output_duration: f64,
-) -> Result<Option<AudioTimeline>> {
-    if edit.project.audio_policy != AudioPolicy::Keep && edit.audio_tracks.is_empty() {
-        return Ok(None);
-    }
-    let mut game_audio = HashMap::new();
-    if edit.project.audio_policy == AudioPolicy::Keep {
-        for source in &edit.sources {
-            if !edit.tracks[0]
-                .clips
-                .iter()
-                .any(|clip| clip.source_id == source.id)
-            {
-                continue;
-            }
-            let path = resolve_path(base_dir, &source.path);
-            let pcm = decode_audio_file(&path)
-                .with_context(|| format!("decode game audio for source '{}'", source.id))?;
-            game_audio.insert(source.id.clone(), pcm);
-        }
-    }
-    let mut music_audio = HashMap::new();
-    for track in &edit.audio_tracks {
-        let path = resolve_path(base_dir, &track.path);
-        let pcm = decode_audio_file(&path)
-            .with_context(|| format!("decode audio track '{}' {}", track.id, path.display()))?;
-        music_audio.insert(track.id.clone(), pcm);
-    }
-    Ok(Some(build_audio_timeline(
-        edit,
-        &game_audio,
-        &music_audio,
-        output_duration,
-    )?))
 }
 
 pub(crate) fn load_lut_binding(
@@ -396,6 +380,7 @@ struct ClipRenderContext<'a> {
     total_expected_frames: usize,
     base_dir: &'a Path,
     project_lut: Option<LutBinding>,
+    source_color_space: ColorSpace,
 }
 
 fn render_clip(
@@ -447,6 +432,7 @@ fn render_clip(
         gpu,
         input.width,
         input.height,
+        context.source_color_space,
         clip_lut,
         context.project_lut.clone(),
     )?;
@@ -664,6 +650,27 @@ pub(crate) fn resolve_source_path(base_dir: &Path, source: &Source) -> PathBuf {
     resolve_path(base_dir, &source.path)
 }
 
+pub(crate) fn effective_color_space(
+    source: &Source,
+    input: &VideoInput,
+    mut warnings: Option<&mut Vec<String>>,
+) -> ColorSpace {
+    match input.color_space() {
+        Some(probed) => {
+            if probed != source.color_space
+                && let Some(warnings) = &mut warnings
+            {
+                warnings.push(format!(
+                    "sources['{}']: container color metadata {:?} differs from EditList {:?}; using the probed value",
+                    source.id, probed, source.color_space
+                ));
+            }
+            probed
+        }
+        None => source.color_space,
+    }
+}
+
 fn check_source_matches(
     edit: &EditList,
     source: &Source,
@@ -844,7 +851,15 @@ pub fn render_preview_frame(
         None => None,
     };
     let mut store = FrameStore::new(&gpu, input.width, input.height, CACHE_SLOTS)?;
-    let blender = Blender::new(&gpu, input.width, input.height, clip_lut, project_lut)?;
+    let source_color_space = effective_color_space(source, &input, None);
+    let blender = Blender::new(
+        &gpu,
+        input.width,
+        input.height,
+        source_color_space,
+        clip_lut,
+        project_lut,
+    )?;
     let mut converter = Nv12Converter::new(
         &gpu,
         &blender.float_texture(),

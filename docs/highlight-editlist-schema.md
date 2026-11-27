@@ -89,6 +89,10 @@ blur_frames が偶数なら +1
 `clips[].analysisRef` は Phase 3 で実装済みの解析参照である。`path` には EditList からの相対パスで `hl-analysis` が出力した `AnalysisDocument` JSON を指す。renderer は参照先を直接描画には使わないが、MCP の `validate_editlist` はこの文書を読み、impact とキル/命中イベント・ビートの時間差を `audioAlignment` として返す。空文字列は validation error。
 
 
+## output.codec
+
+`project.output.codec` は `"h264"` または `"hevc"`。どちらも現行 renderer の出力は 8bit 4:2:0 BT.709 limited で、container `colr` と bitstream VUI に同じ色タグを書く。HEVC は hardware encoder のみ検証済みで、Main10/10bit は未対応。parallel encode は HW H.264 + software H.264 の対構成なので、`hevc` では serial path に fallback する。
+
 ## smartRender
 
 ルートの `smartRender` は `"auto"` または `"off"`。`off`（省略時も同じ）は常に全再エンコード、`auto` は条件を満たすクリップだけ圧縮パケットをコピーする。コピー条件は次のとおりである。
