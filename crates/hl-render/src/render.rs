@@ -6,18 +6,23 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow, bail};
 use hl_editlist::{
-    AudioPolicy, Clip, EditList, EncoderKind, FrameSynthesis, Source, validate_editlist,
-    window_frame_count, window_weights,
+    AudioPolicy, Clip, EditList, EncoderKind, FrameSynthesis, Source, evaluate_effects,
+    validate_editlist, window_frame_count, window_weights,
 };
 use serde::Serialize;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
-use crate::blend::{Blender, MAX_TAPS};
-use crate::encoder::{Nv12Converter, Nv12Encoder, Nv12EncoderSettings};
+use crate::audio::{
+    AAC_BITRATE, AUDIO_CHANNELS, AUDIO_SAMPLE_RATE, AudioTimeline, build_audio_timeline,
+    decode_audio_file,
+};
+use crate::blend::{Blender, LutBinding, MAX_TAPS};
+use crate::encoder::{AacEncoderSettings, Nv12Converter, Nv12Encoder, Nv12EncoderSettings};
 use crate::framestore::FrameStore;
 use crate::gpu::Gpu;
 use crate::input::VideoInput;
+use crate::lut::{GpuLut, load_cube_lut};
 use crate::stream::ClipFrameStream;
 
 const CACHE_SLOTS: u32 = 64;
@@ -120,11 +125,6 @@ fn render_inner(
             .join("\n");
         bail!("EditList validation failed:\n{details}");
     }
-    if edit.project.audio_policy == AudioPolicy::Keep {
-        bail!(
-            "audioPolicy keep is represented in the schema but not implemented by the Phase 1 renderer; use mute"
-        );
-    }
     let mut warnings: Vec<String> = validation
         .warnings
         .iter()
@@ -148,7 +148,15 @@ fn render_inner(
 
     let gpu = Gpu::create()?;
     let output = &edit.project.output;
-    let mut encoder = Nv12Encoder::new(
+    let output_fps = output.fps.fps();
+    let expected_frames: usize = edit.tracks[0]
+        .clips
+        .iter()
+        .map(|clip| clip_output_frame_count(clip, output_fps))
+        .sum();
+    let expected_duration = expected_frames as f64 / output_fps;
+    let audio_timeline = prepare_audio(&edit, &base_dir, expected_duration)?;
+    let mut encoder = Nv12Encoder::new_with_audio(
         &gpu,
         temp_output_path,
         &Nv12EncoderSettings {
@@ -160,21 +168,19 @@ fn render_inner(
             bitrate: output.bitrate,
             use_hardware: output.encoder == EncoderKind::Hardware,
         },
+        audio_timeline.as_ref().map(|_| AacEncoderSettings {
+            sample_rate: AUDIO_SAMPLE_RATE,
+            channels: AUDIO_CHANNELS,
+            bitrate: AAC_BITRATE,
+        }),
     )?;
     let encoder_name = encoder.encoder_name.clone();
-    let output_fps = output.fps.fps();
-    let total_expected_frames = edit.tracks[0]
-        .clips
-        .iter()
-        .map(|clip| {
-            let source_duration = clip.source_range.duration.seconds();
-            let output_duration = clip
-                .time_map
-                .output_duration_for_source_duration(source_duration);
-            (output_duration * output_fps).round().max(1.0) as usize
-        })
-        .sum::<usize>();
     let mut total_frames = 0usize;
+    let project_lut = match &edit.project.lut {
+        Some(lut) => Some(load_lut_binding(&gpu, &base_dir, lut)?),
+        None => None,
+    };
+    let mut audio_feeder = audio_timeline.as_ref().map(AudioFeeder::new);
 
     for (clip_index, clip) in edit.tracks[0].clips.iter().enumerate() {
         let input = inputs
@@ -190,15 +196,29 @@ fn render_inner(
                 options,
                 total_frames: &mut total_frames,
                 progress: &progress,
-                total_expected_frames,
+                total_expected_frames: expected_frames,
+                base_dir: &base_dir,
+                project_lut: project_lut.clone(),
             },
             clip,
             clip_index,
+            audio_feeder.as_mut(),
         )?;
+    }
+    if let Some(feeder) = audio_feeder.as_mut() {
+        feeder.finish(&mut encoder)?;
+    }
+    if total_frames != expected_frames {
+        bail!("rendered {total_frames} frames, expected {expected_frames}");
     }
 
     encoder.finalize().context("finalize encoder")?;
-    validate_encoded_output(temp_output_path, total_frames, output_fps)?;
+    validate_encoded_output(
+        temp_output_path,
+        total_frames,
+        output_fps,
+        audio_timeline.is_some(),
+    )?;
 
     let elapsed = wall.elapsed().as_secs_f64();
     let output_duration = total_frames as f64 / output_fps;
@@ -220,6 +240,111 @@ fn render_inner(
     })
 }
 
+fn clip_output_frame_count(clip: &Clip, output_fps: f64) -> usize {
+    let output_duration = clip
+        .time_map
+        .output_duration_for_source_duration(clip.source_range.duration.seconds());
+    (output_duration * output_fps).round().max(1.0) as usize
+}
+
+fn prepare_audio(
+    edit: &EditList,
+    base_dir: &Path,
+    output_duration: f64,
+) -> Result<Option<AudioTimeline>> {
+    if edit.project.audio_policy != AudioPolicy::Keep && edit.audio_tracks.is_empty() {
+        return Ok(None);
+    }
+    let mut game_audio = HashMap::new();
+    if edit.project.audio_policy == AudioPolicy::Keep {
+        for source in &edit.sources {
+            if !edit.tracks[0]
+                .clips
+                .iter()
+                .any(|clip| clip.source_id == source.id)
+            {
+                continue;
+            }
+            let path = resolve_path(base_dir, &source.path);
+            let pcm = decode_audio_file(&path)
+                .with_context(|| format!("decode game audio for source '{}'", source.id))?;
+            game_audio.insert(source.id.clone(), pcm);
+        }
+    }
+    let mut music_audio = HashMap::new();
+    for track in &edit.audio_tracks {
+        let path = resolve_path(base_dir, &track.path);
+        let pcm = decode_audio_file(&path)
+            .with_context(|| format!("decode audio track '{}' {}", track.id, path.display()))?;
+        music_audio.insert(track.id.clone(), pcm);
+    }
+    Ok(Some(build_audio_timeline(
+        edit,
+        &game_audio,
+        &music_audio,
+        output_duration,
+    )?))
+}
+
+fn load_lut_binding(gpu: &Gpu, base_dir: &Path, lut: &hl_editlist::Lut) -> Result<LutBinding> {
+    let path = resolve_path(base_dir, &lut.path);
+    let cube = load_cube_lut(&path)?;
+    Ok(LutBinding {
+        lut: GpuLut::new(gpu, &cube)?,
+        intensity: lut.intensity as f32,
+    })
+}
+
+struct AudioFeeder<'a> {
+    timeline: &'a AudioTimeline,
+    next_frame: usize,
+}
+
+impl<'a> AudioFeeder<'a> {
+    fn new(timeline: &'a AudioTimeline) -> Self {
+        Self {
+            timeline,
+            next_frame: 0,
+        }
+    }
+
+    fn write_until(&mut self, encoder: &mut Nv12Encoder, output_time: f64) -> Result<()> {
+        let total = self.timeline.frame_count();
+        let target = ((output_time * self.timeline.sample_rate as f64) + 1e-6)
+            .floor()
+            .max(0.0) as usize;
+        let target = target.min(total);
+        if target <= self.next_frame {
+            return Ok(());
+        }
+        self.write_range(encoder, self.next_frame, target)?;
+        self.next_frame = target;
+        Ok(())
+    }
+
+    fn finish(&mut self, encoder: &mut Nv12Encoder) -> Result<()> {
+        let total = self.timeline.frame_count();
+        if self.next_frame < total {
+            let start = self.next_frame;
+            self.write_range(encoder, start, total)?;
+            self.next_frame = total;
+        }
+        Ok(())
+    }
+
+    fn write_range(
+        &self,
+        encoder: &mut Nv12Encoder,
+        start_frame: usize,
+        end_frame: usize,
+    ) -> Result<()> {
+        let channels = self.timeline.channels as usize;
+        let start = start_frame * channels;
+        let end = end_frame * channels;
+        encoder.write_audio_pcm(&self.timeline.samples[start..end])
+    }
+}
+
 struct ClipRenderContext<'a> {
     gpu: &'a Gpu,
     input: &'a VideoInput,
@@ -230,19 +355,23 @@ struct ClipRenderContext<'a> {
     total_frames: &'a mut usize,
     progress: &'a Option<RenderProgressCallback>,
     total_expected_frames: usize,
+    base_dir: &'a Path,
+    project_lut: Option<LutBinding>,
 }
 
-fn render_clip(context: &mut ClipRenderContext<'_>, clip: &Clip, clip_index: usize) -> Result<()> {
+fn render_clip(
+    context: &mut ClipRenderContext<'_>,
+    clip: &Clip,
+    clip_index: usize,
+    audio_feeder: Option<&mut AudioFeeder<'_>>,
+) -> Result<()> {
     let gpu = context.gpu;
     let input = context.input;
     let output_fps = context.output_fps;
     let output_size = context.output_size;
     let options = context.options;
     let source_duration = clip.source_range.duration.seconds();
-    let output_duration = clip
-        .time_map
-        .output_duration_for_source_duration(source_duration);
-    let clip_frames = (output_duration * output_fps).round().max(1.0) as usize;
+    let clip_frames = clip_output_frame_count(clip, output_fps);
     let input_fps = input.fps;
     let start_frame = (clip.source_range.start.seconds() * input_fps + 1e-7).floor() as usize;
     let range_frames = (source_duration * input_fps).round().max(1.0) as usize;
@@ -257,8 +386,18 @@ fn render_clip(context: &mut ClipRenderContext<'_>, clip: &Clip, clip_index: usi
         );
     }
 
+    let clip_lut = match &clip.lut {
+        Some(lut) => Some(load_lut_binding(gpu, context.base_dir, lut)?),
+        None => None,
+    };
     let mut store = FrameStore::new(gpu, input.width, input.height, CACHE_SLOTS)?;
-    let blender = Blender::new(gpu, input.width, input.height)?;
+    let blender = Blender::new(
+        gpu,
+        input.width,
+        input.height,
+        clip_lut,
+        context.project_lut.clone(),
+    )?;
     let mut converter = Nv12Converter::new(
         gpu,
         &blender.float_texture(),
@@ -266,6 +405,7 @@ fn render_clip(context: &mut ClipRenderContext<'_>, clip: &Clip, clip_index: usi
         output_size,
     )?;
     let mut stream = ClipFrameStream::new(gpu, input, start_frame)?;
+    let mut audio_feeder = audio_feeder;
 
     for local_output_frame in 0..clip_frames {
         let output_time = local_output_frame as f64 / output_fps;
@@ -289,7 +429,8 @@ fn render_clip(context: &mut ClipRenderContext<'_>, clip: &Clip, clip_index: usi
             .copied()
             .zip(wanted.iter().map(|(_, weight)| *weight))
             .collect();
-        blender.blend(gpu, &store, &taps)?;
+        let transforms = tap_transforms(clip, &wanted, input_fps, output_fps);
+        blender.blend(gpu, &store, &taps, &transforms)?;
         let nv12 = converter.convert(gpu)?;
         if let Some(dir) = &options.frames_png_dir
             && options.png_every > 0
@@ -303,10 +444,36 @@ fn render_clip(context: &mut ClipRenderContext<'_>, clip: &Clip, clip_index: usi
         if let Some(progress) = context.progress.as_ref() {
             progress(*context.total_frames, context.total_expected_frames);
         }
+        if let Some(feeder) = audio_feeder.as_mut() {
+            feeder.write_until(context.encoder, *context.total_frames as f64 / output_fps)?;
+        }
         let minimum = indices.iter().copied().min().unwrap_or(start_frame);
         stream.release_below(&mut store, minimum);
     }
     Ok(())
+}
+
+fn tap_transforms(
+    clip: &Clip,
+    taps: &[(usize, f64)],
+    input_fps: f64,
+    output_fps: f64,
+) -> Vec<hl_editlist::TransformSample> {
+    taps.iter()
+        .map(|(index, _)| {
+            if clip.effects.is_empty() {
+                return hl_editlist::TransformSample::IDENTITY;
+            }
+            // Temporal blending conceptually renders several continuous output
+            // instants and averages them. Recover that instant by inverting the
+            // timeMap for the exact source frame instead of evaluating the warp
+            // once after blending. This gives zoom/shake true motion blur.
+            let source_time = *index as f64 / input_fps;
+            let consumed = (source_time - clip.source_range.start.seconds()).max(0.0);
+            let sample_output_time = clip.time_map.invert(consumed);
+            evaluate_effects(&clip.effects, sample_output_time, output_fps)
+        })
+        .collect()
 }
 
 fn tap_indices(
@@ -393,13 +560,17 @@ fn add_weight(
     *weighted.entry(clamped).or_insert(0.0) += weight;
 }
 
-fn resolve_source_path(base_dir: &Path, source: &Source) -> PathBuf {
-    let path = PathBuf::from(&source.path);
+fn resolve_path(base_dir: &Path, raw: &str) -> PathBuf {
+    let path = PathBuf::from(raw);
     if path.is_absolute() {
         path
     } else {
         base_dir.join(path)
     }
+}
+
+fn resolve_source_path(base_dir: &Path, source: &Source) -> PathBuf {
+    resolve_path(base_dir, &source.path)
 }
 
 fn check_source_matches(
@@ -449,7 +620,12 @@ fn check_source_matches(
     Ok(())
 }
 
-fn validate_encoded_output(path: &Path, expected_frames: usize, fps: f64) -> Result<()> {
+fn validate_encoded_output(
+    path: &Path,
+    expected_frames: usize,
+    fps: f64,
+    expect_audio: bool,
+) -> Result<()> {
     let probe = VideoInput::open(path).context("encoded output cannot be probed")?;
     if probe.frame_count != expected_frames {
         bail!(
@@ -464,6 +640,14 @@ fn validate_encoded_output(path: &Path, expected_frames: usize, fps: f64) -> Res
             "encoded duration {:.6}s differs from expected {:.6}s",
             probe.duration_seconds,
             expected_duration
+        );
+    }
+    let expected_audio_tracks = usize::from(expect_audio);
+    if probe.audio_track_count != expected_audio_tracks {
+        bail!(
+            "encoded output has {} audio tracks, expected {}",
+            probe.audio_track_count,
+            expected_audio_tracks
         );
     }
     Ok(())
@@ -560,8 +744,16 @@ pub fn render_preview_frame(
         end_frame,
     )?;
     let indices: Vec<usize> = wanted.iter().map(|(index, _)| *index).collect();
+    let clip_lut = match &clip.lut {
+        Some(lut) => Some(load_lut_binding(&gpu, base_dir, lut)?),
+        None => None,
+    };
+    let project_lut = match &edit.project.lut {
+        Some(lut) => Some(load_lut_binding(&gpu, base_dir, lut)?),
+        None => None,
+    };
     let mut store = FrameStore::new(&gpu, input.width, input.height, CACHE_SLOTS)?;
-    let blender = Blender::new(&gpu, input.width, input.height)?;
+    let blender = Blender::new(&gpu, input.width, input.height, clip_lut, project_lut)?;
     let mut converter = Nv12Converter::new(
         &gpu,
         &blender.float_texture(),
@@ -576,7 +768,8 @@ pub fn render_preview_frame(
         .copied()
         .zip(wanted.iter().map(|(_, weight)| *weight))
         .collect();
-    blender.blend(&gpu, &store, &taps)?;
+    let transforms = tap_transforms(clip, &wanted, input_fps, output_fps);
+    blender.blend(&gpu, &store, &taps, &transforms)?;
     let nv12 = converter.convert(&gpu)?;
     read_nv12_bgra(&gpu, &nv12)
 }

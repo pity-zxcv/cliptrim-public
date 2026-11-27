@@ -2,6 +2,8 @@
 
 Phase 2 として、GPUI / Frost テーマの GUI crate `crates/hl-app` を実装した。EditList JSON を唯一の正として開く・編集する・原子的に保存し、タイムライン、波形、速度グラフ、合成プレビュー、非同期書き出しを 1 画面に置いた。対象機材は Phase 0/1 と同じ RX 9070 XT / Ryzen 9 9900X。
 
+追記: Phase 1b（音声トラック・impact 演出・LUT）の master をこのブランチへ merge 済み。GUI はこれらのフィールドを開いた EditList から落とさず、書き出しと停止時プレビューは Phase 1b の renderer 経路を使う。ただし GUI から BGM/impact/LUT を新規編集する画面はまだ無い。
+
 ## 実装済み
 
 ### EditList 編集モデル（GPUI 非依存）
@@ -41,10 +43,12 @@ GUI から EditList の内部へ直接触れず、編集はこのモデル経由
 GUI のために次を追加した。既存の `hl-editlist` 型は変更していない。
 
 - `render_editlist_with_progress`: 出力フレーム完了数/予定総数を通知するコールバック付き書き出し。従来の `render_editlist` はこれへ委譲するだけ
-- `render_preview_frame`: 1 フレーム合成プレビュー
+- `render_preview_frame`: 1 フレーム合成プレビュー。Phase 1b との merge 後は clip/project LUT と impact transform も同じ renderer 経路で適用する
 - `ClipFrameStream::slots_releasing`: ランダムアクセス気味のプレビューで、目的フレームより前の atlas slot をデコードしながら解放する
 
 この最後の追加で、長 GOP 素材の後ろの時間を合成すると 64 slot のキャッシュが埋まり「decoder ran too far ahead」になった初期不具合を直した。GUI 実行では停止フレームの合成が実素材で表示されることを確認した。
+
+Phase 1b merge では、master 側の音声フィーダ・LUT/impact 合成と GUI 側の進捗通知・プレビュー API が競合した。`render_clip` では 1 フレーム書き出しごとに進捗通知と音声書き出しの両方を行い、期待フレーム数は master 側の `clip_output_frame_count` 計算を共用する形へ統合した。
 
 ## 証拠
 
@@ -52,7 +56,8 @@ GUI のために次を追加した。既存の `hl-editlist` 型は変更して�
 
 `powershell -File tools/rust-check.ps1` 成功。警告 0、clippy `-D warnings`、fmt、deslop、全テスト成功。
 
-- ワークスペース全体: 81 スイート、**824 passed / 0 failed / 1 ignored**（ignored は既存のベンチ用試験）
+- ワークスペース全体（Phase 1b merge 後）: 83 スイート、**841 passed / 0 failed / 1 ignored**（ignored は既存のベンチ用試験）
+  - merge 前の Phase 2 単体では 81 スイート、824 passed / 0 failed / 1 ignored だった
 - `hl-app`: 11 件（モデル 7 件 + テーマ 4 件）
   - クリップ追加と validation
   - timeMap 付き端トリムが出力秒として効くこと
@@ -114,7 +119,7 @@ OK: build / clippy / fmt / deslop / test all passed
 
 ## 未実装・制限（正直な一覧）
 
-- BGM トラックとその波形は未実装。現行スキーマ/Phase 1 renderer は音声 `mute` 中心で、別作業者の音声実装と統合していない
+- BGM トラックの追加・削除・配置編集とその波形表示は GUI 未実装。Phase 1b のスキーマ/renderer は merge 済みで、既存の `audioTracks` は開いて保存しても落ちないが、画面からは編集できない
 - オンセット/マーカー層は表示枠だけ。スキーマにマーカー型が無く、追加・削除・±1 フレーム移動はできない
 - 再生中プレビューは元素材を流す簡易版。timeMap の速度は反映するが、フレームブレンド済みの正確な連続プレビューではない。停止時だけ本物の合成結果を表示する
 - クリップ先頭トリムは timeMap の時間原点をずらす表現がスキーマに無いため、先頭速度による近似。等速・浅いカーブでは正確だが、先頭近傍に急な速度変化があると厳密なソース位置ではない
@@ -123,8 +128,8 @@ OK: build / clippy / fmt / deslop / test all passed
 - ルーラーは目盛り線中心で、時間数字の表示はまだ少ない
 - マウスホイール横スクロールは横/Shift ホイール、縦ホイールはズーム。トラックパッド細部の扱いは未検証
 - 出力設定（解像度・fps・bitrate）の GUI 編集は無い。EditList の値を使う
-- LUT・effects・audio keep は別作業者の Phase 1 拡張側。GUI からは編集しない
+- LUT・impact effects・`audioPolicy=keep` の編集 UI は無い。既存の値は EditList 内に残り、書き出しと停止時プレビューでは renderer が適用する。impact の `at` は clip-local なので、GUI でクリップを分割したとき後半側の演出時刻を自動で引き直す調整はまだ無い
 
 ## 次へ
 
-Phase 2 の画面骨格と編集モデルは成立した。次は、音声/BGM のスキーマと renderer 拡張が入った後に、音声トラック・マーカー・音合わせ編集を同じモデル層へ足すこと。プレビューのランダムアクセスは 1 フレーム合成で実用確認できたが、長 GOP 素材では初回デコード待ちが残るため、先読みキャッシュまたはプロキシは引き続き必要。
+Phase 2 の画面骨格と編集モデルは成立し、Phase 1b の音声・impact・LUT renderer とも統合できた。次は BGM/音声トラック、マーカー、impact/LUT の編集 UI を同じモデル層へ足すこと。プレビューのランダムアクセスは 1 フレーム合成で実用確認できたが、長 GOP 素材では初回デコード待ちが残るため、先読みキャッシュまたはプロキシは引き続き必要。

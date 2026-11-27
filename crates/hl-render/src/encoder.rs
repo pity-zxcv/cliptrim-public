@@ -370,11 +370,22 @@ pub struct Nv12EncoderSettings {
     pub use_hardware: bool,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct AacEncoderSettings {
+    pub sample_rate: u32,
+    pub channels: u32,
+    pub bitrate: u32,
+}
+
 pub struct Nv12Encoder {
     writer: IMFSinkWriter,
     pub encoder_name: String,
     pub codec_api_log: String,
     stream_index: u32,
+    audio_stream_index: Option<u32>,
+    audio_frame_index: i64,
+    audio_sample_rate: u32,
+    audio_channels: u32,
     frame_duration_100ns: i64,
     frame_index: i64,
     fps_num: u32,
@@ -383,6 +394,15 @@ pub struct Nv12Encoder {
 
 impl Nv12Encoder {
     pub fn new(gpu: &Gpu, path: &Path, settings: &Nv12EncoderSettings) -> Result<Self> {
+        Self::new_with_audio(gpu, path, settings, None)
+    }
+
+    pub fn new_with_audio(
+        gpu: &Gpu,
+        path: &Path,
+        settings: &Nv12EncoderSettings,
+        audio: Option<AacEncoderSettings>,
+    ) -> Result<Self> {
         let Nv12EncoderSettings {
             codec,
             width,
@@ -459,6 +479,44 @@ impl Nv12Encoder {
             writer
                 .SetInputMediaType(stream_index, &input_type, Some(&encoding_params))
                 .context("sink SetInputMediaType")?;
+
+            let mut audio_stream_index = None;
+            let mut audio_sample_rate = 0;
+            let mut audio_channels = 0;
+            if let Some(audio) = audio {
+                let audio_output = MFCreateMediaType().context("AAC output media type")?;
+                audio_output.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
+                audio_output.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_AAC)?;
+                audio_output.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, audio.channels)?;
+                audio_output.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, audio.sample_rate)?;
+                audio_output.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, audio.bitrate / 8)?;
+                audio_output.SetUINT32(&MF_MT_AUDIO_PREFER_WAVEFORMATEX, 1)?;
+                audio_output.SetUINT32(&MF_MT_AAC_PAYLOAD_TYPE, 0)?;
+                let index = writer
+                    .AddStream(&audio_output)
+                    .context("sink AddStream(AAC)")?;
+
+                let audio_input = MFCreateMediaType().context("PCM input media type")?;
+                audio_input.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
+                audio_input.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_PCM)?;
+                audio_input.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, audio.channels)?;
+                audio_input.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, audio.sample_rate)?;
+                audio_input.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
+                let block_align = audio.channels * 2;
+                audio_input.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, block_align)?;
+                audio_input.SetUINT32(
+                    &MF_MT_AUDIO_AVG_BYTES_PER_SECOND,
+                    audio.sample_rate * block_align,
+                )?;
+                audio_input.SetUINT32(&MF_MT_AUDIO_PREFER_WAVEFORMATEX, 1)?;
+                writer
+                    .SetInputMediaType(index, &audio_input, None)
+                    .context("sink SetInputMediaType(AAC PCM input)")?;
+                audio_stream_index = Some(index);
+                audio_sample_rate = audio.sample_rate;
+                audio_channels = audio.channels;
+            }
+
             let (encoder_name, codec_api_log) =
                 configure_encoder_rate_control(&writer, stream_index, bitrate, !use_hardware)
                     .unwrap_or_else(|e| {
@@ -473,6 +531,10 @@ impl Nv12Encoder {
                 encoder_name,
                 codec_api_log,
                 stream_index,
+                audio_stream_index,
+                audio_frame_index: 0,
+                audio_sample_rate,
+                audio_channels,
                 frame_duration_100ns: ((10_000_000u128 * fps_den as u128 + fps_num as u128 / 2)
                     / fps_num as u128) as i64,
                 frame_index: 0,
@@ -507,6 +569,43 @@ impl Nv12Encoder {
             buffer.SetCurrentLength(data.len() as u32)?;
             self.write_buffer(&buffer)
         }
+    }
+
+    pub fn write_audio_pcm(&mut self, samples: &[i16]) -> Result<()> {
+        let Some(stream_index) = self.audio_stream_index else {
+            bail!("encoder was created without an AAC audio stream");
+        };
+        if samples.is_empty() {
+            return Ok(());
+        }
+        if !samples.len().is_multiple_of(self.audio_channels as usize) {
+            bail!("PCM sample count is not divisible by the channel count");
+        }
+        let frames = samples.len() / self.audio_channels as usize;
+        unsafe {
+            let bytes =
+                std::slice::from_raw_parts(samples.as_ptr().cast::<u8>(), samples.len() * 2);
+            let buffer = MFCreateMemoryBuffer(bytes.len() as u32)
+                .context("MFCreateMemoryBuffer for PCM audio")?;
+            let mut ptr = std::ptr::null_mut();
+            buffer.Lock(&mut ptr, None, None)?;
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+            buffer.Unlock()?;
+            buffer.SetCurrentLength(bytes.len() as u32)?;
+            let sample = MFCreateSample().context("audio MFCreateSample")?;
+            sample.AddBuffer(&buffer)?;
+            let rate = self.audio_sample_rate as u128;
+            let start = ((self.audio_frame_index as u128 * 10_000_000 + rate / 2) / rate) as i64;
+            let end_frame = self.audio_frame_index as u128 + frames as u128;
+            let end = ((end_frame * 10_000_000 + rate / 2) / rate) as i64;
+            sample.SetSampleTime(start)?;
+            sample.SetSampleDuration((end - start).max(1))?;
+            self.writer
+                .WriteSample(stream_index, &sample)
+                .context("sink WriteSample(AAC PCM)")?;
+            self.audio_frame_index += frames as i64;
+        }
+        Ok(())
     }
 
     fn write_buffer(&mut self, buffer: &IMFMediaBuffer) -> Result<()> {

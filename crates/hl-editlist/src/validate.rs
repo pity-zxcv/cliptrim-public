@@ -1,6 +1,8 @@
 use std::collections::HashSet;
 
-use crate::model::{Clip, EditList, FrameSynthesis, SCHEMA_VERSION, TrackKind};
+use crate::model::{
+    Clip, EditList, Effect, FrameSynthesis, Lut, PunchKind, SCHEMA_VERSION, TrackKind,
+};
 use crate::weights::Weighting;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -48,8 +50,10 @@ pub fn validate_editlist(edit: &EditList) -> ValidationReport {
         );
     }
     validate_output(edit, &mut report);
+    validate_project(edit, &mut report);
     validate_reserved_root(edit, &mut report);
     validate_sources(edit, &mut report);
+    validate_audio_tracks(edit, &mut report);
     validate_tracks(edit, &mut report);
     report
 }
@@ -82,6 +86,83 @@ fn validate_output(edit: &EditList, report: &mut ValidationReport) {
             "project.output.bitrate",
             "bitrate must be between 1 Mbps and 200 Mbps",
         );
+    }
+}
+
+fn validate_project(edit: &EditList, report: &mut ValidationReport) {
+    if let Some(lut) = &edit.project.lut {
+        validate_lut(lut, "project.lut", report);
+    }
+}
+
+fn validate_lut(lut: &Lut, path: &str, report: &mut ValidationReport) {
+    if lut.path.is_empty() {
+        report.error(format!("{path}.path"), "LUT path must not be empty");
+    }
+    if !lut.intensity.is_finite() || !(0.0..=1.0).contains(&lut.intensity) {
+        report.error(
+            format!("{path}.intensity"),
+            "LUT intensity must be finite and in the range 0.0..=1.0",
+        );
+    }
+}
+
+fn validate_audio_tracks(edit: &EditList, report: &mut ValidationReport) {
+    let mut ids = HashSet::new();
+    for (index, track) in edit.audio_tracks.iter().enumerate() {
+        let path = format!("audioTracks[{index}]");
+        if track.id.is_empty() {
+            report.error(format!("{path}.id"), "audio track id must not be empty");
+        }
+        if !ids.insert(track.id.as_str()) {
+            report.error(
+                format!("{path}.id"),
+                format!("duplicate audio track id '{}'", track.id),
+            );
+        }
+        if track.path.is_empty() {
+            report.error(format!("{path}.path"), "audio track path must not be empty");
+        }
+        for (field, time) in [
+            ("start", track.start),
+            ("sourceStart", track.source_start),
+            ("fadeIn", track.fade_in),
+            ("fadeOut", track.fade_out),
+        ] {
+            if !time.is_valid() || time.is_negative() {
+                report.error(
+                    format!("{path}.{field}"),
+                    "audio track times must be non-negative rational times",
+                );
+            }
+        }
+        if !track.volume.is_finite() || !(0.0..=4.0).contains(&track.volume) {
+            report.error(
+                format!("{path}.volume"),
+                "audio track volume must be finite and in the range 0.0..=4.0",
+            );
+        }
+        for (duck_index, duck) in track.ducking.iter().enumerate() {
+            let duck_path = format!("{path}.ducking[{duck_index}]");
+            if !duck.start.is_valid() || duck.start.is_negative() {
+                report.error(
+                    format!("{duck_path}.start"),
+                    "ducking start must be a non-negative rational time",
+                );
+            }
+            if !duck.duration.is_valid() || !duck.duration.is_positive() {
+                report.error(
+                    format!("{duck_path}.duration"),
+                    "ducking duration must be a positive rational time",
+                );
+            }
+            if !duck.gain.is_finite() || !(0.0..=1.0).contains(&duck.gain) {
+                report.error(
+                    format!("{duck_path}.gain"),
+                    "ducking gain must be finite and in the range 0.0..=1.0",
+                );
+            }
+        }
     }
 }
 
@@ -168,6 +249,7 @@ fn validate_tracks(edit: &EditList, report: &mut ValidationReport) {
             validate_clip_range(clip, &path, source.duration.seconds(), report);
             validate_time_map(clip, &path, report);
             validate_frame_synthesis(clip, &path, report);
+            validate_effects(clip, &path, report);
             validate_reserved_clip(clip, &path, report);
             validate_effective_fps(edit, clip, &path, source.fps, report);
         }
@@ -312,13 +394,96 @@ fn validate_frame_synthesis(clip: &Clip, clip_path: &str, report: &mut Validatio
     }
 }
 
+fn validate_effects(clip: &Clip, clip_path: &str, report: &mut ValidationReport) {
+    let clip_output_duration = clip
+        .time_map
+        .output_duration_for_source_duration(clip.source_range.duration.seconds());
+    for (index, effect) in clip.effects.iter().enumerate() {
+        let path = format!("{clip_path}.effects[{index}]");
+        let Effect::Impact {
+            at,
+            punch,
+            punch_kind,
+            shake,
+            shake_params,
+            flash,
+            intensity,
+        } = effect;
+        if !at.is_valid() || at.is_negative() {
+            report.error(
+                format!("{path}.at"),
+                "effect time must be a non-negative rational time",
+            );
+        } else if at.seconds() > clip_output_duration + 1e-9 {
+            report.warning(
+                format!("{path}.at"),
+                format!(
+                    "effect time {:.6}s is after the clip output end {:.6}s",
+                    at.seconds(),
+                    clip_output_duration
+                ),
+            );
+        }
+        for (field, value) in [("punch", *punch), ("shake", *shake), ("flash", *flash)] {
+            if !value.is_finite() || !(0.0..=4.0).contains(&value) {
+                report.error(
+                    format!("{path}.{field}"),
+                    "effect strengths must be finite and in the range 0.0..=4.0",
+                );
+            }
+        }
+        if !intensity.is_finite() || !(0.0..=1.0).contains(intensity) {
+            report.error(
+                format!("{path}.intensity"),
+                "effect intensity must be finite and in the range 0.0..=1.0",
+            );
+        }
+        if *punch_kind == PunchKind::TrackPunch {
+            report.error(
+                format!("{path}.punchKind"),
+                "trackPunch is reserved but not supported in Phase 1b",
+            );
+        }
+        if let Some(params) = shake_params {
+            let params_path = format!("{path}.shakeParams");
+            if !params.amplitude_px.is_finite() || !(0.0..=500.0).contains(&params.amplitude_px) {
+                report.error(
+                    format!("{params_path}.amplitudePx"),
+                    "shake amplitudePx must be finite and in the range 0.0..=500.0",
+                );
+            }
+            if !params.frequency_hz.is_finite() || !(0.1..=120.0).contains(&params.frequency_hz) {
+                report.error(
+                    format!("{params_path}.frequencyHz"),
+                    "shake frequencyHz must be finite and in the range 0.1..=120.0",
+                );
+            }
+            if !params.decay_seconds.is_finite() || !(0.01..=5.0).contains(&params.decay_seconds) {
+                report.error(
+                    format!("{params_path}.decaySeconds"),
+                    "shake decaySeconds must be finite and in the range 0.01..=5.0",
+                );
+            }
+            for (field, value) in [
+                ("x", params.x),
+                ("y", params.y),
+                ("rotation", params.rotation),
+            ] {
+                if !value.is_finite() || value.abs() > 4.0 {
+                    report.error(
+                        format!("{params_path}.{field}"),
+                        "shake coefficients must be finite and within ±4.0",
+                    );
+                }
+            }
+        }
+    }
+}
+
 fn validate_reserved_clip(clip: &Clip, clip_path: &str, report: &mut ValidationReport) {
     let base = clip_path.to_string();
-    if !clip.effects.is_empty() {
-        report.error(
-            format!("{base}.effects"),
-            "effects are reserved but not supported in Phase 1",
-        );
+    if let Some(lut) = &clip.lut {
+        validate_lut(lut, &format!("{base}.lut"), report);
     }
     if clip.interpolate.is_some() {
         report.error(
@@ -326,12 +491,7 @@ fn validate_reserved_clip(clip: &Clip, clip_path: &str, report: &mut ValidationR
             "interpolate is reserved but not supported in Phase 1",
         );
     }
-    if clip.lut.is_some() {
-        report.error(
-            format!("{base}.lut"),
-            "LUTs are reserved but not supported in Phase 1",
-        );
-    }
+    // LUTs are implemented in Phase 1b and are validated above.
     if clip.analysis_ref.is_some() {
         report.error(
             format!("{base}.analysisRef"),
@@ -398,6 +558,7 @@ mod tests {
                     encoder: EncoderKind::Hardware,
                 },
                 audio_policy: AudioPolicy::Mute,
+                lut: None,
             },
             sources: vec![Source {
                 id: "a".into(),
@@ -427,6 +588,7 @@ mod tests {
                     analysis_ref: None,
                 }],
             }],
+            audio_tracks: Vec::new(),
             delivery: None,
             smart_render: None,
         }
@@ -482,20 +644,123 @@ mod tests {
     }
 
     #[test]
-    fn reserved_effect_is_reported_as_unsupported() {
+    fn impact_effect_is_supported_but_track_punch_remains_reserved() {
         let mut edit = valid_edit();
         edit.tracks[0].clips[0].effects.push(crate::Effect::Impact {
+            at: RationalTime::ZERO,
             punch: 1.0,
+            punch_kind: crate::PunchKind::Impact,
             shake: 1.0,
+            shake_params: None,
             flash: 0.0,
             intensity: 1.0,
+        });
+        let report = validate_editlist(&edit);
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+
+        let crate::Effect::Impact { punch_kind, .. } = &mut edit.tracks[0].clips[0].effects[0];
+        *punch_kind = crate::PunchKind::TrackPunch;
+        let report = validate_editlist(&edit);
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|e| e.path == "tracks[0].clips[0].effects[0].punchKind")
+        );
+    }
+
+    #[test]
+    fn audio_track_and_lut_ranges_are_validated() {
+        let mut edit = valid_edit();
+        edit.project.lut = Some(crate::Lut {
+            path: "identity.cube".into(),
+            intensity: 1.2,
+        });
+        edit.audio_tracks.push(crate::AudioTrack {
+            id: "bgm".into(),
+            path: "bgm.wav".into(),
+            start: RationalTime::ZERO,
+            source_start: RationalTime::ZERO,
+            volume: 1.0,
+            fade_in: RationalTime::ZERO,
+            fade_out: RationalTime::ZERO,
+            ducking: vec![crate::DuckingRegion {
+                start: RationalTime::ZERO,
+                duration: RationalTime::new(1, 1),
+                gain: 1.5,
+            }],
         });
         let report = validate_editlist(&edit);
         assert!(
             report
                 .errors
                 .iter()
-                .any(|e| e.path == "tracks[0].clips[0].effects")
+                .any(|e| e.path == "project.lut.intensity")
         );
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|e| e.path == "audioTracks[0].ducking[0].gain")
+        );
+    }
+    #[test]
+    fn phase1b_fields_use_camel_case_json() {
+        let mut edit = valid_edit();
+        edit.project.lut = Some(crate::Lut {
+            path: "project.cube".into(),
+            intensity: 0.6,
+        });
+        edit.audio_tracks.push(crate::AudioTrack {
+            id: "bgm".into(),
+            path: "bgm.wav".into(),
+            start: RationalTime::ZERO,
+            source_start: RationalTime::new(1, 2),
+            volume: 0.5,
+            fade_in: RationalTime::new(1, 4),
+            fade_out: RationalTime::new(1, 4),
+            ducking: vec![crate::DuckingRegion {
+                start: RationalTime::new(1, 2),
+                duration: RationalTime::new(1, 4),
+                gain: 0.25,
+            }],
+        });
+        edit.tracks[0].clips[0].effects.push(crate::Effect::Impact {
+            at: RationalTime::ZERO,
+            punch: 1.0,
+            punch_kind: crate::PunchKind::Impact,
+            shake: 1.0,
+            shake_params: Some(crate::ShakeParams {
+                seed: 7,
+                amplitude_px: 10.0,
+                frequency_hz: 12.0,
+                decay_seconds: 0.4,
+                x: 1.0,
+                y: 0.5,
+                rotation: 0.25,
+            }),
+            flash: 0.5,
+            intensity: 1.0,
+        });
+        let json = serde_json::to_string_pretty(&edit).unwrap();
+        for name in [
+            "audioTracks",
+            "sourceStart",
+            "fadeIn",
+            "punchKind",
+            "shakeParams",
+            "amplitudePx",
+            "frequencyHz",
+            "decaySeconds",
+        ] {
+            assert!(
+                json.contains(&format!("\"{name}\"")),
+                "missing {name}: {json}"
+            );
+        }
+        assert!(!json.contains("punch_kind"));
+        assert!(!json.contains("shake_params"));
+        let decoded: EditList = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, edit);
     }
 }

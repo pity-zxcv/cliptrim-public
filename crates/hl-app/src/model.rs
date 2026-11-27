@@ -158,6 +158,7 @@ impl EditorModel {
                     encoder: EncoderKind::Hardware,
                 },
                 audio_policy: AudioPolicy::Mute,
+                lut: None,
             },
             sources: Vec::new(),
             tracks: vec![Track {
@@ -165,6 +166,7 @@ impl EditorModel {
                 kind: TrackKind::Video,
                 clips: Vec::new(),
             }],
+            audio_tracks: Vec::new(),
             delivery: None,
             smart_render: None,
         };

@@ -85,7 +85,7 @@ Phase 1 として、EditList の純粋な JSON スキーマ crate `crates/hl-edi
 - probe: H.264 / 2560x1440 / 60fps / 870 frames / 14.500s / yuv420p / tv range
 - PNG はゲーム画面として明るさ・色相ともおおむね正常だった
 
-## 残作業・制限（正直な一覧）
+## Phase 1 時点の残作業・制限
 
 - `audioPolicy=keep` は未実装。速度 1.0 区間の音声を残す設計はスキーマに入っているが、Phase 1 renderer は `mute` のみ書き出す。MF の音声デコード・再タイムスタンプ・AAC エンコードと、速度区間外の無音生成が必要
 - 予約型（effects / delivery / interpolate / smartRender / analysisRef / LUT）は validation までで、レンダリングしない
@@ -95,4 +95,104 @@ Phase 1 として、EditList の純粋な JSON スキーマ crate `crates/hl-edi
 - windowed は最大 64 tap。それを超える高 fps・高 blurAmount・低速組み合わせはエラーにする
 - デコードは前進のみで、クリップ頭はキーフレームから読む。長 GOP 素材ではクリップ開始までのデコード時間が残る
 - CPU/SW エンコード経路はあるが、Phase 1 の性能検証は HW 中心。ソフトウェア 240fps 入力生成は MF ソフトウェアエンコーダが受け付けず、合成素材生成には HW を使った
+- エンコーダ名の取得が AMF で `unknown encoder` になる。書き出し自体は成功している
+
+---
+
+## Phase 1b 結果（2026-11-27）
+
+Phase 1b として、`hl-render` に音声・演出・LUT を追加し、EditList スキーマを additive に拡張した。既存の型名・JSON 名は変えていない。対象機材は Phase 0/1 と同じ RX 9070 XT / Ryzen 9 9900X。
+
+### 実装済み（Phase 1b）
+
+#### `hl-editlist`
+
+- ルートに `audioTracks[]` を追加。`id` / `path` / `start` / `sourceStart` / `volume` / `fadeIn` / `fadeOut` / `ducking[]` を持つ。ducking は出力時間軸の区間に gain を掛ける簡易版
+- `project.lut` と `clips[].lut` を追加。`.cube` パスと `intensity`（0〜1、設計既定 0.6）
+- `Effect::Impact` を実装用に拡張。`at`（クリップ内出力時刻）、`punchKind`、決定的 `shakeParams`、`punch` / `shake` / `flash` / `intensity`
+- `punchKind` は `impact`（3 フレームで最大 112%、4 フレームで戻る）と `cinematicPush`（1 秒ランプ後に保持）を実装。`trackPunch` は予約のまま validation error
+- `TransformSample` と `evaluate_effects` を追加。punch の scale、seed 決定性の shake、2 フレームの flash exposure を純粋関数として評価できる
+- 音声・LUT・effect の範囲検査を validation に追加。effect の struct variant フィールドは `punchKind` / `shakeParams` / `amplitudePx` など camelCase で JSON 化する（`rename_all_fields`）
+- JSON Schema を再生成: [highlight-editlist.schema.json](highlight-editlist.schema.json)
+
+#### `hl-render`
+
+- Media Foundation Source Reader で音声を 48 kHz stereo PCM16 にデコード。`audioPolicy=keep` では瞬間速度がちょうど 1.0 の区間だけ素材音を出力時間へ再配置し、速度変更区間を無音にする
+- Sink Writer に AAC（48 kHz stereo、192 kbps）を video と並行して feed し mux。PCM は output timeline 長に合成しておき、動画フレームの進行に合わせて書き込む
+- `audioTracks[]` をゲーム音へ加算ミックス。volume・fade-in/out・ducking を処理し、最後に -1..+1 でクリップする
+- impact を transform に展開し、windowed/blend2/nearest の各 temporal tap に対して個別評価してから平均する。ズーム・シェイクが post-warp ではなく時間方向のモーションブラーになる
+- `.cube` 3D LUT（17/33/65、identity domain 0..1）を解析し、GPU Texture3D + hardware trilinear sampling で適用。clip LUT の後に project LUT を適用。CPU 側の intensity 0/1 は端点で正確に元色/LUT色になり、GPU 側は統合試験で bypass/全適用を検査した
+- transform が全 tap identity のフレームでは scale/rotation/translation の shader 分岐を外す fast path を入れた。最初の実装では全ピクセルで三角関数を評価して 1440p デモが 32.936 秒（0.44x）まで落ちたが、fast path 後は 7.454 秒（1.95x）になった
+
+### 自動試験（Phase 1b 時点）
+
+合計 **37 件**。`hl-editlist` 19 件、`hl-render` 18 件。
+
+##### `hl-editlist`（19 件）
+
+- 既存の JSON roundtrip、timeMap、window 重み、validation
+- impact punch が 3 フレームで 112%、7 フレーム後に戻ること
+- cinematicPush が 1 秒ランプして保持すること
+- shake が同一 seed で完全に一致し、seed 変更で変わり、decay 後に identity へ戻ること
+- flash が 2 フレームの減衰パルスであること
+- audioTracks / ducking / LUT / impact の範囲検査、`trackPunch` の予約判定
+- `audioTracks`・`sourceStart`・`punchKind`・`shakeParams`・`amplitudePx` など Phase 1b フィールドが camelCase JSON で往復すること
+
+##### `hl-render`（18 件）
+
+ユニット試験 9 件:
+
+- 既存 nearest/blend2/windowed tap 選択
+- 速度 1.0 のゲーム音保持、速度変更時の無音化
+- BGM fade と ducking の gain
+- `.cube` identity roundtrip、unsupported size/color count、intensity 0/1 の厳密な端点
+
+統合試験 9 件:
+
+- 既存の nearest 速度 0.5/2.0、区分線形 timeMap、2 素材連結、240fps windowed 平均
+- 音声付き合成素材で AAC が出力に入り、container の開始・終了誤差と decode 波形の相関 lag がどちらも 1/60 秒未満であること
+- 速度 0.5 区間のゲーム音が実用上無音であること
+- 正弦波 BGM がミックスされ、ducking 区間で RMS が下がること
+- windowed impact punch が合成後フレームを実際に中心外方向へ変形すること（固定ランドマークの centroid で検査）
+- 白 LUT で intensity 1 が GPU 出力へ効き、intensity 0 が bypass とほぼ同じであること
+
+### 実素材デモ（Phase 1b）
+
+Phase 1 と同じ読み取り専用素材 `D:\obs\sample-15.mp4`（HEVC 2560x1440 240fps）と同じ 3 クリップ構成を使い、次を追加した。
+
+- `audioPolicy=keep`
+- 著作権の無い合成クリック/プラック音列 `bgm-click.wav`（ローカル生成）
+- ハイライトの切れ目・スロー入りに見立てた位置へ impact（punch/shake/flash）
+- クリップ LUT（スロー区間、intensity 0.35）と project LUT（生成した 17x17x17 teal-orange、intensity 0.6）
+- BGM fade-in/out とキル位置付近の ducking
+
+成果物:
+
+- EditList: `%LOCALAPPDATA%\ClipTrim-dev-artifacts\phase1b\demo-editlist.json`
+- 出力: `%LOCALAPPDATA%\ClipTrim-dev-artifacts\phase1b\demo-1440p60.mp4`
+- ログ: `%LOCALAPPDATA%\ClipTrim-dev-artifacts\phase1b\render-log.txt`
+- probe: `%LOCALAPPDATA%\ClipTrim-dev-artifacts\phase1b\probe.json`
+- 音響統計: `%LOCALAPPDATA%\ClipTrim-dev-artifacts\phase1b\audio-stats.txt`
+- PNG: `%LOCALAPPDATA%\ClipTrim-dev-artifacts\phase1b\png\frame000000.png` ほか 120 フレームごと 8 枚
+- impact 付近 PNG: `%LOCALAPPDATA%\ClipTrim-dev-artifacts\phase1b\png-impact\frame000123.png` ほか 5 枚
+
+結果:
+
+- 出力フレーム数: 870
+- 出力尺: 14.500 秒
+- 所要時間: **7.454 秒**
+- 実時間倍率: **1.95x**（Phase 1 の mute/LUT なしデモは 6.496 秒・2.23x）
+- probe: 映像 H.264 / 2560x1440 / 60fps / 870 frames / 14.500s、音声 AAC / 48 kHz stereo / 14.506667s
+- `png-impact/frame000126.png` では punch のズーム、flash、windowed tap ごとの transform によるブラーが見える
+- 音声 peak は約 -8.2 dB、RMS は約 -29.8 dB で、無音出力ではないことを確認した
+
+### 残作業・制限（Phase 1b 後）
+
+- `trackPunch`、motion interpolation、delivery、smartRender、analysisRef は予約のまま
+- 出力コーデックは H.264 のみ。HEVC 出力は未対応
+- 色は引き続き事実上 BT.709 limited。BT.2020/full range と、AMD Video Processor 変換の数値キャリブレーションは未解決
+- windowed は最大 64 tap
+- 音声は素材全体を一旦 PCM へデコードする。長尺・多素材ではメモリと事前デコード時間が増えるので、必要区間だけの range decode が次の最適化候補
+- `keep` は「瞬間速度がちょうど 1.0」だけを残す仕様なので、1.0 に近い遷移中も無音になる。クロスフェードや微小区間の保持は未実装
+- ducking は手動指定区間の簡易版で、銃声・キル音の自動検出ではない
 - エンコーダ名の取得が AMF で `unknown encoder` になる。書き出し自体は成功している

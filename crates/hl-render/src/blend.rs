@@ -4,8 +4,11 @@ use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::PCSTR;
 
+use hl_editlist::TransformSample;
+
 use crate::framestore::FrameStore;
 use crate::gpu::Gpu;
+use crate::lut::GpuLut;
 
 pub const MAX_TAPS: usize = 64;
 
@@ -13,14 +16,20 @@ const SHADER: &str = r#"
 cbuffer BlendParams : register(b0) {
     uint tap_count;
     float2 frame_scale;
-    float reserved0;
+    float clip_lut_enabled;
+    float4 lut_params0; // project enabled, clip intensity, project intensity, unused
+    float4 lut_params1; // clip size, project size, spatial transforms enabled, unused
     float4 weights[16];
     float4 origins_x[16];
     float4 origins_y[16];
+    float4 transform_a[64]; // scale, translate x px, translate y px, rotation radians
+    float4 transform_b[64]; // exposure, center x normalized, center y normalized, unused
 };
 
 Texture2D y_plane : register(t0);
 Texture2D uv_plane : register(t1);
+Texture3D clip_lut : register(t2);
+Texture3D project_lut : register(t3);
 RWTexture2D<float4> dst : register(u0);
 SamplerState linear_sampler : register(s0);
 
@@ -41,6 +50,26 @@ float3 sample_rgb(float2 origin, float2 p) {
     return yuv_to_rgb(y, uv);
 }
 
+float2 transformed_point(uint tap, float2 pixel, float2 dimensions) {
+    float4 a = transform_a[tap];
+    float4 b = transform_b[tap];
+    float scale = max(a.x, 0.0001);
+    float2 center = b.yz * dimensions;
+    float2 delta = pixel - center;
+    float inverse_rotation = -a.w;
+    float c = cos(inverse_rotation);
+    float s = sin(inverse_rotation);
+    float2 rotated = float2(
+        delta.x * c - delta.y * s,
+        delta.x * s + delta.y * c);
+    float2 source_pixel = center + rotated / scale - float2(a.y, a.z);
+    return source_pixel / dimensions;
+}
+
+float3 lut_coordinates(float3 color, float size) {
+    return saturate(color) * ((size - 1.0) / size) + 0.5 / size;
+}
+
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
     uint w;
@@ -49,15 +78,36 @@ void main(uint3 id : SV_DispatchThreadID) {
     if (id.x >= w || id.y >= h) {
         return;
     }
-    float2 p = (float2(id.xy) + 0.5) / float2(w, h);
+    float2 dimensions = float2(w, h);
+    float2 pixel = float2(id.xy) + 0.5;
     float3 acc = float3(0.0, 0.0, 0.0);
     [loop]
     for (uint i = 0; i < tap_count; i++) {
         uint vector_index = i >> 2;
         uint component = i & 3;
         float2 origin = float2(origins_x[vector_index][component], origins_y[vector_index][component]);
-        acc += weights[vector_index][component] * sample_rgb(origin, p);
+        float weight = weights[vector_index][component];
+        float2 p = lut_params1.z > 0.5
+            ? transformed_point(i, pixel, dimensions)
+            : pixel / dimensions;
+        acc += weight * sample_rgb(origin, p) * transform_b[i].x;
     }
+
+    if (clip_lut_enabled > 0.5) {
+        float3 mapped = clip_lut.SampleLevel(
+            linear_sampler,
+            lut_coordinates(acc, lut_params1.x),
+            0).rgb;
+        acc = lerp(acc, mapped, lut_params0.y);
+    }
+    if (lut_params0.x > 0.5) {
+        float3 mapped = project_lut.SampleLevel(
+            linear_sampler,
+            lut_coordinates(acc, lut_params1.y),
+            0).rgb;
+        acc = lerp(acc, mapped, lut_params0.z);
+    }
+
     // AMD's video processor treats FP16 input as linear. Phase 0 measured
     // correct output when gamma-space averaging is followed by conversion to
     // linear here, rather than when the gamma value is passed through.
@@ -70,10 +120,20 @@ void main(uint3 id : SV_DispatchThreadID) {
 struct BlendConstants {
     tap_count: u32,
     frame_scale: [f32; 2],
-    reserved0: f32,
+    clip_lut_enabled: f32,
+    lut_params0: [f32; 4],
+    lut_params1: [f32; 4],
     weights: [[f32; 4]; 16],
     origins_x: [[f32; 4]; 16],
     origins_y: [[f32; 4]; 16],
+    transform_a: [[f32; 4]; MAX_TAPS],
+    transform_b: [[f32; 4]; MAX_TAPS],
+}
+
+#[derive(Clone)]
+pub struct LutBinding {
+    pub lut: GpuLut,
+    pub intensity: f32,
 }
 
 pub struct Blender {
@@ -82,10 +142,36 @@ pub struct Blender {
     shader: ID3D11ComputeShader,
     sampler: ID3D11SamplerState,
     constants: ID3D11Buffer,
+    clip_lut: LutBinding,
+    project_lut: LutBinding,
+    clip_lut_enabled: bool,
+    project_lut_enabled: bool,
 }
 
 impl Blender {
-    pub fn new(gpu: &Gpu, width: u32, height: u32) -> Result<Self> {
+    pub fn new(
+        gpu: &Gpu,
+        width: u32,
+        height: u32,
+        clip_lut: Option<LutBinding>,
+        project_lut: Option<LutBinding>,
+    ) -> Result<Self> {
+        let clip_lut_enabled = clip_lut.is_some();
+        let project_lut_enabled = project_lut.is_some();
+        let clip_lut = match clip_lut {
+            Some(binding) => binding,
+            None => LutBinding {
+                lut: GpuLut::identity(gpu)?,
+                intensity: 0.0,
+            },
+        };
+        let project_lut = match project_lut {
+            Some(binding) => binding,
+            None => LutBinding {
+                lut: GpuLut::identity(gpu)?,
+                intensity: 0.0,
+            },
+        };
         unsafe {
             let shader = compile_compute_shader(&gpu.device())?;
             let desc = texture_desc(width, height);
@@ -136,6 +222,10 @@ impl Blender {
                 shader,
                 sampler: sampler.ok_or_else(|| anyhow!("no sampler"))?,
                 constants: constants.ok_or_else(|| anyhow!("no blend constants"))?,
+                clip_lut,
+                project_lut,
+                clip_lut_enabled,
+                project_lut_enabled,
             })
         }
     }
@@ -148,24 +238,70 @@ impl Blender {
     ///
     /// `taps` must be in ascending source-time order for custom weight curves
     /// to mean the same thing as they do in the EditList document.
-    pub fn blend(&self, gpu: &Gpu, store: &FrameStore, taps: &[(u32, f64)]) -> Result<()> {
+    pub fn blend(
+        &self,
+        gpu: &Gpu,
+        store: &FrameStore,
+        taps: &[(u32, f64)],
+        transforms: &[TransformSample],
+    ) -> Result<()> {
         if taps.is_empty() || taps.len() > MAX_TAPS {
             bail!("blend tap count {} is outside 1..={MAX_TAPS}", taps.len());
         }
+        if transforms.len() != taps.len() {
+            bail!(
+                "blend has {} transforms for {} taps",
+                transforms.len(),
+                taps.len()
+            );
+        }
         let frame_scale = store.frame_scale_uv();
+        let spatial_transforms_enabled = transforms.iter().any(|transform| {
+            transform.x_px != 0.0
+                || transform.y_px != 0.0
+                || transform.scale != 1.0
+                || transform.rotation_radians != 0.0
+        });
         let mut constants = BlendConstants {
             tap_count: taps.len() as u32,
             frame_scale: [frame_scale.0, frame_scale.1],
-            reserved0: 0.0,
+            clip_lut_enabled: if self.clip_lut_enabled { 1.0 } else { 0.0 },
+            lut_params0: [
+                if self.project_lut_enabled { 1.0 } else { 0.0 },
+                self.clip_lut.intensity,
+                self.project_lut.intensity,
+                0.0,
+            ],
+            lut_params1: [
+                self.clip_lut.lut.size as f32,
+                self.project_lut.lut.size as f32,
+                if spatial_transforms_enabled { 1.0 } else { 0.0 },
+                0.0,
+            ],
             weights: [[0.0; 4]; 16],
             origins_x: [[0.0; 4]; 16],
             origins_y: [[0.0; 4]; 16],
+            transform_a: [[0.0; 4]; MAX_TAPS],
+            transform_b: [[0.0; 4]; MAX_TAPS],
         };
         for (index, (slot, weight)) in taps.iter().copied().enumerate() {
             let origin = store.slot_origin_uv(slot);
+            let transform = transforms[index];
             constants.weights[index / 4][index % 4] = weight as f32;
             constants.origins_x[index / 4][index % 4] = origin.0;
             constants.origins_y[index / 4][index % 4] = origin.1;
+            constants.transform_a[index] = [
+                transform.scale as f32,
+                transform.x_px as f32,
+                transform.y_px as f32,
+                transform.rotation_radians as f32,
+            ];
+            constants.transform_b[index] = [
+                transform.exposure as f32,
+                transform.center_x as f32,
+                transform.center_y as f32,
+                0.0,
+            ];
         }
         unsafe {
             gpu.context().UpdateSubresource(
@@ -176,7 +312,12 @@ impl Blender {
                 0,
                 0,
             );
-            let srvs = [Some(store.y_srv()), Some(store.uv_srv())];
+            let srvs = [
+                Some(store.y_srv()),
+                Some(store.uv_srv()),
+                Some(self.clip_lut.lut.srv()),
+                Some(self.project_lut.lut.srv()),
+            ];
             gpu.context().CSSetShader(&self.shader, None);
             gpu.context()
                 .CSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
@@ -193,7 +334,7 @@ impl Blender {
             let none_uavs: [Option<ID3D11UnorderedAccessView>; 1] = [None];
             gpu.context()
                 .CSSetUnorderedAccessViews(0, 1, Some(none_uavs.as_ptr()), None);
-            let none_srvs: [Option<ID3D11ShaderResourceView>; 2] = Default::default();
+            let none_srvs: [Option<ID3D11ShaderResourceView>; 4] = Default::default();
             gpu.context().CSSetShaderResources(0, Some(&none_srvs));
             Ok(())
         }

@@ -1,13 +1,16 @@
+mod effects;
 mod model;
 mod rational;
 mod timemap;
 mod validate;
 mod weights;
 
+pub use effects::{TransformSample, evaluate_effect, evaluate_effects};
 pub use model::{
-    AnalysisRef, AudioPolicy, Clip, Codec, ColorSpace, Delivery, EditList, Effect, EncoderKind,
-    FrameSynthesis, Interpolate, Lut, OutputSettings, Project, SCHEMA_VERSION, SmartRender, Source,
-    SourceType, TimeRange, Track, TrackKind,
+    AnalysisRef, AudioPolicy, AudioTrack, Clip, Codec, ColorSpace, Delivery, DuckingRegion,
+    EditList, Effect, EncoderKind, FrameSynthesis, Interpolate, Lut, OutputSettings, Project,
+    PunchKind, SCHEMA_VERSION, ShakeParams, SmartRender, Source, SourceType, TimeRange, Track,
+    TrackKind,
 };
 pub use rational::{RationalRate, RationalTime};
 pub use timemap::{Ease, SpeedKeyframe, TimeMap};

@@ -6,9 +6,11 @@ EditList は、ハイライト編集の「編集内容そのもの」を表す J
 
 - `schemaVersion`: 現在は `1`
 - `project.output`: 出力解像度・fps・コーデック・ビットレート・エンコーダ種別
-- `project.audioPolicy`: `mute` または `keep`。Phase 1 の renderer は `mute` のみ書き出せる。`keep` はスキーマ上は「速度がちょうど 1.0 の区間だけソース音声を残し、それ以外を無音」だが、現状は未実装エラーにする
+- `project.audioPolicy`: `mute` または `keep`。`keep` は「速度がちょうど 1.0 の区間だけソース音声を残し、それ以外を無音」として、出力時刻に合わせて AAC で再配置する
 - `sources[]`: 素材。`fps`・解像度・尺・色空間・`sourceType` を持つ。`sourceType` は `liveRecording` / `replayPov` / `replayFreeCamera`
-- `tracks[].clips[]`: 素材上の半開区間 `[start, start + duration)` を参照するクリップ。Phase 1 は先頭ビデオトラックのクリップを順に連結する
+- `tracks[].clips[]`: 素材上の半開区間 `[start, start + duration)` を参照するクリップ。Phase 1/1b は先頭ビデオトラックのクリップを順に連結する
+- `audioTracks[]`: 省略可。出力時間軸に置く BGM・効果音などの音声床。`start` は出力時刻、`sourceStart` は音声ファイル内時刻、`volume` は 0〜4、`fadeIn` / `fadeOut` は秒を RationalTime で表す
+- `project.lut`: 省略可。出力全体に掛ける 3D `.cube` LUT。`intensity` は 0〜1（設計既定は 0.6）
 - 時間は OTIO の RationalTime 相当で `{ "value": 分子, "rate": 分母 }` とし、秒は `value / rate`。フレーム境界を浮動小数点誤差なく表せる
 
 ## timeMap
@@ -33,16 +35,59 @@ blur_frames が偶数なら +1
 
 `weighting` は `equal` / `vegas` / `pyramid` / `gaussianSym` / `custom`。すべて正規化する。`custom` の個数が窓の個数と違うときは線形に再標本化する。Phase 1 renderer の上限は 64 tap。
 
+
+## audioTracks とダッキング
+
+`audioTracks[]` はゲーム音とは独立した音声床である。ミックスは出力時間軸で行い、動画クリップ側の timeMap には追従しない。ファイル内の `sourceStart` にある音が出力時刻 `start` に聞こえる。
+
+`ducking[]` は簡易ダッキングで、`start` から `duration` の間だけその音声床の gain に `gain`（0〜1）を掛ける。キル音・銃声を残したい区間で BGM だけを下げる用途を想定する。区間は出力時間軸。複数区間が重なれば gain は乗算される。
+
+ゲーム音と BGM は加算ミックスし、最後に -1..+1 にクリップする。ゲーム音の `keep` は瞬間速度がちょうど 1.0 の区間だけ元音声を配置し、スロー・倍速・速度遷移中は無音にする。
+
+## effects（impact）
+
+`clips[].effects[]` の `impact` はキルなどのイベントに置く演出プリセットである。`at` はクリップ内の出力時刻で、renderer は内部で transform キーフレームへ展開する。
+
+```json
+{
+  "kind": "impact",
+  "at": { "value": 1, "rate": 20 },
+  "punch": 0.9,
+  "punchKind": "impact",
+  "shake": 0.7,
+  "shakeParams": {
+    "seed": 202,
+    "amplitudePx": 12,
+    "frequencyHz": 13,
+    "decaySeconds": 0.42,
+    "x": 1,
+    "y": 0.55,
+    "rotation": 0.35
+  },
+  "flash": 0.6,
+  "intensity": 0.85
+}
+```
+
+- `punch`: 画面中心基準の scale パルス。`impact` は出力 3 フレームで最大 112%、次の 4 フレームで 100% に戻る。`cinematicPush` は 1 秒かけてゆっくり押し込み、その後は保持する。`trackPunch` は物体追跡用の予約で、使用すると validation error
+- `shake`: seed 付きの決定的生成器。`amplitudePx`・`frequencyHz`・`decaySeconds` と x/y/rotation 係数を持つ。同じ seed と時刻では常に同じ値になる
+- `flash`: 1〜2 フレームの露出パルス
+- `punch` / `shake` / `flash` は強さ倍率（0〜4）、`intensity` は演出全体の 0〜1 倍率
+- windowed 合成では、時間窓の各 tap が表す連続出力時刻ごとに transform を評価し、その transform でサンプルしてから平均する。ズーム・シェイクに時間方向のモーションブラーが出る
+
+## LUT
+
+`.cube` の 3D LUT（17 / 33 / 65）を読む。red fastest・green・blue の標準順で、domain は 0..1 のみ。`clips[].lut` をクリップごとに、`project.lut` を出力全体に置ける。クリップ LUT を先に適用し、その結果へ project LUT を適用する。`intensity` 0 は元の色、1 は LUT そのもの、中間値は線形補間。設計既定は 0.6。
+
 ## 予約済みだが未実装の機能
 
 スキーマには置くが、使うと場所付きの validation error になるもの:
 
-- `clips[].effects`（impact/shake/flash）
 - `clips[].interpolate`
-- `clips[].lut`
 - `clips[].analysisRef`
 - ルートの `delivery`（9:16 など）
 - ルートの `smartRender`
+- `punchKind: "trackPunch"`（物体追跡付き punch。`impact` / `cinematicPush` は実装済み）
 
 ## validation
 
@@ -51,6 +96,8 @@ blur_frames が偶数なら +1
 - RationalTime / fps / 解像度 / ビットレートの形式
 - 素材 ID 参照、クリップ範囲の素材尺からのはみ出し
 - timeMap の先頭・単調性・速度範囲
+- audioTracks の時刻・音量・ダッキング範囲、LUT パスと intensity
+- impact の時刻・強さ、shake パラメータ範囲、予約済み `trackPunch`
 - 予約機能の使用
 - 実効 fps（素材 fps × speed）が出力 fps の半分を下回る区間の警告
 
