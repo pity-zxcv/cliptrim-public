@@ -152,8 +152,21 @@ pub fn detect_killfeed(frames: &[KillfeedFrame<'_>]) -> Vec<AnalysisEvent> {
     let memory_frames = (1.5 / frame_delta).ceil().max(1.0) as usize;
     let confirm_frames = (0.75 / frame_delta).ceil().max(2.0) as usize;
     let tracks = track_rows(frames, &observations, memory_frames);
+    let confirmed = tracks
+        .iter()
+        .filter(|track| track.count >= confirm_frames)
+        .collect::<Vec<_>>();
     let mut events = Vec::new();
-    for track in tracks.iter().filter(|track| track.count >= confirm_frames) {
+    for (position, track) in confirmed.iter().enumerate() {
+        let fragmented_duplicate = confirmed[..position].iter().any(|earlier| {
+            track.first_index > earlier.first_index
+                && track.first_index <= earlier.last_index + 2
+                && track.first_lane < earlier.first_lane
+                && fingerprint_difference(&track.best_fingerprint, &earlier.best_fingerprint) < 1.15
+        });
+        if fragmented_duplicate {
+            continue;
+        }
         events.push(track.row_event());
         if track.is_own_kill() {
             events.push(track.own_kill_event());
@@ -271,17 +284,17 @@ fn track_rows(
             tracks[track_index].update(lane, row, index);
             matched_rows[row_position] = true;
         }
-        for (row_position, (lane, row)) in rows.iter().enumerate() {
+        let mut matched_existing_below = false;
+        for row_position in (0..rows.len()).rev() {
             if matched_rows[row_position] {
+                matched_existing_below = true;
                 continue;
             }
-            tracks.push(RowTrack::new(
-                next_id,
-                *lane,
-                row,
-                frames[index].time,
-                index,
-            ));
+            if matched_existing_below {
+                continue;
+            }
+            let (lane, row) = rows[row_position];
+            tracks.push(RowTrack::new(next_id, lane, row, frames[index].time, index));
             next_id += 1;
         }
     }
@@ -304,17 +317,16 @@ fn align_tracks(
                 fingerprint_difference(&track.best_fingerprint, &row.fingerprint),
             );
             let row_lane = rows[row_index].0;
-            let lane_penalty = if row_lane > track.lane + 1 {
-                0.35
-            } else if row_lane > track.lane {
-                0.15
+            if row_lane > track.lane {
+                continue;
+            }
+            let threshold = if track.count <= 3 {
+                1.25
             } else {
-                0.0
+                MATCH_THRESHOLD
             };
-            let penalized = difference + lane_penalty;
-            if penalized < MATCH_THRESHOLD {
-                weights[track_index][row_index] =
-                    (MATCH_THRESHOLD - penalized) / MATCH_THRESHOLD + 0.05;
+            if difference < threshold {
+                weights[track_index][row_index] = (threshold - difference) / threshold + 0.05;
             }
         }
     }
@@ -414,13 +426,13 @@ fn observe_lane(frame: &RgbFrame, lane: (f64, f64), lane_index: usize) -> LaneOb
         .count();
     let pair = green.min(red);
     let dominant = green.max(red);
-    let pair_active = pair >= 18 && green + red >= 90 && strong_columns >= 8;
+    let pair_active = pair >= 30 && green + red >= 90 && strong_columns >= 8;
     let dominant_fraction = (dominant as f64) / ((width * height) as f64);
     let mono_active = dominant >= 85
         && green + red >= 100
         && strong_columns >= 12
         && dominant_fraction < 0.36
-        && white >= 4;
+        && white >= 20;
     let x_max = team_projection
         .iter()
         .rposition(|count| *count > 0)
@@ -430,8 +442,9 @@ fn observe_lane(frame: &RgbFrame, lane: (f64, f64), lane_index: usize) -> LaneOb
     let right_half_total = team_projection.iter().skip(width / 2).sum::<usize>();
     let right_half_fraction = (right_half_total as f64) / (team_total.max(1) as f64);
     let x_max_required = ((width as f64) * 0.62) as usize;
-    let right_aligned_shape =
-        x_max >= x_max_required.max(72) && right_half_fraction >= 0.35 && left_edge_count <= 4;
+    let right_aligned_shape = x_max >= x_max_required.max(72)
+        && right_half_fraction >= 0.35
+        && (pair_active || left_edge_count <= 4);
     let active = (pair_active || (mono_active && lane_index < 4)) && right_aligned_shape;
 
     let yellow_count: usize = yellow_projection.iter().sum();
@@ -498,17 +511,50 @@ fn empty_observation() -> LaneObservation {
     }
 }
 
+fn color_hue(r: i32, g: i32, b: i32) -> f32 {
+    let max = r.max(g).max(b) as f32;
+    let min = r.min(g).min(b) as f32;
+    let delta = max - min;
+    if delta <= 0.0 {
+        0.0
+    } else if max == r as f32 {
+        60.0 * ((g as f32 - b as f32) / delta).rem_euclid(6.0)
+    } else if max == g as f32 {
+        60.0 * ((b as f32 - r as f32) / delta + 2.0)
+    } else {
+        60.0 * ((r as f32 - g as f32) / delta + 4.0)
+    }
+}
+
+fn is_saturated_yellow(r: i32, g: i32, b: i32) -> bool {
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    if max < 150 || max - min < 65 {
+        return false;
+    }
+    (43.0..=75.0).contains(&color_hue(r, g, b))
+}
+
+fn is_team_green(pixel: [u8; 3]) -> bool {
+    let r = i32::from(pixel[0]);
+    let g = i32::from(pixel[1]);
+    let b = i32::from(pixel[2]);
+    g >= 105
+        && g >= r + 35
+        && g - r.min(b) >= 45
+        && b * 4 >= g * 3
+        && (145.0..=185.0).contains(&color_hue(r, g, b))
+}
+
 fn classify(pixel: [u8; 3]) -> usize {
     let r = i32::from(pixel[0]);
     let g = i32::from(pixel[1]);
     let b = i32::from(pixel[2]);
-    let saturated_yellow =
-        r >= 150 && g >= 130 && b <= 170 && r.min(g) - b >= 50 && (r - g).abs() <= 80;
+    let saturated_yellow = is_saturated_yellow(r, g, b);
     if near(pixel, YELLOW, 45.0) || saturated_yellow {
         return 3;
     }
-    let pale_mint = g >= 125 && g >= r + 15 && g >= b + 5 && b >= 70;
-    if near(pixel, GREEN, 38.0) || pale_mint {
+    if near(pixel, GREEN, 38.0) || is_team_green(pixel) {
         return 1;
     }
     if near(pixel, RED, 38.0) {
@@ -551,6 +597,38 @@ mod tests {
         let tracks = [(0usize, &track)];
         let matches = align_tracks(&tracks, &rows);
         assert_eq!(matches, vec![(0, 0)]);
+    }
+
+    #[test]
+    fn downward_lane_motion_does_not_match_existing_track() {
+        let mut track = RowTrack::new(0, 1, &empty_observation(), 10.0, 20);
+        track.fingerprint = vec![4.0; FP_BINS * 4];
+        track.best_fingerprint = track.fingerprint.clone();
+        let mut row = empty_observation();
+        row.active = true;
+        row.fingerprint = vec![4.0; FP_BINS * 4];
+        let rows = [(2usize, &row)];
+        let tracks = [(0usize, &track)];
+        assert!(align_tracks(&tracks, &rows).is_empty());
+    }
+
+    #[test]
+    fn hue_separates_yellow_highlight_from_skin() {
+        assert!(is_saturated_yellow(250, 219, 68));
+        assert!(is_saturated_yellow(225, 212, 151));
+        assert!(!is_saturated_yellow(203, 189, 145));
+        assert!(!is_saturated_yellow(224, 167, 97));
+        assert!(!is_saturated_yellow(215, 180, 122));
+    }
+
+    #[test]
+    fn team_green_rejects_yellowish_foliage() {
+        assert!(is_team_green([101, 192, 166]));
+        assert!(is_team_green([98, 195, 168]));
+        assert!(!is_team_green([90, 169, 122]));
+        assert!(!is_team_green([101, 195, 139]));
+        assert!(!is_team_green([120, 148, 146]));
+        assert!(!is_team_green([110, 152, 143]));
     }
 
     #[test]
