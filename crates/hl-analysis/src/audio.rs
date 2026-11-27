@@ -6,19 +6,13 @@ use crate::model::{AudioAnalysis, AudioOnset, Beat, Envelope, SignalSeries, Temp
 
 const FFT_SIZE: usize = 1024;
 const FFT_HOP: usize = 512;
-const ENVELOPE_HOP: usize = 1024;
+const ENVELOPE_HOP: usize = 512;
 
 pub fn analyze_pcm(pcm: &PcmAudio) -> AudioAnalysis {
     let mono = mono_samples(pcm);
     let envelope = envelope(&mono, pcm.sample_rate);
     let spectral = spectral_flux(&mono, pcm.sample_rate);
-    let onsets = pick_onsets(
-        &spectral.values,
-        spectral.hop_seconds,
-        &spectral.centroids_hz,
-        &spectral.band_fractions,
-        &envelope,
-    );
+    let onsets = pick_onsets(&spectral, &envelope);
     let tempo = estimate_tempo(&spectral.values, spectral.hop_seconds);
     let beat_indices = track_beats_ellis(&spectral.values, spectral.hop_seconds, tempo.bpm);
     let beats = beat_indices
@@ -79,6 +73,10 @@ struct SpectralAnalysis {
     values: Vec<f32>,
     centroids_hz: Vec<f32>,
     band_fractions: Vec<Vec<f32>>,
+    band_flux_fractions: Vec<Vec<f32>>,
+    spectral_flatness: Vec<f32>,
+    spectral_peak_hz: Vec<f32>,
+    spectral_peak_fraction: Vec<f32>,
 }
 
 fn spectral_flux(mono: &[f32], sample_rate: u32) -> SpectralAnalysis {
@@ -97,6 +95,10 @@ fn spectral_flux(mono: &[f32], sample_rate: u32) -> SpectralAnalysis {
     let mut raw_flux = Vec::with_capacity(frame_count);
     let mut centroids = Vec::with_capacity(frame_count);
     let mut band_fractions = Vec::with_capacity(frame_count);
+    let mut band_flux_fractions = Vec::with_capacity(frame_count);
+    let mut spectral_flatness = Vec::with_capacity(frame_count);
+    let mut spectral_peak_hz = Vec::with_capacity(frame_count);
+    let mut spectral_peak_fraction = Vec::with_capacity(frame_count);
     let mut scratch = vec![Complex32::ZERO; fft.get_inplace_scratch_len()];
     for frame in 0..frame_count {
         let start = frame * FFT_HOP;
@@ -111,11 +113,19 @@ fn spectral_flux(mono: &[f32], sample_rate: u32) -> SpectralAnalysis {
         let mut weighted = 0.0f32;
         let mut weight_sum = 0.0f32;
         let mut band_power = [0.0f32; 7];
+        let mut band_flux = [0.0f32; 7];
+        let mut band_bin_count = [0usize; 7];
         let mut total_power = 0.0f32;
+        let mut log_power_sum = 0.0f64;
+        let mut linear_power_sum = 0.0f64;
+        let mut analyzed_power_bins = 0usize;
+        let mut peak_power = 0.0f32;
+        let mut peak_hz = 0.0f32;
         for (bin, value) in buffer.iter().take(bins).enumerate() {
             let magnitude = (value.norm() / FFT_SIZE as f32).ln_1p();
             magnitudes[bin] = magnitude;
-            flux += (magnitude - previous[bin]).max(0.0);
+            let positive_flux = (magnitude - previous[bin]).max(0.0);
+            flux += positive_flux;
             let hz = bin as f32 * sample_rate as f32 / FFT_SIZE as f32;
             weighted += hz * magnitude;
             weight_sum += magnitude;
@@ -137,6 +147,18 @@ fn spectral_flux(mono: &[f32], sample_rate: u32) -> SpectralAnalysis {
                 6
             };
             band_power[band] += power;
+            band_flux[band] += positive_flux;
+            band_bin_count[band] += 1;
+            if (100.0..=12_000.0).contains(&hz) {
+                let power64 = f64::from(power) + 1e-20;
+                log_power_sum += power64.ln();
+                linear_power_sum += power64;
+                analyzed_power_bins += 1;
+                if power > peak_power {
+                    peak_power = power;
+                    peak_hz = hz;
+                }
+            }
         }
         if total_power > 1e-12 {
             for power in &mut band_power {
@@ -144,6 +166,31 @@ fn spectral_flux(mono: &[f32], sample_rate: u32) -> SpectralAnalysis {
             }
         }
         band_fractions.push(band_power.to_vec());
+        let mut normalized_band_flux = [0.0f32; 7];
+        let mut total_band_flux = 0.0f32;
+        for band in 0..7 {
+            normalized_band_flux[band] = band_flux[band] / band_bin_count[band].max(1) as f32;
+            total_band_flux += normalized_band_flux[band];
+        }
+        if total_band_flux > 1e-12 {
+            for value in &mut normalized_band_flux {
+                *value /= total_band_flux;
+            }
+        }
+        band_flux_fractions.push(normalized_band_flux.to_vec());
+        spectral_flatness.push(if analyzed_power_bins > 0 && linear_power_sum > 1e-20 {
+            let geometric = (log_power_sum / analyzed_power_bins as f64).exp();
+            let arithmetic = linear_power_sum / analyzed_power_bins as f64;
+            (geometric / arithmetic) as f32
+        } else {
+            0.0
+        });
+        spectral_peak_hz.push(peak_hz);
+        spectral_peak_fraction.push(if linear_power_sum > 1e-20 {
+            peak_power / linear_power_sum as f32
+        } else {
+            0.0
+        });
         raw_flux.push(flux / bins as f32);
         centroids.push(if weight_sum > 1e-9 {
             weighted / weight_sum
@@ -171,15 +218,15 @@ fn spectral_flux(mono: &[f32], sample_rate: u32) -> SpectralAnalysis {
         values,
         centroids_hz: centroids,
         band_fractions,
+        band_flux_fractions,
+        spectral_flatness,
+        spectral_peak_hz,
+        spectral_peak_fraction,
     }
 }
-fn pick_onsets(
-    values: &[f32],
-    hop_seconds: f64,
-    centroids: &[f32],
-    band_fractions: &[Vec<f32>],
-    envelope: &Envelope,
-) -> Vec<AudioOnset> {
+fn pick_onsets(spectral: &SpectralAnalysis, envelope: &Envelope) -> Vec<AudioOnset> {
+    let values = &spectral.values;
+    let hop_seconds = spectral.hop_seconds;
     if values.is_empty() {
         return Vec::new();
     }
@@ -200,13 +247,18 @@ fn pick_onsets(
             continue;
         }
         let time = index as f64 * hop_seconds;
-        let (attack_ratio, peak_rms, decay_50ms, decay_150ms) =
+        let (attack_ratio, peak_rms, decay_50ms, decay_150ms, duration_ms, attack_time_ms) =
             onset_envelope_shape(envelope, time);
         result.push(AudioOnset {
             time,
             strength: value as f64,
-            spectral_centroid_hz: centroids.get(index).copied().unwrap_or_default() as f64,
-            band_fractions: band_fractions
+            spectral_centroid_hz: spectral
+                .centroids_hz
+                .get(index)
+                .copied()
+                .unwrap_or_default() as f64,
+            band_fractions: spectral
+                .band_fractions
                 .get(index)
                 .map(|v| v.iter().map(|x| f64::from(*x)).collect())
                 .unwrap_or_default(),
@@ -214,15 +266,37 @@ fn pick_onsets(
             peak_rms,
             decay_50ms,
             decay_150ms,
+            band_flux_fractions: spectral
+                .band_flux_fractions
+                .get(index)
+                .map(|v| v.iter().map(|x| f64::from(*x)).collect())
+                .unwrap_or_default(),
+            spectral_flatness: spectral
+                .spectral_flatness
+                .get(index)
+                .copied()
+                .unwrap_or_default() as f64,
+            spectral_peak_hz: spectral
+                .spectral_peak_hz
+                .get(index)
+                .copied()
+                .unwrap_or_default() as f64,
+            spectral_peak_fraction: spectral
+                .spectral_peak_fraction
+                .get(index)
+                .copied()
+                .unwrap_or_default() as f64,
+            duration_ms,
+            attack_time_ms,
         });
         last = index;
     }
     result
 }
 
-fn onset_envelope_shape(envelope: &Envelope, time: f64) -> (f64, f64, f64, f64) {
+fn onset_envelope_shape(envelope: &Envelope, time: f64) -> (f64, f64, f64, f64, f64, f64) {
     if envelope.rms.is_empty() || envelope.hop_seconds <= 0.0 {
-        return (0.0, 0.0, 1.0, 1.0);
+        return (0.0, 0.0, 1.0, 1.0, 0.0, 0.0);
     }
     let center = (time / envelope.hop_seconds).round() as usize;
     let mean_window = |start_time: f64, end_time: f64| {
@@ -243,13 +317,20 @@ fn onset_envelope_shape(envelope: &Envelope, time: f64) -> (f64, f64, f64, f64) 
     let before = mean_window(time - 0.05, time);
     let after = mean_window(time, time + 0.05);
     let peak_end = ((time + 0.10) / envelope.hop_seconds).ceil() as usize;
-    let peak_rms = envelope
+    let peak_slice = envelope
         .rms
         .get(center..peak_end.min(envelope.rms.len()))
-        .unwrap_or(&[])
+        .unwrap_or(&[]);
+    let peak_rms = peak_slice.iter().map(|v| f64::from(*v)).fold(0.0, f64::max);
+    let peak_offset = peak_slice
         .iter()
-        .map(|v| f64::from(*v))
-        .fold(0.0, f64::max);
+        .enumerate()
+        .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
+        .map(|(offset, _)| offset)
+        .unwrap_or(0);
+    let peak_index = center
+        .saturating_add(peak_offset)
+        .min(envelope.rms.len() - 1);
     let at_offset = |offset: f64| {
         let index = ((time + offset) / envelope.hop_seconds).round() as usize;
         envelope
@@ -261,11 +342,57 @@ fn onset_envelope_shape(envelope: &Envelope, time: f64) -> (f64, f64, f64, f64) 
     };
     let local_peak = peak_rms.max(1e-9);
     let attack_ratio = if before > 1e-9 { after / before } else { 0.0 };
+
+    let rise_span = (peak_rms - before).max(0.0);
+    let attack_time_ms = if rise_span > 1e-9 && peak_index > center {
+        let low = before + rise_span * 0.1;
+        let high = before + rise_span * 0.9;
+        let mut low_index = None;
+        let mut high_index = None;
+        for index in center..=peak_index {
+            let value = f64::from(envelope.rms[index]);
+            if low_index.is_none() && value >= low {
+                low_index = Some(index);
+            }
+            if value >= high {
+                high_index = Some(index);
+                break;
+            }
+        }
+        match (low_index, high_index) {
+            (Some(low), Some(high)) if high > low => {
+                (high - low) as f64 * envelope.hop_seconds * 1000.0
+            }
+            _ => envelope.hop_seconds * 1000.0,
+        }
+    } else {
+        0.0
+    };
+
+    let noise_floor = (before * 1.4).max(1e-6);
+    let release_threshold = (peak_rms * 0.35).max(noise_floor);
+    let max_duration_frames = (0.30 / envelope.hop_seconds).ceil() as usize;
+    let end_limit = (peak_index + max_duration_frames).min(envelope.rms.len().saturating_sub(2));
+    let mut duration_frames = max_duration_frames;
+    let mut index = peak_index;
+    while index <= end_limit {
+        if f64::from(envelope.rms[index]) < release_threshold
+            && f64::from(envelope.rms[index + 1]) < release_threshold
+        {
+            duration_frames = index.saturating_sub(peak_index);
+            break;
+        }
+        index += 1;
+    }
+    let duration_ms = duration_frames as f64 * envelope.hop_seconds * 1000.0;
+
     (
         attack_ratio,
         peak_rms,
         (at_offset(0.05) / local_peak).min(2.0),
         (at_offset(0.15) / local_peak).min(2.0),
+        duration_ms,
+        attack_time_ms,
     )
 }
 fn estimate_tempo(values: &[f32], hop_seconds: f64) -> TempoEstimate {

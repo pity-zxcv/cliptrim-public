@@ -18,6 +18,8 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+const ANALYZER_CACHE_VERSION: u32 = 2;
+
 #[derive(Clone)]
 pub struct HlMcpServer {
     workspace: PathBuf,
@@ -511,11 +513,12 @@ impl HlMcpServer {
         }))
         .unwrap_or_default();
         let fingerprint = format!(
-            "{}:{}:{:?}:{}",
+            "{}:{}:{:?}:{}:v{}",
             media.display(),
             metadata.len(),
             metadata.modified().ok(),
-            options_key
+            options_key,
+            ANALYZER_CACHE_VERSION
         );
         let cache_key = short_hash(fingerprint.as_bytes());
         if input.use_cache.unwrap_or(true) {
@@ -556,6 +559,7 @@ impl HlMcpServer {
             &analysis_cache_metadata_path(&output),
             &json!({
                 "schemaVersion": 1,
+                "analyzerCacheVersion": ANALYZER_CACHE_VERSION,
                 "cacheKey": cache_key,
                 "fingerprint": fingerprint,
             }),

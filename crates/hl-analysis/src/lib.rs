@@ -87,50 +87,62 @@ pub fn analyze_media(path: &Path, options: &AnalyzeOptions) -> Result<AnalysisDo
         && let Some(audio) = &audio_analysis
     {
         for onset in &audio.onsets {
-            let Some(classification) = classify_audio_onset(onset) else {
-                continue;
-            };
-            let mut details = serde_json::Map::new();
-            details.insert("onsetStrength".into(), onset.strength.into());
-            details.insert(
-                "spectralCentroidHz".into(),
-                onset.spectral_centroid_hz.into(),
-            );
-            details.insert("attackRatio".into(), onset.attack_ratio.into());
-            details.insert("peakRms".into(), onset.peak_rms.into());
-            details.insert("decay50Ms".into(), onset.decay_50ms.into());
-            details.insert("decay150Ms".into(), onset.decay_150ms.into());
-            details.insert(
-                "bandFractions".into(),
-                serde_json::to_value(&onset.band_fractions).unwrap_or(serde_json::Value::Null),
-            );
-            details.insert("stage".into(), classification.stage.into());
-            details.insert(
-                "classifier".into(),
-                "verified onset transient + band shape".into(),
-            );
-            let evidence_frame_path = options.evidence_dir.as_deref().and_then(|dir| {
-                let sample = video_frames.iter().min_by(|a, b| {
-                    (a.time - onset.time)
-                        .abs()
-                        .partial_cmp(&(b.time - onset.time).abs())
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                })?;
-                std::fs::create_dir_all(dir).ok()?;
-                let filename =
-                    format!("audio-event-{:.3}-f{}.png", sample.time, sample.frame_index)
-                        .replace([':', '/'], "-");
-                let path = dir.join(filename);
-                write_rgb_png(&sample.frame, &path).ok()?;
-                Some(path.to_string_lossy().to_string())
-            });
-            events.push(AnalysisEvent {
-                time: onset.time,
-                kind: classification.kind.into(),
-                confidence: classification.confidence,
-                evidence_frame_path,
-                details,
-            });
+            for classification in classify_audio_onset(onset) {
+                let mut details = serde_json::Map::new();
+                details.insert("onsetStrength".into(), onset.strength.into());
+                details.insert(
+                    "spectralCentroidHz".into(),
+                    onset.spectral_centroid_hz.into(),
+                );
+                details.insert("attackRatio".into(), onset.attack_ratio.into());
+                details.insert("peakRms".into(), onset.peak_rms.into());
+                details.insert("decay50Ms".into(), onset.decay_50ms.into());
+                details.insert("decay150Ms".into(), onset.decay_150ms.into());
+                details.insert(
+                    "bandFractions".into(),
+                    serde_json::to_value(&onset.band_fractions).unwrap_or(serde_json::Value::Null),
+                );
+                details.insert(
+                    "bandFluxFractions".into(),
+                    serde_json::to_value(&onset.band_flux_fractions)
+                        .unwrap_or(serde_json::Value::Null),
+                );
+                details.insert("spectralFlatness".into(), onset.spectral_flatness.into());
+                details.insert("spectralPeakHz".into(), onset.spectral_peak_hz.into());
+                details.insert(
+                    "spectralPeakFraction".into(),
+                    onset.spectral_peak_fraction.into(),
+                );
+                details.insert("durationMs".into(), onset.duration_ms.into());
+                details.insert("attackTimeMs".into(), onset.attack_time_ms.into());
+                details.insert("stage".into(), classification.stage.into());
+                details.insert(
+                    "classifier".into(),
+                    "verified onset transient + band shape".into(),
+                );
+                let evidence_frame_path = options.evidence_dir.as_deref().and_then(|dir| {
+                    let sample = video_frames.iter().min_by(|a, b| {
+                        (a.time - onset.time)
+                            .abs()
+                            .partial_cmp(&(b.time - onset.time).abs())
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })?;
+                    std::fs::create_dir_all(dir).ok()?;
+                    let filename =
+                        format!("audio-event-{:.3}-f{}.png", sample.time, sample.frame_index)
+                            .replace([':', '/'], "-");
+                    let path = dir.join(filename);
+                    write_rgb_png(&sample.frame, &path).ok()?;
+                    Some(path.to_string_lossy().to_string())
+                });
+                events.push(AnalysisEvent {
+                    time: onset.time,
+                    kind: classification.kind.into(),
+                    confidence: classification.confidence,
+                    evidence_frame_path,
+                    details,
+                });
+            }
         }
     }
     add_kill_confirmation_events(&mut events);
@@ -228,28 +240,37 @@ struct AudioOnsetClassification {
     confidence: f64,
 }
 
-fn classify_audio_onset(onset: &AudioOnset) -> Option<AudioOnsetClassification> {
-    if onset.strength < 0.28 {
-        return None;
+fn classify_audio_onset(onset: &AudioOnset) -> Vec<AudioOnsetClassification> {
+    if onset.strength < 0.25 {
+        return Vec::new();
     }
     let band = |index: usize| onset.band_fractions.get(index).copied().unwrap_or_default();
+    let flux_band = |index: usize| {
+        onset
+            .band_flux_fractions
+            .get(index)
+            .copied()
+            .unwrap_or_default()
+    };
     let low_power = band(0) + band(1) + band(2);
     let mid_high_power = band(3) + band(4) + band(5);
+    let max_flux_fraction = (0..7).map(flux_band).fold(0.0f64, f64::max);
     let attack_score = ((onset.attack_ratio - 1.0) / 2.0).clamp(0.0, 1.0);
     // The onset envelope itself is a transientness gate. Strength alone accepts
     // sustained ability/music energy, so very quiet or slow-rising peaks are not
     // treated as fire/hit candidates.
     let soft_transient =
-        onset.attack_ratio >= 1.03 && onset.peak_rms >= 0.006 && onset.decay_150ms <= 1.35;
+        onset.attack_ratio >= 1.02 && onset.peak_rms >= 0.006 && onset.decay_150ms <= 1.35;
     if !soft_transient {
-        return None;
+        return Vec::new();
     }
     let decay_score = (1.15 - onset.decay_150ms).clamp(0.0, 1.0);
     let loudness_score = (onset.peak_rms / 0.10).clamp(0.0, 1.0);
     let strength_score = onset.strength.clamp(0.0, 1.0);
+    let broadband_score = onset.spectral_flatness.clamp(0.0, 1.0);
+    let concentrated_change_score = (max_flux_fraction / 0.30).clamp(0.0, 1.0);
     let gunshot_spectral = (low_power / 0.28).clamp(0.0, 1.0) * 0.65
         + ((mid_high_power / 0.12).clamp(0.0, 1.0)) * 0.35;
-    let hit_spectral = (mid_high_power / 0.42).clamp(0.0, 1.0);
     // Candidate confidences are calibrated to the measured real-material
     // candidate-level match rates, not to an idealized detector score. The
     // downstream confirmed-kill stage is where visual evidence raises the
@@ -258,36 +279,51 @@ fn classify_audio_onset(onset: &AudioOnset) -> Option<AudioOnsetClassification> 
         + 0.040 * attack_score
         + 0.020 * loudness_score
         + 0.020 * decay_score;
-    let hard_transient =
-        onset.attack_ratio >= 1.18 && onset.peak_rms >= 0.012 && onset.decay_150ms <= 1.15;
-    if onset.spectral_centroid_hz > 1_800.0 && mid_high_power >= 0.42 && low_power < 0.38 {
-        return Some(AudioOnsetClassification {
-            kind: "hitCandidate",
-            stage: "hit",
-            confidence: (common + 0.06 * hit_spectral).clamp(0.04, 0.22),
-        });
-    }
-    let gunshot = hard_transient
+    let mut result = Vec::new();
+
+    // Gunshots are broadband noise-like transients: high spectral flatness,
+    // substantial low-frequency power, and enough mid/high energy for the crack.
+    // In real Valorant material this shape separates the final pre-kill shot much
+    // better than centroid alone; centroid-only broadband rules mostly measure
+    // the microphone/game mix rather than the transient class.
+    let gunshot = onset.attack_ratio >= 1.10
+        && (0.012..=0.16).contains(&onset.peak_rms)
+        && onset.decay_150ms <= 1.25
         && onset.spectral_centroid_hz >= 500.0
         && onset.spectral_centroid_hz <= 7_500.0
-        && low_power >= 0.20
-        && mid_high_power >= 0.06
-        && gunshot_spectral >= hit_spectral * 0.75;
+        && low_power >= 0.15
+        && mid_high_power >= 0.05
+        && onset.spectral_flatness >= 0.14;
     if gunshot {
-        return Some(AudioOnsetClassification {
+        result.push(AudioOnsetClassification {
             kind: "fireCandidate",
             stage: "fire",
-            confidence: (common + 0.07 * gunshot_spectral).clamp(0.05, 0.28),
+            confidence: (common + 0.07 * gunshot_spectral + 0.03 * broadband_score)
+                .clamp(0.05, 0.28),
         });
     }
-    if onset.spectral_centroid_hz > 1_800.0 && mid_high_power >= 0.32 {
-        return Some(AudioOnsetClassification {
+
+    // A hit tick is short and produces a concentrated positive spectral change.
+    // Because it is often masked by the last shot, the *power* spectrum is still
+    // broadband; therefore the useful evidence is concentrated flux plus short
+    // duration, not an isolated high-frequency power spectrum. The two labels
+    // can coexist at the same onset when the final bullet and its hit overlap.
+    let masked_hit_tick = onset.attack_ratio >= 1.02
+        && (0.006..=0.14).contains(&onset.peak_rms)
+        && onset.duration_ms <= 80.0
+        && onset.duration_ms > 0.0
+        && max_flux_fraction >= 0.30
+        && onset.spectral_flatness >= 0.12
+        && onset.decay_150ms <= 1.30;
+    if masked_hit_tick {
+        result.push(AudioOnsetClassification {
             kind: "hitCandidate",
             stage: "hit",
-            confidence: (common + 0.05 * hit_spectral).clamp(0.04, 0.20),
+            confidence: (common + 0.06 * concentrated_change_score).clamp(0.04, 0.22),
         });
     }
-    None
+
+    result
 }
 
 fn add_kill_confirmation_events(events: &mut Vec<AnalysisEvent>) {
