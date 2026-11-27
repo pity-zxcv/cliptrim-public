@@ -294,3 +294,91 @@ fn lut_and_output_settings_are_undoable_validated_model_operations() {
     assert_eq!(model.audio_policy(), AudioPolicy::Keep);
     assert_valid(&model);
 }
+
+#[test]
+fn analysis_event_clip_impact_beat_import_alignment_and_analysis_ref() {
+    use hl_editlist::MarkerKind;
+
+    let mut model = EditorModel::new();
+    let source = model.add_source(meta());
+    let clip = model
+        .create_clip_from_event(source, 10.0, 3.0, 2.0, Some("C:/cache/analysis.json"))
+        .expect("event clip");
+    assert_eq!(clip, 0);
+    let clip_ref = &model.video_clips()[clip];
+    assert!((clip_ref.source_range.start.seconds() - 7.0).abs() < 1e-9);
+    assert!((clip_ref.source_range.duration.seconds() - 5.0).abs() < 1e-9);
+    assert_eq!(
+        clip_ref.analysis_ref.as_ref().unwrap().path,
+        "C:/cache/analysis.json"
+    );
+    assert!(
+        (model
+            .source_time_to_output(clip, 10.0)
+            .expect("kill output")
+            - 3.0)
+            .abs()
+            < 1e-6
+    );
+
+    let impact = model
+        .add_impact_for_source_event(clip, 10.0)
+        .expect("impact");
+    let hl_editlist::Effect::Impact { at, .. } = &model.video_clips()[clip].effects[impact];
+    assert!((at.seconds() - 3.0).abs() < 1e-6);
+
+    let imported = model.import_beat_markers(&[
+        (3.5, MarkerKind::Downbeat, 1.0),
+        (4.0, MarkerKind::Snare, 0.8),
+        (3.51, MarkerKind::Snare, 0.8),
+    ]);
+    assert_eq!(imported, 2);
+    assert_eq!(model.markers().len(), 2);
+
+    let result = model
+        .align_clip_event_to_output_time(clip, 10.0, 3.5)
+        .expect("align");
+    assert!((result.before_deviation_ms + 500.0).abs() < 1.0);
+    assert!(result.after_deviation_ms.abs() < 1.0);
+    assert!(result.speed_scale < 1.0);
+    assert!(
+        (model
+            .source_time_to_output(clip, 10.0)
+            .expect("aligned output")
+            - 3.5)
+            .abs()
+            < 1e-6
+    );
+    assert_valid(&model);
+    assert!(model.undo());
+    assert!(
+        (model.video_clips()[clip].time_map.keyframes[0].speed - 1.0).abs() < 1e-9,
+        "undo restores the timeMap speed"
+    );
+
+    assert_eq!(
+        model.attach_analysis_ref_for_source_path("D:/obs/source.mp4", "C:/cache/analysis.json"),
+        0,
+        "clip already has an analysisRef"
+    );
+
+    let second = model
+        .create_clip_from_event(source, 12.0, 1.0, 1.0, None)
+        .expect("second event clip");
+    assert_eq!(
+        model.attach_analysis_ref_for_source_path(
+            r"\\?\D:\obs\source.mp4",
+            "C:/cache/analysis.json"
+        ),
+        1,
+        "canonical Windows verbatim paths still match the source"
+    );
+    assert_eq!(
+        model.video_clips()[second]
+            .analysis_ref
+            .as_ref()
+            .unwrap()
+            .path,
+        "C:/cache/analysis.json"
+    );
+}

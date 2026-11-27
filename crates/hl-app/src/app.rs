@@ -5,12 +5,13 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::*;
+use hl_analysis::{AnalysisDocument, AnalyzeOptions};
 use hl_editlist::{AudioPolicy, Ease, EncoderKind, MarkerKind, PunchKind};
 use hl_render::preview_playback::{
     PlaybackPreviewFrame, PlaybackPreviewQuality, TimelinePreviewRenderer,
@@ -18,6 +19,7 @@ use hl_render::preview_playback::{
 };
 use hl_render::render::{RenderOptions, render_editlist_with_progress, render_preview_frame};
 
+use crate::analysis::{self, CachedAnalysis};
 use crate::media;
 use crate::model::{
     ClipEdge, EditorModel, LutTarget, SourceMeta, format_time, marker_deviation_level,
@@ -26,11 +28,12 @@ use crate::model::{
 use crate::preview_audio::PreviewAudioPlayer;
 use crate::theme::{self, Palette};
 use crate::ui::{
-    self, AUDIO_H, AUDIO_Y, AudioTrackPaint, CLIP_H, CLIP_Y, ImpactPaint, MARKER_H, MARKER_Y,
-    MarkerPaint, SCROLL_Y, SPEED_H, SpeedKeyPaint, SpeedPaint, TIMELINE_H, TimelineClipPaint,
-    TimelinePaint,
+    self, ANALYSIS_H, ANALYSIS_Y, AUDIO_H, AUDIO_Y, AnalysisPointKind, AnalysisPointPaint,
+    AudioTrackPaint, CLIP_H, CLIP_Y, ImpactPaint, MARKER_H, MARKER_Y, MarkerPaint, SCROLL_Y,
+    SPEED_H, SpeedKeyPaint, SpeedPaint, TIMELINE_H, TimelineClipPaint, TimelinePaint,
 };
 
+mod analysis_ops;
 mod panels;
 mod view;
 
@@ -54,6 +57,7 @@ type PreviewKey = (usize, u64, u64);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PanelTab {
+    Analysis,
     Audio,
     Markers,
     Effects,
@@ -64,6 +68,39 @@ struct AudioBedInfo {
     peaks: Arc<[f32]>,
     duration_seconds: f64,
     onsets: Vec<f64>,
+}
+
+#[derive(Clone, Debug)]
+struct AnalysisEntry {
+    document: AnalysisDocument,
+    cache_path: PathBuf,
+    from_cache: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+struct AnalysisStatus {
+    queued: bool,
+    active: bool,
+    elapsed_seconds: f64,
+    error: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct AnalysisSuccess {
+    document: AnalysisDocument,
+    cache_path: PathBuf,
+    from_cache: bool,
+}
+
+#[derive(Clone, Debug)]
+struct KillCandidateRow {
+    source_index: usize,
+    source_key: String,
+    source_time: f64,
+    kind: String,
+    confidence: f64,
+    clip_index: Option<usize>,
+    output_time: Option<f64>,
 }
 
 enum WorkEvent {
@@ -78,6 +115,17 @@ enum WorkEvent {
     AudioBed {
         key: String,
         info: Option<(Arc<[f32]>, f64)>,
+    },
+    AnalysisStarted {
+        key: String,
+    },
+    AnalysisProgress {
+        key: String,
+        elapsed_seconds: f64,
+    },
+    AnalysisDone {
+        key: String,
+        result: Result<Box<AnalysisSuccess>, String>,
     },
     Preview {
         key: PreviewKey,
@@ -104,6 +152,8 @@ enum WorkEvent {
         result: Result<String, String>,
     },
 }
+
+static ANALYSIS_JOB_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 struct PlaybackFramePayload {
     timeline_frame: usize,
@@ -170,6 +220,11 @@ pub struct HlAppView {
     waveform_pending: HashSet<String>,
     audio_beds: HashMap<String, AudioBedInfo>,
     audio_bed_pending: HashSet<String>,
+    analysis: HashMap<String, AnalysisEntry>,
+    analysis_status: HashMap<String, AnalysisStatus>,
+    selected_kill: Option<KillCandidateRow>,
+    kill_pad_before: f64,
+    kill_pad_after: f64,
     preview_img: Option<Arc<RenderImage>>,
     preview_key: Option<PreviewKey>,
     preview_pending: HashSet<PreviewKey>,
@@ -246,6 +301,7 @@ impl HlAppView {
         });
 
         let initial_panel = match opts.panel.as_deref() {
+            Some("analysis") => PanelTab::Analysis,
             Some("markers") => PanelTab::Markers,
             Some("effects") => PanelTab::Effects,
             Some("settings") => PanelTab::Settings,
@@ -265,6 +321,11 @@ impl HlAppView {
             waveform_pending: HashSet::new(),
             audio_beds: HashMap::new(),
             audio_bed_pending: HashSet::new(),
+            analysis: HashMap::new(),
+            analysis_status: HashMap::new(),
+            selected_kill: None,
+            kill_pad_before: 3.0,
+            kill_pad_after: 2.0,
             preview_img: None,
             preview_key: None,
             preview_pending: HashSet::new(),
@@ -305,11 +366,13 @@ impl HlAppView {
         for i in 0..this.model.source_count() {
             if let Some(path) = this.model.source_path(i).map(str::to_owned) {
                 this.request_waveform(&path);
+                this.enqueue_video_analysis(&path);
             }
         }
         for i in 0..this.model.audio_tracks().len() {
             if let Some(path) = this.model.audio_tracks().get(i).map(|t| t.path.clone()) {
                 this.request_audio_bed(&path);
+                this.enqueue_audio_analysis(&path);
             }
         }
         if let Some(dir) = this.opts.dir.clone() {
@@ -403,6 +466,87 @@ impl HlAppView {
         });
     }
 
+    fn analysis_key_for_text(&self, path: &str) -> String {
+        let resolved = resolve_path(&self.model.base_dir(), path);
+        analysis::normalized_path(&resolved)
+    }
+
+    fn analysis_entry_for_text(&self, path: &str) -> Option<&AnalysisEntry> {
+        let key = self.analysis_key_for_text(path);
+        self.analysis.get(&key)
+    }
+
+    /// 映像素材または音声床の解析を裏へ投げる。重い解析はプロセス内の mutex で
+    /// 1 件ずつに絞り、GPU/デコードエンジンを同時に占有しない。mutex poison は
+    /// 前の解析失敗で編集を止めないよう無視して継続する。
+    fn enqueue_analysis(&mut self, path: PathBuf, video: bool) {
+        let key = analysis::normalized_path(&path);
+        if self.analysis.contains_key(&key) {
+            return;
+        }
+        let status = self.analysis_status.entry(key.clone()).or_default();
+        if status.queued || status.active {
+            return;
+        }
+        status.queued = true;
+        status.active = false;
+        status.elapsed_seconds = 0.0;
+        status.error = None;
+        let tx = self.wake_tx.clone();
+        std::thread::spawn(move || {
+            let options = AnalyzeOptions {
+                sample_fps: 2.0,
+                max_duration_seconds: None,
+                sample_width: 480,
+                evidence_dir: None,
+                source_type: video.then(|| "replayPov".to_string()),
+            };
+            let cache_dir = analysis::default_cache_dir();
+            let mutex = ANALYSIS_JOB_LOCK.get_or_init(|| Mutex::new(()));
+            let _guard = mutex.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = tx.send_blocking(WorkEvent::AnalysisStarted { key: key.clone() });
+            let ticker_stop = Arc::new(AtomicBool::new(false));
+            let ticker_tx = tx.clone();
+            let ticker_key = key.clone();
+            let ticker_stop_thread = ticker_stop.clone();
+            let started = Instant::now();
+            let ticker = std::thread::spawn(move || {
+                while !ticker_stop_thread.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_secs(2));
+                    if ticker_stop_thread.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let _ = ticker_tx.send_blocking(WorkEvent::AnalysisProgress {
+                        key: ticker_key.clone(),
+                        elapsed_seconds: started.elapsed().as_secs_f64(),
+                    });
+                }
+            });
+            let result = analysis::analyze_cached(&path, &options, &cache_dir)
+                .map(|cached: CachedAnalysis| {
+                    Box::new(AnalysisSuccess {
+                        document: cached.document,
+                        cache_path: cached.cache_path,
+                        from_cache: cached.from_cache,
+                    })
+                })
+                .map_err(|e| format!("{e:#}"));
+            ticker_stop.store(true, Ordering::Relaxed);
+            let _ = ticker.join();
+            let _ = tx.send_blocking(WorkEvent::AnalysisDone { key, result });
+        });
+    }
+
+    fn enqueue_video_analysis(&mut self, source_path: &str) {
+        let path = resolve_path(&self.model.base_dir(), source_path);
+        self.enqueue_analysis(path, true);
+    }
+
+    fn enqueue_audio_analysis(&mut self, track_path: &str) {
+        let path = resolve_path(&self.model.base_dir(), track_path);
+        self.enqueue_analysis(path, false);
+    }
+
     fn probe_media_file(&mut self, path: PathBuf) {
         self.notice = "素材を読んでいます".into();
         let tx = self.wake_tx.clone();
@@ -447,6 +591,76 @@ impl HlAppView {
                             onsets,
                         },
                     );
+                }
+            }
+            WorkEvent::AnalysisStarted { key } => {
+                let status = self.analysis_status.entry(key).or_default();
+                status.queued = false;
+                status.active = true;
+                status.elapsed_seconds = 0.0;
+            }
+            WorkEvent::AnalysisProgress {
+                key,
+                elapsed_seconds,
+            } => {
+                if let Some(status) = self.analysis_status.get_mut(&key) {
+                    status.elapsed_seconds = elapsed_seconds;
+                }
+            }
+            WorkEvent::AnalysisDone { key, result } => {
+                self.analysis_status.remove(&key);
+                match result {
+                    Ok(success) => {
+                        let success = *success;
+                        let events = success.document.events.len();
+                        let scene_count = success
+                            .document
+                            .video
+                            .as_ref()
+                            .map(|v| v.scene_changes.len())
+                            .unwrap_or(0);
+                        let beat_count = success
+                            .document
+                            .audio
+                            .as_ref()
+                            .map(|a| a.beats.len())
+                            .unwrap_or(0);
+                        let from_cache = success.from_cache;
+                        let media_path = success.document.media.path.clone();
+                        let cache_path = success.cache_path.clone();
+                        self.analysis.insert(
+                            key,
+                            AnalysisEntry {
+                                document: success.document,
+                                cache_path: success.cache_path,
+                                from_cache: success.from_cache,
+                            },
+                        );
+                        if !cache_path.as_os_str().is_empty() {
+                            let attached = self.model.attach_analysis_ref_for_source_path(
+                                &media_path,
+                                &analysis::cache_path_text(&cache_path),
+                            );
+                            if attached > 0 {
+                                self.notice =
+                                    format!("解析をクリップ {attached} 件へ関連付けました");
+                            }
+                        }
+                        let cache = if from_cache { "・cache" } else { "" };
+                        self.notice = format!(
+                            "解析完了{cache}・イベント {events} 件・シーン {scene_count} 件・拍 {beat_count} 件"
+                        );
+                    }
+                    Err(error) => {
+                        self.analysis_status.insert(
+                            key,
+                            AnalysisStatus {
+                                error: Some(error.clone()),
+                                ..Default::default()
+                            },
+                        );
+                        self.notice = format!("解析できません: {error}");
+                    }
                 }
             }
             WorkEvent::Preview {
@@ -720,6 +934,7 @@ impl HlAppView {
                 self.notice = "クリップを追加しました".into();
                 self.model.seek(self.model.clip_start_time(index));
                 self.request_waveform(&meta.path.to_string_lossy());
+                self.enqueue_video_analysis(&meta.path.to_string_lossy());
                 self.request_preview();
             }
             Err(e) => self.notice = format!("クリップを追加できません: {e}"),
@@ -734,6 +949,7 @@ impl HlAppView {
                 for i in 0..self.model.source_count() {
                     if let Some(p) = self.model.source_path(i).map(str::to_owned) {
                         self.request_waveform(&p);
+                        self.enqueue_video_analysis(&p);
                     }
                 }
                 let beds: Vec<String> = self
@@ -744,6 +960,7 @@ impl HlAppView {
                     .collect();
                 for path in beds {
                     self.request_audio_bed(&path);
+                    self.enqueue_audio_analysis(&path);
                 }
                 self.preview_key = None;
                 self.stop_playback();
@@ -893,6 +1110,7 @@ impl HlAppView {
                 let index = v.model.add_audio_track(&text, v.model.playhead());
                 v.model.set_selected_audio_track(Some(index));
                 v.request_audio_bed(&text);
+                v.enqueue_audio_analysis(&text);
                 v.notice = "音声トラックを追加しました".into();
                 cx.notify();
             });
@@ -955,6 +1173,24 @@ impl HlAppView {
             }
         }
         None
+    }
+
+    pub(super) fn audio_effective_duration(&self, track_index: usize) -> f64 {
+        let Some(track) = self.model.audio_tracks().get(track_index) else {
+            return 0.0;
+        };
+        let explicit = track.duration.map(|d| d.seconds());
+        let key = source_key(&track.path);
+        let file_remaining = self
+            .audio_beds
+            .get(&key)
+            .map(|info| (info.duration_seconds - track.source_start.seconds()).max(0.0));
+        match (explicit, file_remaining) {
+            (Some(duration), Some(file)) => duration.min(file).max(0.1),
+            (Some(duration), None) => duration.max(0.1),
+            (None, Some(file)) => file.max(0.1),
+            (None, None) => (self.model.timeline_duration() - track.start.seconds()).max(1.0),
+        }
     }
 
     fn hit_audio(&self, x: f32, y: f32, w: f32) -> Option<(usize, bool, bool, f64)> {
@@ -1020,6 +1256,17 @@ impl HlAppView {
             self.drag = Some(Drag::ScrollTimeline { grab_offset: grab });
             self.model.set_view_start(abs - grab);
             self.model.clamp_view();
+        } else if let Some(row) = self.hit_analysis_kill(x, y, w) {
+            if let Some(output) = row.output_time {
+                self.stop_playback_for_seek();
+                self.model.seek(output);
+                self.request_preview();
+            }
+            if let Some(clip) = row.clip_index {
+                self.model.set_selected_clip(Some(clip));
+            }
+            self.panel_tab = PanelTab::Analysis;
+            self.selected_kill = Some(row);
         } else if let Some(marker) = self.hit_marker(x, y, w) {
             let additive = ev.modifiers.control;
             self.model.select_marker(marker, additive);

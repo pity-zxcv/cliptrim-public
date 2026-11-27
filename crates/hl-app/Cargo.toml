@@ -16,6 +16,7 @@ path = "src/main.rs"
 [dependencies]
 hl-editlist = { workspace = true }
 hl-render = { workspace = true }
+hl-analysis = { workspace = true }
 cliptrim-media = { workspace = true }
 gpui-kit = { workspace = true }
 serde = { workspace = true }

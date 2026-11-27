@@ -8,7 +8,7 @@ use hl_editlist::{MarkerKind, TimeMap};
 use crate::model::MarkerDeviationLevel;
 use crate::theme::{self, Palette};
 
-pub const TIMELINE_H: f32 = 276.0;
+pub const TIMELINE_H: f32 = 340.0;
 pub const TL_HEADER_H: f32 = 32.0;
 pub const RULER_H: f32 = 24.0;
 pub const CLIP_Y: f32 = 32.0;
@@ -19,7 +19,11 @@ pub const AUDIO_Y: f32 = 132.0;
 pub const AUDIO_H: f32 = 40.0;
 pub const MARKER_Y: f32 = 180.0;
 pub const MARKER_H: f32 = 28.0;
-pub const SCROLL_Y: f32 = 216.0;
+pub const ANALYSIS_Y: f32 = 216.0;
+pub const ANALYSIS_H: f32 = 28.0;
+pub const BEAT_Y: f32 = 248.0;
+pub const BEAT_H: f32 = 28.0;
+pub const SCROLL_Y: f32 = 284.0;
 pub const SPEED_H: f32 = 168.0;
 
 pub const SPEED_MIN: f64 = 0.05;
@@ -70,6 +74,23 @@ pub struct MarkerPaint {
     pub deviation_level: Option<MarkerDeviationLevel>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AnalysisPointKind {
+    Kill,
+    OwnKill,
+    Scene,
+    Beat,
+    Downbeat,
+    Onset,
+}
+
+#[derive(Clone)]
+pub struct AnalysisPointPaint {
+    pub time: f64,
+    pub kind: AnalysisPointKind,
+    pub selected: bool,
+}
+
 pub struct TimelinePaint {
     pub duration: f64,
     pub view_start: f64,
@@ -79,6 +100,7 @@ pub struct TimelinePaint {
     pub audio_tracks: Vec<AudioTrackPaint>,
     pub markers: Vec<MarkerPaint>,
     pub onset_candidates: Vec<f64>,
+    pub analysis_points: Vec<AnalysisPointPaint>,
 }
 
 #[derive(Clone, Copy)]
@@ -436,6 +458,103 @@ pub fn paint_timeline(window: &mut Window, b: Bounds<Pixels>, d: &TimelinePaint,
                 BorderStyle::Solid,
             ));
         }
+    }
+
+    // 映像解析層（キル候補とシーンチェンジ）。キルは赤、自分のキルは Frost の黄色、
+    // シーンチェンジは弱い文字色に分ける。
+    let analysis = rect(0.0, ANALYSIS_Y, w, ANALYSIS_H, b.origin);
+    window.paint_quad(fill(analysis, theme::alpha(p.fill, 0.78)).corner_radii(theme::R8));
+    window.paint_quad(quad(
+        analysis,
+        theme::R8,
+        theme::alpha(p.sep, 0.0),
+        px(1.),
+        p.sep,
+        BorderStyle::Solid,
+    ));
+    for point in &d.analysis_points {
+        if !matches!(
+            point.kind,
+            AnalysisPointKind::Kill | AnalysisPointKind::OwnKill | AnalysisPointKind::Scene
+        ) {
+            continue;
+        }
+        let x = x_of(point.time);
+        if x < -8.0 || x > w + 8.0 {
+            continue;
+        }
+        let (color, width, height) = match point.kind {
+            AnalysisPointKind::OwnKill => (p.trim, 3.0, 23.0),
+            AnalysisPointKind::Kill => (p.red, 2.0, 19.0),
+            AnalysisPointKind::Scene => (p.label_2, 1.0, 13.0),
+            _ => unreachable!(),
+        };
+        window.paint_quad(
+            fill(
+                rect(
+                    x - width / 2.0,
+                    ANALYSIS_Y + ANALYSIS_H - height - 2.0,
+                    width,
+                    height,
+                    b.origin,
+                ),
+                color,
+            )
+            .corner_radii(px(1.)),
+        );
+        if point.selected {
+            window.paint_quad(quad(
+                rect(x - 5.0, ANALYSIS_Y + 2.0, 10.0, 10.0, b.origin),
+                px(5.),
+                theme::alpha(p.trim, 0.0),
+                px(1.5),
+                p.trim,
+                BorderStyle::Solid,
+            ));
+        }
+    }
+
+    // 音楽解析層（オンセットとビート）。確定マーカーとは別に、解析の生の拍を薄く残す。
+    let beats = rect(0.0, BEAT_Y, w, BEAT_H, b.origin);
+    window.paint_quad(fill(beats, theme::alpha(p.fill, 0.78)).corner_radii(theme::R8));
+    window.paint_quad(quad(
+        beats,
+        theme::R8,
+        theme::alpha(p.sep, 0.0),
+        px(1.),
+        p.sep,
+        BorderStyle::Solid,
+    ));
+    for point in &d.analysis_points {
+        if !matches!(
+            point.kind,
+            AnalysisPointKind::Beat | AnalysisPointKind::Downbeat | AnalysisPointKind::Onset
+        ) {
+            continue;
+        }
+        let x = x_of(point.time);
+        if x < -8.0 || x > w + 8.0 {
+            continue;
+        }
+        let (color, width, height) = match point.kind {
+            AnalysisPointKind::Downbeat => (p.green, 2.0, 23.0),
+            AnalysisPointKind::Beat => (theme::alpha(p.green, 0.78), 1.5, 17.0),
+            AnalysisPointKind::Onset => (theme::alpha(p.label_3, 0.65), 1.0, 8.0),
+            _ => unreachable!(),
+        };
+        window.paint_quad(
+            fill(
+                rect(
+                    x - width / 2.0,
+                    BEAT_Y + BEAT_H - height - 2.0,
+                    width,
+                    height,
+                    b.origin,
+                ),
+                color,
+            )
+            .corner_radii(px(1.)),
+        );
     }
 
     // スクロールバー。

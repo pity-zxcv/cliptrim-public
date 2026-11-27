@@ -448,33 +448,29 @@ impl HlAppView {
             .child(text)
     }
 
-    pub(super) fn audio_effective_duration(&self, track_index: usize) -> f64 {
-        let Some(track) = self.model.audio_tracks().get(track_index) else {
-            return 0.0;
-        };
-        let explicit = track.duration.map(|d| d.seconds());
-        let key = source_key(&track.path);
-        let file_remaining = self
-            .audio_beds
-            .get(&key)
-            .map(|info| (info.duration_seconds - track.source_start.seconds()).max(0.0));
-        match (explicit, file_remaining) {
-            (Some(duration), Some(file)) => duration.min(file).max(0.1),
-            (Some(duration), None) => duration.max(0.1),
-            (None, Some(file)) => file.max(0.1),
-            (None, None) => (self.model.timeline_duration() - track.start.seconds()).max(1.0),
-        }
-    }
-
     pub(super) fn audio_output_onsets(&self) -> Vec<f64> {
         let mut out = Vec::new();
         for (index, track) in self.model.audio_tracks().iter().enumerate() {
-            let Some(info) = self.audio_beds.get(&source_key(&track.path)) else {
-                continue;
-            };
             let duration = self.audio_effective_duration(index);
             let start = track.start.seconds();
             let source_start = track.source_start.seconds();
+            if let Some(entry) = self.analysis_entry_for_text(&track.path)
+                && let Some(audio) = &entry.document.audio
+            {
+                out.extend(
+                    audio
+                        .onsets
+                        .iter()
+                        .filter(|onset| onset.strength >= 0.18)
+                        .map(|onset| onset.time)
+                        .filter(|onset| *onset >= source_start && *onset - source_start <= duration)
+                        .map(|onset| start + onset - source_start),
+                );
+                continue;
+            }
+            let Some(info) = self.audio_beds.get(&source_key(&track.path)) else {
+                continue;
+            };
             out.extend(
                 info.onsets
                     .iter()
@@ -485,6 +481,81 @@ impl HlAppView {
         }
         out.sort_by(|a, b| a.total_cmp(b));
         out
+    }
+
+    fn analysis_paint_points(&self) -> Vec<AnalysisPointPaint> {
+        let mut points = Vec::new();
+        for clip_index in 0..self.model.video_clips().len() {
+            let Some(source_index) = self.source_index_for_clip(clip_index) else {
+                continue;
+            };
+            let Some((entry, _)) = self.analysis_entry_for_source(source_index) else {
+                continue;
+            };
+            for event in &entry.document.events {
+                if !analysis::is_kill_event(&event.kind) {
+                    continue;
+                }
+                let Some(output) = self.model.source_time_to_output(clip_index, event.time) else {
+                    continue;
+                };
+                let selected = self.selected_kill.as_ref().is_some_and(|row| {
+                    row.source_index == source_index
+                        && row.clip_index == Some(clip_index)
+                        && (row.source_time - event.time).abs() < 0.02
+                });
+                points.push(AnalysisPointPaint {
+                    time: output,
+                    kind: if event.kind == "ownKillCandidate" {
+                        AnalysisPointKind::OwnKill
+                    } else {
+                        AnalysisPointKind::Kill
+                    },
+                    selected,
+                });
+            }
+            if let Some(video) = &entry.document.video {
+                for scene in &video.scene_changes {
+                    if let Some(output) = self.model.source_time_to_output(clip_index, scene.time) {
+                        points.push(AnalysisPointPaint {
+                            time: output,
+                            kind: AnalysisPointKind::Scene,
+                            selected: false,
+                        });
+                    }
+                }
+            }
+            if let Some(audio) = &entry.document.audio {
+                for onset in audio.onsets.iter().filter(|onset| onset.strength >= 0.28) {
+                    if let Some(output) = self.model.source_time_to_output(clip_index, onset.time) {
+                        points.push(AnalysisPointPaint {
+                            time: output,
+                            kind: AnalysisPointKind::Onset,
+                            selected: false,
+                        });
+                    }
+                }
+            }
+        }
+        for (time, downbeat, _) in self.audio_output_beats() {
+            points.push(AnalysisPointPaint {
+                time,
+                kind: if downbeat {
+                    AnalysisPointKind::Downbeat
+                } else {
+                    AnalysisPointKind::Beat
+                },
+                selected: false,
+            });
+        }
+        for onset in self.audio_output_onsets() {
+            points.push(AnalysisPointPaint {
+                time: onset,
+                kind: AnalysisPointKind::Onset,
+                selected: false,
+            });
+        }
+        points
     }
 
     pub(super) fn timeline_paint_data(&self) -> TimelinePaint {
@@ -550,6 +621,7 @@ impl HlAppView {
             })
             .collect();
         let onsets = self.audio_output_onsets();
+        let analysis_points = self.analysis_paint_points();
         let markers = self
             .model
             .markers()
@@ -577,6 +649,7 @@ impl HlAppView {
             audio_tracks,
             markers,
             onset_candidates: onsets,
+            analysis_points,
         }
     }
 
@@ -649,7 +722,23 @@ impl HlAppView {
             .top(px(MARKER_Y + 5.0))
             .text_size(theme::T12)
             .text_color(p.label_3)
-            .child("オンセット / マーカー（表示枠）")
+            .child("オンセット / マーカー")
+            .into_any_element();
+        let analysis_label = div()
+            .absolute()
+            .left(px(12.))
+            .top(px(ui::ANALYSIS_Y + 5.0))
+            .text_size(theme::T12)
+            .text_color(p.label_3)
+            .child("キル / シーン")
+            .into_any_element();
+        let beat_label = div()
+            .absolute()
+            .left(px(12.))
+            .top(px(ui::BEAT_Y + 5.0))
+            .text_size(theme::T12)
+            .text_color(p.label_3)
+            .child("ビート / オンセット")
             .into_any_element();
         let header = h_flex()
             .h(px(32.))
@@ -749,6 +838,8 @@ impl HlAppView {
                             .child(canvas_el)
                             .children(labels)
                             .child(marker_label)
+                            .child(analysis_label)
+                            .child(beat_label)
                             .into_any_element(),
                     ),
                 )

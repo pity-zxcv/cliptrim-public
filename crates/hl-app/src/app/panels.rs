@@ -81,6 +81,275 @@ impl HlAppView {
             )
     }
 
+    pub(super) fn render_analysis_panel(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let p = self.pal;
+        let source_index = self.current_analysis_source_index();
+        let active_count = self
+            .analysis_status
+            .values()
+            .filter(|status| status.active)
+            .count();
+        let queued_count = self
+            .analysis_status
+            .values()
+            .filter(|status| status.queued)
+            .count();
+        let mut status_lines: Vec<AnyElement> = Vec::new();
+        if active_count > 0 || queued_count > 0 {
+            status_lines.push(
+                div()
+                    .text_size(theme::T12)
+                    .text_color(p.trim_text)
+                    .child(format!("解析中 {active_count} 件・待ち {queued_count} 件"))
+                    .into_any_element(),
+            );
+        }
+        let mut rows = source_index
+            .map(|index| self.kill_rows_for_source(index))
+            .unwrap_or_default();
+        let source_status = source_index
+            .and_then(|index| {
+                let path = self.model.source_path(index)?;
+                let key = self.analysis_key_for_text(path);
+                if let Some(entry) = self.analysis.get(&key) {
+                    let kill = entry
+                        .document
+                        .events
+                        .iter()
+                        .filter(|event| analysis::is_kill_event(&event.kind))
+                        .count();
+                    let scene = entry
+                        .document
+                        .video
+                        .as_ref()
+                        .map(|video| video.scene_changes.len())
+                        .unwrap_or(0);
+                    let cache = if entry.from_cache { "・cache" } else { "" };
+                    Some(format!(
+                        "解析済み{cache}・キル {kill} 件・シーン {scene} 件"
+                    ))
+                } else if let Some(status) = self.analysis_status.get(&key) {
+                    if let Some(error) = &status.error {
+                        Some(format!("解析失敗・{error}"))
+                    } else if status.active {
+                        Some(format!("解析中・{:.0} 秒", status.elapsed_seconds))
+                    } else {
+                        Some("解析待ち".to_string())
+                    }
+                } else {
+                    Some("未解析".to_string())
+                }
+            })
+            .unwrap_or_else(|| "素材を選んでください".to_string());
+        status_lines.push(
+            div()
+                .text_size(theme::T12)
+                .text_color(p.label_3)
+                .child(source_status)
+                .into_any_element(),
+        );
+
+        rows.sort_by(|a, b| {
+            b.confidence
+                .total_cmp(&a.confidence)
+                .then(a.source_time.total_cmp(&b.source_time))
+        });
+        let row_count = rows.len();
+        let mut row_elements: Vec<AnyElement> = Vec::new();
+        for (row_index, row) in rows.iter().take(8).cloned().enumerate() {
+            let click_row = row.clone();
+            let active = self.selected_kill.as_ref().is_some_and(|selected| {
+                selected.source_index == row.source_index
+                    && (selected.source_time - row.source_time).abs() < 0.02
+            });
+            let output = row
+                .output_time
+                .map(|time| format!("出力 {time:.2}s"))
+                .unwrap_or_else(|| "未配置".to_string());
+            let label = if row.kind == "ownKillCandidate" {
+                "自分"
+            } else {
+                "キル"
+            };
+            row_elements.push(
+                div()
+                    .id(("kill-row", row_index))
+                    .h(px(28.))
+                    .px(px(8.))
+                    .rounded(theme::R8)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .cursor_pointer()
+                    .bg(if active { p.fill_3 } else { p.bg })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(clip) = click_row.clip_index {
+                            this.model.set_selected_clip(Some(clip));
+                        }
+                        this.selected_kill = Some(click_row.clone());
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .font_family(theme::MONO)
+                            .text_size(theme::T12)
+                            .child(format!(
+                                "{label} {:.2}s  {:.2}",
+                                row.source_time, row.confidence
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_size(theme::T12)
+                            .text_color(p.label_3)
+                            .child(output),
+                    )
+                    .into_any_element(),
+            );
+        }
+        if row_elements.is_empty() {
+            row_elements.push(
+                div()
+                    .text_size(theme::T12)
+                    .text_color(p.label_3)
+                    .child("キル候補はまだありません")
+                    .into_any_element(),
+            );
+        }
+
+        let deviation = self.selected_kill_deviation();
+        let deviation_color = deviation
+            .map(
+                |(_, _, ms)| match marker_deviation_level(ms, self.model.output_fps()) {
+                    crate::model::MarkerDeviationLevel::Green => p.green,
+                    crate::model::MarkerDeviationLevel::Yellow => p.trim,
+                    crate::model::MarkerDeviationLevel::Red => p.red,
+                },
+            )
+            .unwrap_or(p.label_3);
+        let deviation_text = deviation
+            .map(|(kill, marker, ms)| format!("キル {kill:.3}s・拍 {marker:.3}s・ずれ {ms:+.1}ms"))
+            .unwrap_or_else(|| "キルと拍マーカーを選ぶとずれを表示します".to_string());
+        let has_kill = self.selected_kill.is_some();
+        let can_import = !self.audio_output_beats().is_empty();
+        let can_align = self.kill_for_selected_clip().is_some() && !self.model.markers().is_empty();
+
+        v_flex()
+            .gap(px(8.))
+            .child(
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(theme::T14)
+                            .font_weight(theme::W500)
+                            .child("解析"),
+                    )
+                    .child(self.button(
+                        "analysis-run",
+                        "解析",
+                        false,
+                        true,
+                        cx,
+                        |this, _, cx| {
+                            this.analyze_current_source();
+                            cx.notify();
+                        },
+                    )),
+            )
+            .children(status_lines)
+            .child(self.stepper_row(
+                "kill-pre",
+                "前の余白",
+                format!("{:.1}s", self.kill_pad_before),
+                0.5,
+                true,
+                cx,
+                move |this, delta| {
+                    this.kill_pad_before = (this.kill_pad_before + delta).clamp(0.0, 10.0);
+                },
+            ))
+            .child(self.stepper_row(
+                "kill-post",
+                "後の余白",
+                format!("{:.1}s", self.kill_pad_after),
+                0.5,
+                true,
+                cx,
+                move |this, delta| {
+                    this.kill_pad_after = (this.kill_pad_after + delta).clamp(0.0, 10.0);
+                },
+            ))
+            .child(
+                h_flex()
+                    .gap(px(4.))
+                    .child(self.button(
+                        "kill-make-clip",
+                        "クリップを作る",
+                        true,
+                        has_kill,
+                        cx,
+                        |this, _, cx| {
+                            this.create_clip_from_selected_kill();
+                            cx.notify();
+                        },
+                    ))
+                    .child(self.button(
+                        "kill-impact",
+                        "ここに impact",
+                        false,
+                        has_kill,
+                        cx,
+                        |this, _, cx| {
+                            this.place_impact_for_selected_kill();
+                            cx.notify();
+                        },
+                    )),
+            )
+            .child(
+                h_flex()
+                    .gap(px(4.))
+                    .child(self.button(
+                        "beat-import",
+                        "拍をマーカーへ",
+                        false,
+                        can_import,
+                        cx,
+                        |this, _, cx| {
+                            this.import_analyzed_beats();
+                            cx.notify();
+                        },
+                    ))
+                    .child(self.button(
+                        "beat-align",
+                        "選択クリップを拍に",
+                        false,
+                        can_align,
+                        cx,
+                        |this, _, cx| {
+                            this.align_selected_clip_to_nearest_beat();
+                            cx.notify();
+                        },
+                    )),
+            )
+            .child(
+                div()
+                    .font_family(theme::MONO)
+                    .text_size(theme::T12)
+                    .text_color(deviation_color)
+                    .child(deviation_text),
+            )
+            .child(
+                div()
+                    .text_size(theme::T12)
+                    .text_color(p.label_3)
+                    .child(format!("キル候補 {row_count} 件・confidence 上位 8 件")),
+            )
+            .child(v_flex().gap(px(4.)).children(row_elements))
+            .into_any_element()
+    }
+
     pub(super) fn render_audio_panel(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let p = self.pal;
         let selected = self.model.selected_audio_track();
@@ -1268,6 +1537,7 @@ impl HlAppView {
         let p = self.pal;
         let tab = self.panel_tab;
         let tabs = [
+            (PanelTab::Analysis, "解析"),
             (PanelTab::Audio, "音声"),
             (PanelTab::Markers, "マーカー"),
             (PanelTab::Effects, "演出"),
@@ -1291,6 +1561,7 @@ impl HlAppView {
         })
         .collect::<Vec<_>>();
         let content = match self.panel_tab {
+            PanelTab::Analysis => self.render_analysis_panel(cx),
             PanelTab::Audio => self.render_audio_panel(cx),
             PanelTab::Markers => self.render_markers_panel(cx),
             PanelTab::Effects => self.render_effects_panel(cx),
