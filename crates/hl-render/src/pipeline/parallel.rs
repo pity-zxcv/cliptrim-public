@@ -1,0 +1,447 @@
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Instant;
+
+use anyhow::{Context, Result, anyhow, bail};
+use hl_editlist::{Clip, EditList, EncoderKind, RationalTime, TimeMap, validate_editlist};
+
+use crate::packetmux::{PacketMuxInput, mux_copy_segments, whole_file_segments};
+use crate::render_types::{
+    ParallelRenderReport, RenderOptions, RenderProgressCallback, RenderReport, SerialRenderFn,
+    clip_output_frame_count,
+};
+
+/// Render an EditList as several independent constant-speed timeline slices.
+/// Unsupported shapes (speed curves, timed effects, extra audio beds) fall back
+/// to the normal serial renderer rather than changing correctness rules.
+pub(crate) fn render_parallel_inner(
+    editlist_path: &Path,
+    temp_output_path: &Path,
+    final_output_path: &Path,
+    options: &RenderOptions,
+    serial_render: SerialRenderFn,
+    progress: Option<RenderProgressCallback>,
+) -> Result<RenderReport> {
+    let wall = Instant::now();
+    let edit_text = std::fs::read_to_string(editlist_path)
+        .with_context(|| format!("read EditList {}", editlist_path.display()))?;
+    let edit: EditList = serde_json::from_str(&edit_text)
+        .with_context(|| format!("parse EditList {}", editlist_path.display()))?;
+    let validation = validate_editlist(&edit);
+    if !validation.errors.is_empty() {
+        let details = validation
+            .errors
+            .iter()
+            .map(|error| format!("{}: {}", error.path, error.message))
+            .collect::<Vec<_>>()
+            .join("\n");
+        bail!("EditList validation failed before parallel render:\n{details}");
+    }
+    if let Some(reason) = unsupported_reason(&edit) {
+        let mut serial_options = options.clone();
+        serial_options.parallel_encode = false;
+        let mut report = serial_render(
+            editlist_path,
+            temp_output_path,
+            final_output_path,
+            &serial_options,
+            progress,
+        )?;
+        report.warnings.push(format!(
+            "parallel encode fell back to serial render: {reason}"
+        ));
+        return Ok(report);
+    }
+
+    let output_fps = options
+        .output_fps_override
+        .unwrap_or(edit.project.output.fps)
+        .fps();
+    let total_frames: usize = edit.tracks[0]
+        .clips
+        .iter()
+        .map(|clip| clip_output_frame_count(clip, output_fps))
+        .sum();
+    let requested = options.parallel_segments.min(total_frames).max(2);
+    let effective_rate = options
+        .output_fps_override
+        .unwrap_or(edit.project.output.fps);
+    let boundaries = split_boundaries(total_frames, requested, &effective_rate);
+    let segment_count = boundaries.len() - 1;
+    if segment_count < 2 {
+        let mut serial_options = options.clone();
+        serial_options.parallel_encode = false;
+        return serial_render(
+            editlist_path,
+            temp_output_path,
+            final_output_path,
+            &serial_options,
+            progress,
+        );
+    }
+
+    let work_dir = temp_output_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(format!(
+            ".{}-parallel-{}",
+            temp_output_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("render"),
+            std::process::id()
+        ));
+    if work_dir.exists() {
+        std::fs::remove_dir_all(&work_dir)
+            .with_context(|| format!("remove stale parallel work dir {}", work_dir.display()))?;
+    }
+    std::fs::create_dir_all(&work_dir)
+        .with_context(|| format!("create parallel work dir {}", work_dir.display()))?;
+
+    let mut segment_jobs = Vec::new();
+    for segment in 0..segment_count {
+        let (mut segment_edit, tap_source_ranges) = split_segment_edit(
+            &edit,
+            boundaries[segment],
+            boundaries[segment + 1],
+            output_fps,
+            segment,
+        )?;
+        segment_edit.project.output.encoder = if segment % 2 == 0 {
+            EncoderKind::Hardware
+        } else {
+            EncoderKind::Software
+        };
+        let edit_path = work_dir.join(format!("segment-{segment}.json"));
+        let output_path = work_dir.join(format!("segment-{segment}.mp4"));
+        std::fs::write(&edit_path, serde_json::to_string_pretty(&segment_edit)?)?;
+        let mut child_options = options.clone();
+        child_options.parallel_encode = false;
+        child_options.frames_png_dir = None;
+        child_options.parallel_tap_source_ranges = tap_source_ranges;
+        segment_jobs.push((edit_path, output_path, child_options));
+    }
+
+    let mut results: Vec<Result<RenderReport>> = Vec::new();
+    let completed_frames = Arc::new(AtomicUsize::new(0));
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for (edit_path, output_path, child_options) in &segment_jobs {
+            let child_options = child_options.clone();
+            let child_progress = progress.as_ref().map(|callback| {
+                let callback = callback.clone();
+                let completed_frames = completed_frames.clone();
+                let child_previous = Arc::new(AtomicUsize::new(0));
+                Arc::new(move |done, _expected| {
+                    let previous = child_previous.swap(done, Ordering::Relaxed);
+                    let delta = done.saturating_sub(previous);
+                    if delta > 0 {
+                        let total = completed_frames.fetch_add(delta, Ordering::Relaxed) + delta;
+                        callback(total, total_frames);
+                    }
+                }) as RenderProgressCallback
+            });
+            handles.push(scope.spawn(move || {
+                serial_render(
+                    edit_path,
+                    output_path,
+                    output_path,
+                    &child_options,
+                    child_progress,
+                )
+            }));
+        }
+        for handle in handles {
+            results.push(
+                handle
+                    .join()
+                    .map_err(|_| anyhow!("parallel render worker panicked"))?,
+            );
+        }
+        Ok::<(), anyhow::Error>(())
+    })?;
+    let mut child_reports = Vec::new();
+    for result in results {
+        child_reports.push(result?);
+    }
+
+    let inputs = segment_jobs
+        .iter()
+        .map(|(_, output_path, _)| PacketMuxInput::open(output_path))
+        .collect::<Result<Vec<_>>>()?;
+    let mut segments = whole_file_segments(&inputs);
+    for segment in &mut segments {
+        // Independently started encoders must carry their parameter sets at
+        // every concat point even when a decoder ignores stsd transitions.
+        segment.inject_h264_parameter_sets = true;
+    }
+    let mux = mux_copy_segments(&inputs, &segments, temp_output_path, false)
+        .context("packet-concatenate parallel encode segments")?;
+    let has_audio = inputs.iter().any(|input| input.audio_track().is_some());
+    crate::packetmux::validate_packet_output(
+        temp_output_path,
+        total_frames,
+        output_fps,
+        has_audio,
+    )?;
+
+    for (_, output_path, _) in &segment_jobs {
+        let _ = std::fs::remove_file(output_path);
+    }
+    for (edit_path, _, _) in &segment_jobs {
+        let _ = std::fs::remove_file(edit_path);
+    }
+    let _ = std::fs::remove_dir(&work_dir);
+
+    let elapsed = wall.elapsed().as_secs_f64();
+    let output_duration = total_frames as f64 / output_fps;
+    Ok(RenderReport {
+        output_path: final_output_path.to_string_lossy().to_string(),
+        frames: total_frames,
+        output_duration_seconds: output_duration,
+        elapsed_seconds: elapsed,
+        realtime_multiplier: if elapsed > 0.0 {
+            output_duration / elapsed
+        } else {
+            0.0
+        },
+        width: options
+            .output_size_override
+            .map(|(width, _)| width)
+            .unwrap_or(edit.project.output.width),
+        height: options
+            .output_size_override
+            .map(|(_, height)| height)
+            .unwrap_or(edit.project.output.height),
+        fps: output_fps,
+        encoder_name: "parallel(hw+sw)".to_string(),
+        warnings: Vec::new(),
+        smart_render: None,
+        parallel: Some(ParallelRenderReport {
+            segments: segment_count,
+            segment_realtime_multipliers: child_reports
+                .iter()
+                .map(|report| report.realtime_multiplier)
+                .collect(),
+            segment_encoder_names: child_reports
+                .iter()
+                .map(|report| report.encoder_name.clone())
+                .collect(),
+            mux_video_samples: mux.video_samples,
+            mux_audio_samples: mux.audio_samples,
+            video_sample_descriptions: mux.video_sample_descriptions,
+        }),
+    })
+}
+
+fn unsupported_reason(edit: &EditList) -> Option<&'static str> {
+    if !edit.audio_tracks.is_empty() {
+        return Some("additional audio tracks are output-timeline media and cannot yet be split");
+    }
+    for clip in &edit.tracks[0].clips {
+        if !clip.effects.is_empty() {
+            return Some("time-dependent effects cannot yet be split across encode segments");
+        }
+        if clip.interpolate.is_some() {
+            return Some("frame interpolation cannot yet be split across encode segments");
+        }
+        if constant_speed(&clip.time_map).is_none() {
+            return Some("non-constant speed curves cannot yet be split across encode segments");
+        }
+    }
+    None
+}
+
+fn constant_speed(map: &TimeMap) -> Option<f64> {
+    let first = map.keyframes.first()?;
+    if map
+        .keyframes
+        .iter()
+        .all(|key| (key.speed - first.speed).abs() < 1e-12)
+    {
+        Some(first.speed)
+    } else {
+        None
+    }
+}
+
+fn split_boundaries(
+    total_frames: usize,
+    requested_segments: usize,
+    fps: &hl_editlist::RationalRate,
+) -> Vec<usize> {
+    let mut boundaries = vec![0usize];
+    let alignment = audio_aligned_video_frames(fps).unwrap_or(1);
+    for index in 1..requested_segments {
+        let ideal = total_frames * index / requested_segments;
+        let aligned = if alignment > 1 && total_frames / requested_segments >= alignment {
+            ((ideal + alignment / 2) / alignment * alignment).clamp(1, total_frames - 1)
+        } else {
+            ideal
+        };
+        if aligned > *boundaries.last().unwrap() && aligned < total_frames {
+            boundaries.push(aligned);
+        }
+    }
+    boundaries.push(total_frames);
+    boundaries
+}
+
+/// Smallest positive number of video frames whose duration is also an integral
+/// number of AAC frames at the renderer's fixed 48 kHz output rate.
+fn audio_aligned_video_frames(fps: &hl_editlist::RationalRate) -> Option<usize> {
+    const AAC_FRAME: u64 = 1024;
+    const RATE: u64 = 48_000;
+    for audio_frames in 1u64..=20_000 {
+        let numerator = audio_frames * AAC_FRAME * u64::from(fps.num);
+        let denominator = RATE * u64::from(fps.den);
+        if numerator.is_multiple_of(denominator) {
+            return usize::try_from(numerator / denominator).ok();
+        }
+    }
+    None
+}
+
+type TapSourceRanges = HashMap<String, (f64, f64)>;
+
+fn split_segment_edit(
+    edit: &EditList,
+    output_start_frame: usize,
+    output_end_frame: usize,
+    output_fps: f64,
+    segment_index: usize,
+) -> Result<(EditList, TapSourceRanges)> {
+    let mut out = edit.clone();
+    out.markers = Vec::new();
+    out.audio_tracks = Vec::new();
+    out.smart_render = None;
+    let mut clips = Vec::new();
+    let mut tap_source_ranges = HashMap::new();
+    let mut clip_output_start = 0usize;
+    for clip in &edit.tracks[0].clips {
+        let frames = clip_output_frame_count(clip, output_fps);
+        let clip_output_end = clip_output_start + frames;
+        let start = output_start_frame.max(clip_output_start);
+        let end = output_end_frame.min(clip_output_end);
+        if start < end {
+            let speed = constant_speed(&clip.time_map)
+                .ok_or_else(|| anyhow!("internal error: non-constant speed in parallel split"))?;
+            let local_start_seconds = (start - clip_output_start) as f64 / output_fps;
+            let local_duration_seconds = (end - start) as f64 / output_fps;
+            let source_start = clip.source_range.start.seconds() + speed * local_start_seconds;
+            let source_duration = speed * local_duration_seconds;
+            if source_duration <= 0.0 {
+                clip_output_start = clip_output_end;
+                continue;
+            }
+            let mut split: Clip = clip.clone();
+            split.id = format!("{}-p{segment_index}", clip.id);
+            split.source_range.start = rational_seconds(source_start);
+            split.source_range.duration = rational_seconds(source_duration);
+            split.time_map = TimeMap::constant(speed);
+            tap_source_ranges.insert(
+                split.id.clone(),
+                (
+                    clip.source_range.start.seconds(),
+                    clip.source_range.duration.seconds(),
+                ),
+            );
+            clips.push(split);
+        }
+        clip_output_start = clip_output_end;
+    }
+    if clips.is_empty() {
+        bail!("parallel split produced an empty segment");
+    }
+    out.tracks[0].clips = clips;
+    Ok((out, tap_source_ranges))
+}
+
+fn rational_seconds(seconds: f64) -> RationalTime {
+    RationalTime::new((seconds * 1_000_000.0).round() as i64, 1_000_000)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aac_aligned_boundary_for_60fps_is_32_frames() {
+        assert_eq!(
+            audio_aligned_video_frames(&hl_editlist::RationalRate::FPS_60),
+            Some(32)
+        );
+    }
+
+    #[test]
+    fn split_boundaries_are_strictly_increasing() {
+        let boundaries = split_boundaries(3600, 2, &hl_editlist::RationalRate::FPS_60);
+        assert_eq!(boundaries.len(), 3);
+        assert_eq!(boundaries[0], 0);
+        assert_eq!(boundaries[2], 3600);
+        assert!(boundaries[1] > boundaries[0]);
+        assert_eq!(boundaries[1] % 32, 0);
+    }
+
+    #[test]
+    fn split_segment_preserves_original_tap_bounds_across_artificial_boundary() {
+        let mut edit = EditList {
+            schema_version: 1,
+            project: hl_editlist::Project {
+                output: hl_editlist::OutputSettings {
+                    width: 1920,
+                    height: 1080,
+                    fps: hl_editlist::RationalRate::FPS_60,
+                    codec: hl_editlist::Codec::H264,
+                    bitrate: 1_000_000,
+                    encoder: EncoderKind::Hardware,
+                },
+                audio_policy: hl_editlist::AudioPolicy::Mute,
+                lut: None,
+            },
+            sources: vec![],
+            markers: vec![],
+            tracks: vec![hl_editlist::Track {
+                id: "video".into(),
+                kind: hl_editlist::TrackKind::Video,
+                clips: vec![Clip {
+                    id: "clip".into(),
+                    source_id: "src".into(),
+                    source_range: hl_editlist::TimeRange {
+                        start: RationalTime::new(10, 1),
+                        duration: RationalTime::new(10, 1),
+                    },
+                    time_map: TimeMap::constant(1.0),
+                    frame_synthesis: hl_editlist::FrameSynthesis::Nearest,
+                    effects: vec![],
+                    interpolate: None,
+                    lut: None,
+                    analysis_ref: None,
+                }],
+            }],
+            audio_tracks: vec![],
+            delivery: None,
+            smart_render: None,
+        };
+        edit.tracks[0].clips[0].frame_synthesis = hl_editlist::FrameSynthesis::Windowed {
+            blur_amount: 1.0,
+            weighting: hl_editlist::Weighting::Equal,
+        };
+        let (first, first_bounds) = split_segment_edit(&edit, 0, 160, 60.0, 0).unwrap();
+        let (second, second_bounds) = split_segment_edit(&edit, 160, 600, 60.0, 1).unwrap();
+        for (segment, bounds) in [(&first, &first_bounds), (&second, &second_bounds)] {
+            let clip = &segment.tracks[0].clips[0];
+            assert_eq!(
+                bounds.get(&clip.id),
+                Some(&(10.0, 10.0)),
+                "artificial split boundary must not become a temporal clamp"
+            );
+        }
+        let first_start = first.tracks[0].clips[0].source_range.start.seconds();
+        let second_start = second.tracks[0].clips[0].source_range.start.seconds();
+        assert!((first_start - 10.0).abs() < 1e-9);
+        assert!((second_start - (10.0 + 160.0 / 60.0)).abs() < 1e-5);
+    }
+}

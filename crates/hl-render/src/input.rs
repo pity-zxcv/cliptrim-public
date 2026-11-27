@@ -6,6 +6,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result, anyhow, bail};
 use cliptrim_media::export::sample_table::{self, Mp4SampleTrack};
 use cliptrim_media::native::mp4::{fourcc, handler_type, read_header};
+use hl_editlist::ColorSpace;
 use shiguredo_mp4::boxes::SampleEntry;
 
 #[derive(Clone, Debug)]
@@ -71,6 +72,8 @@ pub struct VideoInput {
     pub gop_mean_frames: f64,
     pub gop_max_frames: u32,
     pub audio_track_count: usize,
+    /// Explicit nclx color metadata when the MP4 carries it.
+    color_space: Option<ColorSpace>,
     pub _file_size: u64,
     presentation_to_decode: Vec<usize>,
     decode_to_presentation: Vec<usize>,
@@ -101,6 +104,20 @@ impl VideoInput {
             }
         }
         let codec = codec.ok_or_else(|| anyhow!("no video sample entry: {}", path.display()))?;
+        let color_space = header
+            .moov
+            .trak_boxes
+            .iter()
+            .filter(|trak| fourcc(handler_type(trak)) == "vide")
+            .find_map(|trak| {
+                trak.mdia_box
+                    .minf_box
+                    .stbl_box
+                    .stsd_box
+                    .entries
+                    .first()
+                    .and_then(sample_entry_color_space)
+            });
         let (width, height) = codec_dimensions(&codec)?;
         let frame_count = track.sample_count();
         if frame_count == 0 {
@@ -149,6 +166,7 @@ impl VideoInput {
             gop_mean_frames,
             gop_max_frames,
             audio_track_count: table.audio_tracks().len(),
+            color_space,
             _file_size: file_size,
             presentation_to_decode,
             decode_to_presentation,
@@ -159,8 +177,33 @@ impl VideoInput {
         self.path.clone()
     }
 
+    pub fn color_space(&self) -> Option<ColorSpace> {
+        self.color_space
+    }
+
     pub fn codec(&self) -> CodecConfig {
         self.codec.clone()
+    }
+
+    /// Keyframe positions in presentation-frame units.
+    pub fn keyframe_presentation_ordinals(&self) -> Vec<u64> {
+        (0..self.frame_count)
+            .filter(|&decode| self.track.is_key_at(decode))
+            .map(|decode| self.decode_to_presentation(decode) as u64)
+            .collect()
+    }
+
+    /// Whether compressed timestamps reorder presentation relative to decode order.
+    pub fn has_b_frame_reordering(&self) -> bool {
+        (0..self.frame_count).any(|ordinal| {
+            let sample = self.track.sample_at(ordinal);
+            sample.pts != sample.dts
+        }) || self
+            .presentation_to_decode
+            .iter()
+            .copied()
+            .enumerate()
+            .any(|(presentation, decode)| presentation != decode)
     }
 
     pub fn presentation_to_decode(&self, presentation: usize) -> usize {
@@ -210,6 +253,40 @@ impl VideoInput {
     pub fn time_to_100ns(&self, ticks: i64) -> i64 {
         ((ticks as i128 * 10_000_000) / self.track.time_scale as i128) as i64
     }
+}
+
+fn sample_entry_color_space(entry: &SampleEntry) -> Option<ColorSpace> {
+    let unknowns: &[shiguredo_mp4::boxes::UnknownBox] = match entry {
+        SampleEntry::Avc1(b) => &b.unknown_boxes,
+        SampleEntry::Hev1(b) => &b.unknown_boxes,
+        SampleEntry::Hvc1(b) => &b.unknown_boxes,
+        _ => return None,
+    };
+    for unknown in unknowns {
+        if unknown.box_type != shiguredo_mp4::BoxType::Normal(*b"colr")
+            || unknown.payload.len() < 11
+        {
+            continue;
+        }
+        let payload = &unknown.payload;
+        if u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]])
+            != u32::from_be_bytes(*b"nclx")
+        {
+            continue;
+        }
+        let primaries = u16::from_be_bytes([payload[4], payload[5]]);
+        let transfer = u16::from_be_bytes([payload[6], payload[7]]);
+        let matrix = u16::from_be_bytes([payload[8], payload[9]]);
+        let full_range = payload[10] & 0x80 != 0;
+        return match (primaries, transfer, matrix, full_range) {
+            (1, 1, 1, false) => Some(ColorSpace::Bt709Limited),
+            (1, 1, 1, true) => Some(ColorSpace::Bt709Full),
+            (9, 16, 9, false) | (9, 14, 9, false) => Some(ColorSpace::Bt2020Limited),
+            (9, 16, 9, true) | (9, 14, 9, true) => Some(ColorSpace::Bt2020Full),
+            _ => None,
+        };
+    }
+    None
 }
 
 fn parse_codec(entry: &SampleEntry) -> Result<CodecConfig> {

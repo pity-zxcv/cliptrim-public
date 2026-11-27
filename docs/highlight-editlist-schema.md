@@ -88,13 +88,24 @@ blur_frames が偶数なら +1
 
 `clips[].analysisRef` は Phase 3 で実装済みの解析参照である。`path` には EditList からの相対パスで `hl-analysis` が出力した `AnalysisDocument` JSON を指す。renderer は参照先を直接描画には使わないが、MCP の `validate_editlist` はこの文書を読み、impact とキル/命中イベント・ビートの時間差を `audioAlignment` として返す。空文字列は validation error。
 
+
+## smartRender
+
+ルートの `smartRender` は `"auto"` または `"off"`。`off`（省略時も同じ）は常に全再エンコード、`auto` は条件を満たすクリップだけ圧縮パケットをコピーする。コピー条件は次のとおりである。
+
+- `frameSynthesis` が `nearest`、速度が全キーフレームでちょうど 1.0、effects / interpolate / clip LUT / project LUT / 追加 audioTracks がない
+- 素材と出力の fps・解像度・コーデック・プロファイル・色空間が一致する
+- ソースに B フレーム並べ替えがなく、クリップの開始・終了がソースフレーム境界かつキーフレーム境界に乗っている
+- 混在出力では再エンコード区間の H.264 SPS/PPS がコピー区間と一致する。一致しなければ renderer は全体を通常の再エンコードへ落とす
+
+判定は `hl_editlist::evaluate_smart_render` が行う。入力は probe 済みの `SmartRenderSourceInfo` で、結果は `SmartRenderEvaluation` として serde JSON にできる。renderer の report JSONにも同じ判定結果が入る。GUI/MCP はこの関数で「どのクリップがなぜコピーできないか」を表示できる。
+
 ## 予約済みだが未実装の機能
 
 スキーマには置くが、使うと場所付きの validation error になるもの:
 
 - `clips[].interpolate`
 - ルートの `delivery`（9:16 など）
-- ルートの `smartRender`
 - `punchKind: "trackPunch"`（物体追跡付き punch。`impact` / `cinematicPush` は実装済み）
 
 ## validation

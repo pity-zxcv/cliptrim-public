@@ -26,7 +26,7 @@ pub struct EditList {
     /// Reserved for vertical/horizontal delivery layouts. Phase 1 rejects it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery: Option<Delivery>,
-    /// Reserved for packet-copy smart rendering. Phase 1 rejects it.
+    /// Packet-copy smart rendering mode (`auto` / `off`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub smart_render: Option<SmartRender>,
 }
@@ -366,8 +366,11 @@ pub struct Delivery {
     pub mode: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-pub struct SmartRender {
-    pub enabled: bool,
+pub enum SmartRender {
+    /// Copy only ranges that satisfy every packet-copy prerequisite.
+    Auto,
+    /// Always use the normal full re-encode path.
+    Off,
 }

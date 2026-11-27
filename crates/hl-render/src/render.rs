@@ -1,15 +1,13 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow, bail};
 use hl_editlist::{
-    AudioPolicy, Clip, EditList, EncoderKind, FrameSynthesis, RationalRate, Source,
-    evaluate_effects, validate_editlist, window_frame_count, window_weights,
+    AudioPolicy, Clip, EditList, EncoderKind, FrameSynthesis, Source, evaluate_effects,
+    validate_editlist, window_frame_count, window_weights,
 };
-use serde::Serialize;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
@@ -27,44 +25,10 @@ use crate::stream::ClipFrameStream;
 
 const CACHE_SLOTS: u32 = 64;
 
-#[derive(Clone, Debug)]
-pub struct RenderOptions {
-    pub frames_png_dir: Option<PathBuf>,
-    pub png_every: usize,
-    /// Internal proxy-render override applied after validating the authored EditList.
-    /// The schema remains the authoritative full-output contract.
-    pub output_size_override: Option<(u32, u32)>,
-    /// Internal proxy-render fps override applied after validation.
-    pub output_fps_override: Option<RationalRate>,
-}
-
-impl Default for RenderOptions {
-    fn default() -> Self {
-        Self {
-            frames_png_dir: None,
-            png_every: 30,
-            output_size_override: None,
-            output_fps_override: None,
-        }
-    }
-}
-
-#[derive(Clone, Debug, Serialize)]
-pub struct RenderReport {
-    pub output_path: String,
-    pub frames: usize,
-    pub output_duration_seconds: f64,
-    pub elapsed_seconds: f64,
-    pub realtime_multiplier: f64,
-    pub width: u32,
-    pub height: u32,
-    pub fps: f64,
-    pub encoder_name: String,
-    pub warnings: Vec<String>,
-}
-
-/// Progress callback: `(completed_output_frames, expected_total_output_frames)`.
-pub type RenderProgressCallback = Arc<dyn Fn(usize, usize) + Send + Sync>;
+pub(crate) use crate::render_types::clip_output_frame_count;
+pub use crate::render_types::{
+    ParallelRenderReport, RenderOptions, RenderProgressCallback, RenderReport,
+};
 
 pub fn render_editlist(
     editlist_path: &Path,
@@ -110,7 +74,7 @@ pub fn render_editlist_with_progress(
     }
 }
 
-fn render_inner(
+pub(crate) fn render_inner(
     editlist_path: &Path,
     temp_output_path: &Path,
     final_output_path: &Path,
@@ -122,6 +86,22 @@ fn render_inner(
         .with_context(|| format!("read EditList {}", editlist_path.display()))?;
     let mut edit: EditList = serde_json::from_str(&edit_text)
         .with_context(|| format!("parse EditList {}", editlist_path.display()))?;
+    // Packet-copy smart rendering is the higher-value path: it preserves
+    // compressed source bytes. An EditList that opts into smartRender therefore
+    // uses the serial smart/full-reencode path rather than lossy parallel encode.
+    if options.parallel_encode
+        && options.parallel_segments >= 2
+        && edit.smart_render != Some(hl_editlist::SmartRender::Auto)
+    {
+        return crate::parallel::render_parallel_inner(
+            editlist_path,
+            temp_output_path,
+            final_output_path,
+            options,
+            render_inner,
+            progress,
+        );
+    }
     let validation = validate_editlist(&edit);
     if !validation.errors.is_empty() {
         let details = validation
@@ -170,6 +150,48 @@ fn render_inner(
         .map(|clip| clip_output_frame_count(clip, output_fps))
         .sum();
     let expected_duration = expected_frames as f64 / output_fps;
+    let smart_evaluation = if edit.smart_render == Some(hl_editlist::SmartRender::Auto) {
+        let probe_dir = temp_output_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(format!(".encoder-profile-probe-{}", std::process::id()));
+        if probe_dir.exists() {
+            std::fs::remove_dir_all(&probe_dir)?;
+        }
+        std::fs::create_dir_all(&probe_dir)?;
+        let profile = crate::smartrender::probe_output_profile(&gpu, &edit, &probe_dir);
+        let _ = std::fs::remove_dir_all(&probe_dir);
+        let profile = profile?;
+        Some(crate::smartrender::evaluate_sources(
+            &edit,
+            &inputs,
+            Some(&profile),
+        ))
+    } else {
+        None
+    };
+    if let Some(evaluation) = smart_evaluation.clone()
+        && evaluation.copy_clips > 0
+    {
+        match crate::smartrender::try_smart_render(crate::smartrender::SmartRenderRequest {
+            edit: &edit,
+            inputs: &inputs,
+            base_dir: &base_dir,
+            temp_output_path,
+            final_output_path,
+            options,
+            evaluation,
+            serial_render: render_inner,
+            wall,
+        })? {
+            crate::smartrender::SmartRenderOutcome::Rendered(report) => return Ok(*report),
+            crate::smartrender::SmartRenderOutcome::FallBack(reason) => {
+                warnings.push(format!(
+                    "smart render fell back to full re-encode: {reason}"
+                ));
+            }
+        }
+    }
     let audio_timeline = prepare_audio(&edit, &base_dir, expected_duration)?;
     let mut encoder = Nv12Encoder::new_with_audio(
         &gpu,
@@ -252,14 +274,9 @@ fn render_inner(
         fps: output_fps,
         encoder_name,
         warnings,
+        parallel: None,
+        smart_render: smart_evaluation,
     })
-}
-
-fn clip_output_frame_count(clip: &Clip, output_fps: f64) -> usize {
-    let output_duration = clip
-        .time_map
-        .output_duration_for_source_duration(clip.source_range.duration.seconds());
-    (output_duration * output_fps).round().max(1.0) as usize
 }
 
 fn prepare_audio(
@@ -400,6 +417,19 @@ fn render_clip(
             input.frame_count
         );
     }
+    let (tap_start_frame, tap_end_frame) =
+        match context.options.parallel_tap_source_ranges.get(&clip.id) {
+            Some((original_start, original_duration)) => {
+                let original_start_frame = (*original_start * input_fps + 1e-7).floor() as usize;
+                let original_frames = (*original_duration * input_fps).round().max(1.0) as usize;
+                (
+                    original_start_frame,
+                    (original_start_frame + original_frames - 1)
+                        .min(input.frame_count.saturating_sub(1)),
+                )
+            }
+            None => (start_frame, end_frame),
+        };
 
     let clip_lut = match &clip.lut {
         Some(lut) => Some(load_lut_binding(gpu, context.base_dir, lut)?),
@@ -419,7 +449,22 @@ fn render_clip(
         (input.width, input.height),
         output_size,
     )?;
-    let mut stream = ClipFrameStream::new(gpu, input, start_frame)?;
+    let has_parallel_tap_bounds = context
+        .options
+        .parallel_tap_source_ranges
+        .contains_key(&clip.id);
+    let lookback = synthesis_lookback_frames(
+        &clip.frame_synthesis,
+        clip.time_map.speed_at(0.0),
+        input_fps,
+        output_fps,
+    )?;
+    let decode_start = if has_parallel_tap_bounds {
+        tap_start_frame.max(start_frame.saturating_sub(lookback))
+    } else {
+        start_frame
+    };
+    let mut stream = ClipFrameStream::new(gpu, input, decode_start)?;
     let mut audio_feeder = audio_feeder;
 
     for local_output_frame in 0..clip_frames {
@@ -434,8 +479,8 @@ fn render_clip(
             speed,
             input_fps,
             output_fps,
-            start_frame,
-            end_frame,
+            tap_start_frame,
+            tap_end_frame,
         )?;
         let indices: Vec<usize> = wanted.iter().map(|(index, _)| *index).collect();
         let slots = stream.slots(gpu, &mut store, &indices)?;
@@ -466,6 +511,30 @@ fn render_clip(
         stream.release_below(&mut store, minimum);
     }
     Ok(())
+}
+
+fn synthesis_lookback_frames(
+    synthesis: &FrameSynthesis,
+    speed: f64,
+    input_fps: f64,
+    output_fps: f64,
+) -> Result<usize> {
+    match synthesis {
+        FrameSynthesis::Nearest => Ok(0),
+        FrameSynthesis::Blend2 => Ok(1),
+        FrameSynthesis::Windowed {
+            blur_amount,
+            weighting: _,
+        } => {
+            let count = window_frame_count(input_fps * speed.max(0.0), output_fps, *blur_amount);
+            if count > MAX_TAPS {
+                bail!(
+                    "windowed synthesis needs {count} taps, above the renderer limit {MAX_TAPS}; reduce blurAmount or speed"
+                );
+            }
+            Ok(count / 2)
+        }
+    }
 }
 
 fn tap_transforms(
@@ -635,7 +704,7 @@ fn check_source_matches(
     Ok(())
 }
 
-fn validate_encoded_output(
+pub(crate) fn validate_encoded_output(
     path: &Path,
     expected_frames: usize,
     fps: f64,

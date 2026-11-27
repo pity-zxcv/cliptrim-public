@@ -50,7 +50,7 @@
       ]
     },
     "smartRender": {
-      "description": "Reserved for packet-copy smart rendering. Phase 1 rejects it.",
+      "description": "Packet-copy smart rendering mode (`auto` / `off`).",
       "anyOf": [
         {
           "$ref": "#/$defs/SmartRender"
@@ -857,14 +857,17 @@
       ]
     },
     "SmartRender": {
-      "type": "object",
-      "properties": {
-        "enabled": {
-          "type": "boolean"
+      "oneOf": [
+        {
+          "description": "Copy only ranges that satisfy every packet-copy prerequisite.",
+          "type": "string",
+          "const": "auto"
+        },
+        {
+          "description": "Always use the normal full re-encode path.",
+          "type": "string",
+          "const": "off"
         }
-      },
-      "required": [
-        "enabled"
       ]
     }
   }

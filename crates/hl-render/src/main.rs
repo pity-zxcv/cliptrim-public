@@ -18,6 +18,16 @@ struct Args {
     /// Write every Nth frame when --frames-png is used.
     #[arg(long, default_value_t = 30)]
     every: usize,
+    /// Split supported constant-speed timelines across hardware and software H.264 encoders.
+    /// This is the measured default; the flag remains useful for scripts and clarity.
+    #[arg(long, conflicts_with = "no_parallel_encode")]
+    parallel_encode: bool,
+    /// Disable the default HW+SW parallel encode path.
+    #[arg(long)]
+    no_parallel_encode: bool,
+    /// Number of timeline segments used with --parallel-encode.
+    #[arg(long, default_value_t = 2)]
+    parallel_segments: usize,
 }
 
 fn main() -> Result<()> {
@@ -28,6 +38,8 @@ fn main() -> Result<()> {
         &RenderOptions {
             frames_png_dir: args.frames_png,
             png_every: args.every,
+            parallel_encode: args.parallel_encode || !args.no_parallel_encode,
+            parallel_segments: args.parallel_segments,
             ..RenderOptions::default()
         },
     )?;

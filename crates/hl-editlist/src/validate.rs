@@ -210,12 +210,6 @@ fn validate_reserved_root(edit: &EditList, report: &mut ValidationReport) {
             "delivery layouts are reserved but not supported in Phase 1",
         );
     }
-    if edit.smart_render.is_some() {
-        report.error(
-            "smartRender",
-            "smartRender is reserved but not supported in Phase 1",
-        );
-    }
 }
 
 fn validate_sources(edit: &EditList, report: &mut ValidationReport) {

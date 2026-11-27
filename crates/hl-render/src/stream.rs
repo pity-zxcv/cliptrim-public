@@ -228,6 +228,17 @@ impl<'a> ClipFrameStream<'a> {
         if let Some(decode) = self.timestamp_to_decode.get(&timestamp) {
             return Some(*decode);
         }
+        // The AMD hardware decoder sometimes reports the first output after a
+        // nonzero-timestamp seek as time zero even though every fed packet has
+        // a positive timestamp. That zero cannot be a real frame here because
+        // the stream is forward-only; pair it with the earliest outstanding
+        // input instead of failing the render.
+        if timestamp == 0
+            && !self.timestamp_to_decode.contains_key(&0)
+            && let Some((_, decode)) = self.timestamp_to_decode.iter().next()
+        {
+            return Some(*decode);
+        }
         // Hardware decoders occasionally move an output timestamp by a few
         // 100 ns units while propagating it. Treat that as clock jitter, but
         // never pair frames across a real presentation-time distance.

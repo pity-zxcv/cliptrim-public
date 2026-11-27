@@ -1,6 +1,7 @@
 mod effects;
 mod model;
 mod rational;
+mod smart;
 mod timemap;
 mod validate;
 mod weights;
@@ -13,6 +14,10 @@ pub use model::{
     SourceType, TimeRange, Track, TrackKind,
 };
 pub use rational::{RationalRate, RationalTime};
+pub use smart::{
+    SmartRenderBlock, SmartRenderBlockReason, SmartRenderClipDecision, SmartRenderEvaluation,
+    SmartRenderSourceInfo, evaluate_smart_render,
+};
 pub use timemap::{Ease, SpeedKeyframe, TimeMap};
 pub use validate::{ValidationIssue, ValidationReport, validate_editlist};
 pub use weights::{Weighting, window_frame_count, window_weights};

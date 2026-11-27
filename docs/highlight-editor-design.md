@@ -276,8 +276,8 @@ eguiは毎フレーム描き直す即時モードで、待機中の軽さで劣�
   実測結果: [highlight-phase2-results.md](highlight-phase2-results.md)。現状: GPUI/Frost の `hl-app`、タイムライン・波形・速度グラフ・停止時合成プレビュー・非同期書き出しは完了。Phase 2b で音声トラック・BGM 波形・マーカー(±1 フレーム・ずれの色分け)・impact/LUT・出力設定・個別ファイル追加の編集 UI も完了。残作業は解析(Phase 3)との接続、再生中の完全合成プレビュー、先読みキャッシュなど(結果文書の一覧)
 - **Phase 3**: MCPサーバー+解析ツール群
   実測結果: [highlight-phase3-results.md](highlight-phase3-results.md)。現状: `hl-analysis`（メディア情報・音声オンセット/ビート・シーンチェンジ・動き量・Valorant イベント候補）と `hl-mcp`（stdio、7 ツール、validation、取引 receipt、proxy render）が動く。`analysisRef` は実装済み。Phase 3b で手付けラベル 3 本と評価器を作り、自分のキルは precision 0.846 / recall 0.786(目標 0.8)。残作業は行の同一性追跡による recall 改善と全行の重複除去、音声イベントの実音検証、timeMap を通した厳密な音合わせ差分など(結果文書の一覧)
-- **Phase 4**: スマートレンダリング。キーフレーム位置限定のパケットコピーは前倒し可(ClipTrimの資産で足りる)。
-  GOP途中の部分再エンコードは最後
+- **Phase 4**: スマートレンダリングと書き出し並列化。
+  実測結果: [highlight-phase4-results.md](highlight-phase4-results.md)。現状: `smartRender:auto/off`、キーフレーム境界の byte-for-byte packet copy、混在時の SPS/PPS 検査付き全再エンコード fallback、HW+MF software H.264 の 2 segment parallel encode（CLI 既定 ON、1440p60 2.52x / 1080p60 2.81x）が動く。残作業は GOP 途中の部分再エンコード、B フレーム素材のコピー、parallel 出力の複数 sample description を再入力できるようにするかどうかの判断、速度可変・追加音声床を含む分割
 
 ## 備考
 

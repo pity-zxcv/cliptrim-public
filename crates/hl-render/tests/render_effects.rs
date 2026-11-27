@@ -89,7 +89,15 @@ fn write_and_render(edit: &EditList, dir: &Path, name: &str) -> PathBuf {
     let edit_path = dir.join(format!("{name}.json"));
     std::fs::write(&edit_path, serde_json::to_string_pretty(edit).unwrap()).unwrap();
     let output = dir.join(format!("{name}.mp4"));
-    render_editlist(&edit_path, &output, &RenderOptions::default()).unwrap();
+    render_editlist(
+        &edit_path,
+        &output,
+        &RenderOptions {
+            parallel_encode: false,
+            ..RenderOptions::default()
+        },
+    )
+    .unwrap();
     output
 }
 
