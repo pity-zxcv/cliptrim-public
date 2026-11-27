@@ -322,6 +322,32 @@ ranged decode と全 decode の一致は合成 440Hz AAC で cross-correlation �
 - GPUI が外部 D3D11 共有テクスチャを受けられる拡張を用意できれば、BGRA readback をなくす
 - GPUI present queue / scanout を含む end-to-end sync は未測定。外部 D3D11 共有テクスチャを受けられる拡張を用意できれば、BGRA readback と表示経路の遅延も測り直す
 
+## 2026-11-30 プレビュー仕上げ: 波形・clip 境界・present 同期
+
+### 実装
+
+波形は全長 1200 bucket decode をやめ、5ms bucket・2 秒 chunk の sparse cache にした。見えている output 範囲（前後 25%）を source time へ逆写像し、必要な chunk だけを最大 2 本の裏スレッドで ranged decode する。音楽床も同じ cache を使い、簡易 onset fallback は読み込み済み bucket だけから作る。音声のみのファイル duration は Media Foundation presentation descriptor から decode なしで読む。
+
+clip 境界では、現在 clip の残り 1 秒で次 clip の decoder/frame store/blender/converter を専用スレッドに作らせ、最初の 12 入力 frame まで compressed decode を進める。D3D11 device は multithread protected、COM オブジェクトは並行アクセスせず所有権だけを移す。境界で preroll が間に合わなかった場合は従来どおり同期 open し、遅れた worker の結果は捨てる。
+
+GPUI の `on_next_frame` を present 時刻の proxy として使い、frame 番号・video output position・CPAL audio position を補間した present 時刻の差、`emit_to_present_ms` を `HL_PRESENT_AV_SYNC_LOG` の CSVへ書く。これは実 scanout 時刻ではなく、GPUI frame loop の次回コールバック時刻である。
+
+### 測定
+
+対象は `D:/obs/sample-15.mp4`（179.798 秒）。`measure_waveform_decode` で全長 decode は **1.250 秒**、最初の 10 秒ぶんの progressive decode は **0.291 秒**だった。実アプリでは可視 chunk だけを埋めるため、長い素材を開いた直後の初回表示は全長 decodeへ比例しなくなった。
+
+clip 境界 bench は output 2 秒で 1.0x→0.5x へ切り替わる 2 clip EditListを実時間 pacing で再生した。prefetch なしでは境界 frame の render が **301.077ms**、境界後 13 frame 平均 **32.824ms**・1 frame 超過 1 件。prefetch ありでは境界 frame **6.363ms**、境界後 13 frame 平均 **5.855ms**・最大 **11.133ms**・1 frame 超過 0 件だった。
+
+実アプリを `--background --play` で動かし、present proxy を記録した。補正なしでは 196 sample、音声に対する video のずれは平均 **-2.964 output frame**・中央値 **-2.916**・最大絶対値 **4.943 frame**、handoff→present proxy は平均 **47.267ms**・最大 **67.572ms** だった。±1 frame の目標には届かなかった。playback worker/CPAL 基準では従来どおり 1 frame 以内でも、GPUI 側の表示待ちが約 3 frame あることが示せた。固定 45ms 補正を試したが検証 run で再生開始できず、根因を切り分けられなかったためコミットには入れていない。
+
+証拠は `%LOCALAPPDATA%/ClipTrim-dev-artifacts/preview-finishing/`。主なファイルは `waveform-measure.json`、`boundary-before.csv`、`boundary-after.csv`、`present-av-sync.csv`、`present-av-sync-summary.json`、`playback-stats.txt`。
+
+### 残作業
+
+- present proxy で見えた約 3 frame の表示遅延に対し、測定値を使った安全な adaptive lead を入れる。固定 45ms lead は未検証で再生不能になったため採用しなかった
+- `on_next_frame` は実 scanout ではない。DComposition/DXGI present timestamp または共有テクスチャ経路での end-to-end 計測が必要
+- COM 非 Send の unsafe 所有権移転は multithread protected device と単一所有権を前提にしている。より厳密には dedicated MF apartment/thread 構成へ寄せる余地がある
+
 ## 2026-11-27 GUI–解析接続
 
 ### 実装
