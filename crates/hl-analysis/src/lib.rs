@@ -14,7 +14,9 @@ use hl_render::input::VideoInput;
 
 pub use audio::analyze_pcm;
 pub use eval::{
-    KillfeedEvaluation, KillfeedLabelDocument, evaluate_killfeed, summarize_evaluations,
+    AudioEvaluationWindow, AudioEventEvaluation, AudioLabel, AudioLabelDocument,
+    KillfeedEvaluation, KillfeedLabelDocument, evaluate_audio_events, evaluate_killfeed,
+    summarize_audio_evaluations, summarize_evaluations,
 };
 pub use killfeed::{KillfeedFrame, detect_killfeed};
 pub use model::*;
@@ -83,9 +85,7 @@ pub fn analyze_media(path: &Path, options: &AnalyzeOptions) -> Result<AnalysisDo
         video_frames = frames;
     }
 
-    if video_input.is_some()
-        && let Some(audio) = &audio_analysis
-    {
+    if let Some(audio) = &audio_analysis {
         for onset in &audio.onsets {
             for classification in classify_audio_onset(onset) {
                 let mut details = serde_json::Map::new();
@@ -115,6 +115,15 @@ pub fn analyze_media(path: &Path, options: &AnalyzeOptions) -> Result<AnalysisDo
                 );
                 details.insert("durationMs".into(), onset.duration_ms.into());
                 details.insert("attackTimeMs".into(), onset.attack_time_ms.into());
+                details.insert("tonePairScore".into(), onset.tone_pair_score.into());
+                details.insert(
+                    "hitTemplateCorrelation".into(),
+                    onset.hit_template_correlation.into(),
+                );
+                details.insert(
+                    "killTemplateCorrelation".into(),
+                    onset.kill_template_correlation.into(),
+                );
                 details.insert("stage".into(), classification.stage.into());
                 details.insert(
                     "classifier".into(),
@@ -241,7 +250,11 @@ struct AudioOnsetClassification {
 }
 
 fn classify_audio_onset(onset: &AudioOnset) -> Vec<AudioOnsetClassification> {
-    if onset.strength < 0.25 {
+    if onset.strength < 0.25
+        && onset.tone_pair_score < 26.0
+        && onset.hit_template_correlation < 0.25
+        && onset.kill_template_correlation < 0.30
+    {
         return Vec::new();
     }
     let band = |index: usize| onset.band_fractions.get(index).copied().unwrap_or_default();
@@ -303,25 +316,63 @@ fn classify_audio_onset(onset: &AudioOnset) -> Vec<AudioOnsetClassification> {
         });
     }
 
-    // A hit tick is short and produces a concentrated positive spectral change.
-    // Because it is often masked by the last shot, the *power* spectrum is still
-    // broadband; therefore the useful evidence is concentrated flux plus short
-    // duration, not an isolated high-frequency power spectrum. The two labels
-    // can coexist at the same onset when the final bullet and its hit overlap.
-    let masked_hit_tick = onset.attack_ratio >= 1.02
-        && (0.006..=0.14).contains(&onset.peak_rms)
-        && onset.duration_ms <= 80.0
-        && onset.duration_ms > 0.0
-        && max_flux_fraction >= 0.30
-        && onset.spectral_flatness >= 0.12
-        && onset.decay_150ms <= 1.30;
-    if masked_hit_tick {
+    // Headshot feedback has a ringing ding: two narrow, simultaneous sustained
+    // tones around 8.4 and 11.7 kHz. The power spectrum of the underlying shot
+    // is irrelevant here; the narrowband pair is visible even when the initial
+    // click is masked. Cross-correlation with a short ding cut from these
+    // recordings is used as supporting evidence, but the tonal pair carries the
+    // classification because exact waveform phase does not survive the game mix.
+    let tone_score = onset.tone_pair_score;
+    let hit_template = onset.hit_template_correlation;
+    let tonal_headshot_hit = tone_score >= 28.0 || (tone_score >= 24.0 && hit_template >= 0.16);
+    if tonal_headshot_hit {
+        let tone_confidence = ((tone_score - 27.0) / 24.0).clamp(0.0, 1.0);
+        let template_confidence = ((hit_template - 0.20) / 0.25).clamp(0.0, 1.0);
         result.push(AudioOnsetClassification {
             kind: "hitCandidate",
             stage: "hit",
-            confidence: (common + 0.06 * concentrated_change_score).clamp(0.04, 0.22),
+            confidence: (0.56 + 0.22 * tone_confidence + 0.14 * template_confidence)
+                .clamp(0.56, 0.92),
         });
     }
+
+    // Self-recorded kill templates are deliberately conservative. Raw waveform
+    // correlation is weakened by weapon/skin variation and by the final shot,
+    // so a moderately high correlation is accepted only when the onset also has
+    // a sustained low/mid-frequency tonal tail. When accepted, the simultaneous
+    // final-bullet hit is emitted as well: in Valorant's mix those two events
+    // regularly start inside the same 50 ms transient.
+    let kill_template = onset.kill_template_correlation;
+    let sustained_tonal_tail = onset.decay_150ms >= 0.72
+        && onset.spectral_peak_fraction >= 0.10
+        && onset.spectral_centroid_hz <= 4_500.0;
+    let kill_sound = kill_template >= 0.43
+        || (kill_template >= 0.35 && sustained_tonal_tail)
+        || (kill_template >= 0.30 && sustained_tonal_tail && onset.peak_rms >= 0.07);
+    if kill_sound {
+        let template_confidence = ((kill_template - 0.30) / 0.25).clamp(0.0, 1.0);
+        let tail_confidence = (onset.decay_150ms - 0.55).clamp(0.0, 1.0);
+        let kill_confidence =
+            (0.55 + 0.24 * template_confidence + 0.12 * tail_confidence).clamp(0.55, 0.91);
+        result.push(AudioOnsetClassification {
+            kind: "killConfirmSoundCandidate",
+            stage: "killConfirm",
+            confidence: kill_confidence,
+        });
+        if !tonal_headshot_hit {
+            result.push(AudioOnsetClassification {
+                kind: "hitCandidate",
+                stage: "hit",
+                confidence: (kill_confidence - 0.09).max(0.50),
+            });
+        }
+    }
+
+    // The previous flux-only hit-tick rule mostly redetected the final gunshot
+    // and its confidence was too low to be useful in the stage-event stream.
+    // Keep the feature in the document details, but do not emit a stage event
+    // unless the tonal/template evidence above accepts it.
+    let _ = concentrated_change_score;
 
     result
 }
@@ -349,6 +400,17 @@ fn add_kill_confirmation_events(events: &mut Vec<AnalysisEvent>) {
         let own = own_times
             .iter()
             .any(|time| (time - base.time).abs() <= 0.30);
+        let acoustic_kill = events
+            .iter()
+            .filter(|event| event.kind == "killConfirmSoundCandidate")
+            .filter(|event| (event.time - base.time).abs() <= 0.35)
+            .min_by(|a, b| {
+                (a.time - base.time)
+                    .abs()
+                    .partial_cmp(&(b.time - base.time).abs())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .map(|event| (event.time, event.confidence));
         let audio_support = fire
             .as_ref()
             .map(|(_, _, confidence)| *confidence)
@@ -359,9 +421,14 @@ fn add_kill_confirmation_events(events: &mut Vec<AnalysisEvent>) {
                 .map(|(_, _, confidence)| *confidence)
                 .unwrap_or(0.0)
                 * 0.45;
-        let confidence =
-            (base.confidence * 0.72 + audio_support * 0.23 + if own { 0.05 } else { 0.0 })
-                .clamp(0.0, 0.97);
+        let confidence = (base.confidence * 0.72
+            + audio_support * 0.16
+            + acoustic_kill
+                .as_ref()
+                .map(|(_, confidence)| confidence * 0.12)
+                .unwrap_or(0.0)
+            + if own { 0.05 } else { 0.0 })
+        .clamp(0.0, 0.97);
         let mut details = base.details.clone();
         details.insert("stage".into(), "confirmed".into());
         details.insert("ownKill".into(), own.into());
@@ -374,6 +441,11 @@ fn add_kill_confirmation_events(events: &mut Vec<AnalysisEvent>) {
         if let Some((time, _, _)) = hit {
             details.insert("linkedHitTime".into(), time.into());
             details.insert("hitToConfirmSeconds".into(), (base.time - time).into());
+        }
+        if let Some((time, confidence)) = acoustic_kill {
+            details.insert("linkedKillSoundTime".into(), time.into());
+            details.insert("killSoundConfidence".into(), confidence.into());
+            details.insert("killSoundToVisualSeconds".into(), (base.time - time).into());
         }
         confirmations.push(AnalysisEvent {
             time: base.time,

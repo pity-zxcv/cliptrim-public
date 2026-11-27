@@ -287,6 +287,34 @@ Phase 3d から fire は 159 件/match 0.101/coverage 0.545 へ対し、候補�
 
 成果物は `%LOCALAPPDATA%\ClipTrim-dev-artifacts\phase3f-killfeed-fix\`（6 本の評価 JSON、candidate/final 比較、rust-check ログ）にある。
 
+## Phase 3g: 手付け音ラベル・高音ペア命中音・自己テンプレート照合（2026-11-28）
+
+### 変更
+
+- 3 本（2026-11-25 06:24、2026-11-25 07:20、2026-11-26）について、キル前後 15 窓に fire 40・hit 21・killConfirm 15 の音響オンセット ラベルを作り、`tests/fixtures/*.audio-labels.json` に入れた。時刻はキルログ行の視認時刻ではなく波形/スペクトログラム上の音響オンセット。最終弾に埋もれる致命 hit は `maskedByFire` として区別した
+- FFT オンセットへ 8.4/11.7 kHz 付近の同時・持続 narrowband tone pair score、自前録画から切り出した hit/kill PCM テンプレートとの正規化相互相関を追加した。hit ding は銃声の 70ms refractory に隠れることがあるため、tonal pair の立ち上がりは broadband onset とは別候補にする。kill は 4 個の自己テンプレート一致と持続 tonal tail を conservative に結合し、`killConfirmSoundCandidate` として出す
+- `hitCandidate` / `killConfirmSoundCandidate` は confidence 0.5 未満を stage event 評価・出力対象にしない。`killConfirmed` には近接した kill sound の時刻・confidence もリンクする。MCP analyzer cache version は 3
+- `hl_audio_eval` / `hl_audio_probe`、fixture parse・合成 tone pair・窓内評価の regression test を追加した
+
+### ±50ms 評価（3 本 aggregate、ラベル窓内）
+
+| event | truth | predicted | TP/FP/FN | precision | recall | mean abs error |
+|---|---:|---:|---:|---:|---:|---:|
+| fire（参考） | 40 | 17 | 11/6/29 | 0.647 | 0.275 | 0.003 s |
+| hit | 21 | 8 | 5/3/16 | 0.625 | 0.238 | 0.007 s |
+| killConfirm sound | 15 | 5 | 4/1/11 | **0.800** | 0.267 | 0.013 s |
+
+hit 内訳は maskedByFire 4/15（recall 0.267）、それ以外 2/6（recall 0.333）。目標 precision 0.8 / recall 0.6 には届かなかった。killConfirm は precision だけ 0.8 に達したが recall が低く、hit は両方不足である。従来の proxy（fire match 0.200/coverage 0.682、hit match 0.132/coverage 0.273）とは母集団・窓・許容誤差が違うため直接比較ではないが、±50ms の明示ラベルでは現行 fire/hit の recall がかなり低いことが分かった。
+
+### 取りこぼし原因
+
+1. **致命 hit と最終銃声の重なり**: masked hit は 15 件中 11 件を逃した。hit を kill sound 連動で出しても kill 自体を逃すと hit も連鎖的に逃す。単発オンセット power/flux は銃声に支配され、hit 単独の位相・時間分解が残らない
+2. **kill 音の killstreak/skin 変化**: 同一ソース位置では自己テンプレート相関が 0.724–1.000 に達する一方、別素材・別 killstreak では 0.2–0.45 程度に落ち、普通の銃声/効果音と重なる。4 テンプレートでは網羅できず、killConfirm 15 件中 11 件が FN
+3. **低音声オンセット未分離**: kill 音が最終射撃 transient に内包されると独立 onset が立たず、±25ms の template search がグリッド上の射撃 onset に依存する。tonal hit も 10.7ms hop/46.9Hz bin では ding の立ち上がりが ringing peak 側へ寄ることがある
+4. **正例数不足**: hit の非マスク正例は 6 件だけで、body hit と headshot ding を分ける十分な統計ではない。ラベルは波形/スペクトログラム目視だが、重なり区間の hit 時刻は物理的な発生推定を含む
+
+成果物は `%LOCALAPPDATA%\ClipTrim-dev-artifacts\audio-events\`（目視用 waveform/spectrogram、template scan、評価 JSON、rust-check ログ）にある。
+
 ## Claude Code から使う `.mcp.json` 例
 
 `cargo build -p hl-mcp` 後、workspace（プロジェクト）ディレクトリを指定して起動する:
@@ -310,7 +338,7 @@ Phase 3d から fire は 159 件/match 0.101/coverage 0.545 へ対し、候補�
 ## 残作業・制限
 
 - 141.5 秒の薄い黄縁 FN と 11/25 06:24 の同時刻重複キルは解消した。一方、11/25 07:20 の 123–126 秒クラスタでは早発行と 126 秒の 1 行漏れが残り、155.5/159.0/170.0 秒の誤行と 158 秒 `otherFeed` の扱いも残る。holdout でも 152.75 秒同時 2 行のうち `otherKill` 1 行が FN
-- 音声 confidence はキル前 window proxy に合わせた校正済みだが、hit は最後の銃声にマスクされ、単発オンセット特徴では分離が弱い（弱ラベル素材分割 ROC-AUC 0.674）。イベント種別ごとの正例/負例ラベルはまだ少ない
+- 音声は 3 本の手付け ±50ms ラベルで hit P0.625/R0.238、kill sound P0.800/R0.267。hit は最終銃声マスク、kill は killstreak/skin ごとの音変化と onset 未分離が主因で、目標 recall 0.6 未達。正例/負例ラベルと skin 別テンプレートの拡充、高時間分解 STFT、映像ヒットマーカー併用が必要
 - 音声イベントの根拠映像フレームは低レート映像サンプルの最近傍で、オンセット時刻そのものではない
 - ダウンビートは 4/4 前提の単純位相選択。セクション検出や拍子推定は無い
 - `analysisRef` の `beatEventAlignment` は timeMap を通した出力時刻差を返すようになった。ただし marker 選択は最近接のみで、楽曲セクションや impact 配置の評価はまだ無い

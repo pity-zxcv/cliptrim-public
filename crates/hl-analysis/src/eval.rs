@@ -170,6 +170,246 @@ fn finalize_time_errors(metric: &mut DetectionMetric) {
     metric.max_time_error_seconds = absolute.last().copied().unwrap_or(0.0);
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioLabelDocument {
+    pub schema_version: u32,
+    pub media_file: String,
+    pub media_root: String,
+    #[serde(default)]
+    pub label_method: String,
+    #[serde(default)]
+    pub evaluation_windows: Vec<AudioEvaluationWindow>,
+    pub events: Vec<AudioLabel>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioEvaluationWindow {
+    pub start: f64,
+    pub end: f64,
+    #[serde(default)]
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioLabel {
+    pub time: f64,
+    pub kind: String,
+    #[serde(default)]
+    pub certainty: String,
+    #[serde(default)]
+    pub audibility: Option<String>,
+    #[serde(default)]
+    pub hit_type: Option<String>,
+    #[serde(default)]
+    pub note: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioEventEvaluation {
+    pub media_file: String,
+    pub tolerance_seconds: f64,
+    pub fire: DetectionMetric,
+    pub hit: DetectionMetric,
+    pub kill_confirm: DetectionMetric,
+    pub masked_hit_recall: f64,
+    pub masked_hit_count: usize,
+    pub masked_hit_matches: usize,
+    pub unmasked_hit_recall: f64,
+    pub unmasked_hit_count: usize,
+    pub unmasked_hit_matches: usize,
+}
+
+pub fn evaluate_audio_events(
+    labels: &AudioLabelDocument,
+    predictions: &[AnalysisEvent],
+    tolerance_seconds: f64,
+) -> AudioEventEvaluation {
+    let in_window = |time: f64| {
+        labels.evaluation_windows.is_empty()
+            || labels
+                .evaluation_windows
+                .iter()
+                .any(|window| time >= window.start && time <= window.end)
+    };
+    let truth = labels
+        .events
+        .iter()
+        .filter(|label| in_window(label.time))
+        .collect::<Vec<_>>();
+    let acoustic_predictions = predictions
+        .iter()
+        .filter(|event| {
+            in_window(event.time)
+                && matches!(
+                    event.kind.as_str(),
+                    "fireCandidate" | "hitCandidate" | "killConfirmSoundCandidate"
+                )
+                && (event.kind == "fireCandidate" || event.confidence >= 0.50)
+        })
+        .collect::<Vec<_>>();
+    let for_kind = |truth_kind: &str, prediction_kind: &str| {
+        let truth_times = truth
+            .iter()
+            .filter(|label| label.kind == truth_kind)
+            .map(|label| label.time)
+            .collect::<Vec<_>>();
+        let prediction_times = acoustic_predictions
+            .iter()
+            .filter(|event| event.kind == prediction_kind)
+            .map(|event| event.time)
+            .collect::<Vec<_>>();
+        match_times(&truth_times, &prediction_times, tolerance_seconds)
+    };
+    let fire = for_kind("fire", "fireCandidate");
+    let hit = for_kind("hit", "hitCandidate");
+    let kill_confirm = for_kind("killConfirm", "killConfirmSoundCandidate");
+
+    let hit_prediction_times = acoustic_predictions
+        .iter()
+        .filter(|event| event.kind == "hitCandidate")
+        .map(|event| event.time)
+        .collect::<Vec<_>>();
+    let mut masked_count = 0usize;
+    let mut masked_matches = 0usize;
+    let mut unmasked_count = 0usize;
+    let mut unmasked_matches = 0usize;
+    for label in truth.iter().filter(|label| label.kind == "hit") {
+        let matched = hit_prediction_times
+            .iter()
+            .any(|time| (time - label.time).abs() <= tolerance_seconds);
+        if label.audibility.as_deref() == Some("maskedByFire") {
+            masked_count += 1;
+            masked_matches += usize::from(matched);
+        } else {
+            unmasked_count += 1;
+            unmasked_matches += usize::from(matched);
+        }
+    }
+    AudioEventEvaluation {
+        media_file: labels.media_file.clone(),
+        tolerance_seconds,
+        fire,
+        hit,
+        kill_confirm,
+        masked_hit_recall: ratio(masked_matches, masked_count),
+        masked_hit_count: masked_count,
+        masked_hit_matches: masked_matches,
+        unmasked_hit_recall: ratio(unmasked_matches, unmasked_count),
+        unmasked_hit_count: unmasked_count,
+        unmasked_hit_matches: unmasked_matches,
+    }
+}
+
+fn ratio(part: usize, whole: usize) -> f64 {
+    if whole == 0 {
+        0.0
+    } else {
+        part as f64 / whole as f64
+    }
+}
+
+fn match_times(truth: &[f64], predictions: &[f64], tolerance_seconds: f64) -> DetectionMetric {
+    let mut sorted_truth = truth.to_vec();
+    sorted_truth.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let mut sorted_predictions = predictions.to_vec();
+    sorted_predictions.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let mut used = vec![false; sorted_truth.len()];
+    let mut true_positives = 0usize;
+    let mut signed_time_errors = Vec::new();
+    for prediction in &sorted_predictions {
+        let mut best = None;
+        let mut best_error = f64::INFINITY;
+        for (index, label) in sorted_truth.iter().enumerate() {
+            if used[index] {
+                continue;
+            }
+            let error = (*prediction - *label).abs();
+            if error <= tolerance_seconds && error < best_error {
+                best = Some(index);
+                best_error = error;
+            }
+        }
+        if let Some(index) = best {
+            used[index] = true;
+            true_positives += 1;
+            signed_time_errors.push(*prediction - sorted_truth[index]);
+        }
+    }
+    let false_positives = sorted_predictions.len() - true_positives;
+    let false_negatives = sorted_truth.len() - true_positives;
+    let precision = ratio(true_positives, sorted_predictions.len());
+    let recall = ratio(true_positives, sorted_truth.len());
+    let f1 = if precision + recall > 0.0 {
+        2.0 * precision * recall / (precision + recall)
+    } else {
+        0.0
+    };
+    let mut metric = DetectionMetric {
+        truth_count: sorted_truth.len(),
+        predicted_count: sorted_predictions.len(),
+        true_positives,
+        false_positives,
+        false_negatives,
+        precision,
+        recall,
+        f1,
+        mean_time_error_seconds: 0.0,
+        median_time_error_seconds: 0.0,
+        max_time_error_seconds: 0.0,
+        mean_signed_time_error_seconds: 0.0,
+        signed_time_errors_seconds: signed_time_errors,
+    };
+    finalize_time_errors(&mut metric);
+    metric
+}
+
+pub fn summarize_audio_evaluations(evaluations: &[AudioEventEvaluation]) -> AudioEventEvaluation {
+    fn sum_metric(metrics: Vec<DetectionMetric>) -> DetectionMetric {
+        let mut total = DetectionMetric::default();
+        for metric in metrics {
+            accumulate(&mut total, metric);
+        }
+        finalize(&mut total);
+        total
+    }
+    let masked_matches = evaluations
+        .iter()
+        .map(|e| e.masked_hit_matches)
+        .sum::<usize>();
+    let masked_count = evaluations
+        .iter()
+        .map(|e| e.masked_hit_count)
+        .sum::<usize>();
+    let unmasked_matches = evaluations
+        .iter()
+        .map(|e| e.unmasked_hit_matches)
+        .sum::<usize>();
+    let unmasked_count = evaluations
+        .iter()
+        .map(|e| e.unmasked_hit_count)
+        .sum::<usize>();
+    AudioEventEvaluation {
+        media_file: "aggregate".into(),
+        tolerance_seconds: evaluations
+            .first()
+            .map(|evaluation| evaluation.tolerance_seconds)
+            .unwrap_or(0.05),
+        fire: sum_metric(evaluations.iter().map(|e| e.fire.clone()).collect()),
+        hit: sum_metric(evaluations.iter().map(|e| e.hit.clone()).collect()),
+        kill_confirm: sum_metric(evaluations.iter().map(|e| e.kill_confirm.clone()).collect()),
+        masked_hit_recall: ratio(masked_matches, masked_count),
+        masked_hit_count: masked_count,
+        masked_hit_matches: masked_matches,
+        unmasked_hit_recall: ratio(unmasked_matches, unmasked_count),
+        unmasked_hit_count: unmasked_count,
+        unmasked_hit_matches: unmasked_matches,
+    }
+}
+
 pub fn summarize_evaluations(evaluations: &[KillfeedEvaluation]) -> KillfeedEvaluation {
     let mut all = DetectionMetric::default();
     let mut own = DetectionMetric::default();
