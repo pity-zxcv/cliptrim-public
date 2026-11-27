@@ -181,6 +181,41 @@ workspace test 全体では **91 suites / 848 passed / 0 failed / 1 ignored** �
 
 成果物は `%LOCALAPPDATA%\ClipTrim-dev-artifacts\phase3c\`（Python prototype、目視用切り抜き、rust評価 JSON、根拠フレーム、rust-check ログ）にある。
 
+## Phase 3d: 同時多重キルの初出遅れ・実音検証・timeMap 音合わせ（2026-11-28）
+
+### キルログ: 4fps 化と第 5 ラベル素材
+
+同時多重キルの初出遅れは、追跡前の入力解像度が 2fps（500ms 格子）だったことが主因だった。`AnalyzeOptions::default` と MCP `analyze_media` の既定 sample fps を **4fps** に上げ、キル行追跡は既存の ordered fingerprint tracking をそのまま使った。4fps では confirm に必要なフレーム数と 1.5 秒 memory が frame delta から計算されるため、確認待ちによるイベント時刻の遅れは増えない（イベント時刻は最初に観測したフレームへ遡る）。
+
+新規に `sample-11.killfeed-labels.json`（`sample-11.mp4`、16 行、同時出現・行入れ替わりを含む）を目視で追加した。評価は ±0.5 秒、180 秒、sample width 480。共通 4 本での前後比較:
+
+| condition | rows P / R / F1 | mean / median / max abs error | mean signed error |
+|---|---:|---:|---:|
+| 2fps、4 本 aggregate | 0.925 / 0.939 / 0.932 | 0.197 / 0.000 / 0.500 s | +0.197 s |
+| 4fps、同じ 4 本 aggregate | **0.955 / 0.955 / 0.955** | **0.112 / 0.000 / 0.250 s** | **+0.094 s** |
+| 4fps、5 本 aggregate | **0.963 / 0.963 / 0.963** | **0.124 / 0.000 / 0.500 s** | **+0.110 s** |
+
+自分のキルは共通 4 本で precision/recall とも 0.895 のままだが、時刻誤差は mean 0.206→0.118 秒、max 0.5→0.25 秒へ改善した。5 本 aggregate では own kill precision 0.905 / recall 0.864。第 5 素材単体では全行 16/16 TP で precision/recall とも 1.0、own kill は 2/3（141.5 秒の黄縁が検出できず 1 FN）だった。最大 0.5 秒誤差は 175.5 秒行で、フラッシュ状の画面に重なり最初の 1 フレームを拾えなかったためである。11/25 07:20 は rows 0.900/0.900 まで改善したが、158 秒の `otherFeed` と 126 秒同時キル重複の扱いに残課題がある。
+
+### 音声: 実素材オンセット検証と段階イベント
+
+音声オンセットに周波数帯 power fraction、attack ratio、peak RMS、50/150ms decay を追加し、centroid だけの分類をやめた。`fireCandidate` / `hitCandidate` は transient 形状と帯域形状で候補化し、confidence は実素材でのキル前イベント一致率に合わせて低めに校正した。さらに `killFeedLineCandidate` と前 1.5 秒以内の fire・前 1.2 秒以内の hit を結び、`stage=confirmed` の `killConfirmed` イベントを出す。details には `linkedFireTime` / `linkedHitTime` / `fireToConfirmSeconds` / `hitToConfirmSeconds` / `ownKill` を入れる。
+
+5 本の own kill ラベル 22 件に対する proxy 評価（候補がキル前 window に入るか）では:
+
+| candidate | count | candidate match rate | own kill coverage | mean confidence |
+|---|---:|---:|---:|---:|
+| fire（1.5 秒前まで） | 159 | 0.101 | 0.545 | 0.139 |
+| hit（1.2 秒前まで） | 32 | 0.094 | 0.182 | 0.122 |
+
+旧 centroid だけの heuristic は gunshot match rate 0.05 / coverage 0.105、hit match rate 0.106 / coverage 0.789 だった。fire は帯域・attack 特徴で match rate と coverage を改善した。hit 側は高周波オンセットの多くが銃声自体であり、高周波 recall を追うと fire を食ってしまうことが分かった。そのため現行は意味分離を優先した strict hit にし、coverage は低い。hit/fire の音響分離は未解決であり、confidence は「キルに結び付く確率」としては低い値が正しい、という校正結果である。
+
+### validate_editlist: timeMap 出力時刻のずれ
+
+`validate_editlist` の `analysisRef` 処理に `beatEventAlignment` を追加した。各映像イベントについて `eventSourceTime - clip.sourceRange.start` を `clip.time_map.invert()` に通し、clip-local output time、clip 先頭を足した output time、最近接 marker との `markerMinusEventMs` / `markerMinusEventFrames`（出力 fps 換算）を返す。速度が 1x→3x へ線形変化するクリップで、source offset 4 秒が output 2.0 秒に写像され、2.02 秒 marker との差が +20ms/+1.2frames になる unit test を追加した。
+
+成果物は `%LOCALAPPDATA%\ClipTrim-dev-artifacts\phase3d-analysis-improvements\`（`killfeed-before-after-summary.json`、`audio-final-proxy-metrics.json`、5 本の評価 JSON、目視ラベル用 scan、rust-check ログ）にある。
+
 ## Claude Code から使う `.mcp.json` 例
 
 `cargo build -p hl-mcp` 後、workspace（プロジェクト）ディレクトリを指定して起動する:
@@ -203,10 +238,10 @@ workspace test 全体では **91 suites / 848 passed / 0 failed / 1 ignored** �
 
 ## 残作業・制限
 
-- キルログは Phase 3c で実用水準まで改善したが、11/25 の複数行入れ替わりと同時多重キルの初出遅れが残る。黄縁の左右判定と環境色面の除外は引き続きラベル追加で検証する
-- confidence は未校正。イベント種別ごとの正例/負例ラベルを集めて閾値・重みを調整する必要がある
-- 音声イベントは onset + spectral centroid の単純分類。銃声・命中音・環境音の区別は未検証。根拠映像フレームは低レート映像サンプルの最近傍で、オンセット時刻そのものではない
+- キルログは 4fps 化で初出遅れを改善したが、11/25 の `otherFeed`・同時刻重複キル・141.5 秒の黄縁 FN は残る。黄縁の左右判定と環境色面の除外は引き続きラベル追加で検証する
+- 音声 confidence はキル前 window proxy に合わせた初期校正済みだが、イベント種別ごとの正例/負例ラベルはまだ少ない。特に hit は高周波銃声との分離が弱く、coverage が低い
+- 音声イベントの根拠映像フレームは低レート映像サンプルの最近傍で、オンセット時刻そのものではない
 - ダウンビートは 4/4 前提の単純位相選択。セクション検出や拍子推定は無い
-- `analysisRef` の音合わせ差分は、現状は解析イベント時刻と EditList 出力時刻を直接比べる簡易版。timeMap による source/output 写像まではまだ厳密ではない
+- `analysisRef` の `beatEventAlignment` は timeMap を通した出力時刻差を返すようになった。ただし marker 選択は最近接のみで、楽曲セクションや impact 配置の評価はまだ無い
 - 音声デコード失敗時は音声解析なしの document になる。`AnalysisDocument` に解析警告列はまだ無い
 - proxy 書き出しは CPU/GPU パイプラインを通る実レンダリングなので、長区間では低解像度でも時間がかかる

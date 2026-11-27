@@ -275,7 +275,7 @@ eguiは毎フレーム描き直す即時モードで、待機中の軽さで劣�
 - **Phase 2**: GUI(タイムライン・波形・プレビュー・音楽)
   実測結果: [highlight-phase2-results.md](highlight-phase2-results.md)。現状: GPUI/Frost の `hl-app`、タイムライン・波形・速度グラフ・停止時合成プレビュー・非同期書き出しは完了。Phase 2b で音声トラック・BGM 波形・マーカー(±1 フレーム・ずれの色分け)・impact/LUT・出力設定・個別ファイル追加の編集 UI も完了。残作業は解析(Phase 3)との接続、音声 range decode・クリップ境界プリロールなど再生プレビュー品質の底上げなど(結果文書の一覧)
 - **Phase 3**: MCPサーバー+解析ツール群
-  実測結果: [highlight-phase3-results.md](highlight-phase3-results.md)。現状: `hl-analysis`（メディア情報・音声オンセット/ビート・シーンチェンジ・動き量・Valorant イベント候補）と `hl-mcp`（stdio、7 ツール、validation、取引 receipt、proxy render）が動く。`analysisRef` は実装済み。Phase 3c で手付けラベル 4 本と行追跡を作り、自分のキルは precision 0.895 / recall 0.895、全行 F1 0.932。残作業は同時多重キルの初出遅れ、音声イベントの実音検証、timeMap を通した厳密な音合わせ差分など(結果文書の一覧)
+  実測結果: [highlight-phase3-results.md](highlight-phase3-results.md)。現状: `hl-analysis`（メディア情報・音声オンセット/ビート・シーンチェンジ・動き量・Valorant イベント候補）と `hl-mcp`（stdio、7 ツール、validation、取引 receipt、proxy render）が動く。`analysisRef` は実装済み。Phase 3d で手付けラベル 5 本・4fps 解析・実音オンセット特徴・timeMap 出力時刻の音合わせ差分を作り、全行 F1 0.963、自分のキル precision 0.905 / recall 0.864。残作業は `otherFeed`/同時刻重複キル、hit と銃声の音響分離、音声正例ラベル拡充など(結果文書の一覧)
 - **Phase 4**: スマートレンダリングと書き出し並列化。
   実測結果: [highlight-phase4-results.md](highlight-phase4-results.md)。現状: `smartRender:auto/off`、キーフレーム境界の byte-for-byte packet copy、GOP 途中カットの両端だけ再エンコードする GOP bridge、複数 sample description を使った SPS/PPS 差の表現、HW+MF software H.264 の 2 segment parallel encode（CLI は `--parallel-encode` で opt-in。子プロセス化後の再測定では 240fps 素材で serial 2.15x / parallel 1.93x と低速なため opt-in のまま）が動く。残作業は B フレーム素材のコピー、GOP bridge 音声の packet copy 化（現状は連続 AAC 再エンコード）、parallel/smart 出力の複数 sample description を ClipTrim 側で再入力できるようにするかどうかの判断、decode 重複を避ける並列構成、速度可変・追加音声床を含む分割
 

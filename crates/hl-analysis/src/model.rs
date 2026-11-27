@@ -91,6 +91,16 @@ pub struct AudioOnset {
     pub time: f64,
     pub strength: f64,
     pub spectral_centroid_hz: f64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub band_fractions: Vec<f64>,
+    #[serde(default)]
+    pub attack_ratio: f64,
+    #[serde(default)]
+    pub peak_rms: f64,
+    #[serde(default)]
+    pub decay_50ms: f64,
+    #[serde(default)]
+    pub decay_150ms: f64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -178,7 +188,7 @@ pub struct AnalyzeOptions {
 impl Default for AnalyzeOptions {
     fn default() -> Self {
         Self {
-            sample_fps: 2.0,
+            sample_fps: 4.0,
             max_duration_seconds: None,
             sample_width: 480,
             evidence_dir: None,
