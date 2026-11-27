@@ -18,7 +18,7 @@ fn main() -> Result<()> {
         &AnalyzeOptions {
             sample_fps: 2.0,
             max_duration_seconds: Some(180.0),
-            sample_width: 320,
+            sample_width: 480,
             evidence_dir: Some(evidence.clone()),
             source_type: Some("replayPov".into()),
         },

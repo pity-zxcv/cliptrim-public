@@ -7,6 +7,7 @@ use hl_render::decoder::Decoder;
 use hl_render::gpu::Gpu;
 use hl_render::input::VideoInput;
 
+use crate::killfeed::{KillfeedFrame, detect_killfeed};
 use crate::model::{
     AnalysisEvent, MotionSample, NormalizedRoi, RoiSummary, SceneChange, VideoAnalysis,
 };
@@ -276,8 +277,6 @@ pub fn analyze_video_samples(
     let mut motion = Vec::new();
     let mut scene_changes = Vec::new();
     let mut events = Vec::new();
-    let mut kill_count = 0usize;
-    let mut last_kill_time = -10.0f64;
     for pair in samples.windows(2) {
         let previous = &pair[0];
         let current = &pair[1];
@@ -307,49 +306,47 @@ pub fn analyze_video_samples(
                 details,
             });
         }
-
-        let roi = roi_change(&previous.frame, &current.frame, KILL_FEED_ROI);
-        let hud_change = mean_roi_difference(&previous.frame, &current.frame, BOTTOM_HUD_ROI);
-        if roi.band_activity > 0.075
-            && roi.edge_density > 0.012
-            && roi.contrast > 0.035
-            && current.time - last_kill_time > 0.25
+    }
+    let killfeed_frames = samples
+        .iter()
+        .map(|sample| KillfeedFrame {
+            time: sample.time,
+            frame: &sample.frame,
+        })
+        .collect::<Vec<_>>();
+    let mut killfeed_events = detect_killfeed(&killfeed_frames);
+    let kill_count = killfeed_events
+        .iter()
+        .filter(|event| event.kind == "killFeedLineCandidate")
+        .count();
+    for event in &mut killfeed_events {
+        match source_type {
+            Some("replayFreeCamera") if event.kind == "killFeedLineCandidate" => {
+                event.confidence *= 0.75;
+            }
+            Some("replayPov") if event.kind == "killFeedLineCandidate" => {
+                event.confidence *= 0.92;
+            }
+            _ => {}
+        }
+        event.confidence = event.confidence.clamp(0.0, 0.96);
+        if let Some(dir) = evidence_dir
+            && let Some(sample) = samples.iter().min_by(|a, b| {
+                (a.time - event.time)
+                    .abs()
+                    .partial_cmp(&(b.time - event.time).abs())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
         {
-            let mut confidence = (roi.band_activity / 0.32).clamp(0.0, 1.0) * 0.48
-                + (roi.edge_density / 0.12).clamp(0.0, 1.0) * 0.27
-                + (roi.contrast / 0.30).clamp(0.0, 1.0) * 0.25;
-            if hud_change > 0.025 {
-                confidence += 0.04;
-            }
-            match source_type {
-                Some("replayFreeCamera") => confidence *= 0.45,
-                Some("replayPov") => confidence *= 0.85,
-                _ => {}
-            }
-            confidence = confidence.clamp(0.0, 0.95);
-            kill_count += 1;
-            last_kill_time = current.time;
-            let evidence_frame_path = evidence_dir
-                .map(|dir| write_evidence_frame(dir, "killfeed", current))
-                .transpose()?;
-            let mut details = serde_json::Map::new();
-            details.insert("roiBandActivity".into(), roi.band_activity.into());
-            details.insert("roiEdgeDensity".into(), roi.edge_density.into());
-            details.insert("roiContrast".into(), roi.contrast.into());
-            details.insert("bottomHudChange".into(), hud_change.into());
-            details.insert(
-                "heuristic".into(),
-                "normalized fixed ROI temporal change + edge/contrast".into(),
-            );
-            events.push(AnalysisEvent {
-                time: current.time,
-                kind: "killFeedLineCandidate".into(),
-                confidence,
-                evidence_frame_path,
-                details,
-            });
+            let prefix = if event.kind == "ownKillCandidate" {
+                "ownkill"
+            } else {
+                "killfeed"
+            };
+            event.evidence_frame_path = Some(write_evidence_frame(dir, prefix, sample)?);
         }
     }
+    events.extend(killfeed_events);
     let (width, height) = samples
         .first()
         .map(|sample| (sample.frame.width, sample.frame.height))
@@ -403,118 +400,6 @@ fn compare_frames(previous: &RgbFrame, current: &RgbFrame) -> FrameComparison {
         motion: diff_sum / total,
         histogram_change: (1.0 - intersection).clamp(0.0, 1.0),
     }
-}
-
-struct RoiChange {
-    band_activity: f64,
-    edge_density: f64,
-    contrast: f64,
-}
-
-fn roi_change(previous: &RgbFrame, current: &RgbFrame, roi: NormalizedRoi) -> RoiChange {
-    let (x0, y0, width, height) = roi_pixels(current, roi);
-    if width < 4 || height < 4 {
-        return RoiChange {
-            band_activity: 0.0,
-            edge_density: 0.0,
-            contrast: 0.0,
-        };
-    }
-    let mut rows = vec![0.0f64; height];
-    for (y, row) in rows.iter_mut().enumerate() {
-        let mut changed = 0usize;
-        for x in 0..width {
-            let a = previous.pixel(x0 + x, y0 + y);
-            let b = current.pixel(x0 + x, y0 + y);
-            let diff = (i32::from(b[0]) - i32::from(a[0])).abs()
-                + (i32::from(b[1]) - i32::from(a[1])).abs()
-                + (i32::from(b[2]) - i32::from(a[2])).abs();
-            if diff > 55 {
-                changed += 1;
-            }
-        }
-        *row = changed as f64 / width as f64;
-    }
-    let mut band_activity = 0.0f64;
-    for y in 0..height {
-        let before = rows.get(y.wrapping_sub(1)).copied().unwrap_or(rows[y]);
-        let after = rows.get(y + 1).copied().unwrap_or(rows[y]);
-        band_activity = band_activity.max((before + rows[y] * 2.0 + after) / 4.0);
-    }
-    let mut edges = 0usize;
-    let mut dark = 0usize;
-    let mut bright = 0usize;
-    let mut colored = 0usize;
-    let total = width * height;
-    for y in 1..height - 1 {
-        for x in 1..width - 1 {
-            let center = current.luma_at(x0 + x, y0 + y);
-            let dx =
-                (current.luma_at(x0 + x + 1, y0 + y) - current.luma_at(x0 + x - 1, y0 + y)).abs();
-            let dy =
-                (current.luma_at(x0 + x, y0 + y + 1) - current.luma_at(x0 + x, y0 + y - 1)).abs();
-            if dx + dy > 34.0 {
-                edges += 1;
-            }
-            if center < 70.0 {
-                dark += 1;
-            }
-            if center > 150.0 {
-                bright += 1;
-            }
-            let [r, g, b] = current.pixel(x0 + x, y0 + y);
-            if r as i32 > g as i32 + 18
-                || r as i32 > b as i32 + 18
-                || (r > 170 && g > 170 && b > 170)
-            {
-                colored += 1;
-            }
-        }
-    }
-    let dark_fraction = dark as f64 / total as f64;
-    let bright_fraction = bright as f64 / total as f64;
-    let colored_fraction = colored as f64 / total as f64;
-    let contrast = (dark_fraction * 2.5).min(1.0)
-        * (bright_fraction * 10.0).min(1.0)
-        * (0.55 + colored_fraction.min(0.45));
-    RoiChange {
-        band_activity,
-        edge_density: edges as f64 / total as f64,
-        contrast,
-    }
-}
-
-fn mean_roi_difference(previous: &RgbFrame, current: &RgbFrame, roi: NormalizedRoi) -> f64 {
-    let (x0, y0, width, height) = roi_pixels(current, roi);
-    if width == 0 || height == 0 {
-        return 0.0;
-    }
-    let mut sum = 0.0;
-    let mut count = 0usize;
-    for y in (0..height).step_by(2) {
-        for x in (0..width).step_by(2) {
-            let a = previous.pixel(x0 + x, y0 + y);
-            let b = current.pixel(x0 + x, y0 + y);
-            sum += ((i32::from(b[0]) - i32::from(a[0])).abs()
-                + (i32::from(b[1]) - i32::from(a[1])).abs()
-                + (i32::from(b[2]) - i32::from(a[2])).abs()) as f64
-                / (255.0 * 3.0);
-            count += 1;
-        }
-    }
-    sum / count.max(1) as f64
-}
-
-fn roi_pixels(frame: &RgbFrame, roi: NormalizedRoi) -> (usize, usize, usize, usize) {
-    let frame_width = frame.width as usize;
-    let frame_height = frame.height as usize;
-    let x0 = (roi.x * frame_width as f64).floor() as usize;
-    let y0 = (roi.y * frame_height as f64).floor() as usize;
-    let width =
-        ((roi.width * frame_width as f64).floor() as usize).min(frame_width.saturating_sub(x0));
-    let height =
-        ((roi.height * frame_height as f64).floor() as usize).min(frame_height.saturating_sub(y0));
-    (x0, y0, width, height)
 }
 
 pub fn write_rgb_png(frame: &RgbFrame, path: &Path) -> Result<()> {
