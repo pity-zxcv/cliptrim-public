@@ -18,7 +18,7 @@ pub struct KillfeedLabel {
     pub kind: String,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DetectionMetric {
     pub truth_count: usize,
@@ -30,6 +30,11 @@ pub struct DetectionMetric {
     pub recall: f64,
     pub f1: f64,
     pub mean_time_error_seconds: f64,
+    pub median_time_error_seconds: f64,
+    pub max_time_error_seconds: f64,
+    pub mean_signed_time_error_seconds: f64,
+    #[serde(skip)]
+    pub signed_time_errors_seconds: Vec<f64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -87,7 +92,7 @@ fn match_metric(
     });
     let mut used = vec![false; sorted_truth.len()];
     let mut true_positives = 0usize;
-    let mut time_errors = Vec::new();
+    let mut signed_time_errors = Vec::new();
     for prediction in &sorted_predictions {
         let mut best = None;
         let mut best_error = f64::INFINITY;
@@ -104,7 +109,7 @@ fn match_metric(
         if let Some(index) = best {
             used[index] = true;
             true_positives += 1;
-            time_errors.push(best_error);
+            signed_time_errors.push(prediction.time - sorted_truth[index].time);
         }
     }
     let false_positives = sorted_predictions.len() - true_positives;
@@ -124,7 +129,7 @@ fn match_metric(
     } else {
         0.0
     };
-    DetectionMetric {
+    let mut metric = DetectionMetric {
         truth_count: sorted_truth.len(),
         predicted_count: sorted_predictions.len(),
         true_positives,
@@ -133,20 +138,44 @@ fn match_metric(
         precision,
         recall,
         f1,
-        mean_time_error_seconds: if time_errors.is_empty() {
-            0.0
-        } else {
-            time_errors.iter().sum::<f64>() / time_errors.len() as f64
-        },
+        mean_time_error_seconds: 0.0,
+        median_time_error_seconds: 0.0,
+        max_time_error_seconds: 0.0,
+        mean_signed_time_error_seconds: 0.0,
+        signed_time_errors_seconds: signed_time_errors,
+    };
+    finalize_time_errors(&mut metric);
+    metric
+}
+
+fn finalize_time_errors(metric: &mut DetectionMetric) {
+    if metric.signed_time_errors_seconds.is_empty() {
+        return;
     }
+    let count = metric.signed_time_errors_seconds.len() as f64;
+    metric.mean_signed_time_error_seconds =
+        metric.signed_time_errors_seconds.iter().sum::<f64>() / count;
+    let mut absolute = metric
+        .signed_time_errors_seconds
+        .iter()
+        .map(|value| value.abs())
+        .collect::<Vec<_>>();
+    absolute.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    metric.mean_time_error_seconds = absolute.iter().sum::<f64>() / count;
+    metric.median_time_error_seconds = if absolute.len() % 2 == 1 {
+        absolute[absolute.len() / 2]
+    } else {
+        (absolute[absolute.len() / 2 - 1] + absolute[absolute.len() / 2]) * 0.5
+    };
+    metric.max_time_error_seconds = absolute.last().copied().unwrap_or(0.0);
 }
 
 pub fn summarize_evaluations(evaluations: &[KillfeedEvaluation]) -> KillfeedEvaluation {
     let mut all = DetectionMetric::default();
     let mut own = DetectionMetric::default();
     for evaluation in evaluations {
-        accumulate(&mut all, evaluation.all_rows);
-        accumulate(&mut own, evaluation.own_kills);
+        accumulate(&mut all, evaluation.all_rows.clone());
+        accumulate(&mut own, evaluation.own_kills.clone());
     }
     finalize(&mut all);
     finalize(&mut own);
@@ -167,7 +196,9 @@ fn accumulate(total: &mut DetectionMetric, metric: DetectionMetric) {
     total.true_positives += metric.true_positives;
     total.false_positives += metric.false_positives;
     total.false_negatives += metric.false_negatives;
-    total.mean_time_error_seconds += metric.mean_time_error_seconds * metric.true_positives as f64;
+    total
+        .signed_time_errors_seconds
+        .extend(metric.signed_time_errors_seconds);
 }
 
 fn finalize(metric: &mut DetectionMetric) {
@@ -186,9 +217,7 @@ fn finalize(metric: &mut DetectionMetric) {
     } else {
         0.0
     };
-    if metric.true_positives > 0 {
-        metric.mean_time_error_seconds /= metric.true_positives as f64;
-    }
+    finalize_time_errors(metric);
 }
 
 #[cfg(test)]

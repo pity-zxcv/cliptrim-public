@@ -1,0 +1,196 @@
+//! `hl-analysis` の GUI 側キャッシュ。解析そのものは hl-analysis の公開 API に任せ、
+//! ここでは素材実体（パス・サイズ・更新時刻）と解析条件が一致したときだけ結果を再利用する。
+
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
+
+use anyhow::{Context, Result, bail};
+use hl_analysis::{AnalysisDocument, AnalyzeOptions, analyze_media};
+use serde::{Deserialize, Serialize};
+
+const CACHE_VERSION: u32 = 1;
+
+#[derive(Clone, Debug)]
+pub struct CachedAnalysis {
+    pub document: AnalysisDocument,
+    pub cache_path: PathBuf,
+    pub from_cache: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CacheEnvelope {
+    cache_version: u32,
+    key: String,
+    document: AnalysisDocument,
+}
+
+pub fn default_cache_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("HL_APP_ANALYSIS_CACHE") {
+        return PathBuf::from(dir);
+    }
+    let local = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    local
+        .join("ClipTrim-dev-artifacts")
+        .join("gui-analysis")
+        .join("cache")
+}
+
+pub fn normalized_path(path: &Path) -> String {
+    path.to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase()
+}
+
+fn file_signature(path: &Path) -> Result<(u64, u64, u32)> {
+    let meta =
+        std::fs::metadata(path).with_context(|| format!("素材を読めません: {}", path.display()))?;
+    let modified = meta.modified().unwrap_or(UNIX_EPOCH);
+    let since = modified.duration_since(UNIX_EPOCH).unwrap_or_default();
+    Ok((meta.len(), since.as_secs(), since.subsec_nanos()))
+}
+
+/// 解析オプションを含む cache key。DefaultHasher は版で変わりうるので、
+/// 永続キャッシュには単純な FNV-1a を使う。
+pub fn cache_key(path: &Path, options: &AnalyzeOptions) -> Result<String> {
+    let (size, secs, nanos) = file_signature(path)?;
+    let text = format!(
+        "{}|{}|{}.{:09}|fps={:.6}|width={}|max={:?}|type={:?}|v{}",
+        normalized_path(path),
+        size,
+        secs,
+        nanos,
+        options.sample_fps,
+        options.sample_width,
+        options.max_duration_seconds,
+        options.source_type,
+        CACHE_VERSION
+    );
+    let mut hash = 0xcbf29ce484222325u64;
+    for byte in text.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    Ok(format!("{hash:016x}"))
+}
+
+pub fn cache_file_path(cache_dir: &Path, key: &str) -> PathBuf {
+    cache_dir.join(format!("analysis-{key}.json"))
+}
+
+fn read_cache(path: &Path, key: &str) -> Option<AnalysisDocument> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let envelope: CacheEnvelope = serde_json::from_str(&text).ok()?;
+    (envelope.cache_version == CACHE_VERSION && envelope.key == key).then_some(envelope.document)
+}
+
+fn write_cache(path: &Path, key: &str, document: &AnalysisDocument) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("解析キャッシュを作れません: {}", parent.display()))?;
+    }
+    let envelope = CacheEnvelope {
+        cache_version: CACHE_VERSION,
+        key: key.into(),
+        document: document.clone(),
+    };
+    let json = serde_json::to_string_pretty(&envelope)?;
+    let tmp = path.with_file_name(format!(
+        "{}.{}.tmp",
+        path.file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "analysis.json".into()),
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::write(&tmp, json)
+        .with_context(|| format!("解析キャッシュを書けません: {}", tmp.display()))?;
+    match std::fs::rename(&tmp, path) {
+        Ok(()) => Ok(()),
+        Err(rename_error) => {
+            // 別プロセスが先に同じキャッシュを完成させた場合はそれを使う。
+            if read_cache(path, key).is_some() {
+                let _ = std::fs::remove_file(&tmp);
+                Ok(())
+            } else {
+                let _ = std::fs::remove_file(&tmp);
+                Err(rename_error).with_context(|| {
+                    format!(
+                        "解析キャッシュを置けません: {} -> {}",
+                        tmp.display(),
+                        path.display()
+                    )
+                })
+            }
+        }
+    }
+}
+
+/// キャッシュ命中なら解析を走らせず、外れたときだけ `analyze_media` を呼ぶ。
+/// 書き込みに失敗しても解析結果自体は返す（fail-open）。
+pub fn analyze_cached(
+    path: &Path,
+    options: &AnalyzeOptions,
+    cache_dir: &Path,
+) -> Result<CachedAnalysis> {
+    if !path.is_file() {
+        bail!("素材がありません: {}", path.display());
+    }
+    let key = cache_key(path, options)?;
+    let cache_path = cache_file_path(cache_dir, &key);
+    if let Some(document) = read_cache(&cache_path, &key) {
+        return Ok(CachedAnalysis {
+            document,
+            cache_path,
+            from_cache: true,
+        });
+    }
+    let document = analyze_media(path, options)?;
+    let write_ok = write_cache(&cache_path, &key, &document).is_ok();
+    Ok(CachedAnalysis {
+        document,
+        cache_path: if write_ok { cache_path } else { PathBuf::new() },
+        from_cache: false,
+    })
+}
+
+pub fn is_kill_event(kind: &str) -> bool {
+    matches!(kind, "ownKillCandidate" | "killFeedLineCandidate")
+}
+
+pub fn cache_path_text(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cache_key_is_stable_and_depends_on_options() {
+        let dir = std::env::temp_dir().join(format!("hl-app-analysis-key-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("source.mp4");
+        std::fs::write(&path, b"test").unwrap();
+        let options = AnalyzeOptions::default();
+        let first = cache_key(&path, &options).unwrap();
+        assert_eq!(first, cache_key(&path, &options).unwrap());
+        let altered = AnalyzeOptions {
+            sample_width: options.sample_width + 1,
+            ..AnalyzeOptions::default()
+        };
+        assert_ne!(first, cache_key(&path, &altered).unwrap());
+        let missing = dir.join("missing.mp4");
+        assert!(cache_key(&missing, &options).is_err());
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn kill_event_names_are_accepted() {
+        assert!(is_kill_event("ownKillCandidate"));
+        assert!(is_kill_event("killFeedLineCandidate"));
+        assert!(!is_kill_event("gunshotCandidate"));
+    }
+}

@@ -3,6 +3,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
+use hl_editlist::OutputTransfer;
 
 const COLR_BOX_SIZE: u64 = 19;
 const NCLX_BT709_LIMITED: [u8; 11] = [b'n', b'c', b'l', b'x', 0, 1, 0, 1, 0, 1, 0];
@@ -16,6 +17,19 @@ pub struct ColorTagReport {
 }
 
 pub fn ensure_bt709_limited_colr(path: &Path) -> Result<ColorTagReport> {
+    ensure_colr(path, &NCLX_BT709_LIMITED)
+}
+
+pub fn ensure_output_colr(path: &Path, transfer: OutputTransfer) -> Result<ColorTagReport> {
+    let nclx = match transfer {
+        OutputTransfer::Sdr => NCLX_BT709_LIMITED,
+        OutputTransfer::Pq => [b'n', b'c', b'l', b'x', 0, 9, 0, 16, 0, 9, 0],
+        OutputTransfer::Hlg => [b'n', b'c', b'l', b'x', 0, 9, 0, 18, 0, 9, 0],
+    };
+    ensure_colr(path, &nclx)
+}
+
+fn ensure_colr(path: &Path, expected_nclx: &[u8; 11]) -> Result<ColorTagReport> {
     let mut file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -24,7 +38,7 @@ pub fn ensure_bt709_limited_colr(path: &Path) -> Result<ColorTagReport> {
     let mut inserted = 0usize;
     let mut rewritten = 0usize;
     for _ in 0..64 {
-        let scan = scan_file(&mut file)?;
+        let scan = scan_file(&mut file, expected_nclx)?;
         let video_entries = scan.entries.len();
         if video_entries == 0 {
             bail!(
@@ -37,7 +51,7 @@ pub fn ensure_bt709_limited_colr(path: &Path) -> Result<ColorTagReport> {
             _ => None,
         }) {
             file.seek(SeekFrom::Start(payload_offset))?;
-            file.write_all(&NCLX_BT709_LIMITED)?;
+            file.write_all(expected_nclx)?;
             rewritten += 1;
             continue;
         }
@@ -47,7 +61,7 @@ pub fn ensure_bt709_limited_colr(path: &Path) -> Result<ColorTagReport> {
         }) {
             shift_tail_forward(&mut file, missing.insert_at, COLR_BOX_SIZE, scan.file_size)?;
             file.seek(SeekFrom::Start(missing.insert_at))?;
-            file.write_all(&colr_box())?;
+            file.write_all(&colr_box(expected_nclx))?;
             for span in &missing.size_chain {
                 add_to_box_size(&mut file, *span, COLR_BOX_SIZE)?;
             }
@@ -104,7 +118,7 @@ struct MissingColor {
     size_chain: Vec<BoxSpan>,
 }
 
-fn scan_file(file: &mut File) -> Result<ColorScan> {
+fn scan_file(file: &mut File, expected_nclx: &[u8; 11]) -> Result<ColorScan> {
     let file_size = file.metadata()?.len();
     let moov = find_top_level_moov(file, file_size)?;
     if moov.end() != file_size {
@@ -119,7 +133,7 @@ fn scan_file(file: &mut File) -> Result<ColorScan> {
     while pos < moov.end() {
         let trak = read_box_header(file, pos, moov.end())?;
         if trak.kind == *b"trak" {
-            scan_trak(file, trak, moov, &mut entries)?;
+            scan_trak(file, trak, moov, expected_nclx, &mut entries)?;
         }
         pos = trak.end();
     }
@@ -133,6 +147,7 @@ fn scan_trak(
     file: &mut File,
     trak: BoxSpan,
     moov: BoxSpan,
+    expected_nclx: &[u8; 11],
     entries: &mut Vec<EntryColor>,
 ) -> Result<()> {
     let Some(mdia) = find_child(file, trak, *b"mdia")? else {
@@ -147,7 +162,17 @@ fn scan_trak(
     let Some(stsd) = find_child(file, stbl, *b"stsd")? else {
         return Ok(());
     };
-    scan_stsd(file, stsd, stbl, minf, mdia, trak, moov, entries)
+    scan_stsd(
+        file,
+        stsd,
+        stbl,
+        minf,
+        mdia,
+        trak,
+        moov,
+        expected_nclx,
+        entries,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -159,6 +184,7 @@ fn scan_stsd(
     mdia: BoxSpan,
     trak: BoxSpan,
     moov: BoxSpan,
+    expected_nclx: &[u8; 11],
     entries: &mut Vec<EntryColor>,
 ) -> Result<()> {
     let fullbox_len = 8u64;
@@ -177,7 +203,15 @@ fn scan_stsd(
         let entry = read_box_header(file, pos, stsd.end())?;
         if VIDEO_SAMPLE_ENTRIES.contains(&entry.kind) {
             entries.push(scan_sample_entry(
-                file, entry, stsd, stbl, minf, mdia, trak, moov,
+                file,
+                entry,
+                stsd,
+                stbl,
+                minf,
+                mdia,
+                trak,
+                moov,
+                expected_nclx,
             )?);
         }
         pos = entry.end();
@@ -198,6 +232,7 @@ fn scan_sample_entry(
     mdia: BoxSpan,
     trak: BoxSpan,
     moov: BoxSpan,
+    expected_nclx: &[u8; 11],
 ) -> Result<EntryColor> {
     const VISUAL_SAMPLE_ENTRY_FIELDS_LEN: u64 = 78;
     if entry.content_start() + VISUAL_SAMPLE_ENTRY_FIELDS_LEN > entry.end() {
@@ -210,7 +245,7 @@ fn scan_sample_entry(
     while pos < entry.end() {
         let child = read_box_header(file, pos, entry.end())?;
         if child.kind == *b"colr" {
-            return classify_colr(file, child);
+            return classify_colr(file, child, expected_nclx);
         }
         pos = child.end();
     }
@@ -223,7 +258,7 @@ fn scan_sample_entry(
     }))
 }
 
-fn classify_colr(file: &mut File, colr: BoxSpan) -> Result<EntryColor> {
+fn classify_colr(file: &mut File, colr: BoxSpan, expected_nclx: &[u8; 11]) -> Result<EntryColor> {
     let payload_len = colr.size - colr.header_size;
     if payload_len < 11 {
         bail!("colr box is too short for nclx color information");
@@ -235,7 +270,7 @@ fn classify_colr(file: &mut File, colr: BoxSpan) -> Result<EntryColor> {
     if payload[..4] != NCLX_BT709_LIMITED[..4] {
         bail!("colr box is not nclx; refusing to replace opaque color data");
     }
-    if payload == NCLX_BT709_LIMITED {
+    if payload == *expected_nclx {
         Ok(EntryColor::Correct)
     } else {
         Ok(EntryColor::Incorrect { payload_offset })
@@ -311,11 +346,11 @@ fn read_box_header(file: &mut File, offset: u64, parent_end: u64) -> Result<BoxS
     })
 }
 
-fn colr_box() -> [u8; COLR_BOX_SIZE as usize] {
+fn colr_box(expected_nclx: &[u8; 11]) -> [u8; COLR_BOX_SIZE as usize] {
     let mut out = [0u8; COLR_BOX_SIZE as usize];
     out[..4].copy_from_slice(&(COLR_BOX_SIZE as u32).to_be_bytes());
     out[4..8].copy_from_slice(b"colr");
-    out[8..].copy_from_slice(&NCLX_BT709_LIMITED);
+    out[8..].copy_from_slice(expected_nclx);
     out
 }
 
@@ -432,7 +467,7 @@ mod tests {
 
     #[test]
     fn rewrites_wrong_nclx_without_changing_the_file_length() {
-        let mut wrong = colr_box();
+        let mut wrong = colr_box(&NCLX_BT709_LIMITED);
         wrong[8 + 10] = 0x80;
         let path = write_temp(&test_mp4(&[video_entry(Some(&wrong))]));
         let before = std::fs::metadata(&path).unwrap().len();

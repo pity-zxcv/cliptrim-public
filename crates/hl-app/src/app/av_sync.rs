@@ -1,56 +1,11 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use hl_editlist::{AudioPolicy, EncoderKind};
+use hl_editlist::{AudioPolicy, EncoderKind, OutputTransfer};
 use hl_render::preview_playback::PlaybackPreviewQuality;
 
-use super::{PlaybackWorkerParams, run_playback_worker};
-
-pub(super) fn write_av_sync_log(
-    samples: &[(f64, f64, f64, f64, f64)],
-    audio_startup_seconds: Option<f64>,
-    playback_start_seconds: f64,
-    audio_mix_wait_seconds: f64,
-    audio_device_start_seconds: f64,
-    audio_sync_priming_seconds: f64,
-    explicit_path: Option<&Path>,
-) {
-    let Some(path) = explicit_path
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("CLIPTRIM_PREVIEW_AV_SYNC_LOG").map(PathBuf::from))
-    else {
-        return;
-    };
-    if samples.is_empty() {
-        return;
-    }
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let mut text = String::from(
-        "elapsed_seconds,video_position,audio_position,diff_seconds,diff_output_frames\n",
-    );
-    for (elapsed, video, audio, diff_seconds, diff_frames) in samples {
-        text.push_str(&format!(
-            "{elapsed:.6},{video:.6},{audio:.6},{diff_seconds:.6},{diff_frames:.3}\n"
-        ));
-    }
-    let max_abs_diff_frames = samples
-        .iter()
-        .map(|sample| sample.4.abs())
-        .fold(0.0f64, f64::max);
-    let meta = format!(
-        "{{\"audio_startup_seconds\":{},\"playback_start_seconds\":{playback_start_seconds:.6},\"audio_mix_wait_seconds\":{audio_mix_wait_seconds:.6},\"audio_device_start_seconds\":{audio_device_start_seconds:.6},\"audio_sync_priming_seconds\":{audio_sync_priming_seconds:.6},\"samples\":{},\"max_abs_diff_output_frames\":{max_abs_diff_frames:.6},\"within_one_output_frame\":{}}}\n",
-        audio_startup_seconds
-            .map(|value| format!("{value:.6}"))
-            .unwrap_or_else(|| "null".to_string()),
-        samples.len(),
-        max_abs_diff_frames <= 1.0
-    );
-    let _ = std::fs::write(path.with_extension("meta.json"), meta);
-    let _ = std::fs::write(path, text);
-}
+use super::playback::{PlaybackWorkerParams, run_playback_worker};
 
 /// Run the realtime playback worker against a deterministic synthetic AV clip
 /// and return the opt-in AV sync measurement metadata. This is development
@@ -109,6 +64,8 @@ pub fn measure_preview_av_sync(root: &Path) -> anyhow::Result<String> {
                 codec: Codec::H264,
                 bitrate: 2_000_000,
                 encoder: EncoderKind::Hardware,
+                bit_depth: 8,
+                transfer: OutputTransfer::Sdr,
             },
             audio_policy: AudioPolicy::Keep,
             lut: None,

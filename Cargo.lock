@@ -3248,6 +3248,7 @@ dependencies = [
  "cliptrim-media",
  "cpal",
  "gpui-kit",
+ "hl-analysis",
  "hl-editlist",
  "hl-render",
  "image",

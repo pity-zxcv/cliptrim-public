@@ -301,14 +301,70 @@ fn validation_details(edit: &EditList, base_dir: &Path) -> Value {
         .map(|t| t.clips.iter().map(|c| c.effects.len()).sum())
         .unwrap_or(0);
     let mut alignment = Vec::new();
+    let mut beat_event_alignment = Vec::new();
     if let Some(track) = edit.tracks.first() {
         let mut cursor = 0.0;
         for (clip_index, clip) in track.clips.iter().enumerate() {
+            let clip_output_duration = durations.get(clip_index).copied().unwrap_or(0.0);
             if let Some(analysis_ref) = &clip.analysis_ref {
                 let path = base_dir.join(&analysis_ref.path);
                 if let Ok(text) = std::fs::read_to_string(&path)
                     && let Ok(analysis) = serde_json::from_str::<AnalysisDocument>(&text)
                 {
+                    let video_events = analysis
+                        .events
+                        .iter()
+                        .filter(|event| {
+                            event.kind.contains("kill")
+                                || event.kind.contains("hit")
+                                || event.kind.contains("fire")
+                        })
+                        .collect::<Vec<_>>();
+                    for event in video_events {
+                        let source_offset = event.time - clip.source_range.start.seconds();
+                        if source_offset < 0.0
+                            || source_offset > clip.source_range.duration.seconds()
+                        {
+                            continue;
+                        }
+                        let local_output_time = clip.time_map.invert(source_offset);
+                        if local_output_time > clip_output_duration + 1e-6 {
+                            continue;
+                        }
+                        let output_time = cursor + local_output_time;
+                        let nearest_marker = edit.markers.iter().min_by(|a, b| {
+                            (a.at.seconds() - output_time)
+                                .abs()
+                                .partial_cmp(&(b.at.seconds() - output_time).abs())
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                        });
+                        let (marker, signed_delta_ms) = nearest_marker
+                            .map(|marker| {
+                                (
+                                    json!({
+                                        "id": marker.id,
+                                        "kind": marker.kind,
+                                        "at": marker.at.seconds(),
+                                    }),
+                                    (marker.at.seconds() - output_time) * 1000.0,
+                                )
+                            })
+                            .unwrap_or((Value::Null, f64::NAN));
+                        beat_event_alignment.push(json!({
+                            "clipId": clip.id,
+                            "eventType": event.kind,
+                            "eventConfidence": event.confidence,
+                            "eventSourceTime": event.time,
+                            "sourceOffsetSeconds": source_offset,
+                            "eventLocalOutputTime": local_output_time,
+                            "eventOutputTime": output_time,
+                            "timeMapped": true,
+                            "nearestMarker": marker,
+                            "markerMinusEventMs": if signed_delta_ms.is_finite() { Value::from(signed_delta_ms) } else { Value::Null },
+                            "absDeltaMs": if signed_delta_ms.is_finite() { Value::from(signed_delta_ms.abs()) } else { Value::Null },
+                            "markerMinusEventFrames": if signed_delta_ms.is_finite() { Value::from(signed_delta_ms / 1000.0 * edit.project.output.fps.fps()) } else { Value::Null },
+                        }));
+                    }
                     for effect in &clip.effects {
                         let Effect::Impact { at, .. } = effect;
                         let output_time = cursor + at.seconds();
@@ -334,7 +390,7 @@ fn validation_details(edit: &EditList, base_dir: &Path) -> Value {
                     }
                 }
             }
-            cursor += durations.get(clip_index).copied().unwrap_or(0.0);
+            cursor += clip_output_duration;
         }
     }
     json!({
@@ -345,6 +401,11 @@ fn validation_details(edit: &EditList, base_dir: &Path) -> Value {
             "impactsPer10Seconds": if total_duration > 0.0 { effect_count as f64 / total_duration * 10.0 } else { 0.0 },
         },
         "audioAlignment": alignment,
+        "beatEventAlignment": beat_event_alignment,
+        "beatEventAlignmentUnits": {
+            "deltaMs": "nearest marker output time minus timeMapped video-event output time; positive means the marker is later",
+            "deltaFrames": "deltaMs converted at project output fps",
+        },
         "effectiveFpsWarnings": report.warnings.iter().filter(|w| w.message.contains("effective fps")).map(|w| json!({"path": w.path, "message": w.message})).collect::<Vec<_>>(),
     })
 }
@@ -480,9 +541,9 @@ impl HlMcpServer {
         }
         let evidence_dir = output.with_extension("evidence");
         let options = AnalyzeOptions {
-            sample_fps: input.sample_fps.unwrap_or(2.0),
+            sample_fps: input.sample_fps.unwrap_or(4.0),
             max_duration_seconds: input.max_duration_seconds,
-            sample_width: input.sample_width.unwrap_or(320),
+            sample_width: input.sample_width.unwrap_or(480),
             evidence_dir: Some(evidence_dir.clone()),
             source_type: input.source_type.clone(),
         };
@@ -744,4 +805,99 @@ pub async fn serve_stdio(workspace: impl AsRef<Path>) -> Result<()> {
     let service = server.serve(rmcp::transport::stdio()).await?;
     service.waiting().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn beat_event_alignment_uses_timemap_output_time_with_speed_changes() {
+        let root =
+            std::env::temp_dir().join(format!("hl-mcp-timemap-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("analysis.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "schemaVersion": 1,
+                "media": {
+                    "path": "source.mp4",
+                    "fileSize": 1,
+                    "durationSeconds": 20.0,
+                    "container": "mp4"
+                },
+                "events": [{
+                    "time": 14.0,
+                    "type": "killConfirmed",
+                    "confidence": 0.9,
+                    "details": {}
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let edit: EditList = serde_json::from_value(serde_json::json!({
+            "schemaVersion": 1,
+            "project": {
+                "output": {
+                    "width": 1920,
+                    "height": 1080,
+                    "fps": { "num": 60, "den": 1 },
+                    "codec": "h264",
+                    "bitrate": 12_000_000
+                },
+                "audioPolicy": "mute"
+            },
+            "sources": [{
+                "id": "s1",
+                "path": "source.mp4",
+                "fps": 60.0,
+                "width": 1920,
+                "height": 1080,
+                "duration": { "value": 20, "rate": 1 },
+                "colorSpace": "bt709Limited",
+                "sourceType": "replayPov"
+            }],
+            "tracks": [{
+                "id": "v1",
+                "kind": "video",
+                "clips": [{
+                    "id": "c1",
+                    "sourceId": "s1",
+                    "sourceRange": {
+                        "start": { "value": 10, "rate": 1 },
+                        "duration": { "value": 6, "rate": 1 }
+                    },
+                    "timeMap": {
+                        "keyframes": [
+                            { "t": { "value": 0, "rate": 1 }, "speed": 1.0, "ease": "linear" },
+                            { "t": { "value": 2, "rate": 1 }, "speed": 3.0, "ease": "linear" }
+                        ]
+                    },
+                    "frameSynthesis": { "mode": "nearest" },
+                    "analysisRef": { "path": "analysis.json" }
+                }]
+            }],
+            "markers": [{
+                "id": "beat-1",
+                "at": { "value": 202, "rate": 100 },
+                "kind": "downbeat",
+                "weight": 1.0
+            }]
+        }))
+        .unwrap();
+
+        let details = validation_details(&edit, &root);
+        let rows = details["beatEventAlignment"].as_array().unwrap();
+        assert_eq!(rows.len(), 1, "details: {details:#}");
+        let row = &rows[0];
+        // speed is linearly ramped 1x -> 3x over output [0,2], so the first
+        // 2 output seconds consume exactly 4 source seconds. A source event at
+        // 14s in a clip starting at 10s is therefore at output 2.0s, not 4.0s.
+        assert!((row["eventLocalOutputTime"].as_f64().unwrap() - 2.0).abs() < 0.001);
+        assert!((row["eventOutputTime"].as_f64().unwrap() - 2.0).abs() < 0.001);
+        assert!((row["markerMinusEventMs"].as_f64().unwrap() - 20.0).abs() < 0.1);
+        assert!((row["markerMinusEventFrames"].as_f64().unwrap() - 1.2).abs() < 0.01);
+        let _ = std::fs::remove_dir_all(root);
+    }
 }

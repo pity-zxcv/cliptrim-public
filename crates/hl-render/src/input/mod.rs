@@ -8,8 +8,28 @@ use std::sync::Arc;
 use anyhow::{Context, Result, anyhow, bail};
 use cliptrim_media::export::sample_table::{self, Mp4SampleTrack};
 use cliptrim_media::native::mp4::{fourcc, handler_type, read_header};
-use hl_editlist::ColorSpace;
+use hl_editlist::{ColorSpace, OutputTransfer};
+
 use shiguredo_mp4::boxes::SampleEntry;
+
+/// Probed or fallback input colorimetry. `bit_depth` is the compressed source
+/// bit depth; P010 samples are normalized as MSB-aligned 16-bit texture values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InputColorimetry {
+    pub space: ColorSpace,
+    pub transfer: OutputTransfer,
+    pub bit_depth: u8,
+}
+
+impl InputColorimetry {
+    pub fn sdr(space: ColorSpace) -> Self {
+        Self {
+            space,
+            transfer: OutputTransfer::Sdr,
+            bit_depth: 8,
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub enum CodecConfig {
@@ -75,7 +95,7 @@ pub struct VideoInput {
     pub gop_max_frames: u32,
     pub audio_track_count: usize,
     /// Explicit nclx color metadata when the MP4 carries it.
-    color_space: Option<ColorSpace>,
+    color: Option<InputColorimetry>,
     pub _file_size: u64,
     presentation_to_decode: Vec<usize>,
     decode_to_presentation: Vec<usize>,
@@ -106,7 +126,7 @@ impl VideoInput {
             }
         }
         let codec = codec.ok_or_else(|| anyhow!("no video sample entry: {}", path.display()))?;
-        let color_space = header
+        let color = header
             .moov
             .trak_boxes
             .iter()
@@ -118,7 +138,12 @@ impl VideoInput {
                     .stsd_box
                     .entries
                     .first()
-                    .and_then(sample_entry_color_space)
+                    .and_then(sample_entry_color)
+            })
+            .map(|(space, transfer)| InputColorimetry {
+                space,
+                transfer,
+                bit_depth: codec.bit_depth(),
             });
         let (width, height) = codec_dimensions(&codec)?;
         let frame_count = track.sample_count();
@@ -168,7 +193,7 @@ impl VideoInput {
             gop_mean_frames,
             gop_max_frames,
             audio_track_count: table.audio_tracks().len(),
-            color_space,
+            color,
             _file_size: file_size,
             presentation_to_decode,
             decode_to_presentation,
@@ -180,7 +205,11 @@ impl VideoInput {
     }
 
     pub fn color_space(&self) -> Option<ColorSpace> {
-        self.color_space
+        self.color.map(|color| color.space)
+    }
+
+    pub fn colorimetry(&self) -> Option<InputColorimetry> {
+        self.color
     }
 
     pub fn codec(&self) -> CodecConfig {
@@ -257,7 +286,7 @@ impl VideoInput {
     }
 }
 
-fn sample_entry_color_space(entry: &SampleEntry) -> Option<ColorSpace> {
+fn sample_entry_color(entry: &SampleEntry) -> Option<(ColorSpace, OutputTransfer)> {
     let unknowns: &[shiguredo_mp4::boxes::UnknownBox] = match entry {
         SampleEntry::Avc1(b) => &b.unknown_boxes,
         SampleEntry::Hev1(b) => &b.unknown_boxes,
@@ -280,13 +309,21 @@ fn sample_entry_color_space(entry: &SampleEntry) -> Option<ColorSpace> {
         let transfer = u16::from_be_bytes([payload[6], payload[7]]);
         let matrix = u16::from_be_bytes([payload[8], payload[9]]);
         let full_range = payload[10] & 0x80 != 0;
-        return match (primaries, transfer, matrix, full_range) {
-            (1, 1, 1, false) => Some(ColorSpace::Bt709Limited),
-            (1, 1, 1, true) => Some(ColorSpace::Bt709Full),
-            (9, 16, 9, false) | (9, 14, 9, false) => Some(ColorSpace::Bt2020Limited),
-            (9, 16, 9, true) | (9, 14, 9, true) => Some(ColorSpace::Bt2020Full),
-            _ => None,
+        let space = match (primaries, matrix, full_range) {
+            (1, 1, false) => ColorSpace::Bt709Limited,
+            (1, 1, true) => ColorSpace::Bt709Full,
+            (9, 9, false) => ColorSpace::Bt2020Limited,
+            (9, 9, true) => ColorSpace::Bt2020Full,
+            _ => return None,
         };
+        let transfer = match transfer {
+            // BT.709 and BT.2020 SDR share the same transfer curve for this pipeline.
+            1 | 13 | 14 => OutputTransfer::Sdr,
+            16 => OutputTransfer::Pq,
+            18 => OutputTransfer::Hlg,
+            _ => return None,
+        };
+        return Some((space, transfer));
     }
     None
 }

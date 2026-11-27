@@ -4,14 +4,15 @@ use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::PCSTR;
 
-use hl_editlist::{ColorSpace, TransformSample};
+use hl_editlist::{ColorSpace, OutputTransfer, TransformSample};
 
-use crate::color::{YuvShaderParams, yuv_shader_params};
-use crate::framestore::FrameStore;
+use crate::color::{InputColorimetry, YuvShaderParams, input_yuv_shader_params};
+use crate::framestore::{FrameStore, SlotView};
 use crate::gpu::Gpu;
 use crate::lut::GpuLut;
 
-pub const MAX_TAPS: usize = 64;
+pub const MAX_TAPS_PER_PASS: usize = 64;
+pub const MAX_TAPS: usize = MAX_TAPS_PER_PASS;
 
 const SHADER: &str = r#"
 cbuffer BlendParams : register(b0) {
@@ -22,9 +23,11 @@ cbuffer BlendParams : register(b0) {
     float4 lut_params1; // clip size, project size, spatial transforms enabled, unused
     float4 color_range; // y offset, y scale, chroma center, chroma scale
     float4 color_coefficients; // Cr->R, Cb->G, Cr->G, Cb->B
-    float4 gamut0; // BT.2020 -> BT.709 row 0; w enables conversion
+    float4 gamut0; // input -> output primaries row 0
     float4 gamut1;
     float4 gamut2;
+    float4 color_control; // input transfer, output transfer, conversion active, unused
+    float4 pass_control; // accumulate, final pass, unused, unused
     float4 weights[16];
     float4 origins_x[16];
     float4 origins_y[16];
@@ -40,46 +43,75 @@ RWTexture2D<float4> dst : register(u0);
 SamplerState linear_sampler : register(s0);
 
 float bt709_inverse_transfer(float encoded) {
-    if (encoded <= 0.081) {
-        return max(encoded / 4.5, 0.0);
-    }
+    if (encoded <= 0.081) return max(encoded / 4.5, 0.0);
     return pow((encoded + 0.099) / 1.099, 1.0 / 0.45);
 }
-
 float bt709_transfer(float linear_value) {
-    if (linear_value <= 0.018) {
-        return 4.5 * max(linear_value, 0.0);
-    }
-    return 1.099 * pow(linear_value, 0.45) - 0.099;
+    if (linear_value <= 0.018) return 4.5 * max(linear_value, 0.0);
+    return 1.099 * pow(max(linear_value, 0.0), 0.45) - 0.099;
 }
-
-float3 bt709_transfer3(float3 linear_value) {
+float pq_transfer(float linear_value) {
+    float y = pow(max(linear_value, 0.0), 0.1593017578125);
+    return pow((0.8359375 + 18.8515625 * y) / (1.0 + 18.6875 * y), 78.84375);
+}
+float pq_inverse_transfer(float encoded) {
+    float x = pow(max(encoded, 0.0), 1.0 / 78.84375);
+    return pow(max(x - 0.8359375, 0.0) / (18.8515625 - 18.6875 * x), 1.0 / 0.1593017578125);
+}
+float hlg_transfer(float linear_value) {
+    linear_value = max(linear_value, 0.0);
+    if (linear_value <= 1.0 / 12.0) return sqrt(3.0 * linear_value);
+    return 0.17883277 * log(12.0 * linear_value - 0.28466892) + 0.55991073;
+}
+float hlg_inverse_transfer(float encoded) {
+    encoded = max(encoded, 0.0);
+    if (encoded <= 0.5) return encoded * encoded / 3.0;
+    return (exp((encoded - 0.55991073) / 0.17883277) + 0.28466892) / 12.0;
+}
+float inverse_transfer_reference(float encoded, float transfer) {
+    if (transfer > 1.5) return hlg_inverse_transfer(encoded) / 0.265;
+    if (transfer > 0.5) return pq_inverse_transfer(encoded) * 100.0;
+    return bt709_inverse_transfer(encoded);
+}
+float transfer_reference(float linear_value, float transfer) {
+    if (transfer > 1.5) return hlg_transfer(linear_value * 0.265);
+    if (transfer > 0.5) return pq_transfer(linear_value / 100.0);
+    return bt709_transfer(linear_value);
+}
+float3 transfer_reference3(float3 linear_value, float transfer) {
     return float3(
-        bt709_transfer(linear_value.x),
-        bt709_transfer(linear_value.y),
-        bt709_transfer(linear_value.z));
+        transfer_reference(linear_value.x, transfer),
+        transfer_reference(linear_value.y, transfer),
+        transfer_reference(linear_value.z, transfer));
 }
 
 float3 yuv_to_rgb(float y, float2 uv) {
     float yy = saturate((y - color_range.x) * color_range.y);
     float u = (uv.r - color_range.z) * color_range.w;
     float v = (uv.g - color_range.z) * color_range.w;
-    float3 rgb = float3(
+    float3 rgb = saturate(float3(
         yy + color_coefficients.x * v,
         yy - color_coefficients.y * u - color_coefficients.z * v,
-        yy + color_coefficients.w * u);
-    if (gamut0.w < 0.5) {
-        return saturate(rgb);
+        yy + color_coefficients.w * u));
+    if (color_control.z < 0.5) {
+        return rgb;
     }
+    float input_transfer = color_control.x;
+    float output_transfer = color_control.y;
     float3 linear_rgb = float3(
-        bt709_inverse_transfer(rgb.r),
-        bt709_inverse_transfer(rgb.g),
-        bt709_inverse_transfer(rgb.b));
+        inverse_transfer_reference(rgb.r, input_transfer),
+        inverse_transfer_reference(rgb.g, input_transfer),
+        inverse_transfer_reference(rgb.b, input_transfer));
     float3 converted = float3(
         dot(gamut0.xyz, linear_rgb),
         dot(gamut1.xyz, linear_rgb),
         dot(gamut2.xyz, linear_rgb));
-    return bt709_transfer3(saturate(converted));
+    if (output_transfer < 0.5) {
+        // Minimal HDR-to-SDR tone mapping: reference white is preserved and
+        // values above it clip. The renderer reports this explicitly.
+        converted = min(converted, 1.0);
+    }
+    return saturate(transfer_reference3(max(converted, 0.0), output_transfer));
 }
 
 float3 sample_rgb(float2 origin, float2 p) {
@@ -98,9 +130,7 @@ float2 transformed_point(uint tap, float2 pixel, float2 dimensions) {
     float inverse_rotation = -a.w;
     float c = cos(inverse_rotation);
     float s = sin(inverse_rotation);
-    float2 rotated = float2(
-        delta.x * c - delta.y * s,
-        delta.x * s + delta.y * c);
+    float2 rotated = float2(delta.x * c - delta.y * s, delta.x * s + delta.y * c);
     float2 source_pixel = center + rotated / scale - float2(a.y, a.z);
     return source_pixel / dimensions;
 }
@@ -114,9 +144,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     uint w;
     uint h;
     dst.GetDimensions(w, h);
-    if (id.x >= w || id.y >= h) {
-        return;
-    }
+    if (id.x >= w || id.y >= h) return;
     float2 dimensions = float2(w, h);
     float2 pixel = float2(id.xy) + 0.5;
     float3 acc = float3(0.0, 0.0, 0.0);
@@ -126,30 +154,22 @@ void main(uint3 id : SV_DispatchThreadID) {
         uint component = i & 3;
         float2 origin = float2(origins_x[vector_index][component], origins_y[vector_index][component]);
         float weight = weights[vector_index][component];
-        float2 p = lut_params1.z > 0.5
-            ? transformed_point(i, pixel, dimensions)
-            : pixel / dimensions;
+        float2 p = lut_params1.z > 0.5 ? transformed_point(i, pixel, dimensions) : pixel / dimensions;
         acc += weight * sample_rgb(origin, p) * transform_b[i].x;
     }
-
-    if (clip_lut_enabled > 0.5) {
-        float3 mapped = clip_lut.SampleLevel(
-            linear_sampler,
-            lut_coordinates(acc, lut_params1.x),
-            0).rgb;
-        acc = lerp(acc, mapped, lut_params0.y);
+    if (pass_control.x > 0.5) {
+        acc += dst[id.xy].rgb;
     }
-    if (lut_params0.x > 0.5) {
-        float3 mapped = project_lut.SampleLevel(
-            linear_sampler,
-            lut_coordinates(acc, lut_params1.y),
-            0).rgb;
-        acc = lerp(acc, mapped, lut_params0.z);
+    if (pass_control.y > 0.5) {
+        if (clip_lut_enabled > 0.5) {
+            float3 mapped = clip_lut.SampleLevel(linear_sampler, lut_coordinates(acc, lut_params1.x), 0).rgb;
+            acc = lerp(acc, mapped, lut_params0.y);
+        }
+        if (lut_params0.x > 0.5) {
+            float3 mapped = project_lut.SampleLevel(linear_sampler, lut_coordinates(acc, lut_params1.y), 0).rgb;
+            acc = lerp(acc, mapped, lut_params0.z);
+        }
     }
-
-    // The compositor works in nonlinear BT.709 RGB. The deterministic NV12
-    // converter consumes that encoding directly; unlike AMD's FP16 video
-    // processor path it does not apply HDR tone mapping to bright colors.
     dst[id.xy] = float4(saturate(acc), 1.0);
 }
 "#;
@@ -166,11 +186,13 @@ struct BlendConstants {
     gamut0: [f32; 4],
     gamut1: [f32; 4],
     gamut2: [f32; 4],
+    color_control: [f32; 4],
+    pass_control: [f32; 4],
     weights: [[f32; 4]; 16],
     origins_x: [[f32; 4]; 16],
     origins_y: [[f32; 4]; 16],
-    transform_a: [[f32; 4]; MAX_TAPS],
-    transform_b: [[f32; 4]; MAX_TAPS],
+    transform_a: [[f32; 4]; MAX_TAPS_PER_PASS],
+    transform_b: [[f32; 4]; MAX_TAPS_PER_PASS],
 }
 
 #[derive(Clone)]
@@ -192,12 +214,38 @@ pub struct Blender {
     color_params: YuvShaderParams,
 }
 
+struct PreparedTap {
+    weight: f64,
+    transform: TransformSample,
+    view: SlotView,
+}
+
 impl Blender {
     pub fn new(
         gpu: &Gpu,
         width: u32,
         height: u32,
         source_color_space: ColorSpace,
+        clip_lut: Option<LutBinding>,
+        project_lut: Option<LutBinding>,
+    ) -> Result<Self> {
+        Self::new_with_color(
+            gpu,
+            width,
+            height,
+            InputColorimetry::sdr(source_color_space),
+            OutputTransfer::Sdr,
+            clip_lut,
+            project_lut,
+        )
+    }
+
+    pub fn new_with_color(
+        gpu: &Gpu,
+        width: u32,
+        height: u32,
+        input_color: InputColorimetry,
+        output_transfer: OutputTransfer,
         clip_lut: Option<LutBinding>,
         project_lut: Option<LutBinding>,
     ) -> Result<Self> {
@@ -271,7 +319,7 @@ impl Blender {
                 project_lut,
                 clip_lut_enabled,
                 project_lut_enabled,
-                color_params: yuv_shader_params(source_color_space),
+                color_params: input_yuv_shader_params(input_color, output_transfer),
             })
         }
     }
@@ -280,10 +328,9 @@ impl Blender {
         self.float_texture.clone()
     }
 
-    /// Weighted-average cache slots into the floating point texture.
-    ///
-    /// `taps` must be in ascending source-time order for custom weight curves
-    /// to mean the same thing as they do in the EditList document.
+    /// Weighted-average cache slots into the floating point texture. Large
+    /// windows are split into passes of at most 64 taps; each pass is a partial
+    /// weighted sum and later passes accumulate into the FP16 destination.
     pub fn blend(
         &self,
         gpu: &Gpu,
@@ -291,8 +338,8 @@ impl Blender {
         taps: &[(u32, f64)],
         transforms: &[TransformSample],
     ) -> Result<()> {
-        if taps.is_empty() || taps.len() > MAX_TAPS {
-            bail!("blend tap count {} is outside 1..={MAX_TAPS}", taps.len());
+        if taps.is_empty() {
+            bail!("blend tap count is zero");
         }
         if transforms.len() != taps.len() {
             bail!(
@@ -301,13 +348,47 @@ impl Blender {
                 taps.len()
             );
         }
-        let frame_scale = store.frame_scale_uv();
-        let spatial_transforms_enabled = transforms.iter().any(|transform| {
-            transform.x_px != 0.0
-                || transform.y_px != 0.0
-                || transform.scale != 1.0
-                || transform.rotation_radians != 0.0
+        let mut prepared = Vec::with_capacity(taps.len());
+        for (index, (slot, weight)) in taps.iter().copied().enumerate() {
+            prepared.push(PreparedTap {
+                weight,
+                transform: transforms[index],
+                view: store.slot_view(slot)?,
+            });
+        }
+        let mut start = 0usize;
+        let mut first = true;
+        while start < prepared.len() {
+            let atlas = prepared[start].view.atlas_key;
+            let mut end = start + 1;
+            while end < prepared.len()
+                && prepared[end].view.atlas_key == atlas
+                && end - start < MAX_TAPS_PER_PASS
+            {
+                end += 1;
+            }
+            let final_pass = end == prepared.len();
+            self.blend_pass(gpu, &prepared[start..end], first, final_pass)?;
+            first = false;
+            start = end;
+        }
+        Ok(())
+    }
+
+    fn blend_pass(
+        &self,
+        gpu: &Gpu,
+        taps: &[PreparedTap],
+        first_pass: bool,
+        final_pass: bool,
+    ) -> Result<()> {
+        let spatial_transforms_enabled = taps.iter().any(|tap| {
+            tap.transform.x_px != 0.0
+                || tap.transform.y_px != 0.0
+                || tap.transform.scale != 1.0
+                || tap.transform.rotation_radians != 0.0
         });
+        let frame_scale = taps[0].view.frame_scale_uv;
         let mut constants = BlendConstants {
             tap_count: taps.len() as u32,
             frame_scale: [frame_scale.0, frame_scale.1],
@@ -329,28 +410,38 @@ impl Blender {
             gamut0: self.color_params.gamut_rows[0],
             gamut1: self.color_params.gamut_rows[1],
             gamut2: self.color_params.gamut_rows[2],
+            color_control: [
+                self.color_params.input_transfer,
+                self.color_params.output_transfer,
+                self.color_params.conversion_active,
+                0.0,
+            ],
+            pass_control: [
+                if first_pass { 0.0 } else { 1.0 },
+                if final_pass { 1.0 } else { 0.0 },
+                0.0,
+                0.0,
+            ],
             weights: [[0.0; 4]; 16],
             origins_x: [[0.0; 4]; 16],
             origins_y: [[0.0; 4]; 16],
-            transform_a: [[0.0; 4]; MAX_TAPS],
-            transform_b: [[0.0; 4]; MAX_TAPS],
+            transform_a: [[0.0; 4]; MAX_TAPS_PER_PASS],
+            transform_b: [[0.0; 4]; MAX_TAPS_PER_PASS],
         };
-        for (index, (slot, weight)) in taps.iter().copied().enumerate() {
-            let origin = store.slot_origin_uv(slot);
-            let transform = transforms[index];
-            constants.weights[index / 4][index % 4] = weight as f32;
-            constants.origins_x[index / 4][index % 4] = origin.0;
-            constants.origins_y[index / 4][index % 4] = origin.1;
+        for (index, tap) in taps.iter().enumerate() {
+            constants.weights[index / 4][index % 4] = tap.weight as f32;
+            constants.origins_x[index / 4][index % 4] = tap.view.origin_uv.0;
+            constants.origins_y[index / 4][index % 4] = tap.view.origin_uv.1;
             constants.transform_a[index] = [
-                transform.scale as f32,
-                transform.x_px as f32,
-                transform.y_px as f32,
-                transform.rotation_radians as f32,
+                tap.transform.scale as f32,
+                tap.transform.x_px as f32,
+                tap.transform.y_px as f32,
+                tap.transform.rotation_radians as f32,
             ];
             constants.transform_b[index] = [
-                transform.exposure as f32,
-                transform.center_x as f32,
-                transform.center_y as f32,
+                tap.transform.exposure as f32,
+                tap.transform.center_x as f32,
+                tap.transform.center_y as f32,
                 0.0,
             ];
         }
@@ -364,8 +455,8 @@ impl Blender {
                 0,
             );
             let srvs = [
-                Some(store.y_srv()),
-                Some(store.uv_srv()),
+                Some(taps[0].view.y_srv.clone()),
+                Some(taps[0].view.uv_srv.clone()),
                 Some(self.clip_lut.lut.srv()),
                 Some(self.project_lut.lut.srv()),
             ];
@@ -414,16 +505,14 @@ fn compile_compute_shader(device: &ID3D11Device) -> Result<ID3D11ComputeShader> 
     unsafe {
         let mut code = None;
         let mut errors = None;
-        let entry = PCSTR::from_raw(c"main".as_ptr().cast());
-        let target = PCSTR::from_raw(c"cs_5_0".as_ptr().cast());
         let result = D3DCompile(
             SHADER.as_ptr().cast(),
             SHADER.len(),
             PCSTR::null(),
             None,
             None,
-            entry,
-            target,
+            PCSTR::from_raw(c"main".as_ptr().cast()),
+            PCSTR::from_raw(c"cs_5_0".as_ptr().cast()),
             0,
             0,
             &mut code,

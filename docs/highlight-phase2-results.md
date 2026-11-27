@@ -244,7 +244,7 @@ OK: build / clippy / fmt / deslop / test all passed
 
 再生中プレビューを alhazen の元素材再生から、`hl-render` と同じ合成パイプラインを使う専用経路へ置き換えた。`TimelinePreviewRenderer` は出力時刻ごとに timeMap・windowed frame synthesis・impact effect・clip/project LUT を評価し、D3D11 上で FP16 に合成する。GPUI の公開画像 API は CPU 画像ベースで、DirectX 共有テクスチャや内部 atlas をアプリ側から差し込む口がないため、再生表示だけは GPU 上で小さい BGRA に変換して staging texture から読み戻す。書き出し用 NV12 パイプラインは従来どおり D3D11 テクスチャのままである。
 
-再生ワーカーは出力時刻基準で進行し、遅れたら圧縮フレームだけを読み進めて合成を飛ばす。decoder は source ごとに保持し、clip 境界では別 keyframe からの preroll を short-lived decoder に任せる。品質は `フル`（出力解像度、最大 64 taps）と `1/2`（半解像度、最大 3 taps）を切り替えられる。`先読み` は 1/2 で最大 4 フレーム、フルで最大 3 フレームの小さい先読み窓を有効/無効化する。UI には 2 秒窓の実効 fps と累計ドロップ数を表示する。再生イベント到着時だけ再描画し、停止・待機中の連続 animation frame は行わない。
+再生ワーカーは出力時刻基準で進行し、遅れたら圧縮フレームだけを読み進めて合成を飛ばす。decoder は source ごとに保持し、clip 境界では別 keyframe からの preroll を short-lived decoder に任せる。品質は `フル`（出力解像度、プレビュー負荷軽減のため最大 64 taps）と `1/2`（半解像度、最大 3 taps）を切り替えられる。これは再生プレビューだけの制限で、最終書き出しは 64 tap 超過を部分和 pass に分割する。`先読み` は 1/2 で最大 4 フレーム、フルで最大 3 フレームの小さい先読み窓を有効/無効化する。UI には 2 秒窓の実効 fps と累計ドロップ数を表示する。再生イベント到着時だけ再描画し、停止・待機中の連続 animation frame は行わない。
 
 音声は CPAL 出力で、書き出しと同じ出力時刻のミックス規則を使う。timeMap の瞬時速度が 1.0 の範囲だけゲーム音を出し、速度変更区間は無音、音楽床はフェードと ducking を反映する。2026-11-30 追記以降はゲーム音/音楽床とも必要範囲だけを decode し、音声ミックスは video decoder 初期化と並行して始める。同期は CPAL playback timestamp から数値化できる。
 
@@ -321,3 +321,38 @@ ranged decode と全 decode の一致は合成 440Hz AAC で cross-correlation �
 - clip 境界前から並行 preroll し、境界付近の残りドロップを減らす
 - GPUI が外部 D3D11 共有テクスチャを受けられる拡張を用意できれば、BGRA readback をなくす
 - GPUI present queue / scanout を含む end-to-end sync は未測定。外部 D3D11 共有テクスチャを受けられる拡張を用意できれば、BGRA readback と表示経路の遅延も測り直す
+
+## 2026-11-27 GUI–解析接続
+
+### 実装
+
+`hl-app` から `hl-analysis` の公開 API を直接呼び、素材追加・editlist 読込・音声床追加のたびに解析ジョブを裏で実行するようにした。ジョブは GUI スレッドを止めず、進捗として解析中であることと経過時間を表示する。解析結果は `%LOCALAPPDATA%\ClipTrim-dev-artifacts\gui-analysis\cache` に JSON でキャッシュし、キーには正規化した素材パス・サイズ・更新時刻・解析オプション・キャッシュ版を含める。書き込みは UUID 付き一時ファイルからの rename で行い、キャッシュ書込み失敗では解析結果の利用を止めない。今回は `hl-analysis` / `hl-mcp` 側の公開 API 追加は不要だった。
+
+タイムラインには解析イベント層と拍/オンセット層を追加した。素材のキル候補とシーンチェンジは各クリップの timeMap を逆写像して出力位置へ置き、自分のキルは黄、その他のキル行は赤、シーンチェンジは低彩度で表示する。音声床の beat/downbeat/onset は音楽の出力位置へ表示し、`hl-analysis` の onset がない場合だけ従来の簡易 onset 抽出へ落ちる。
+
+解析パネルにはキル候補一覧（自分/他人、confidence、配置済みなら出力時刻）と、前後余白の stepper を追加した。既定は前 3.0 秒・後 2.0 秒で、選択したキル候補から末尾へクリップを作れる。作成したクリップには解析 JSON への `analysisRef` を付け、既存クリップにも素材パスが一致するものへ参照を補う。`ここに impact` は選択キーが既存クリップ内ならその位置へ、未配置なら先にクリップを作ってから impact を置く。
+
+音声床のビートは確定マーカーへ取り込める。重複は 25ms 以内で除く。選択キルと最寄り拍マーカーのずれを出力時刻で ms 表示し、フレーム幅に応じて緑/黄/赤で色分けする。`選択クリップを拍に` はクリップの配置を動かせない連結タイムラインの制約に合わせ、timeMap の全キー速度を同じ比でスケールしてイベントを最寄り拍へ合わせる。速度カーブの形は保たれるが、クリップ出力長と後続クリップの開始時刻は変わる。
+
+### 自動試験
+
+追加した試験では、イベントからのクリップ作成（前後余白と素材端クランプ）、`analysisRef`、impact の timeMap 逆写像、beat marker の重複排除、拍合わせ後のずれ 0ms と undo、Windows canonical path（`\\?\D:\...`）での素材一致を確認した。`powershell -File tools/rust-check.ps1` は `CARGO_TARGET_DIR` 未設定で実行し、最終結果は build / clippy / fmt / deslop / test all passed、テスト **899 passed / 0 failed**。
+
+### 実アプリ証拠
+
+読み取り専用の `D:\obs\sample-12.mp4`（2560x1440, 240fps, 179.57 秒）と、90 BPM の合成 WAV 床を使う `evidence-editlist.json` で実アプリを起動した。初回解析後はキャッシュ命中し、GUI 表示は `解析済み・cache・キル 20 件・シーン 31 件` だった。音声床側は 67 件の拍をマーカーへ取り込んだ。
+
+- `%LOCALAPPDATA%\ClipTrim-dev-artifacts\gui-analysis\analysis-layers.png` — 解析イベント層（キル/シーン）と拍/オンセット層、解析済み cache 表示
+- `%LOCALAPPDATA%\ClipTrim-dev-artifacts\gui-analysis\clip-from-kill.png` — キル 43.000 秒から前 3 秒・後 2 秒の 5 秒クリップを作成し、40〜45 秒へシークした状態
+- `%LOCALAPPDATA%\ClipTrim-dev-artifacts\gui-analysis\impact-from-kill.png` — 同じキルへ impact を置いた状態
+- `%LOCALAPPDATA%\ClipTrim-dev-artifacts\gui-analysis\beat-deviation.png` — 拍マーカー取込み後、キル 43.000 秒と拍 43.317 秒のずれ `-317.3ms` を赤表示
+- `%LOCALAPPDATA%\ClipTrim-dev-artifacts\gui-analysis\beat-aligned.png` — timeMap 速度 0.90x で拍合わせ後、キル/拍とも 43.317 秒、ずれ `+0.0ms` を緑表示
+- `%LOCALAPPDATA%\ClipTrim-dev-artifacts\gui-analysis\idle-cpu-15s.json` — 待機 CPU の生データ
+
+待機 CPU は解析完了・再生停止の状態で 15.008 秒間測定し、CPU 時間増分は計測分解能内で 0.000 秒、24 論理プロセッサでの平均 **0.000%**（0 コア相当）だった。作業セットは約 143MB だった。
+
+### 残作業
+
+- `hl-analysis` には進捗コールバックとキャンセル API がないため、GUI の進捗は経過時間表示のみで、ジョブ中断もできない。長い素材の初回解析では解析スレッドの完了を待つ
+- 拍合わせは timeMap の速度スケールで行うため、イベントを拍へ合わせる代わりにクリップ出力長が変わる。固定長を保つ配置調整は連結タイムラインの編集モデル側の拡張が必要
+- 再生中プレビュー品質の残作業（clip 境界 preroll、D3D11 共有テクスチャ、scanout を含む end-to-end sync）は前節のまま残る

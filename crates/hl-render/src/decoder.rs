@@ -9,6 +9,7 @@ use crate::input::CodecConfig;
 
 pub struct Decoder {
     pub mft: IMFTransform,
+    output_format: windows::core::GUID,
     pub name: String,
     pub gpu_accepted: bool,
 }
@@ -30,25 +31,45 @@ impl Decoder {
                 guidMajorType: MFMediaType_Video,
                 guidSubtype: subtype,
             };
+            let output_format = if codec.bit_depth() > 8 {
+                MFVideoFormat_P010
+            } else {
+                MFVideoFormat_NV12
+            };
             let output_info = MFT_REGISTER_TYPE_INFO {
                 guidMajorType: MFMediaType_Video,
-                guidSubtype: MFVideoFormat_NV12,
+                guidSubtype: output_format,
             };
             let mut activates: *mut Option<IMFActivate> = std::ptr::null_mut();
             let mut count = 0u32;
+            let enum_flags = MFT_ENUM_FLAG(
+                MFT_ENUM_FLAG_SYNCMFT.0 | MFT_ENUM_FLAG_LOCALMFT.0 | MFT_ENUM_FLAG_SORTANDFILTER.0,
+            );
             MFTEnumEx(
                 MFT_CATEGORY_VIDEO_DECODER,
-                MFT_ENUM_FLAG(
-                    MFT_ENUM_FLAG_SYNCMFT.0
-                        | MFT_ENUM_FLAG_LOCALMFT.0
-                        | MFT_ENUM_FLAG_SORTANDFILTER.0,
-                ),
+                enum_flags,
                 Some(&input_info),
                 Some(&output_info),
                 &mut activates,
                 &mut count,
             )
             .context("MFTEnumEx(video decoder) failed")?;
+            if (activates.is_null() || count == 0) && codec.bit_depth() > 8 {
+                // Some hardware decoder MFTs accept P010 after negotiation even
+                // though their registration only advertises NV12. Retry without
+                // the output filter and let negotiate_output_format decide.
+                activates = std::ptr::null_mut();
+                count = 0;
+                MFTEnumEx(
+                    MFT_CATEGORY_VIDEO_DECODER,
+                    enum_flags,
+                    Some(&input_info),
+                    None,
+                    &mut activates,
+                    &mut count,
+                )
+                .context("MFTEnumEx(video decoder, unfiltered output) failed")?;
+            }
             if activates.is_null() || count == 0 {
                 bail!("no synchronous MF decoder for {}", codec.name());
             }
@@ -77,13 +98,20 @@ impl Decoder {
             input_type.SetUINT64(&MF_MT_FRAME_SIZE, ((width as u64) << 32) | height as u64)?;
             input_type.SetUINT64(&MF_MT_FRAME_RATE, ((fps as u64) << 32) | 1)?;
             input_type.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+            if matches!(codec, CodecConfig::Hevc { .. }) && codec.bit_depth() > 8 {
+                input_type.SetUINT32(
+                    &MF_MT_VIDEO_PROFILE,
+                    eAVEncH265VProfile_Main_420_10.0 as u32,
+                )?;
+            }
             mft.SetInputType(0, &input_type, 0)
                 .context("decoder SetInputType")?;
-            negotiate_nv12_output(&mft)?;
+            negotiate_output_format(&mft, output_format)?;
             mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
             mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
             Ok(Self {
                 mft,
+                output_format,
                 name,
                 gpu_accepted,
             })
@@ -156,7 +184,7 @@ impl Decoder {
                         if e.code() == MF_E_TRANSFORM_STREAM_CHANGE
                             || e.code() == MF_E_TRANSFORM_TYPE_NOT_SET =>
                     {
-                        negotiate_nv12_output(&self.mft)?;
+                        negotiate_output_format(&self.mft, self.output_format)?;
                         continue;
                     }
                     Err(e) => return Err(anyhow!("decoder ProcessOutput failed: {e}")),
@@ -173,19 +201,19 @@ impl Decoder {
     }
 }
 
-fn negotiate_nv12_output(mft: &IMFTransform) -> Result<()> {
+fn negotiate_output_format(mft: &IMFTransform, wanted: windows::core::GUID) -> Result<()> {
     unsafe {
         for i in 0.. {
             let Ok(ty) = mft.GetOutputAvailableType(0, i) else {
                 break;
             };
-            if ty.GetGUID(&MF_MT_SUBTYPE).unwrap_or_default() == MFVideoFormat_NV12 {
+            if ty.GetGUID(&MF_MT_SUBTYPE).unwrap_or_default() == wanted {
                 mft.SetOutputType(0, &ty, 0)
-                    .context("decoder SetOutputType(NV12)")?;
+                    .context("decoder SetOutputType(NV12/P010)")?;
                 return Ok(());
             }
         }
-        bail!("decoder offers no NV12 output")
+        bail!("decoder offers no requested NV12/P010 output")
     }
 }
 

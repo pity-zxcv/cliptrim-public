@@ -5,25 +5,26 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow, bail};
 use hl_editlist::{
-    Clip, ColorSpace, EditList, EncoderKind, FrameSynthesis, Source, evaluate_effects,
-    validate_editlist, window_frame_count, window_weights,
+    Clip, ColorSpace, EditList, EncoderKind, FrameSynthesis, OutputTransfer, Source,
+    evaluate_effects, validate_editlist, window_frame_count, window_weights,
 };
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
 use crate::audio::{AAC_BITRATE, AUDIO_CHANNELS, AUDIO_SAMPLE_RATE, AudioTimeline};
-use crate::blend::{Blender, LutBinding, MAX_TAPS};
+use crate::blend::{Blender, LutBinding};
+use crate::color::InputColorimetry;
 use crate::encoder::{AacEncoderSettings, Nv12Converter, Nv12Encoder, Nv12EncoderSettings};
-use crate::framestore::FrameStore;
+use crate::framestore::{FrameStore, YuvPixelFormat};
 use crate::gpu::Gpu;
 use crate::input::VideoInput;
 use crate::lut::{GpuLut, load_cube_lut};
-use crate::stream::ClipFrameStream;
+use stream::ClipFrameStream;
+
+pub(crate) mod stream;
 
 pub mod preview_playback;
 pub mod synthetic;
-
-const CACHE_SLOTS: u32 = 64;
 
 pub(crate) use crate::render_types::clip_output_frame_count;
 pub use crate::render_types::{
@@ -58,13 +59,16 @@ pub fn render_editlist_with_progress(
     let result = render_inner(editlist_path, &temp_path, output_path, options, progress);
     match result {
         Ok(report) => {
-            let color_result = crate::input::mp4color::ensure_bt709_limited_colr(&temp_path)
-                .with_context(|| {
-                    format!(
-                        "write deterministic BT.709 color metadata to {}",
-                        temp_path.display()
-                    )
-                });
+            let color_result = crate::input::mp4color::ensure_output_colr(
+                &temp_path,
+                output_transfer_for_editlist(editlist_path),
+            )
+            .with_context(|| {
+                format!(
+                    "write deterministic output color metadata to {}",
+                    temp_path.display()
+                )
+            });
             if let Err(error) = color_result {
                 let _ = std::fs::remove_file(&temp_path);
                 return Err(error);
@@ -161,7 +165,16 @@ pub(crate) fn render_inner(
         .map(|clip| clip_output_frame_count(clip, output_fps))
         .sum();
     let expected_duration = expected_frames as f64 / output_fps;
-    let smart_evaluation = if edit.smart_render == Some(hl_editlist::SmartRender::Auto) {
+    let output_needs_full_color_render =
+        output.bit_depth != 8 || output.transfer != OutputTransfer::Sdr;
+    if output_needs_full_color_render && edit.smart_render == Some(hl_editlist::SmartRender::Auto) {
+        warnings.push(
+            "smart render is disabled for 10-bit/HDR output because packet copying cannot change the compressed color format".to_string(),
+        );
+    }
+    let smart_evaluation = if edit.smart_render == Some(hl_editlist::SmartRender::Auto)
+        && !output_needs_full_color_render
+    {
         let probe_dir = temp_output_path
             .parent()
             .unwrap_or_else(|| Path::new("."))
@@ -208,7 +221,7 @@ pub(crate) fn render_inner(
         }
     }
     let audio_timeline = crate::audio::prepare_audio(&edit, &base_dir, expected_duration)?;
-    let mut encoder = Nv12Encoder::new_with_audio(
+    let mut encoder = Nv12Encoder::new_with_audio_and_color(
         &gpu,
         temp_output_path,
         &Nv12EncoderSettings {
@@ -229,6 +242,8 @@ pub(crate) fn render_inner(
             channels: AUDIO_CHANNELS,
             bitrate: AAC_BITRATE,
         }),
+        output.bit_depth,
+        output.transfer,
     )?;
     let encoder_name = encoder.encoder_name.clone();
     let mut total_frames = 0usize;
@@ -247,7 +262,13 @@ pub(crate) fn render_inner(
             .iter()
             .find(|source| source.id == clip.source_id)
             .ok_or_else(|| anyhow!("missing source '{}'", clip.source_id))?;
-        let source_color_space = effective_color_space(source, input, Some(&mut warnings));
+        let input_color = effective_colorimetry(source, input, Some(&mut warnings));
+        if input_color.transfer != OutputTransfer::Sdr && output.transfer == OutputTransfer::Sdr {
+            warnings.push(format!(
+                "clip '{}': {:?} HDR input is tone-mapped to SDR BT.709 with a simple reference-white clip; use 10-bit HEVC PQ/HLG output to preserve HDR",
+                clip.id, input_color.transfer
+            ));
+        }
         render_clip(
             &mut ClipRenderContext {
                 gpu: &gpu,
@@ -261,7 +282,9 @@ pub(crate) fn render_inner(
                 total_expected_frames: expected_frames,
                 base_dir: &base_dir,
                 project_lut: project_lut.clone(),
-                source_color_space,
+                input_color,
+                output_transfer: output.transfer,
+                output_bit_depth: output.bit_depth,
             },
             clip,
             clip_index,
@@ -380,7 +403,9 @@ struct ClipRenderContext<'a> {
     total_expected_frames: usize,
     base_dir: &'a Path,
     project_lut: Option<LutBinding>,
-    source_color_space: ColorSpace,
+    input_color: InputColorimetry,
+    output_transfer: OutputTransfer,
+    output_bit_depth: u8,
 }
 
 fn render_clip(
@@ -427,20 +452,30 @@ fn render_clip(
         Some(lut) => Some(load_lut_binding(gpu, context.base_dir, lut)?),
         None => None,
     };
-    let mut store = FrameStore::new(gpu, input.width, input.height, CACHE_SLOTS)?;
-    let blender = Blender::new(
+    let cache_slots = required_cache_slots(clip, clip_frames, input_fps, output_fps);
+    let mut store = FrameStore::new_with_format(
         gpu,
         input.width,
         input.height,
-        context.source_color_space,
+        cache_slots as u32,
+        YuvPixelFormat::for_bit_depth(input.codec().bit_depth()),
+    )?;
+    let blender = Blender::new_with_color(
+        gpu,
+        input.width,
+        input.height,
+        context.input_color,
+        context.output_transfer,
         clip_lut,
         context.project_lut.clone(),
     )?;
-    let mut converter = Nv12Converter::new(
+    let mut converter = Nv12Converter::new_with_format(
         gpu,
         &blender.float_texture(),
         (input.width, input.height),
         output_size,
+        YuvPixelFormat::for_bit_depth(context.output_bit_depth),
+        context.output_transfer,
     )?;
     let has_parallel_tap_bounds = context
         .options
@@ -520,11 +555,6 @@ fn synthesis_lookback_frames(
             weighting: _,
         } => {
             let count = window_frame_count(input_fps * speed.max(0.0), output_fps, *blur_amount);
-            if count > MAX_TAPS {
-                bail!(
-                    "windowed synthesis needs {count} taps, above the renderer limit {MAX_TAPS}; reduce blurAmount or speed"
-                );
-            }
             Ok(count / 2)
         }
     }
@@ -594,11 +624,6 @@ pub(crate) fn tap_indices(
         } => {
             let effective_input_fps = input_fps * speed.max(0.0);
             let count = window_frame_count(effective_input_fps, output_fps, *blur_amount);
-            if count > MAX_TAPS {
-                bail!(
-                    "windowed synthesis needs {count} taps, above the renderer limit {MAX_TAPS}; reduce blurAmount or speed"
-                );
-            }
             let weights = window_weights(weighting, count);
             let center = source_position.round() as isize;
             let radius = count as isize / 2;
@@ -668,6 +693,52 @@ pub(crate) fn effective_color_space(
             probed
         }
         None => source.color_space,
+    }
+}
+
+pub(crate) fn effective_colorimetry(
+    source: &Source,
+    input: &VideoInput,
+    warnings: Option<&mut Vec<String>>,
+) -> InputColorimetry {
+    if let Some(probed) = input.colorimetry() {
+        // Keep the existing warning behavior through effective_color_space.
+        let _ = effective_color_space(source, input, warnings);
+        return probed;
+    }
+    InputColorimetry {
+        space: effective_color_space(source, input, warnings),
+        transfer: OutputTransfer::Sdr,
+        bit_depth: input.codec().bit_depth(),
+    }
+}
+
+fn output_transfer_for_editlist(editlist_path: &Path) -> OutputTransfer {
+    std::fs::read_to_string(editlist_path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<EditList>(&text).ok())
+        .map(|edit| edit.project.output.transfer)
+        .unwrap_or(OutputTransfer::Sdr)
+}
+
+const DECODER_PIPELINE_MARGIN: usize = 32;
+
+fn required_cache_slots(clip: &Clip, clip_frames: usize, input_fps: f64, output_fps: f64) -> usize {
+    match &clip.frame_synthesis {
+        FrameSynthesis::Nearest => 1 + DECODER_PIPELINE_MARGIN,
+        FrameSynthesis::Blend2 => 2 + DECODER_PIPELINE_MARGIN,
+        FrameSynthesis::Windowed { blur_amount, .. } => {
+            let mut max_count = 1usize;
+            let mut max_source_step = 1.0f64;
+            for frame in 0..clip_frames.max(1) {
+                let speed = clip.time_map.speed_at(frame as f64 / output_fps);
+                let count =
+                    window_frame_count(input_fps * speed.max(0.0), output_fps, *blur_amount);
+                max_count = max_count.max(count);
+                max_source_step = max_source_step.max(input_fps * speed.max(0.0) / output_fps);
+            }
+            max_count + max_source_step.ceil() as usize + DECODER_PIPELINE_MARGIN
+        }
     }
 }
 
@@ -850,13 +921,20 @@ pub fn render_preview_frame(
         Some(lut) => Some(load_lut_binding(&gpu, base_dir, lut)?),
         None => None,
     };
-    let mut store = FrameStore::new(&gpu, input.width, input.height, CACHE_SLOTS)?;
-    let source_color_space = effective_color_space(source, &input, None);
-    let blender = Blender::new(
+    let mut store = FrameStore::new_with_format(
         &gpu,
         input.width,
         input.height,
-        source_color_space,
+        (wanted.len() + 32) as u32,
+        YuvPixelFormat::for_bit_depth(input.codec().bit_depth()),
+    )?;
+    let input_color = effective_colorimetry(source, &input, None);
+    let blender = Blender::new_with_color(
+        &gpu,
+        input.width,
+        input.height,
+        input_color,
+        OutputTransfer::Sdr,
         clip_lut,
         project_lut,
     )?;

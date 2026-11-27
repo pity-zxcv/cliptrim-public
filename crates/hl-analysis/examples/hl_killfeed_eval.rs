@@ -5,9 +5,9 @@ use hl_analysis::{AnalyzeOptions, KillfeedLabelDocument, analyze_media, evaluate
 
 fn main() -> Result<()> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
-    if args.len() < 2 || args.len() > 4 {
+    if args.len() < 2 || args.len() > 5 {
         anyhow::bail!(
-            "usage: hl_killfeed_eval <labels-json> <media-mp4> [artifact-dir] [sample-width]"
+            "usage: hl_killfeed_eval <labels-json> <media-mp4> [artifact-dir] [sample-width] [sample-fps]"
         );
     }
     let labels_path = PathBuf::from(&args[0]);
@@ -17,6 +17,10 @@ fn main() -> Result<()> {
         .get(3)
         .and_then(|value| value.parse::<u32>().ok())
         .unwrap_or(480);
+    let sample_fps = args
+        .get(4)
+        .and_then(|value| value.parse::<f64>().ok())
+        .unwrap_or(4.0);
     let labels: KillfeedLabelDocument = serde_json::from_str(
         &std::fs::read_to_string(&labels_path)
             .with_context(|| format!("read {}", labels_path.display()))?,
@@ -25,7 +29,7 @@ fn main() -> Result<()> {
     let analysis = analyze_media(
         &media_path,
         &AnalyzeOptions {
-            sample_fps: 2.0,
+            sample_fps,
             max_duration_seconds: Some(180.0),
             sample_width,
             evidence_dir,

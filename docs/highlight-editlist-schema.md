@@ -5,7 +5,7 @@ EditList は、ハイライト編集の「編集内容そのもの」を表す J
 ## 基本モデル
 
 - `schemaVersion`: 現在は `1`
-- `project.output`: 出力解像度・fps・コーデック・ビットレート・エンコーダ種別
+- `project.output`: 出力解像度・fps・コーデック・ビットレート・エンコーダ種別・bit depth・transfer
 - `project.audioPolicy`: `mute` または `keep`。`keep` は「速度がちょうど 1.0 の区間だけソース音声を残し、それ以外を無音」として、出力時刻に合わせて AAC で再配置する
 - `sources[]`: 素材。`fps`・解像度・尺・色空間・`sourceType` を持つ。`sourceType` は `liveRecording` / `replayPov` / `replayFreeCamera`
 - `tracks[].clips[]`: 素材上の半開区間 `[start, start + duration)` を参照するクリップ。Phase 1/1b は先頭ビデオトラックのクリップを順に連結する
@@ -13,6 +13,10 @@ EditList は、ハイライト編集の「編集内容そのもの」を表す J
 - `audioTracks[]`: 省略可。出力時間軸に置く BGM・効果音などの音声床。`start` は出力時刻、`sourceStart` は音声ファイル内時刻、`volume` は 0〜4、`fadeIn` / `fadeOut` は秒を RationalTime で表す。`duration` を省略するとファイル終端か出力終端まで鳴り、指定すると出力時間軸の長さとしてトリムできる
 - `project.lut`: 省略可。出力全体に掛ける 3D `.cube` LUT。`intensity` は 0〜1（設計既定は 0.6）
 - 時間は OTIO の RationalTime 相当で `{ "value": 分子, "rate": 分母 }` とし、秒は `value / rate`。フレーム境界を浮動小数点誤差なく表せる
+
+### 出力 bit depth / transfer
+
+`project.output.bitDepth` は `8` または `10`。省略時は `8` で、version 1 の既存 EditList は従来どおり 8bit SDR BT.709 出力として読める。`project.output.transfer` は `sdr` / `pq` / `hlg` で、省略時は `sdr`。10bit 出力は HEVC Main10 を使うため `codec` は `hevc` が必須で、`pq` / `hlg` は BT.2020 HDR の 10bit 出力として扱う。`sdr` の 10bit HEVC も指定できるが、色域・transfer は BT.709 のままである。
 
 ## timeMap
 
@@ -34,7 +38,7 @@ blur_frames = int(frame_gap * blurAmount)
 blur_frames が偶数なら +1
 ```
 
-`weighting` は `equal` / `vegas` / `pyramid` / `gaussianSym` / `custom`。すべて正規化する。`custom` の個数が窓の個数と違うときは線形に再標本化する。Phase 1 renderer の上限は 64 tap。
+`weighting` は `equal` / `vegas` / `pyramid` / `gaussianSym` / `custom`。すべて正規化する。`custom` の個数が窓の個数と違うときは線形に再標本化する。renderer は窓を 64 tap 以下の部分和 pass に分割するため、64 tap 超過も書き出せる。再生プレビューは負荷軽減のため tap を間引くことがある。
 
 
 ## audioTracks とダッキング
@@ -89,9 +93,11 @@ blur_frames が偶数なら +1
 `clips[].analysisRef` は Phase 3 で実装済みの解析参照である。`path` には EditList からの相対パスで `hl-analysis` が出力した `AnalysisDocument` JSON を指す。renderer は参照先を直接描画には使わないが、MCP の `validate_editlist` はこの文書を読み、impact とキル/命中イベント・ビートの時間差を `audioAlignment` として返す。空文字列は validation error。
 
 
-## output.codec
+## output.codec / bitDepth / transfer
 
-`project.output.codec` は `"h264"` または `"hevc"`。どちらも現行 renderer の出力は 8bit 4:2:0 BT.709 limited で、container `colr` と bitstream VUI に同じ色タグを書く。HEVC は hardware encoder のみ検証済みで、Main10/10bit は未対応。parallel encode は HW H.264 + software H.264 の対構成なので、`hevc` では serial path に fallback する。
+`project.output.codec` は `"h264"` または `"hevc"`。`project.output.bitDepth` は省略時 8 で、8 または 10 を指定できる。10bit は HEVC Main10（P010）だけなので `codec: "hevc"` が必須である。
+
+`project.output.transfer` は省略時 `"sdr"` で、`"sdr"` / `"pq"` / `"hlg"` を指定できる。`"sdr"` は BT.709 limited、`"pq"` / `"hlg"` は BT.2020 limited の HDR 出力で、10bit が必須である。renderer は container `colr` と encoder media type / bitstream VUI に同じ色タグを書く。HDR PQ/HLG 入力を SDR 出力へ変換する場合は reference white を保ち highlight を clip する簡易トーンマップで、report warning に明示される。parallel encode は HW H.264 + software H.264 の対構成なので、`hevc` では serial path に fallback する。10bit/HDR 出力では compressed packet copy smart render は使わず全再エンコードになる。
 
 ## smartRender
 
