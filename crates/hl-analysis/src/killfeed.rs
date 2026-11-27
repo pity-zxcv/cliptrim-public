@@ -3,11 +3,12 @@ use crate::scaler::RgbFrame;
 
 const X0: f64 = 0.66;
 const X1: f64 = 1.0;
-const LANES: [(f64, f64); 4] = [
-    (0.088, 0.119),
-    (0.125, 0.156),
-    (0.162, 0.193),
-    (0.199, 0.230),
+const LANES: [(f64, f64); 5] = [
+    (0.088, 0.123),
+    (0.125, 0.160),
+    (0.162, 0.197),
+    (0.199, 0.234),
+    (0.236, 0.271),
 ];
 const FP_BINS: usize = 32;
 const MATCH_THRESHOLD: f32 = 0.90;
@@ -34,6 +35,7 @@ struct LaneObservation {
     yellow_count: usize,
     yellow_peak: usize,
     yellow_concentration: f64,
+    yellow_local_count: usize,
     yellow_relative_x: f64,
     yellow_edge: bool,
     yellow_left: bool,
@@ -77,14 +79,14 @@ impl RowTrack {
             strong_left_votes: usize::from(
                 row.yellow_edge
                     && row.yellow_left
-                    && row.yellow_peak >= 5
-                    && row.yellow_count >= 10,
+                    && ((row.yellow_peak >= 5 && row.yellow_count >= 10)
+                        || row.yellow_local_count >= 8),
             ),
             strong_right_votes: usize::from(
                 row.yellow_edge
                     && !row.yellow_left
-                    && row.yellow_peak >= 5
-                    && row.yellow_count >= 10,
+                    && ((row.yellow_peak >= 5 && row.yellow_count >= 10)
+                        || row.yellow_local_count >= 8),
             ),
             first: row.clone(),
         }
@@ -108,10 +110,16 @@ impl RowTrack {
         if row.yellow_edge && !row.yellow_left {
             self.right_votes += 1;
         }
-        if row.yellow_edge && row.yellow_left && row.yellow_peak >= 5 && row.yellow_count >= 10 {
+        if row.yellow_edge
+            && row.yellow_left
+            && ((row.yellow_peak >= 5 && row.yellow_count >= 10) || row.yellow_local_count >= 8)
+        {
             self.strong_left_votes += 1;
         }
-        if row.yellow_edge && !row.yellow_left && row.yellow_peak >= 5 && row.yellow_count >= 10 {
+        if row.yellow_edge
+            && !row.yellow_left
+            && ((row.yellow_peak >= 5 && row.yellow_count >= 10) || row.yellow_local_count >= 8)
+        {
             self.strong_right_votes += 1;
         }
     }
@@ -130,7 +138,8 @@ pub fn detect_killfeed(frames: &[KillfeedFrame<'_>]) -> Vec<AnalysisEvent> {
         .map(|timed| {
             LANES
                 .iter()
-                .map(|lane| observe_lane(timed.frame, *lane))
+                .enumerate()
+                .map(|(lane_index, lane)| observe_lane(timed.frame, *lane, lane_index))
                 .collect::<Vec<_>>()
         })
         .collect::<Vec<_>>();
@@ -210,6 +219,7 @@ impl RowTrack {
         );
         details.insert("yellowPixels".into(), first.yellow_count.into());
         details.insert("yellowPeak".into(), first.yellow_peak.into());
+        details.insert("yellowLocalCount".into(), first.yellow_local_count.into());
         details.insert(
             "yellowConcentration".into(),
             first.yellow_concentration.into(),
@@ -248,7 +258,7 @@ fn track_rows(
             .filter(|(_, track)| index.saturating_sub(track.last_index) <= memory_frames)
             .map(|(track_index, track)| (track_index, track.clone()))
             .collect::<Vec<_>>();
-        recent_owned.sort_by_key(|(_, track)| (track.first_index, track.first_lane, track.id));
+        recent_owned.sort_by_key(|(_, track)| (track.lane, track.first_index, track.id));
         let recent_refs = recent_owned
             .iter()
             .map(|(track_index, track)| (*track_index, track))
@@ -352,7 +362,7 @@ fn fingerprint_difference(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b).map(|(x, y)| (x - y).abs()).sum::<f32>() / a.len() as f32
 }
 
-fn observe_lane(frame: &RgbFrame, lane: (f64, f64)) -> LaneObservation {
+fn observe_lane(frame: &RgbFrame, lane: (f64, f64), lane_index: usize) -> LaneObservation {
     let frame_width = frame.width as usize;
     let frame_height = frame.height as usize;
     let x0 = (X0 * frame_width as f64).floor() as usize;
@@ -406,8 +416,11 @@ fn observe_lane(frame: &RgbFrame, lane: (f64, f64)) -> LaneObservation {
     let dominant = green.max(red);
     let pair_active = pair >= 18 && green + red >= 90 && strong_columns >= 8;
     let dominant_fraction = (dominant as f64) / ((width * height) as f64);
-    let mono_active =
-        dominant >= 85 && green + red >= 100 && strong_columns >= 12 && dominant_fraction < 0.36;
+    let mono_active = dominant >= 85
+        && green + red >= 100
+        && strong_columns >= 12
+        && dominant_fraction < 0.36
+        && white >= 4;
     let x_max = team_projection
         .iter()
         .rposition(|count| *count > 0)
@@ -419,7 +432,7 @@ fn observe_lane(frame: &RgbFrame, lane: (f64, f64)) -> LaneObservation {
     let x_max_required = ((width as f64) * 0.62) as usize;
     let right_aligned_shape =
         x_max >= x_max_required.max(72) && right_half_fraction >= 0.35 && left_edge_count <= 4;
-    let active = (pair_active || mono_active) && right_aligned_shape;
+    let active = (pair_active || (mono_active && lane_index < 4)) && right_aligned_shape;
 
     let yellow_count: usize = yellow_projection.iter().sum();
     let (yellow_peak_col, yellow_peak) = yellow_projection
@@ -434,7 +447,7 @@ fn observe_lane(frame: &RgbFrame, lane: (f64, f64)) -> LaneObservation {
         .sum::<usize>();
     let yellow_concentration = (local_yellow as f64) / (yellow_count.max(1) as f64);
     let yellow_relative_x = (yellow_peak_col as f64 + 0.5) / width as f64;
-    let yellow_edge = yellow_count >= 6 && yellow_peak >= 3 && yellow_concentration >= 0.45;
+    let yellow_edge = yellow_count >= 6 && local_yellow >= 5 && yellow_concentration >= 0.45;
     let yellow_left = yellow_relative_x < 0.65;
 
     let mut fingerprint = vec![0.0f32; FP_BINS * 4];
@@ -456,6 +469,7 @@ fn observe_lane(frame: &RgbFrame, lane: (f64, f64)) -> LaneObservation {
         yellow_count,
         yellow_peak,
         yellow_concentration,
+        yellow_local_count: local_yellow,
         yellow_relative_x,
         yellow_edge,
         yellow_left,
@@ -476,6 +490,7 @@ fn empty_observation() -> LaneObservation {
         yellow_count: 0,
         yellow_peak: 0,
         yellow_concentration: 0.0,
+        yellow_local_count: 0,
         yellow_relative_x: 0.0,
         yellow_edge: false,
         yellow_left: false,
@@ -484,18 +499,21 @@ fn empty_observation() -> LaneObservation {
 }
 
 fn classify(pixel: [u8; 3]) -> usize {
-    if near(pixel, YELLOW, 45.0) {
+    let r = i32::from(pixel[0]);
+    let g = i32::from(pixel[1]);
+    let b = i32::from(pixel[2]);
+    let saturated_yellow =
+        r >= 150 && g >= 130 && b <= 170 && r.min(g) - b >= 50 && (r - g).abs() <= 80;
+    if near(pixel, YELLOW, 45.0) || saturated_yellow {
         return 3;
     }
-    if near(pixel, GREEN, 38.0) {
+    let pale_mint = g >= 125 && g >= r + 15 && g >= b + 5 && b >= 70;
+    if near(pixel, GREEN, 38.0) || pale_mint {
         return 1;
     }
     if near(pixel, RED, 38.0) {
         return 2;
     }
-    let r = i32::from(pixel[0]);
-    let g = i32::from(pixel[1]);
-    let b = i32::from(pixel[2]);
     if r > 218 && g > 218 && b > 218 && (r.max(g).max(b) - r.min(g).min(b)) < 24 {
         return 4;
     }

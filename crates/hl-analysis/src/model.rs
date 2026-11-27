@@ -101,6 +101,18 @@ pub struct AudioOnset {
     pub decay_50ms: f64,
     #[serde(default)]
     pub decay_150ms: f64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub band_flux_fractions: Vec<f64>,
+    #[serde(default)]
+    pub spectral_flatness: f64,
+    #[serde(default)]
+    pub spectral_peak_hz: f64,
+    #[serde(default)]
+    pub spectral_peak_fraction: f64,
+    #[serde(default)]
+    pub duration_ms: f64,
+    #[serde(default)]
+    pub attack_time_ms: f64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
