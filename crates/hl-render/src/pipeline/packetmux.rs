@@ -232,6 +232,11 @@ pub struct PacketCopySegment {
     pub input: usize,
     pub video_first: usize,
     pub video_count: usize,
+    /// Explicit decode-order source packet ordinals. `None` is the contiguous
+    /// range `video_first..video_first + video_count`; smart rendering uses an
+    /// explicit list so open-GOP leading pictures can be omitted at a copy
+    /// start without reordering the output decode sequence.
+    pub video_indices: Option<Vec<usize>>,
     pub audio_first: Option<usize>,
     pub audio_count: usize,
     /// Prefix this segment's first packet with its own codec parameter sets.
@@ -377,6 +382,21 @@ pub fn mux_copy_segments_with_audio(
         if segment.video_count == 0 {
             bail!("packet mux video segments must not be empty");
         }
+        if let Some(indices) = &segment.video_indices {
+            if indices.len() != segment.video_count {
+                bail!(
+                    "explicit video packet list has {} entries but video_count is {}",
+                    indices.len(),
+                    segment.video_count
+                );
+            }
+            if indices.first().copied() != Some(segment.video_first) {
+                bail!("explicit video packet list does not start at video_first");
+            }
+            if indices.windows(2).any(|pair| pair[0] >= pair[1]) {
+                bail!("explicit video packet ordinals must be strictly increasing decode order");
+            }
+        }
     }
     for segment in audio_segments {
         if segment.input >= inputs.len() {
@@ -450,6 +470,7 @@ pub fn whole_file_segments(inputs: &[PacketMuxInput]) -> Vec<PacketCopySegment> 
             input: index,
             video_first: 0,
             video_count: input.video_track().sample_count(),
+            video_indices: None,
             audio_first: input.audio_track().map(|_| 0),
             audio_count: input
                 .audio_track()
@@ -592,8 +613,20 @@ fn build_video_track(
                 input.path.display()
             );
         }
-        if segment.video_first + segment.video_count > track.sample_count() {
-            bail!("video segment range exceeds input sample count");
+        let ordinals: Vec<usize> = if let Some(indices) = &segment.video_indices {
+            indices.clone()
+        } else {
+            if segment.video_first + segment.video_count > track.sample_count() {
+                bail!("video segment range exceeds input sample count");
+            }
+            (segment.video_first..segment.video_first + segment.video_count).collect()
+        };
+        if ordinals.len() != segment.video_count
+            || ordinals
+                .iter()
+                .any(|ordinal| *ordinal >= track.sample_count())
+        {
+            bail!("video segment packet ordinals exceed input sample count");
         }
         let input_key = canonical_video_sample_entry(input.video_sample_entry())
             .encode_to_vec()
@@ -604,8 +637,9 @@ fn build_video_track(
             .ok_or_else(|| anyhow!("missing canonical video sample description"))?
             as u32
             + 1;
-        let range: Vec<_> = (segment.video_first..segment.video_first + segment.video_count)
-            .map(|ordinal| track.sample_at(ordinal))
+        let range: Vec<_> = ordinals
+            .iter()
+            .map(|ordinal| track.sample_at(*ordinal))
             .collect();
         if range.first().is_some_and(|sample| !sample.is_key) {
             bail!("video segment does not start on a keyframe");

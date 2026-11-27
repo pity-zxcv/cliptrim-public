@@ -277,7 +277,7 @@ eguiは毎フレーム描き直す即時モードで、待機中の軽さで劣�
 - **Phase 3**: MCPサーバー+解析ツール群
   実測結果: [highlight-phase3-results.md](highlight-phase3-results.md)。現状: `hl-analysis`（メディア情報・音声オンセット/ビート・シーンチェンジ・動き量・Valorant イベント候補）と `hl-mcp`（stdio、7 ツール、validation、取引 receipt、proxy render）が動く。`analysisRef` は実装済み。Phase 3d で手付けラベル 5 本・4fps 解析・実音オンセット特徴・timeMap 出力時刻の音合わせ差分を作り、全行 F1 0.963、自分のキル precision 0.905 / recall 0.864。残作業は `otherFeed`/同時刻重複キル、hit と銃声の音響分離、音声正例ラベル拡充など(結果文書の一覧)
 - **Phase 4**: スマートレンダリングと書き出し並列化。
-  実測結果: [highlight-phase4-results.md](highlight-phase4-results.md)。現状: `smartRender:auto/off`、キーフレーム境界の byte-for-byte packet copy、GOP 途中カットの両端だけ再エンコードする GOP bridge、複数 sample description を使った SPS/PPS 差の表現、HW+MF software H.264 の 2 segment parallel encode（CLI は `--parallel-encode` で opt-in。子プロセス化後の再測定では 240fps 素材で serial 2.15x / parallel 1.93x と低速なため opt-in のまま）が動く。残作業は B フレーム素材のコピー、parallel/smart 出力の複数 sample description を ClipTrim 側で再入力できるようにするかどうかの判断、decode 重複を避ける並列構成、速度可変・追加音声床を含む分割。GOP bridge/単純 copy の音声は 2026-11-30 に AAC packet copy 化したが、music bed や混在再エンコードを含む場合は連続 AAC fallback が残る
+  実測結果: [highlight-phase4-results.md](highlight-phase4-results.md)。現状: `smartRender:auto/off`、キーフレーム境界の byte-for-byte packet copy、GOP 途中カットの両端だけ再エンコードする GOP bridge、B フレーム並べ替え・オープン GOP 素材の copy-safe boundary に基づく packet copy、複数 sample description を使った SPS/PPS 差の表現、HW+MF software H.264 の 2 segment parallel encode（CLI は `--parallel-encode` で opt-in。子プロセス化後の再測定では 240fps 素材で serial 2.15x / parallel 1.93x と低速なため opt-in のまま）が動く。残作業は parallel/smart 出力の複数 sample description を ClipTrim 側で再入力できるようにするかどうかの判断、decode 重複を避ける並列構成、速度可変・追加音声床を含む分割、B フレーム素材の nonzero `media_time` video edit list 対応。GOP bridge/単純 copy の音声は 2026-11-30 に AAC packet copy 化したが、music bed や混在再エンコードを含む場合は連続 AAC fallback が残る
 
 ## 備考
 

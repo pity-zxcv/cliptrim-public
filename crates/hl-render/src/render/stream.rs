@@ -50,7 +50,21 @@ fn create_stream<'a>(
     start_presentation: usize,
 ) -> Result<ClipFrameStream<'a>> {
     let target_decode = input.presentation_to_decode(start_presentation);
-    let key_decode = input.keyframe_decode_before(target_decode);
+    // Open-GOP leading pictures appear after the next random-access keyframe
+    // in decode order even though their presentation time belongs to the
+    // previous GOP. Decode-order keyframe selection would start at that next
+    // keyframe and make the leading pictures undecodable. Random access for a
+    // presentation target therefore starts at the latest keyframe whose
+    // presentation time is not after the target; frames before the target are
+    // still dropped after decoding.
+    let key_decode = input
+        .keyframe_presentation_ordinals()
+        .iter()
+        .copied()
+        .filter(|presentation| *presentation <= start_presentation as u64)
+        .max()
+        .map(|presentation| input.presentation_to_decode(presentation as usize))
+        .unwrap_or_else(|| input.keyframe_decode_before(target_decode));
     let decoder = Decoder::new(
         gpu,
         &input.codec(),
