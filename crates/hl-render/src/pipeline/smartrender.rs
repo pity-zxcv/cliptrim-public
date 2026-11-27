@@ -249,7 +249,11 @@ pub(crate) fn probe_output_profile(gpu: &Gpu, edit: &EditList, work_dir: &Path) 
         gpu,
         &probe_path,
         &Nv12EncoderSettings {
-            codec: "h264".into(),
+            codec: match output.codec {
+                hl_editlist::Codec::H264 => "h264",
+                hl_editlist::Codec::Hevc => "hevc",
+            }
+            .into(),
             width: output.width,
             height: output.height,
             fps_num: output.fps.num,
@@ -278,7 +282,11 @@ fn probe_reencode_parameters(
         gpu,
         &probe_path,
         &Nv12EncoderSettings {
-            codec: "h264".into(),
+            codec: match output.codec {
+                hl_editlist::Codec::H264 => "h264",
+                hl_editlist::Codec::Hevc => "hevc",
+            }
+            .into(),
             width: output.width,
             height: output.height,
             fps_num: output.fps.num,

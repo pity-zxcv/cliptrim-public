@@ -161,6 +161,7 @@ pub fn evaluate_smart_render(
         }
         let output_codec = match output.codec {
             Codec::H264 => "h264",
+            Codec::Hevc => "hevc",
         };
         if !probe.codec.eq_ignore_ascii_case(output_codec) {
             push_block(

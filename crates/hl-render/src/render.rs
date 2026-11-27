@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow, bail};
 use hl_editlist::{
-    AudioPolicy, Clip, EditList, EncoderKind, FrameSynthesis, Source, evaluate_effects,
+    AudioPolicy, Clip, ColorSpace, EditList, EncoderKind, FrameSynthesis, Source, evaluate_effects,
     validate_editlist, window_frame_count, window_weights,
 };
 use windows::Win32::Graphics::Direct3D11::*;
@@ -197,7 +197,11 @@ pub(crate) fn render_inner(
         &gpu,
         temp_output_path,
         &Nv12EncoderSettings {
-            codec: "h264".into(),
+            codec: match output.codec {
+                hl_editlist::Codec::H264 => "h264",
+                hl_editlist::Codec::Hevc => "hevc",
+            }
+            .into(),
             width: output.width,
             height: output.height,
             fps_num: output.fps.num,
@@ -223,6 +227,12 @@ pub(crate) fn render_inner(
         let input = inputs
             .get(&clip.source_id)
             .ok_or_else(|| anyhow!("missing probed source '{}'", clip.source_id))?;
+        let source = edit
+            .sources
+            .iter()
+            .find(|source| source.id == clip.source_id)
+            .ok_or_else(|| anyhow!("missing source '{}'", clip.source_id))?;
+        let source_color_space = effective_color_space(source, input, Some(&mut warnings));
         render_clip(
             &mut ClipRenderContext {
                 gpu: &gpu,
@@ -236,6 +246,7 @@ pub(crate) fn render_inner(
                 total_expected_frames: expected_frames,
                 base_dir: &base_dir,
                 project_lut: project_lut.clone(),
+                source_color_space,
             },
             clip,
             clip_index,
@@ -389,6 +400,7 @@ struct ClipRenderContext<'a> {
     total_expected_frames: usize,
     base_dir: &'a Path,
     project_lut: Option<LutBinding>,
+    source_color_space: ColorSpace,
 }
 
 fn render_clip(
@@ -440,6 +452,7 @@ fn render_clip(
         gpu,
         input.width,
         input.height,
+        context.source_color_space,
         clip_lut,
         context.project_lut.clone(),
     )?;
@@ -657,6 +670,27 @@ fn resolve_source_path(base_dir: &Path, source: &Source) -> PathBuf {
     resolve_path(base_dir, &source.path)
 }
 
+fn effective_color_space(
+    source: &Source,
+    input: &VideoInput,
+    mut warnings: Option<&mut Vec<String>>,
+) -> ColorSpace {
+    match input.color_space() {
+        Some(probed) => {
+            if probed != source.color_space
+                && let Some(warnings) = &mut warnings
+            {
+                warnings.push(format!(
+                    "sources['{}']: container color metadata {:?} differs from EditList {:?}; using the probed value",
+                    source.id, probed, source.color_space
+                ));
+            }
+            probed
+        }
+        None => source.color_space,
+    }
+}
+
 fn check_source_matches(
     edit: &EditList,
     source: &Source,
@@ -837,7 +871,15 @@ pub fn render_preview_frame(
         None => None,
     };
     let mut store = FrameStore::new(&gpu, input.width, input.height, CACHE_SLOTS)?;
-    let blender = Blender::new(&gpu, input.width, input.height, clip_lut, project_lut)?;
+    let source_color_space = effective_color_space(source, &input, None);
+    let blender = Blender::new(
+        &gpu,
+        input.width,
+        input.height,
+        source_color_space,
+        clip_lut,
+        project_lut,
+    )?;
     let mut converter = Nv12Converter::new(
         &gpu,
         &blender.float_texture(),

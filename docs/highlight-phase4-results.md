@@ -117,7 +117,26 @@ parallel encode の各 segment を scoped thread ではなく独立した `hl-re
 - HW/SW encoder の SPS/PPS を一致させる方法は見つけられていない。現状は複数 sample description の合法な MP4 にしている。ClipTrim の fail-closed `sample_table` は複数 `stsd` entry を読めないため、parallel 出力を再入力する workflow が必要なら別途対応が必要
 - parallel は一定速度かつ追加音声床なしに限る。speed curve、time-dependent effects、interpolation、複雑な音声床は serial fallback
 - parallel の画質は HW/SW encoder が区間ごとに切り替わる。同じ bitrate だが quantization の癖は同一ではない。seam PNG と再生可能性は確認したが、PSNR/VMAF などの定量画質比較は未実施
-- parallel encode の AMD driver crash は上記のとおり子プロセス化で回避し、結合試験の `#[ignore]` は外した。ドライバ本体の race そのものは AMD 側の不具合であり、アプリ側は process isolation で回避している。長尺実素材ベンチマークは scoped thread 実装時の値なので、子プロセス化後の性能再測定は残課題である
+- parallel encode の AMD driver crash は上記のとおり子プロセス化で回避し、結合試験の `#[ignore]` は外した。ドライバ本体の race そのものは AMD 側の不具合であり、アプリ側は process isolation で回避している。子プロセス化後の実測では parallel は 240fps 単一素材で serial より低速だった（下の 2026-11-27 追記）。なお本タスクで VideoProcessorBlt 自体を使わない deterministic NV12 converter に置き換えたため、当時の crash 経路は production render から消えている
 - smart render はキーフレーム境界限定で、GOP 途中の部分再エンコードは未実装。B フレーム並べ替え素材もコピーしない
 - smart render の音声は packet copy だが、混在時の無音/フェードをまたぐ高度な音声編集は対象外。追加音声床は parallel fallback と同様に制限される
 - 実素材の現行録画は HEVC 240fps で、H.264 60fps 出力では smart copy は構造的に効かない。60fps H.264 素材を 60fps H.264 で出す場合に効く
+
+## 2026-11-27 追記: 子プロセス parallel encode の再測定
+
+Phase 0/4 と同じ `Replay 2026-11-20 20-35-00.mp4`、240fps→60fps windowed(equal, blurAmount=1)、1440p60 H.264 CBR 36Mbps、mute で測り直した。converter は AMD Video Processor ではなく compute shader の deterministic NV12 変換。`wall` は PowerShell プロセス計測、`realtime` は renderer report。GPU counter は子 PID も拾う拡張を入れたが、CPU counter は親プロセスのみなので parallel の CPU 値は使わない。
+
+| 条件 | realtime | wall | unified video avg/max | GPU total avg |
+|---|---:|---:|---:|---:|
+| 60s serial HW | **2.042x** | **30.82s** | 86.8% / 98.7% | 92.0% |
+| 60s parallel 2seg | 1.290x | 50.04s | 59.8% / 98.9% | 64.9% |
+| 60s parallel 4seg | 1.088x | 55.87s | 40.6% / 98.9% | 44.3% |
+| full 179.683s serial HW | **2.154x** | **85.06s** | 90.8% / 99.6% | 95.4% |
+| full 179.683s parallel 2seg | 1.931x | 95.25s | 74.7% / 98.5% | 81.6% |
+
+full parallel の report 内訳は HW segment 1.736x、MF software segment 1.009x、10781 video samples、2 video sample descriptions。60s でも full でも parallel は serial を上回らず、現時点で既定化する根拠はない。原因は encode 以上に decode が支配的なことにある: 240fps 素材を各子プロセスが独立に HW decode するため、segment 数だけ unified video engine の decode 需要が増える。HW encoder の仕事を software へ逃がしても、serial ですでに 90% 前後へ達している decode/encode 共有エンジンに重複 decode を追加する構造では効かない。並列化が有効になるには decode の共有、または低 fps/軽い decode 素材といった条件が必要である。
+
+測定中に full source end で parallel split の sourceRange が丸め誤差により 0.000333s だけ素材長を超えて validation に落ちる不具合を見つけ、最終 segment の端点を元クリップの exact rational end に揃える修正と regression test を追加した。
+
+成果物は `%LOCALAPPDATA%\ClipTrim-dev-artifacts\color-hevc-parallel\` の `serial-60s*`、`parallel2-60s*`、`parallel4-60s*`、`serial-full*`、`parallel2-full*`。`measure-one.ps1` は子 PID を GPU counter に含めるよう複製・拡張したもので、CPU は親プロセスのみという caveat が残る。
+
