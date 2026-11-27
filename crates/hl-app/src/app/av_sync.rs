@@ -1,11 +1,80 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::time::Instant;
 
 use hl_editlist::{AudioPolicy, EncoderKind, OutputTransfer};
 use hl_render::preview_playback::PlaybackPreviewQuality;
 
 use super::playback::{PlaybackWorkerParams, run_playback_worker};
+use crate::preview_audio::PlaybackSyncControl;
+
+fn present_sync_log_path() -> Option<PathBuf> {
+    std::env::var_os("HL_PRESENT_AV_SYNC_LOG").map(PathBuf::from)
+}
+
+pub(super) fn reset_present_sync_log() {
+    let Some(path) = present_sync_log_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(
+        path,
+        "frame,video_position,audio_position_at_present,diff_seconds,diff_output_frames,emit_to_present_ms,audio_delay_ms
+",
+    );
+}
+
+pub(super) fn present_diff_seconds(
+    measurement: &super::PresentSyncMeasurement,
+    presented_at: Instant,
+) -> f64 {
+    let audio_position = measurement.audio_position
+        + presented_at
+            .duration_since(measurement.audio_sampled_at)
+            .as_secs_f64();
+    measurement.output_time - audio_position
+}
+
+pub(super) fn record_present_sync_measurement(
+    measurement: super::PresentSyncMeasurement,
+    presented_at: Instant,
+    audio_delay_seconds: f64,
+) {
+    let Some(path) = present_sync_log_path() else {
+        return;
+    };
+    let audio_position = measurement.audio_position
+        + presented_at
+            .duration_since(measurement.audio_sampled_at)
+            .as_secs_f64();
+    let diff = measurement.output_time - audio_position;
+    let emit_to_present_ms = presented_at
+        .duration_since(measurement.emitted_at)
+        .as_secs_f64()
+        * 1000.0;
+    let line = format!(
+        "{},{:.6},{:.6},{:.6},{:.3},{:.3},{:.3}
+",
+        measurement.timeline_frame,
+        measurement.output_time,
+        audio_position,
+        diff,
+        diff * measurement.output_fps,
+        emit_to_present_ms,
+        audio_delay_seconds * 1000.0
+    );
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        use std::io::Write;
+        let _ = file.write_all(line.as_bytes());
+    }
+}
 
 /// Run the realtime playback worker against a deterministic synthetic AV clip
 /// and return the opt-in AV sync measurement metadata. This is development
@@ -115,6 +184,7 @@ pub fn measure_preview_av_sync(root: &Path) -> anyhow::Result<String> {
         prefetch: false,
         generation: 1,
         stop,
+        sync_control: Arc::new(PlaybackSyncControl::new()),
         tx,
         av_sync_log_path: Some(log.clone()),
     };

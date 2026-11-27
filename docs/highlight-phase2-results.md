@@ -342,9 +342,23 @@ clip 境界 bench は output 2 秒で 1.0x→0.5x へ切り替わる 2 clip Edit
 
 証拠は `%LOCALAPPDATA%/ClipTrim-dev-artifacts/preview-finishing/`。主なファイルは `waveform-measure.json`、`boundary-before.csv`、`boundary-after.csv`、`present-av-sync.csv`、`present-av-sync-summary.json`、`playback-stats.txt`。
 
+## 2026-11-30 present 遅延の adaptive 補正
+
+### 実装
+
+fixed lead は採用せず、GPUI `on_next_frame` proxy で得た handoff→present 遅延を playback 開始 1 秒後から EMA(alpha 0.15)で推定するようにした。推定値は映像 clock を前倒しするのではなく、CPAL 側で timeline 参照位置を引く adjustable audio delay として適用する。これにより補正のために decoder/compositor を realtime より前へ走らせず、240fps 素材で decoder が恒久に追いつかなくなる問題を避ける。補正量は 0 から 6 秒かけて ramp-in し、6 秒後は present 時点の A/V error を小さい gain(0.03)で閉ループ補正する。100ms を超える handoff は steady latency ではなく UI frame starvation/backlog とみなし、推定へ入れない。映像 frame index は従来の floor ではなく nearest output frame へ丸め、frame quantization を ±0.5 frame へ寄せる。
+
+### 測定
+
+補正なしの既存測定は 196 sample で平均 **-2.964 output frame**・中央値 **-2.916**・最大絶対値 **4.943 frame**、handoff→present proxy 平均 **47.267ms** だった。adaptive audio delay 後は同じ 1.0x→0.5x boundary EditListで、`present-av-sync-final3.csv` の 6 秒以降 117 sample が平均 **+0.090 frame**・中央値 **+0.068**・最大絶対値 **1.245 frame**、7 秒以降 87 sample が平均 **+0.026 frame**・中央値 **+0.048**・最大絶対値 **1.188 frame** だった。handoff→present proxy 平均は 6 秒以降 **45.848ms**、audio delay 平均は **41.308ms**。大多数は ±1 frame へ入ったが、present cadence が 1–2 frame 飛んだ少数 sample（6 秒以降 7/117）が最大値を押し上げ、厳密な全 sample ±1 frame には届かなかった。
+
+再生開始・速度変化・clip 境界を含む同じ run では、開始直後 60fps、2–3 秒付近の 240fps decode 負荷で一時 41fps へ落ち、その後 57–60fpsへ戻った。adaptive video lead で見られた恒久 stall はなくなった。`--seek 3 --play` でも 60fps 付近で開始し、8 秒 run で skipped は 1 frame だけだった。なお `on_next_frame` proxy 自体の starvation は補正できないため、生 CSV の最大値には present proxy のジッタが残る。
+
+証拠は `present-av-sync-final3.csv`、`present-av-sync-final3-summary.json`、`playback-stats-final3.txt`、`present-av-sync-seek.csv`、`playback-stats-seek.txt`。
+
 ### 残作業
 
-- present proxy で見えた約 3 frame の表示遅延に対し、測定値を使った安全な adaptive lead を入れる。固定 45ms lead は未検証で再生不能になったため採用しなかった
+- present callback の phase jitter/starvation を抑える。固定または adaptive delay だけでは、handoff→present が 1–2 output frame 変動する sample を全て ±1 frame へ入れられない。scanout phase に emission を合わせるか、DComposition/DXGI present timestamp で実位相を測る必要がある
 - `on_next_frame` は実 scanout ではない。DComposition/DXGI present timestamp または共有テクスチャ経路での end-to-end 計測が必要
 - COM 非 Send の unsafe 所有権移転は multithread protected device と単一所有権を前提にしている。より厳密には dedicated MF apartment/thread 構成へ寄せる余地がある
 

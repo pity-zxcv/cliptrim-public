@@ -35,7 +35,9 @@ mod panels;
 mod playback;
 mod view;
 
+use crate::preview_audio::PlaybackSyncControl;
 pub use av_sync::measure_preview_av_sync;
+use av_sync::{present_diff_seconds, record_present_sync_measurement, reset_present_sync_log};
 use playback::{PlaybackWorkerParams, playback_worker};
 
 #[derive(Clone, Debug, Default)]
@@ -177,7 +179,7 @@ struct PlaybackFramePayload {
 }
 
 #[derive(Clone, Copy)]
-struct PresentSyncMeasurement {
+pub(super) struct PresentSyncMeasurement {
     timeline_frame: usize,
     output_time: f64,
     output_fps: f64,
@@ -263,6 +265,8 @@ pub struct HlAppView {
     playback_fps: f64,
     playback_skipped_frames: usize,
     present_measurement_pending: Option<PresentSyncMeasurement>,
+    playback_sync_control: Arc<PlaybackSyncControl>,
+    playback_started_at: Option<Instant>,
     playback_error: Option<String>,
     playback_audio_error: Option<String>,
     export: Option<ExportState>,
@@ -365,6 +369,8 @@ impl HlAppView {
             playback_fps: 0.0,
             playback_skipped_frames: 0,
             present_measurement_pending: None,
+            playback_sync_control: Arc::new(PlaybackSyncControl::new()),
+            playback_started_at: None,
             playback_error: None,
             playback_audio_error: None,
             export: None,
@@ -875,9 +881,8 @@ impl HlAppView {
                 match result {
                     Ok(payload) => {
                         record_playback_stats(&payload);
-                        if present_sync_log_path().is_some()
-                            && let (Some(audio_position), Some(audio_sampled_at)) =
-                                (payload.audio_position, payload.audio_sampled_at)
+                        if let (Some(audio_position), Some(audio_sampled_at)) =
+                            (payload.audio_position, payload.audio_sampled_at)
                         {
                             self.present_measurement_pending = Some(PresentSyncMeasurement {
                                 timeline_frame: payload.timeline_frame,
@@ -982,6 +987,7 @@ impl HlAppView {
     fn stop_playback(&mut self) {
         self.playing = false;
         self.playback_generation += 1;
+        self.playback_started_at = None;
         if let Some(stop) = self.playback_stop.take() {
             stop.store(true, Ordering::Relaxed);
         }
@@ -1010,6 +1016,9 @@ impl HlAppView {
         };
         let prefetch = self.playback_prefetch;
         let stop = Arc::new(AtomicBool::new(false));
+        let sync_control = Arc::new(PlaybackSyncControl::new());
+        self.playback_sync_control = sync_control.clone();
+        self.playback_started_at = Some(Instant::now());
         self.playback_stop = Some(stop.clone());
         self.playing = true;
         self.preview_error = None;
@@ -1029,6 +1038,7 @@ impl HlAppView {
                 prefetch,
                 generation,
                 stop,
+                sync_control,
                 tx,
                 av_sync_log_path: None,
             });
@@ -1806,57 +1816,6 @@ impl HlAppView {
     }
 }
 
-fn present_sync_log_path() -> Option<PathBuf> {
-    std::env::var_os("HL_PRESENT_AV_SYNC_LOG").map(PathBuf::from)
-}
-
-fn reset_present_sync_log() {
-    let Some(path) = present_sync_log_path() else {
-        return;
-    };
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let _ = std::fs::write(
-        path,
-        "frame,video_position,audio_position_at_present,diff_seconds,diff_output_frames,emit_to_present_ms
-",
-    );
-}
-
-fn record_present_sync_measurement(measurement: PresentSyncMeasurement, presented_at: Instant) {
-    let Some(path) = present_sync_log_path() else {
-        return;
-    };
-    let audio_position = measurement.audio_position
-        + presented_at
-            .duration_since(measurement.audio_sampled_at)
-            .as_secs_f64();
-    let diff = measurement.output_time - audio_position;
-    let emit_to_present_ms = presented_at
-        .duration_since(measurement.emitted_at)
-        .as_secs_f64()
-        * 1000.0;
-    let line = format!(
-        "{},{:.6},{:.6},{:.6},{:.3},{:.3}
-",
-        measurement.timeline_frame,
-        measurement.output_time,
-        audio_position,
-        diff,
-        diff * measurement.output_fps,
-        emit_to_present_ms
-    );
-    if let Ok(mut file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-    {
-        use std::io::Write;
-        let _ = file.write_all(line.as_bytes());
-    }
-}
-
 fn record_playback_stats(payload: &PlaybackFramePayload) {
     if !payload.timeline_frame.is_multiple_of(30) {
         return;
@@ -1890,8 +1849,32 @@ impl Render for HlAppView {
             let _ = window.drop_image(img);
         }
         if let Some(measurement) = self.present_measurement_pending.take() {
+            let sync_control = self.playback_sync_control.clone();
+            let playback_elapsed = self
+                .playback_started_at
+                .map(|started| started.elapsed())
+                .unwrap_or_default();
+            // The first frame carries decoder/UI pipeline startup latency that
+            // is not part of the steady handoff-to-present delay. Keep the
+            // correction at zero through it, then estimate the delay with an EMA.
+            let observe_sync = playback_elapsed >= Duration::from_secs(1);
+            let correct_error = playback_elapsed >= Duration::from_secs(6);
             window.on_next_frame(move |_, _| {
-                record_present_sync_measurement(measurement, Instant::now());
+                let presented_at = Instant::now();
+                if observe_sync {
+                    sync_control.observe_present_measurement(
+                        presented_at
+                            .duration_since(measurement.emitted_at)
+                            .as_secs_f64(),
+                        present_diff_seconds(&measurement, presented_at),
+                        correct_error,
+                    );
+                }
+                record_present_sync_measurement(
+                    measurement,
+                    presented_at,
+                    sync_control.lead_seconds(),
+                );
             });
         }
         if !self.preview_pending.is_empty() {

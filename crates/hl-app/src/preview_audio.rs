@@ -4,6 +4,7 @@
 //! module only schedules that PCM on the default output device and converts
 //! sample rate/channels at the device boundary.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -11,10 +12,80 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, Sample, SampleFormat, SizedSample, Stream, StreamConfig};
 use hl_render::audio::{AUDIO_SAMPLE_RATE, AudioTimeline};
 
+/// Shared adaptive estimate of the handoff-to-present delay, in nanoseconds.
+/// The audio callback uses this as a slowly ramped output delay; unlike leading
+/// the video clock, changing this estimate does not make the decoder run ahead.
+pub struct PlaybackSyncControl {
+    present_delay_ns: AtomicU64,
+    adaptive_disabled: bool,
+}
+
+impl PlaybackSyncControl {
+    const MAX_DELAY_SECONDS: f64 = 0.100;
+    const ERROR_GAIN: f64 = 0.03;
+    const DELAY_EMA_ALPHA: f64 = 0.15;
+
+    pub(crate) fn new() -> Self {
+        Self {
+            present_delay_ns: AtomicU64::new(0),
+            adaptive_disabled: std::env::var_os("HL_DISABLE_PRESENT_ADAPTIVE").is_some(),
+        }
+    }
+
+    pub(crate) fn observe_present_measurement(
+        &self,
+        delay_seconds: f64,
+        diff_seconds: f64,
+        correct_error: bool,
+    ) {
+        if !delay_seconds.is_finite()
+            || delay_seconds < 0.0
+            || delay_seconds > Self::MAX_DELAY_SECONDS
+            || !diff_seconds.is_finite()
+        {
+            // A much longer handoff means the UI skipped/starved the frame
+            // rather than presenting it after the steady display latency.
+            // Feeding that one-off backlog into the controller only winds the
+            // audio delay up after the hitch itself has already passed.
+            return;
+        }
+        let current = self.lead_seconds();
+        let next = if correct_error {
+            // After startup the closed-loop A/V error chooses the sign. Keeping
+            // the raw latency EMA active here pulls the delay toward the mean
+            // of the quantized present cadence even when observed frame error
+            // says the delay is already too large.
+            current - diff_seconds * Self::ERROR_GAIN
+        } else if current == 0.0 {
+            delay_seconds
+        } else {
+            current + (delay_seconds - current) * Self::DELAY_EMA_ALPHA
+        };
+        let next = next.clamp(0.0, Self::MAX_DELAY_SECONDS);
+        self.present_delay_ns
+            .store((next * 1_000_000_000.0).round() as u64, Ordering::Relaxed);
+    }
+
+    pub(crate) fn lead_seconds(&self) -> f64 {
+        self.present_delay_ns.load(Ordering::Relaxed) as f64 / 1_000_000_000.0
+    }
+
+    /// Delay for a stream that has been running for `elapsed` seconds. The
+    /// correction starts at zero and converges over six seconds, so enabling it
+    /// does not repeat or skip an audible chunk at playback start or after a seek.
+    pub(crate) fn delay_seconds_at_elapsed(&self, elapsed: f64) -> f64 {
+        if self.adaptive_disabled {
+            return 0.0;
+        }
+        self.lead_seconds() * (elapsed / 6.0).clamp(0.0, 1.0)
+    }
+}
+
 pub struct PreviewAudioPlayer {
     _stream: Stream,
     error: Arc<Mutex<Option<String>>>,
     clock: Arc<Mutex<Option<AudioClockSnapshot>>>,
+    sync_control: Arc<PlaybackSyncControl>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -27,7 +98,11 @@ struct AudioClockSnapshot {
 }
 
 impl PreviewAudioPlayer {
-    pub fn start(timeline: Arc<AudioTimeline>, start_seconds: f64) -> Result<Self, String> {
+    pub(crate) fn start(
+        timeline: Arc<AudioTimeline>,
+        start_seconds: f64,
+        sync_control: Arc<PlaybackSyncControl>,
+    ) -> Result<Self, String> {
         let host = cpal::default_host();
         let device = host
             .default_output_device()
@@ -44,6 +119,7 @@ impl PreviewAudioPlayer {
                 &stream_config,
                 timeline,
                 start_seconds,
+                sync_control.clone(),
                 error.clone(),
                 clock.clone(),
             ),
@@ -52,6 +128,7 @@ impl PreviewAudioPlayer {
                 &stream_config,
                 timeline,
                 start_seconds,
+                sync_control.clone(),
                 error.clone(),
                 clock.clone(),
             ),
@@ -60,6 +137,7 @@ impl PreviewAudioPlayer {
                 &stream_config,
                 timeline,
                 start_seconds,
+                sync_control.clone(),
                 error.clone(),
                 clock.clone(),
             ),
@@ -72,6 +150,7 @@ impl PreviewAudioPlayer {
             _stream: stream,
             error,
             clock,
+            sync_control,
         })
     }
 
@@ -92,7 +171,8 @@ impl PreviewAudioPlayer {
             .saturating_sub(snapshot.playback_delay);
         let frame =
             snapshot.first_frame as f64 + since_playback.as_secs_f64() * snapshot.output_rate;
-        Some(snapshot.start_seconds + frame / snapshot.output_rate)
+        let elapsed = frame / snapshot.output_rate;
+        Some(snapshot.start_seconds + elapsed - self.sync_control.delay_seconds_at_elapsed(elapsed))
     }
 
     /// First callback host time and the delay after that callback when its
@@ -110,6 +190,7 @@ fn build_stream<T>(
     config: &StreamConfig,
     timeline: Arc<AudioTimeline>,
     start_seconds: f64,
+    sync_control: Arc<PlaybackSyncControl>,
     error: Arc<Mutex<Option<String>>>,
     clock: Arc<Mutex<Option<AudioClockSnapshot>>>,
 ) -> Result<Stream, String>
@@ -154,6 +235,7 @@ where
                     output_rate,
                     &timeline,
                     start_seconds,
+                    &sync_control,
                     &mut output_frame,
                 );
             },
@@ -169,6 +251,7 @@ fn fill_output<T>(
     output_rate: f64,
     timeline: &AudioTimeline,
     start_seconds: f64,
+    sync_control: &PlaybackSyncControl,
     output_frame: &mut u64,
 ) where
     T: Sample + FromSample<f32>,
@@ -176,7 +259,9 @@ fn fill_output<T>(
     let channels = channels.max(1);
     for frame in output.chunks_mut(channels) {
         let output_seconds = *output_frame as f64 / output_rate;
-        let source_position = (start_seconds + output_seconds) * AUDIO_SAMPLE_RATE as f64;
+        let source_position = (start_seconds + output_seconds
+            - sync_control.delay_seconds_at_elapsed(output_seconds))
+            * AUDIO_SAMPLE_RATE as f64;
         let (left, right) = sample_stereo(timeline, source_position);
         for (channel, sample) in frame.iter_mut().enumerate() {
             let value = match channel {
@@ -234,5 +319,29 @@ mod tests {
         let (left, right) = sample_stereo(&timeline, 0.5);
         assert!((left - 0.5).abs() < 0.01);
         assert!((right - 0.5).abs() < 0.01);
+    }
+
+    #[test]
+    fn adaptive_delay_ramps_in_and_rejects_present_backlog() {
+        let control = PlaybackSyncControl::new();
+        control.observe_present_measurement(0.040, -0.040, false);
+        assert!((control.lead_seconds() - 0.040).abs() < 1e-9);
+        assert_eq!(control.delay_seconds_at_elapsed(0.0), 0.0);
+        assert!((control.delay_seconds_at_elapsed(3.0) - 0.020).abs() < 1e-3);
+        assert!((control.delay_seconds_at_elapsed(6.0) - 0.040).abs() < 1e-9);
+
+        control.observe_present_measurement(0.400, -0.400, true);
+        assert!((control.lead_seconds() - 0.040).abs() < 1e-9);
+    }
+
+    #[test]
+    fn adaptive_delay_estimates_latency_with_ema_before_error_correction() {
+        let control = PlaybackSyncControl::new();
+        control.observe_present_measurement(0.040, -0.040, false);
+        control.observe_present_measurement(0.050, -0.040, false);
+        assert!((control.lead_seconds() - 0.0415).abs() < 1e-9);
+
+        control.observe_present_measurement(0.050, 0.010, true);
+        assert!((control.lead_seconds() - 0.0412).abs() < 1e-9);
     }
 }

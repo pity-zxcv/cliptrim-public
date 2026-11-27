@@ -8,10 +8,11 @@ use hl_render::preview_playback::{
     build_preview_audio_timeline,
 };
 
-use crate::preview_audio::PreviewAudioPlayer;
+use crate::preview_audio::{PlaybackSyncControl, PreviewAudioPlayer};
 
 use super::{PlaybackFramePayload, WorkEvent};
-
+/// Shared estimate of the GPUI handoff-to-present delay. The audio callback
+/// applies it as a gradually ramped delay; the UI writes it from frame callbacks.
 pub(crate) struct PlaybackWorkerParams {
     pub(crate) edit_json: String,
     pub(crate) base: PathBuf,
@@ -20,6 +21,7 @@ pub(crate) struct PlaybackWorkerParams {
     pub(crate) prefetch: bool,
     pub(crate) generation: u64,
     pub(crate) stop: Arc<AtomicBool>,
+    pub(crate) sync_control: Arc<PlaybackSyncControl>,
     pub(crate) tx: async_channel::Sender<WorkEvent>,
     pub(crate) av_sync_log_path: Option<PathBuf>,
 }
@@ -138,6 +140,7 @@ pub(crate) fn run_playback_worker(params: &PlaybackWorkerParams) -> anyhow::Resu
         prefetch,
         generation,
         stop,
+        sync_control,
         tx,
         av_sync_log_path,
     } = params;
@@ -215,7 +218,11 @@ pub(crate) fn run_playback_worker(params: &PlaybackWorkerParams) -> anyhow::Resu
                     Ok(Some(timeline)) => {
                         audio_mix_wait_seconds = sync_started.elapsed().as_secs_f64();
                         let device_started = Instant::now();
-                        match PreviewAudioPlayer::start(Arc::new(timeline), start_time) {
+                        match PreviewAudioPlayer::start(
+                            Arc::new(timeline),
+                            start_time,
+                            sync_control.clone(),
+                        ) {
                             Ok(player) => {
                                 let callback_deadline = Instant::now() + Duration::from_secs(2);
                                 while player.playback_timing().is_none()
@@ -312,7 +319,11 @@ pub(crate) fn run_playback_worker(params: &PlaybackWorkerParams) -> anyhow::Resu
                     match result {
                         Ok(Some(timeline)) => {
                             let position = start_time + started.elapsed().as_secs_f64();
-                            match PreviewAudioPlayer::start(Arc::new(timeline), position) {
+                            match PreviewAudioPlayer::start(
+                                Arc::new(timeline),
+                                position,
+                                sync_control.clone(),
+                            ) {
                                 Ok(player) => {
                                     audio_player = Some(player);
                                     let _ = tx.send_blocking(WorkEvent::PlaybackAudio {
@@ -356,7 +367,7 @@ pub(crate) fn run_playback_worker(params: &PlaybackWorkerParams) -> anyhow::Resu
             audio_startup_seconds = Some(started.elapsed().as_secs_f64());
         }
         let elapsed = started.elapsed().as_secs_f64();
-        let target = start_frame + (elapsed * fps).floor() as usize;
+        let target = start_frame + (elapsed * fps + 0.5).floor() as usize;
         if target >= total_frames {
             break;
         }
@@ -397,7 +408,9 @@ pub(crate) fn run_playback_worker(params: &PlaybackWorkerParams) -> anyhow::Resu
 
         if renderer.next_output_frame() < target {
             match renderer.skip_next()? {
-                Some(_) => skipped_frames += 1,
+                Some(_) => {
+                    skipped_frames += 1;
+                }
                 None => return Ok(()),
             }
             continue;
@@ -410,8 +423,8 @@ pub(crate) fn run_playback_worker(params: &PlaybackWorkerParams) -> anyhow::Resu
             // output clock advanced while this frame was being composited,
             // discard it instead of presenting late video behind the audio
             // clock; the skip path below will catch the decoder up.
-            let current_target =
-                start_frame + (started.elapsed().as_secs_f64() * fps).floor() as usize;
+            let current_elapsed = started.elapsed().as_secs_f64();
+            let current_target = start_frame + (current_elapsed * fps + 0.5).floor() as usize;
             if frame.timeline_frame < current_target {
                 skipped_frames += 1;
                 continue;
