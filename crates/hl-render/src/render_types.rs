@@ -4,9 +4,9 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use hl_editlist::{Clip, RationalRate, SmartRenderEvaluation};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RenderOptions {
     pub frames_png_dir: Option<PathBuf>,
     pub png_every: usize,
@@ -25,6 +25,11 @@ pub struct RenderOptions {
     /// split boundary, but never across the true edit boundary.
     #[doc(hidden)]
     pub parallel_tap_source_ranges: HashMap<String, (f64, f64)>,
+    /// Executable used for process-isolated parallel child renders. Library
+    /// consumers normally leave this empty; the CLI and cargo integration tests
+    /// resolve the hl-render binary automatically.
+    #[doc(hidden)]
+    pub parallel_child_exe: Option<PathBuf>,
 }
 
 impl Default for RenderOptions {
@@ -37,11 +42,12 @@ impl Default for RenderOptions {
             parallel_encode: false,
             parallel_segments: 2,
             parallel_tap_source_ranges: HashMap::new(),
+            parallel_child_exe: None,
         }
     }
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RenderReport {
     pub output_path: String,
     pub frames: usize,
@@ -59,7 +65,7 @@ pub struct RenderReport {
     pub smart_render: Option<SmartRenderEvaluation>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ParallelRenderReport {
     pub segments: usize,
     pub segment_realtime_multipliers: Vec<f64>,

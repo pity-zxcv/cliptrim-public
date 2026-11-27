@@ -166,7 +166,6 @@ fn ffprobe_max_audio_timestamp_gap(path: &Path) -> i64 {
 }
 
 #[test]
-#[ignore = "parallel encode is opt-in; this test hits a rare AMD/MF STATUS_ACCESS_VIOLATION (~1 in 4 runs, root cause open). Run manually: cargo test -p hl-render --test render_parallel -- --ignored"]
 fn parallel_encode_concatenates_all_frames_in_order_and_keeps_audio_continuous() {
     let _guard = gpu_test_lock().lock().unwrap();
     let dir = test_dir("parallel");
@@ -182,6 +181,7 @@ fn parallel_encode_concatenates_all_frames_in_order_and_keeps_audio_continuous()
         &RenderOptions {
             parallel_encode: true,
             parallel_segments: 2,
+            parallel_child_exe: option_env!("CARGO_BIN_EXE_hl-render").map(PathBuf::from),
             output_size_override: Some((320, 192)),
             ..RenderOptions::default()
         },

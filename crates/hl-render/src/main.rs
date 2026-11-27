@@ -29,21 +29,26 @@ struct Args {
     /// Number of timeline segments used with --parallel-encode.
     #[arg(long, default_value_t = 2)]
     parallel_segments: usize,
+    /// Internal serialized RenderOptions used by process-isolated parallel child renders.
+    #[arg(long, hide = true)]
+    render_options_json: Option<PathBuf>,
 }
 
 fn main() -> Result<()> {
     let args = Args::parse();
-    let report = render_editlist(
-        &args.editlist,
-        &args.output,
-        &RenderOptions {
-            frames_png_dir: args.frames_png,
+    let options = if let Some(path) = &args.render_options_json {
+        let text = std::fs::read_to_string(path)?;
+        serde_json::from_str(&text)?
+    } else {
+        RenderOptions {
+            frames_png_dir: args.frames_png.clone(),
             png_every: args.every,
             parallel_encode: args.parallel_encode && !args.no_parallel_encode,
             parallel_segments: args.parallel_segments,
             ..RenderOptions::default()
-        },
-    )?;
+        }
+    };
+    let report = render_editlist(&args.editlist, &args.output, &options)?;
     println!("output: {}", report.output_path);
     println!(
         "frames: {} ({:.3}s at {:.3}fps)",

@@ -1,5 +1,7 @@
 use std::collections::HashMap;
-use std::path::Path;
+use std::fs::File;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
@@ -116,56 +118,97 @@ pub(crate) fn render_parallel_inner(
         };
         let edit_path = work_dir.join(format!("segment-{segment}.json"));
         let output_path = work_dir.join(format!("segment-{segment}.mp4"));
+        let options_path = work_dir.join(format!("segment-{segment}.options.json"));
         std::fs::write(&edit_path, serde_json::to_string_pretty(&segment_edit)?)?;
         let mut child_options = options.clone();
         child_options.parallel_encode = false;
         child_options.frames_png_dir = None;
         child_options.parallel_tap_source_ranges = tap_source_ranges;
-        segment_jobs.push((edit_path, output_path, child_options));
+        std::fs::write(&options_path, serde_json::to_string_pretty(&child_options)?)?;
+        segment_jobs.push((edit_path, output_path, options_path));
     }
 
-    let mut results: Vec<Result<RenderReport>> = Vec::new();
-    let completed_frames = Arc::new(AtomicUsize::new(0));
-    std::thread::scope(|scope| {
-        let mut handles = Vec::new();
-        for (edit_path, output_path, child_options) in &segment_jobs {
-            let child_options = child_options.clone();
-            let child_progress = progress.as_ref().map(|callback| {
-                let callback = callback.clone();
-                let completed_frames = completed_frames.clone();
-                let child_previous = Arc::new(AtomicUsize::new(0));
-                Arc::new(move |done, _expected| {
-                    let previous = child_previous.swap(done, Ordering::Relaxed);
-                    let delta = done.saturating_sub(previous);
-                    if delta > 0 {
-                        let total = completed_frames.fetch_add(delta, Ordering::Relaxed) + delta;
-                        callback(total, total_frames);
-                    }
-                }) as RenderProgressCallback
-            });
-            handles.push(scope.spawn(move || {
-                serial_render(
-                    edit_path,
-                    output_path,
-                    output_path,
-                    &child_options,
-                    child_progress,
-                )
-            }));
+    // AMD's current user-mode driver keeps video-processor interpolation data in
+    // process-global state. Two in-process renderers overlap in that state and
+    // one eventually reads a null table in VideoProcessorBlt. Isolate each
+    // encode segment in its own process; the segments still run concurrently,
+    // but every process has only one video-processor pipeline.
+    let child_exe = parallel_child_exe(options)?;
+    let mut children = Vec::new();
+    let mut spawn_failure = None;
+    for (segment, (edit_path, output_path, options_path)) in segment_jobs.iter().enumerate() {
+        let stdout_path = work_dir.join(format!("segment-{segment}.stdout.txt"));
+        let stderr_path = work_dir.join(format!("segment-{segment}.stderr.txt"));
+        let spawn = (|| -> Result<_> {
+            let stdout = File::create(&stdout_path)
+                .with_context(|| format!("create {}", stdout_path.display()))?;
+            let stderr = File::create(&stderr_path)
+                .with_context(|| format!("create {}", stderr_path.display()))?;
+            Command::new(&child_exe)
+                .arg(edit_path)
+                .arg("--output")
+                .arg(output_path)
+                .arg("--render-options-json")
+                .arg(options_path)
+                .stdout(stdout)
+                .stderr(stderr)
+                .spawn()
+                .with_context(|| format!("spawn {}", child_exe.display()))
+        })();
+        match spawn {
+            Ok(child) => children.push((segment, child, stdout_path, stderr_path)),
+            Err(error) => {
+                spawn_failure = Some(error);
+                break;
+            }
         }
-        for handle in handles {
-            results.push(
-                handle
-                    .join()
-                    .map_err(|_| anyhow!("parallel render worker panicked"))?,
-            );
-        }
-        Ok::<(), anyhow::Error>(())
-    })?;
-    let mut child_reports = Vec::new();
-    for result in results {
-        child_reports.push(result?);
     }
+    if let Some(error) = spawn_failure {
+        for (_, mut child, _, _) in children {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        return Err(error).context("spawn process-isolated parallel segment renderer");
+    }
+
+    let completed_frames = Arc::new(AtomicUsize::new(0));
+    let mut indexed_reports = Vec::new();
+    let mut failures = Vec::new();
+    for (segment, mut child, stdout_path, stderr_path) in children {
+        let status = child
+            .wait()
+            .with_context(|| format!("wait for parallel segment {segment}"))?;
+        let stdout = std::fs::read_to_string(&stdout_path).unwrap_or_default();
+        let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+        if !status.success() {
+            failures.push(format!(
+                "segment {segment} exited with {status}: {}",
+                stderr.trim()
+            ));
+            continue;
+        }
+        match parse_child_report(&stdout) {
+            Ok(report) => {
+                let total =
+                    completed_frames.fetch_add(report.frames, Ordering::Relaxed) + report.frames;
+                if let Some(callback) = progress.as_ref() {
+                    callback(total, total_frames);
+                }
+                indexed_reports.push((segment, report));
+            }
+            Err(error) => failures.push(format!(
+                "segment {segment} did not produce a render report: {error:#}"
+            )),
+        }
+    }
+    if !failures.is_empty() {
+        bail!("parallel child render failed:\n{}", failures.join("\n"));
+    }
+    indexed_reports.sort_by_key(|(segment, _)| *segment);
+    let child_reports: Vec<RenderReport> = indexed_reports
+        .into_iter()
+        .map(|(_, report)| report)
+        .collect();
 
     let inputs = segment_jobs
         .iter()
@@ -192,6 +235,11 @@ pub(crate) fn render_parallel_inner(
     }
     for (edit_path, _, _) in &segment_jobs {
         let _ = std::fs::remove_file(edit_path);
+    }
+    for segment in 0..segment_count {
+        let _ = std::fs::remove_file(work_dir.join(format!("segment-{segment}.options.json")));
+        let _ = std::fs::remove_file(work_dir.join(format!("segment-{segment}.stdout.txt")));
+        let _ = std::fs::remove_file(work_dir.join(format!("segment-{segment}.stderr.txt")));
     }
     let _ = std::fs::remove_dir(&work_dir);
 
@@ -234,6 +282,43 @@ pub(crate) fn render_parallel_inner(
             video_sample_descriptions: mux.video_sample_descriptions,
         }),
     })
+}
+
+fn parse_child_report(stdout: &str) -> Result<RenderReport> {
+    let json = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("report-json: "))
+        .ok_or_else(|| anyhow!("child stdout has no report-json line"))?;
+    serde_json::from_str(json).context("parse child render report")
+}
+
+fn parallel_child_exe(options: &RenderOptions) -> Result<PathBuf> {
+    if let Some(path) = &options.parallel_child_exe {
+        if path.is_file() {
+            return Ok(path.clone());
+        }
+        bail!(
+            "configured parallel child renderer does not exist: {}",
+            path.display()
+        );
+    }
+    let current = std::env::current_exe().context("resolve current executable")?;
+    if current.file_stem().and_then(|s| s.to_str()) == Some("hl-render") {
+        return Ok(current);
+    }
+    let sibling = current
+        .parent()
+        .and_then(|deps| deps.parent())
+        .map(|target| target.join(format!("hl-render{}", std::env::consts::EXE_SUFFIX)));
+    if let Some(sibling) = sibling
+        && sibling.is_file()
+    {
+        return Ok(sibling);
+    }
+    bail!(
+        "could not locate the hl-render executable for process-isolated parallel encode (current executable: {})",
+        current.display()
+    )
 }
 
 fn unsupported_reason(edit: &EditList) -> Option<&'static str> {

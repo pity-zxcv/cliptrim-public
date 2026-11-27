@@ -30,7 +30,7 @@ Phase 4 として、キーフレーム境界限定のスマートレンダリン
 
 - `--parallel-encode --parallel-segments N` を追加した。hl-render CLI では既定 OFF（`--parallel-encode` で有効、2 segment）。埋め込み用の `RenderOptions::default()` は複数 sample description の再入力制限があるため conservative に OFF のままにした
 - 対応するのは speed が一定で、time-dependent effects / interpolation / 追加音声床を含まないタイムライン。それ以外は通常の serial renderer へフォールバックする
-- 分割は出力フレーム単位で行い、60fps では AAC 1024 sample / 48kHz と整合する 32 フレーム境界へ丸める。偶数 segment を HW、奇数 segment を MF software H.264 に割り当て、scoped thread で同時に書き出す
+- 分割は出力フレーム単位で行い、60fps では AAC 1024 sample / 48kHz と整合する 32 フレーム境界へ丸める。偶数 segment を HW、奇数 segment を MF software H.264 に割り当て、独立した `hl-render` 子プロセスで同時に書き出す（後述の AMD ドライバ crash 対策で、当初の scoped thread から変更）
 - 各 segment を同じ解像度・fps・bitrateで独立にエンコードし、最後は packet level で連結する。独立 encoder の segment 先頭にはその segment の SPS/PPS を挿入する。HW/SW の parameter set は一致しないため、現状は 2 つの video sample description を持つ合法な MP4 になる
 - windowed/blend2 が人工分割境界をまたいでクランプされないよう、分割後も元クリップの true edit boundary を保持し、必要な lookback だけデコード起点を前へ広げる。これを直す前は windowed 区間の先頭数フレームだけ時間窓が欠けていた
 - `smartRender: "auto"` は圧縮バイトを保持する高価値パスなので、parallel encode より優先する。smartRender を指定した EditList は serial smart/full-reencode path を使う
@@ -83,9 +83,27 @@ Phase 0 と同じ `Replay 2026-11-20 20-35-00.mp4` 先頭 60 秒、240fps → 60
 | sw-1080p60 | 2.14x | 29.36s | 187.2% | 70.6% / 83.3% | 7.8% | 3600 |
 | parallel-1080p60 | **2.81x** | **22.99s** | 145.3% | 81.4% / 98.9% | 9.2% | 3600 |
 
-parallel は HW 単独比で **1440p +20.6%、1080p +14.2%**、SW 単独比では **+24.8% / +31.3%**。CPU は SW 単独より少なく、1440p では HW 単独より 1.6 コア程度増えるが 24 コア機では全体利用率としては小さい。unified video engine は parallel でも 81–84% 平均で、Phase 0 どおり decode/encode 共有エンジンが主要ボトルネックである。encoder を半分 CPU へ逃がすだけで engine 自体は空かないため、2 倍ではなく 1.14–1.21 倍の改善に留まった。
+parallel は HW 単独比で **1440p +20.6%、1080p +14.2%**、SW 単独比では **+24.8% / +31.3%**。CPU は SW 単独より少なく、1440p では HW 単独より 1.6 コア程度増えるが 24 コア機では全体利用率としては小さい。unified video engine は parallel でも 81–84% 平均で、Phase 0 どおり decode/encode 共有エンジンが主要ボトルネックである。encoder を半分 CPU へ逃がすだけで engine 自体は空かないため、2 倍ではなく 1.14–1.21 倍の改善に留まった。なおこの表は当初の scoped thread 実装で測った値で、後述の子プロセス化後に長尺ベンチマークは取り直していない。子プロセス起動の固定成本は増えるが、エンコード本体系の並列構成は同じである。
 
-この結果から一度は hl-render CLI の parallel encode を既定 ON にしたが、指揮役のレビューで **既定 OFF（`--parallel-encode` で opt-in）** に戻した。理由: 改善は 14〜21% に留まる一方、まれな native access violation の原因が未解明で、HW/SW の区間で量子化の癖も変わるため。ただし `smartRender:auto` の EditList では無劣化コピーを優先し parallel は使わない。serial が必要な場合は `--no-parallel-encode` を使う。埋め込み側は parallel 出力の複数 sample description を ClipTrim `sample_table` が再入力できない制限を考慮し、`RenderOptions::default()` では OFF のままにした
+この結果から一度は hl-render CLI の parallel encode を既定 ON にしたが、指揮役のレビューで **既定 OFF（`--parallel-encode` で opt-in）** に戻した。理由: 改善は 14〜21% に留まり、HW/SW の区間で量子化の癖も変わり、parallel 出力は複数 sample description を持つため。なお当時未解明だった native access violation は後述の調査で原因を特定し、プロセス分離で修正した。ただし `smartRender:auto` の EditList では無劣化コピーを優先し parallel は使わない。serial が必要な場合は `--no-parallel-encode` を使う。埋め込み側は parallel 出力の複数 sample description を ClipTrim `sample_table` が再入力できない制限を考慮し、`RenderOptions::default()` では OFF のままにした
+
+## 2026-11-27 追記: parallel encode の access violation 調査と修正
+
+### 再現率
+
+- 指揮役が修正前の rust-check を 5 回実行したとき、`render_parallel` は 1〜2 回 `STATUS_ACCESS_VIOLATION`（0xc0000005）で落ちた
+- こちらの修正前測定では、単一プロセスを直列で 30 回実行しただけでは 0/30 だった。ただし 4 プロセスの負荷ループを同時に回すと 100 回中 6 回（6%）が exit `-1073741819` / 0xc0000005 だった
+- 修正後は `#[ignore]` を外した結合試験を単一プロセス直列で 30/30 成功、さらに 4 プロセス × 25 回の強制競合でも 100/100 成功（クラッシュ 0）だった
+
+### 原因
+
+4 個の crash dump はすべて `amdxx64.dll` 32.0.32029.2010 の同じ offset `+0xde06c3` で read access violation だった。アプリ側のクラッシュ経路は `render_clip` → `Nv12Converter::convert` → `ID3D11VideoContext::VideoProcessorBlt` で、SinkWriter finalize や sample 解放のフレームではない。レジスタは毎回 `rdx=0`、fault address が `rax*4` で、命令は `movss (%rdx,%rax,4)`。直前に `rdx` は AMD driver 内の global（module RVA `0x2c185e0`）から読まれ、別の初期化/破棄経路がその global を書き換えていた。したがって直接原因は、アプリの表面寿命ではなく、独立した D3D11 video processor を同じプロセス内で並行に生成・使用・破棄したときに AMD user-mode driver の process-global な video processor 状態が競合し、null になった float table を index する driver 側 race と判断した。
+
+仮説の切り分けでは、各 segment が別々の D3D11 device/context/encoder/surface を持ち、アプリ側で 1 枚の NV12 surface を共有していないこと、`SetMultithreadProtected(true)` は device ごとの保護であって process-global driver state は保護しないこと、COM は MTA、MF sample は毎フレーム新規に作られることを確認した。`VideoProcessorBlt` の呼び出しだけを lock しても、別 thread の processor 生成/破棄との race は残るため、in-process lock では安全な境界を作れないと判断した。
+
+### 修正
+
+parallel encode の各 segment を scoped thread ではなく独立した `hl-render` 子プロセスで実行する構成に変えた。親プロセスは segment ごとの EditList と serialized `RenderOptions` を作り、子プロセスを並行起動して report JSON を回収し、従来どおり packet level で連結する。AMD driver の壊れる状態は process-global なので、1 プロセス内に複数の独立 video processor pipeline を同居させない。この構成でも HW/SW encode 自体は並行に進む。CLI の `--parallel-encode` は引き続き opt-in で、`RenderOptions::default()` も OFF のままである。
 
 ## 出力検証と成果物
 
@@ -99,7 +117,7 @@ parallel は HW 単独比で **1440p +20.6%、1080p +14.2%**、SW 単独比で�
 - HW/SW encoder の SPS/PPS を一致させる方法は見つけられていない。現状は複数 sample description の合法な MP4 にしている。ClipTrim の fail-closed `sample_table` は複数 `stsd` entry を読めないため、parallel 出力を再入力する workflow が必要なら別途対応が必要
 - parallel は一定速度かつ追加音声床なしに限る。speed curve、time-dependent effects、interpolation、複雑な音声床は serial fallback
 - parallel の画質は HW/SW encoder が区間ごとに切り替わる。同じ bitrate だが quantization の癖は同一ではない。seam PNG と再生可能性は確認したが、PSNR/VMAF などの定量画質比較は未実施
-- parallel encode の統合試験・測定中に AMD/MF 側と思われる native access violation が稀に発生した。再実行では pass し最終 rust-check も通ったが、頻度と根本原因の切り分けは残課題である。指揮役が rust-check を 5 回回したところ `render_parallel` が 1〜2 回 `STATUS_ACCESS_VIOLATION`（0xc0000005）で落ちたため、この結合試験は `#[ignore]` にして合格判定から外した（手動: `cargo test -p hl-render --test render_parallel -- --ignored`）
+- parallel encode の AMD driver crash は上記のとおり子プロセス化で回避し、結合試験の `#[ignore]` は外した。ドライバ本体の race そのものは AMD 側の不具合であり、アプリ側は process isolation で回避している。長尺実素材ベンチマークは scoped thread 実装時の値なので、子プロセス化後の性能再測定は残課題である
 - smart render はキーフレーム境界限定で、GOP 途中の部分再エンコードは未実装。B フレーム並べ替え素材もコピーしない
 - smart render の音声は packet copy だが、混在時の無音/フェードをまたぐ高度な音声編集は対象外。追加音声床は parallel fallback と同様に制限される
 - 実素材の現行録画は HEVC 240fps で、H.264 60fps 出力では smart copy は構造的に効かない。60fps H.264 素材を 60fps H.264 で出す場合に効く
