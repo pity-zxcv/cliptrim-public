@@ -128,7 +128,14 @@ fn smart_render_inner(request: &SmartRenderRequest<'_>, work_dir: &Path) -> Resu
         .sum();
     let expected_duration = expected_frames as f64 / output_fps;
     let any_bridge = evaluation.clips.iter().any(needs_gop_bridge);
-    let continuous_audio = any_bridge && edit.project.audio_policy == AudioPolicy::Keep;
+    let independent_copy_audio = edit.project.audio_policy == AudioPolicy::Keep
+        && edit.audio_tracks.is_empty()
+        && evaluation
+            .clips
+            .iter()
+            .all(|decision| decision.copy || needs_gop_bridge(decision));
+    let continuous_audio =
+        any_bridge && edit.project.audio_policy == AudioPolicy::Keep && !independent_copy_audio;
 
     let mut packet_inputs: Vec<PacketMuxInput> = Vec::new();
     let mut source_packet_input: HashMap<String, usize> = HashMap::new();
@@ -136,6 +143,7 @@ fn smart_render_inner(request: &SmartRenderRequest<'_>, work_dir: &Path) -> Resu
     let mut rendered_reports = Vec::new();
     let mut warnings = Vec::new();
     let mut rendered_any = false;
+    let mut copied_audio_segments = Vec::new();
 
     // Probe both encoder implementations before rendering bridge pieces. When
     // one of them happens to produce parameter sets identical to the source,
@@ -183,13 +191,19 @@ fn smart_render_inner(request: &SmartRenderRequest<'_>, work_dir: &Path) -> Resu
             let input = inputs
                 .get(&clip.source_id)
                 .ok_or_else(|| anyhow!("missing input '{}'", clip.source_id))?;
+            if independent_copy_audio
+                && let Some(audio) =
+                    audio_copy_segment_for_clip(&packet_inputs[input_index], input_index, clip)?
+            {
+                copied_audio_segments.push(audio);
+            }
             segments.push(copy_segment_for_clip(
                 input,
                 &packet_inputs[input_index],
                 input_index,
                 clip,
                 edit.project.audio_policy,
-                !continuous_audio,
+                !continuous_audio && !independent_copy_audio,
             )?);
             continue;
         }
@@ -207,6 +221,12 @@ fn smart_render_inner(request: &SmartRenderRequest<'_>, work_dir: &Path) -> Resu
                     &mut source_packet_input,
                     clip,
                 )?;
+                if independent_copy_audio
+                    && let Some(audio) =
+                        audio_copy_segment_for_clip(&packet_inputs[input_index], input_index, clip)?
+                {
+                    copied_audio_segments.push(audio);
+                }
                 let source_parameters = packet_inputs[input_index].video_parameter_sets()?;
                 let encoder_kind = choose_bridge_encoder(
                     output.encoder,
@@ -281,7 +301,18 @@ fn smart_render_inner(request: &SmartRenderRequest<'_>, work_dir: &Path) -> Resu
         segments.push(rendered_packet_segment(index, count));
     }
 
-    let mux = if let Some(audio_path) = continuous_audio_path {
+    let mux = if independent_copy_audio {
+        if copied_audio_segments.is_empty() {
+            bail!("smart copy audio was requested but no source AAC range was available");
+        }
+        mux_copy_segments_with_audio(
+            &packet_inputs,
+            &segments,
+            &copied_audio_segments,
+            temp_output_path,
+            !rendered_any,
+        )?
+    } else if let Some(audio_path) = continuous_audio_path {
         packet_inputs.push(PacketMuxInput::open(&audio_path)?);
         let audio_input = packet_inputs.len() - 1;
         let audio_count = packet_inputs[audio_input]
@@ -292,6 +323,8 @@ fn smart_render_inner(request: &SmartRenderRequest<'_>, work_dir: &Path) -> Resu
             input: audio_input,
             audio_first: 0,
             audio_count,
+            presentation_start_ticks: 0,
+            presentation_duration_ticks: 0,
         }];
         mux_copy_segments_with_audio(
             &packet_inputs,
@@ -679,6 +712,61 @@ fn probe_reencode_parameters(
     probe
         .video_parameter_sets()?
         .ok_or_else(|| anyhow!("platform output encoder did not produce H.264/HEVC parameters"))
+}
+
+fn audio_copy_segment_for_clip(
+    packet_input: &PacketMuxInput,
+    input_index: usize,
+    clip: &Clip,
+) -> Result<Option<PacketAudioCopySegment>> {
+    let Some(track) = packet_input.audio_track() else {
+        return Ok(None);
+    };
+    if track.sample_count() == 0 {
+        return Ok(None);
+    }
+    let timescale = track.time_scale as f64;
+    let start_ticks = (clip.source_range.start.seconds() * timescale).round() as i64;
+    let end_ticks = ((clip.source_range.start.seconds() + clip.source_range.duration.seconds())
+        * timescale)
+        .round() as i64;
+    if end_ticks <= start_ticks {
+        return Ok(None);
+    }
+
+    let mut first_overlapping = None;
+    for index in 0..track.sample_count() {
+        let sample = track.sample_at(index);
+        let end = sample.pts + i64::from(sample.duration);
+        if sample.pts < end_ticks && end > start_ticks {
+            first_overlapping = Some(index);
+            break;
+        }
+    }
+    let Some(first_overlapping) = first_overlapping else {
+        return Ok(None);
+    };
+    // AAC uses MDCT overlap-add. Carry one preceding access unit as decoder
+    // context, then hide it with this segment's edit-list entry. When the cut
+    // is inside an access unit, that containing packet is additionally hidden
+    // up to the exact presentation start.
+    let first = first_overlapping.saturating_sub(1);
+    let mut last = first;
+    for index in first..track.sample_count() {
+        let sample = track.sample_at(index);
+        if sample.pts >= end_ticks {
+            break;
+        }
+        last = index;
+    }
+    let presentation_start = (start_ticks - track.sample_at(first).pts).max(0);
+    Ok(Some(PacketAudioCopySegment {
+        input: input_index,
+        audio_first: first,
+        audio_count: last + 1 - first,
+        presentation_start_ticks: presentation_start,
+        presentation_duration_ticks: end_ticks - start_ticks,
+    }))
 }
 
 fn copy_segment_for_clip(

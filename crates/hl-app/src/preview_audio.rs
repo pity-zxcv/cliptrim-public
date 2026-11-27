@@ -5,6 +5,7 @@
 //! sample rate/channels at the device boundary.
 
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, Sample, SampleFormat, SizedSample, Stream, StreamConfig};
@@ -13,6 +14,16 @@ use hl_render::audio::{AUDIO_SAMPLE_RATE, AudioTimeline};
 pub struct PreviewAudioPlayer {
     _stream: Stream,
     error: Arc<Mutex<Option<String>>>,
+    clock: Arc<Mutex<Option<AudioClockSnapshot>>>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct AudioClockSnapshot {
+    host_instant: Instant,
+    first_frame: u64,
+    playback_delay: Duration,
+    output_rate: f64,
+    start_seconds: f64,
 }
 
 impl PreviewAudioPlayer {
@@ -25,6 +36,7 @@ impl PreviewAudioPlayer {
             .default_output_config()
             .map_err(|e| format!("出力形式を読めません: {e}"))?;
         let error = Arc::new(Mutex::new(None));
+        let clock = Arc::new(Mutex::new(None));
         let stream_config: StreamConfig = config.into();
         let stream = match config.sample_format() {
             SampleFormat::F32 => build_stream::<f32>(
@@ -33,6 +45,7 @@ impl PreviewAudioPlayer {
                 timeline,
                 start_seconds,
                 error.clone(),
+                clock.clone(),
             ),
             SampleFormat::I16 => build_stream::<i16>(
                 &device,
@@ -40,6 +53,7 @@ impl PreviewAudioPlayer {
                 timeline,
                 start_seconds,
                 error.clone(),
+                clock.clone(),
             ),
             SampleFormat::U16 => build_stream::<u16>(
                 &device,
@@ -47,6 +61,7 @@ impl PreviewAudioPlayer {
                 timeline,
                 start_seconds,
                 error.clone(),
+                clock.clone(),
             ),
             other => Err(format!("未対応の出力形式です: {other}")),
         }?;
@@ -56,11 +71,37 @@ impl PreviewAudioPlayer {
         Ok(Self {
             _stream: stream,
             error,
+            clock,
         })
     }
 
     pub fn error(&self) -> Option<String> {
         self.error.lock().ok()?.clone()
+    }
+
+    /// Current output-timeline position audible at the device. The first cpal
+    /// playback timestamp anchors the clock; after that the stream is a
+    /// continuous sequence of frames, so extrapolating that anchor avoids the
+    /// discontinuities in per-buffer predictions caused by changing WASAPI
+    /// buffer padding.
+    pub fn timeline_position(&self) -> Option<f64> {
+        let snapshot = (*self.clock.lock().ok()?)?;
+        let since_playback = snapshot
+            .host_instant
+            .elapsed()
+            .saturating_sub(snapshot.playback_delay);
+        let frame =
+            snapshot.first_frame as f64 + since_playback.as_secs_f64() * snapshot.output_rate;
+        Some(snapshot.start_seconds + frame / snapshot.output_rate)
+    }
+
+    /// First callback host time and the delay after that callback when its
+    /// first frame is predicted to reach the device. Playback startup uses
+    /// this to align the video clock with the first audible sample rather than
+    /// with the earlier callback submission time.
+    pub fn playback_timing(&self) -> Option<(Instant, Duration)> {
+        let snapshot = (*self.clock.lock().ok()?)?;
+        Some((snapshot.host_instant, snapshot.playback_delay))
     }
 }
 
@@ -70,6 +111,7 @@ fn build_stream<T>(
     timeline: Arc<AudioTimeline>,
     start_seconds: f64,
     error: Arc<Mutex<Option<String>>>,
+    clock: Arc<Mutex<Option<AudioClockSnapshot>>>,
 ) -> Result<Stream, String>
 where
     T: SizedSample + FromSample<f32>,
@@ -88,7 +130,24 @@ where
     device
         .build_output_stream(
             *config,
-            move |data: &mut [T], _| {
+            move |data: &mut [T], info| {
+                let first_frame = output_frame;
+                let playback_delay = info
+                    .timestamp()
+                    .playback
+                    .saturating_duration_since(info.timestamp().callback);
+                let snapshot = AudioClockSnapshot {
+                    host_instant: Instant::now(),
+                    first_frame,
+                    playback_delay,
+                    output_rate,
+                    start_seconds,
+                };
+                if let Ok(mut slot) = clock.lock()
+                    && slot.is_none()
+                {
+                    *slot = Some(snapshot);
+                }
                 fill_output(
                     data,
                     channels,

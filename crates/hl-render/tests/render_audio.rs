@@ -7,7 +7,9 @@ use hl_editlist::{
     FrameSynthesis, OutputSettings, Project, RationalRate, RationalTime, Source, SourceType,
     TimeMap, TimeRange, Track, TrackKind,
 };
-use hl_render::audio::{AUDIO_CHANNELS, AUDIO_SAMPLE_RATE, decode_audio_file, write_wav_pcm16};
+use hl_render::audio::{
+    AUDIO_CHANNELS, AUDIO_SAMPLE_RATE, decode_audio_file, decode_audio_file_range, write_wav_pcm16,
+};
 use hl_render::input::VideoInput;
 use hl_render::render::{RenderOptions, render_editlist};
 use hl_render::synthetic::write_synthetic_av_video;
@@ -173,6 +175,51 @@ fn best_audio_lag_frames(reference: &[i16], actual: &[i16], max_lag: isize) -> i
         }
     }
     best_lag
+}
+
+#[test]
+fn ranged_decode_matches_full_decode_at_nonzero_offset() {
+    let _guard = gpu_test_lock().lock().unwrap();
+    let dir = test_dir("audio-range-decode");
+    let input = dir.join("input-av.mp4");
+    write_synthetic_av_video(&input, 320, 192, 60, 120).unwrap();
+    let full = decode_audio_file(&input).unwrap();
+    let start_seconds = 0.5;
+    let end_seconds = 1.5;
+    let ranged = decode_audio_file_range(&input, start_seconds, end_seconds).unwrap();
+    assert_eq!(ranged.frame_count(), AUDIO_SAMPLE_RATE as usize);
+
+    let start_frame = (start_seconds * AUDIO_SAMPLE_RATE as f64).round() as usize;
+    let mut expected = vec![0i16; ranged.samples.len()];
+    for frame in 0..ranged.frame_count() {
+        for channel in 0..AUDIO_CHANNELS as usize {
+            expected[frame * 2 + channel] = full.samples[(start_frame + frame) * 2 + channel];
+        }
+    }
+    let lag = best_audio_lag_frames(&expected, &ranged.samples, 32);
+    assert!(lag.abs() <= 2, "ranged decode lag {lag}");
+    let mut max_diff = 0i32;
+    let mut total_diff = 0u64;
+    let mut comparisons = 0u64;
+    // Skip the first and last access unit: decoder warmup and EOF truncation
+    // are allowed to differ slightly there.
+    for frame in 1024..ranged.frame_count() - 1024 {
+        let expected_index = frame as isize + lag;
+        if expected_index < 0 || expected_index as usize >= ranged.frame_count() {
+            continue;
+        }
+        let actual = ranged.samples[frame * 2] as i32;
+        let reference = expected[expected_index as usize * 2] as i32;
+        let diff = (actual - reference).abs();
+        max_diff = max_diff.max(diff);
+        total_diff += diff as u64;
+        comparisons += 1;
+    }
+    let mean_diff = total_diff as f64 / comparisons.max(1) as f64;
+    assert!(
+        max_diff < 128 && mean_diff < 8.0,
+        "ranged decode differs from full decode: max {max_diff}, mean {mean_diff:.3}, lag {lag}"
+    );
 }
 
 #[test]

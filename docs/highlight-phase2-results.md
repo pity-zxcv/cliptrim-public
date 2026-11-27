@@ -246,7 +246,7 @@ OK: build / clippy / fmt / deslop / test all passed
 
 再生ワーカーは出力時刻基準で進行し、遅れたら圧縮フレームだけを読み進めて合成を飛ばす。decoder は source ごとに保持し、clip 境界では別 keyframe からの preroll を short-lived decoder に任せる。品質は `フル`（出力解像度、最大 64 taps）と `1/2`（半解像度、最大 3 taps）を切り替えられる。`先読み` は 1/2 で最大 4 フレーム、フルで最大 3 フレームの小さい先読み窓を有効/無効化する。UI には 2 秒窓の実効 fps と累計ドロップ数を表示する。再生イベント到着時だけ再描画し、停止・待機中の連続 animation frame は行わない。
 
-音声は CPAL 出力で、書き出しと同じ出力時刻のミックス規則を使う。timeMap の瞬時速度が 1.0 の範囲だけゲーム音を出し、速度変更区間は無音、音楽床はフェードと ducking を反映する。現在はゲーム音を source path ごとに一度だけ decode して共有する。開始時は既に decode 済みの位置から再生するが、長い source では最初の数秒だけ音声準備を待つ場合がある。実機で映像と音のズレを聴覚的に定量確認したわけではない。
+音声は CPAL 出力で、書き出しと同じ出力時刻のミックス規則を使う。timeMap の瞬時速度が 1.0 の範囲だけゲーム音を出し、速度変更区間は無音、音楽床はフェードと ducking を反映する。2026-11-30 追記以降はゲーム音/音楽床とも必要範囲だけを decode し、音声ミックスは video decoder 初期化と並行して始める。同期は CPAL playback timestamp から数値化できる。
 
 ### 自動試験
 
@@ -280,9 +280,44 @@ UI/音声/schedule を外した `playback_bench` では、同じ 600 frame を�
 - `%LOCALAPPDATA%\ClipTrim-dev-artifacts\playback-composite\final2.stats.csv` / `final2.stdout.txt` / `final2.stderr.txt` — 上記測定の生データ
 - `%LOCALAPPDATA%\ClipTrim-dev-artifacts\playback-composite\rust-check-final.log` — 最終 rust-check ログ
 
+
+## 2026-11-30 音声 ranged decode と同期計測
+
+### 実装
+
+`hl-render` の音声読み込みを range decode へ変えた。Media Foundation source reader は必要位置の 4 AAC access unit（約 85ms）前へ seek し、AAC overlap-add と seek rounding のための decoder context を読み捨てて、要求した `[start,end)` だけを返す。`prepare_audio` は game audio の clip source range と music bed の実効 output duration だけを canonical path 単位で union し、同じファイルを game/music 両方で使う場合でも重複 decode しない。長尺 source の未使用部を 0 詰めで持たないよう、PCM は absolute source frame offset 付きの sparse segment として保持する。書き出しと再生プレビューは同じ `prepare_audio` を使う。
+
+再生ワーカーでは音声ミックス用スレッドを video decoder/shader 初期化より先に開始し、長尺音声 decode と video 側 startup を並行させる。video 側の最初の frame 準備が終わった時点で音声ミックスを待ち、CPAL stream を output timeline の開始位置で作る。最初の `OutputStreamTimestamp::playback` が示す device 再生予定時刻まで待ってから video clock を始めるため、音声ミックスや device queue の遅れは「再生後の無音」ではなく、測定できる startup latency になる。音声位置は最初の playback timestamp を anchor にして連続 stream として外挿する。WASAPI の buffer padding 変化を逐次 buffer へ適用すると、実際には連続している再生位置が callback 周期で前後に跳ぶためである。
+
+video frame 側も、合成中に output clock が次 frame へ進んでしまったものは遅れて表示せず drop し、decoder を compressed input のまま追いつかせる。playback preview の decode cache は必要 frame へ届いた時点で decoder からの pull を止め、古い frame は time window の外で随時解放する。これにより fast quality の 16 slot cacheへ hardware decoder の出力 burst を無条件に溜め込まないようにした。
+
+同期ログは opt-inで、`elapsed_seconds, video_position, audio_position, diff_seconds, diff_output_frames` を CSV に書く。`video_position` は出力した frame の output timeline 位置、`audio_position` は CPAL playback timestamp を anchor にした device 再生位置である。meta JSON には playback worker 開始から最初の frame 出力までの `playback_start_seconds`、video priming 後に音声 mix を待った `audio_mix_wait_seconds`、CPAL stream 開始から最初の audible sample までの `audio_device_start_seconds`、音声位置が video clock 開始からずれた `audio_startup_seconds`、最大ずれを書く。
+
+### 測定
+
+対象は読み取り専用 `D:/obs/sample-15.mp4`（約 179.8s、AAC 48kHz）を使い、2 箇所 2 秒ずつだけを使う既存の 10 秒 playback demo EditList。`audio_prepare_bench` で timeline 構築時間を測った。
+
+- ranged decode 前: 5 回で **0.820〜0.879s**
+- ranged decode 後（hot cache）: 8 回で **0.113〜0.124s**（中央値はおおよそ 7 倍高速）
+- cold 側の最初の実行でも **0.098s** の標本があったが、OS cache/並行 build の影響が大きいので代表値は hot 系列を使う
+
+ranged decode と全 decode の一致は合成 440Hz AAC で cross-correlation と PCM 差分を確認した。実測ログは `%LOCALAPPDATA%/ClipTrim-dev-artifacts/audio-range/before-prepare.txt`、`after-prepare-hot.txt` にある。
+
+同期測定は `cargo run -p hl-app --example measure_preview_av_sync` が生成する 4 秒・60fps・440Hz の deterministic synthetic AV clip で行い、再生品質は GUI 初期値と同じ fast（1/2 解像度、最大 3 taps）を使った。修正前の非同期開始では `%LOCALAPPDATA%/ClipTrim-dev-artifacts/preview-av-sync/run-9888/` で audio position 2.498s から始まり、video との差は **0.275〜0.292s（最大 17.526 output frames）**、63 sample しか取れなかった。修正後の `%LOCALAPPDATA%/ClipTrim-dev-artifacts/preview-av-sync/run-16012/` では次の値だった。
+
+- `samples`: **240/240**
+- `max_abs_diff_output_frames`: **0.576**（±1 frame 以内）
+- diff 平均 **-0.192 frame**、中央値 **-0.171 frame**（負は audio がわずかに先行）
+- diff は **-0.0096〜-0.0014s**、frame 出力時刻の補正前 `elapsed - video` は中央値 1.49ms・最大 8.25ms
+- `audio_startup_seconds`: **0.000010s**（video clock 開始時点で音声も開始）
+- `playback_start_seconds`: **0.449538s**、うち `audio_mix_wait_seconds` は **0.000006s**、CPAL stream/device priming は **0.058744s**
+- 同じ修正版を並行 build 中に実行した run-30316 では `playback_start_seconds` が 5.241s まで悪化したが、同期自体は **最大 0.523 frame** のままだった。startup 絶対時間はマシン負荷に強く依存する
+
+この測定は playback worker が GPUI へ frame を渡す時刻と CPAL が予測する device playback position の比較である。GPUI present queue や scanout の遅延は含まない。一方、遅れて合成された frame を表示せず drop する制御そのものは実装済みで、測定でも全 frame が音声に対して 1 frame 以内へ収まった。
+
 ### 残作業
 
-- 音声 decode を必要範囲だけ行う ranged decode にし、長い source での初期無音をなくす
+- 波形表示用の全長 decode は波形の用途上残っている。再生・書き出しの audio timeline は ranged decode になった
 - clip 境界前から並行 preroll し、境界付近の残りドロップを減らす
 - GPUI が外部 D3D11 共有テクスチャを受けられる拡張を用意できれば、BGRA readback をなくす
-- 実機で音声の聴覚的同期を確認し、必要なら output clock 補正を入れる
+- GPUI present queue / scanout を含む end-to-end sync は未測定。外部 D3D11 共有テクスチャを受けられる拡張を用意できれば、BGRA readback と表示経路の遅延も測り直す

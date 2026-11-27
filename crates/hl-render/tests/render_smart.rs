@@ -373,6 +373,32 @@ fn mixed_render_uses_multiple_sample_descriptions_when_reencoded_sps_pps_differ(
     assert_eq!(report.frames, 60);
 }
 
+fn assert_audio_payload_subsequence(source_path: &Path, output_path: &Path) {
+    let source_table = sample_table::try_read(&source_path.to_string_lossy()).unwrap();
+    let output_table = sample_table::try_read(&output_path.to_string_lossy()).unwrap();
+    let source_audio = source_table.audio_tracks()[0].clone();
+    let output_audio = output_table.audio_tracks()[0].clone();
+    assert!(output_audio.sample_count() > 0);
+    let source_payloads = (0..source_audio.sample_count())
+        .map(|index| {
+            let sample = source_audio.sample_at(index);
+            sample_bytes(source_path, sample.position, sample.size)
+        })
+        .collect::<Vec<_>>();
+    let output_payloads = (0..output_audio.sample_count())
+        .map(|index| {
+            let sample = output_audio.sample_at(index);
+            sample_bytes(output_path, sample.position, sample.size)
+        })
+        .collect::<Vec<_>>();
+    let found = (0..=source_payloads.len().saturating_sub(output_payloads.len()))
+        .any(|start| source_payloads[start..start + output_payloads.len()] == output_payloads[..]);
+    assert!(
+        found,
+        "output AAC payloads are not one consecutive byte-for-byte source packet range"
+    );
+}
+
 fn ffprobe_video_packets(path: &Path) -> Vec<(u64, usize)> {
     let output = std::process::Command::new("ffprobe")
         .args([
@@ -469,7 +495,11 @@ fn smart_render_gop_bridge_reencodes_only_partial_edge_gops() {
         },
     )
     .unwrap();
-    assert_eq!(report.encoder_name, "smart-copy+gop-bridge");
+    assert_eq!(
+        report.encoder_name, "smart-copy+gop-bridge",
+        "warnings: {:?}",
+        report.warnings
+    );
     assert_eq!(report.frames, 150);
     let evaluation = report.smart_render.unwrap();
     assert!(evaluation.clips[0].bridge_possible);
@@ -576,7 +606,11 @@ fn smart_render_gop_bridge_keeps_continuous_aac_audio() {
         },
     )
     .unwrap();
-    assert_eq!(report.encoder_name, "smart-copy+gop-bridge");
+    assert_eq!(
+        report.encoder_name, "smart-copy+gop-bridge",
+        "warnings: {:?}",
+        report.warnings
+    );
     assert_eq!(report.frames, 150);
     let video_duration = ffprobe_stream_duration(&output, "v:0");
     let audio_duration = ffprobe_stream_duration(&output, "a:0");
@@ -589,6 +623,21 @@ fn smart_render_gop_bridge_keeps_continuous_aac_audio() {
         "audio {audio_duration}"
     );
     assert!((audio_duration - video_duration).abs() < 0.12);
+
+    // The bridge keeps the source AAC access units themselves. One or more
+    // leading packets can be hidden decoder context, so the output is a
+    // consecutive byte-for-byte subsequence rather than necessarily starting
+    // at source sample zero. Its edit list carries the exact presentation
+    // offset that hides that preroll/partial access unit.
+    assert_audio_payload_subsequence(&input, &output);
+    let output_table = sample_table::try_read(&output.to_string_lossy()).unwrap();
+    let output_audio = output_table.audio_tracks()[0].clone();
+    assert_eq!(output_audio.edit_list.len(), 1);
+    assert!(
+        output_audio.edit_list[0].media_time > 0,
+        "AAC edit list should hide boundary decoder context: {:?}",
+        output_audio.edit_list
+    );
 }
 
 fn write_keyframed_hevc_input(

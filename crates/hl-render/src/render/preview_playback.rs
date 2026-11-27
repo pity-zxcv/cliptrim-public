@@ -5,7 +5,6 @@
 //! GPUI. Decode order, timeMap evaluation, temporal tap selection, per-tap
 //! effect transforms, and LUT application are shared with the renderer.
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -16,7 +15,7 @@ use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::PCSTR;
 
-use crate::audio::{AudioTimeline, PcmAudio, build_audio_timeline, decode_audio_file};
+use crate::audio::AudioTimeline;
 use crate::blend::{Blender, LutBinding, MAX_TAPS};
 use crate::framestore::FrameStore;
 use crate::gpu::Gpu;
@@ -329,7 +328,10 @@ impl ClipPlayback {
         )?;
         let wanted = thin_taps(wanted, quality.max_taps);
         let indices: Vec<usize> = wanted.iter().map(|(index, _)| *index).collect();
-        let slots = self.stream.slots(gpu, &mut self.store, &indices)?;
+        let minimum = indices.iter().copied().min().unwrap_or(self.start_frame);
+        let slots = self
+            .stream
+            .slots_releasing(gpu, &mut self.store, &indices, minimum)?;
         if compose {
             let taps: Vec<(u32, f64)> = slots
                 .iter()
@@ -346,7 +348,6 @@ impl ClipPlayback {
             }
             self.blender.blend(gpu, &self.store, &taps, &transforms)?;
         }
-        let minimum = indices.iter().copied().min().unwrap_or(self.start_frame);
         self.stream.release_below(&mut self.store, minimum);
         self.next_local_frame += 1;
         Ok(())
@@ -592,15 +593,6 @@ impl TimelinePreviewRenderer {
     }
 }
 
-fn resolve_file_path(base_dir: &Path, path: &str) -> PathBuf {
-    let path = PathBuf::from(path);
-    if path.is_absolute() {
-        path
-    } else {
-        base_dir.join(path)
-    }
-}
-
 fn scaled_dimension(value: u32, denominator: u32) -> u32 {
     value.div_ceil(denominator.max(1)).max(1)
 }
@@ -646,47 +638,10 @@ pub fn build_preview_audio_timeline(
         .sum();
     let output_duration = expected_frames as f64 / output_fps;
 
-    // Preview playback commonly uses the same replay file as both game audio
-    // and a music bed. Final rendering keeps its historical independent map
-    // construction; for live preview, cache by decoded path so that file is
-    // not decoded twice while the output clock is already running.
-    let mut decoded_by_path: HashMap<String, PcmAudio> = HashMap::new();
-    let mut decode_cached = |path: PathBuf| -> Result<PcmAudio> {
-        let key = path.to_string_lossy().into_owned();
-        if let Some(pcm) = decoded_by_path.get(&key) {
-            return Ok(pcm.clone());
-        }
-        let pcm = decode_audio_file(&path)
-            .with_context(|| format!("decode preview audio {}", path.display()))?;
-        decoded_by_path.insert(key, pcm.clone());
-        Ok(pcm)
-    };
-
-    let mut game_audio = HashMap::new();
-    if edit.project.audio_policy == AudioPolicy::Keep {
-        for source in &edit.sources {
-            if !edit.tracks[0]
-                .clips
-                .iter()
-                .any(|clip| clip.source_id == source.id)
-            {
-                continue;
-            }
-            let path = resolve_source_path(base_dir, source);
-            game_audio.insert(source.id.clone(), decode_cached(path)?);
-        }
-    }
-    let mut music_audio = HashMap::new();
-    for track in &edit.audio_tracks {
-        let path = resolve_file_path(base_dir, &track.path);
-        music_audio.insert(track.id.clone(), decode_cached(path)?);
-    }
-    Ok(Some(build_audio_timeline(
-        edit,
-        &game_audio,
-        &music_audio,
-        output_duration,
-    )?))
+    // Use the same ranged decoder as final rendering. In addition to avoiding
+    // a full-length decode, prepare_audio keys ranges by canonical path, so a
+    // replay used both as game audio and as a music bed is decoded only once.
+    crate::audio::prepare_audio(edit, base_dir, output_duration)
 }
 
 #[cfg(test)]

@@ -1,14 +1,23 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use hl_editlist::{AudioPolicy, AudioTrack, EditList};
 use windows::Win32::Media::MediaFoundation::*;
+use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 
 pub const AUDIO_SAMPLE_RATE: u32 = 48_000;
 pub const AUDIO_CHANNELS: u32 = 2;
 pub const AAC_BITRATE: u32 = 192_000;
+
+const AAC_FRAME_SAMPLES: usize = 1024;
+/// AAC decoding needs the previous access unit for overlap-add. Decode four
+/// access units before a requested cut and discard them; this is deliberately
+/// wider than the mathematical one-frame minimum so decoder seek rounding and
+/// encoder priming cannot leak into the first presented sample.
+const AAC_DECODE_PREROLL_SECONDS: f64 = 4.0 * AAC_FRAME_SAMPLES as f64 / AUDIO_SAMPLE_RATE as f64;
 
 /// Interleaved signed 16-bit stereo PCM at [`AUDIO_SAMPLE_RATE`].
 #[derive(Clone, Debug)]
@@ -39,6 +48,90 @@ impl PcmAudio {
     }
 }
 
+trait PcmSource {
+    fn frame(&self, index: usize) -> Option<(f32, f32)>;
+    fn duration_seconds(&self) -> f64;
+}
+
+impl PcmSource for PcmAudio {
+    fn frame(&self, index: usize) -> Option<(f32, f32)> {
+        self.frame(index)
+    }
+
+    fn duration_seconds(&self) -> f64 {
+        self.duration_seconds()
+    }
+}
+
+impl<T: PcmSource + ?Sized> PcmSource for Arc<T> {
+    fn frame(&self, index: usize) -> Option<(f32, f32)> {
+        (**self).frame(index)
+    }
+
+    fn duration_seconds(&self) -> f64 {
+        (**self).duration_seconds()
+    }
+}
+
+#[derive(Clone, Debug)]
+struct PcmSegment {
+    start_frame: usize,
+    samples: Vec<i16>,
+}
+
+/// Sparse source-time PCM. `PcmAudio` is contiguous from zero for whole-file
+/// decoding and analysis; edit rendering only needs the clip/music ranges, so
+/// this stores each decoded range at its absolute source frame offset without
+/// materializing the unused head or middle of a long recording.
+#[derive(Clone, Debug)]
+pub(crate) struct SparsePcmAudio {
+    segments: Vec<PcmSegment>,
+    sample_rate: u32,
+    channels: u32,
+    end_frame: usize,
+}
+
+impl SparsePcmAudio {
+    fn new() -> Self {
+        Self {
+            segments: Vec::new(),
+            sample_rate: AUDIO_SAMPLE_RATE,
+            channels: AUDIO_CHANNELS,
+            end_frame: 0,
+        }
+    }
+
+    fn push_segment(&mut self, start_seconds: f64, pcm: PcmAudio) {
+        let start_frame = (start_seconds * AUDIO_SAMPLE_RATE as f64).round() as usize;
+        self.end_frame = self.end_frame.max(start_frame + pcm.frame_count());
+        self.segments.push(PcmSegment {
+            start_frame,
+            samples: pcm.samples,
+        });
+    }
+}
+
+impl PcmSource for SparsePcmAudio {
+    fn frame(&self, index: usize) -> Option<(f32, f32)> {
+        for segment in &self.segments {
+            let frame_count = segment.samples.len() / self.channels as usize;
+            if index < segment.start_frame || index >= segment.start_frame + frame_count {
+                continue;
+            }
+            let base = (index - segment.start_frame) * self.channels as usize;
+            return Some((
+                segment.samples[base] as f32 / 32768.0,
+                segment.samples[base + 1] as f32 / 32768.0,
+            ));
+        }
+        None
+    }
+
+    fn duration_seconds(&self) -> f64 {
+        self.end_frame as f64 / self.sample_rate as f64
+    }
+}
+
 /// Decoded and mixed output audio. Samples are output-timeline PCM.
 pub struct AudioTimeline {
     pub samples: Vec<i16>,
@@ -64,10 +157,7 @@ fn ensure_media_foundation() -> Result<()> {
     Ok(())
 }
 
-/// Decode the first audio stream of a media file through Media Foundation's
-/// source reader. The reader inserts the platform AAC decoder and conversion
-/// transforms needed to produce 48 kHz stereo PCM16.
-pub fn decode_audio_file(path: &Path) -> Result<PcmAudio> {
+fn open_pcm_reader(path: &Path) -> Result<IMFSourceReader> {
     ensure_media_foundation()?;
     unsafe {
         let wide: Vec<u16> = path
@@ -119,7 +209,43 @@ pub fn decode_audio_file(path: &Path) -> Result<PcmAudio> {
                 "unsupported converted audio format {rate} Hz/{channels} ch/{bits} bit; expected 48000 Hz stereo PCM16"
             );
         }
+        Ok(reader)
+    }
+}
 
+fn read_pcm_sample(sample: &IMFSample) -> Result<Vec<i16>> {
+    unsafe {
+        let buffer = sample
+            .ConvertToContiguousBuffer()
+            .context("audio sample has no contiguous buffer")?;
+        let mut ptr = std::ptr::null_mut();
+        let mut length = 0u32;
+        buffer.Lock(&mut ptr, None, Some(&mut length))?;
+        let bytes = std::slice::from_raw_parts(ptr, length as usize);
+        let frame_count = bytes.len() / (AUDIO_CHANNELS as usize * 2);
+        let mut decoded = vec![0i16; frame_count * AUDIO_CHANNELS as usize];
+        for (dst, src) in decoded.iter_mut().zip(bytes.as_chunks::<2>().0) {
+            *dst = i16::from_le_bytes(*src);
+        }
+        buffer.Unlock()?;
+        Ok(decoded)
+    }
+}
+
+fn timestamp_to_frame(timestamp: i64) -> usize {
+    if timestamp <= 0 {
+        0
+    } else {
+        ((timestamp as u128 * AUDIO_SAMPLE_RATE as u128 + 5_000_000) / 10_000_000) as usize
+    }
+}
+
+/// Decode the first audio stream of a media file through Media Foundation's
+/// source reader. The reader inserts the platform AAC decoder and conversion
+/// transforms needed to produce 48 kHz stereo PCM16.
+pub fn decode_audio_file(path: &Path) -> Result<PcmAudio> {
+    let reader = open_pcm_reader(path)?;
+    unsafe {
         let mut samples = Vec::new();
         let mut first_timestamp = None;
         let mut written_frames = 0usize;
@@ -147,28 +273,11 @@ pub fn decode_audio_file(path: &Path) -> Result<PcmAudio> {
                 continue;
             };
             let first = *first_timestamp.get_or_insert(timestamp);
-            let buffer = sample
-                .ConvertToContiguousBuffer()
-                .context("audio sample has no contiguous buffer")?;
-            let mut ptr = std::ptr::null_mut();
-            let mut length = 0u32;
-            buffer.Lock(&mut ptr, None, Some(&mut length))?;
-            let bytes = std::slice::from_raw_parts(ptr, length as usize);
-            let frame_bytes = AUDIO_CHANNELS as usize * 2;
-            let frame_count = bytes.len() / frame_bytes;
-            let mut decoded = vec![0i16; frame_count * AUDIO_CHANNELS as usize];
-            for (dst, src) in decoded.iter_mut().zip(bytes.as_chunks::<2>().0) {
-                *dst = i16::from_le_bytes(*src);
-            }
-            buffer.Unlock()?;
+            let decoded = read_pcm_sample(&sample)?;
+            let frame_count = decoded.len() / AUDIO_CHANNELS as usize;
 
             let relative_100ns = timestamp - first;
-            let start_frame = if relative_100ns <= 0 {
-                0usize
-            } else {
-                ((relative_100ns as u128 * AUDIO_SAMPLE_RATE as u128 + 5_000_000) / 10_000_000)
-                    as usize
-            };
+            let start_frame = timestamp_to_frame(relative_100ns);
             if start_frame > written_frames {
                 samples.resize(
                     samples.len() + (start_frame - written_frames) * AUDIO_CHANNELS as usize,
@@ -193,6 +302,104 @@ pub fn decode_audio_file(path: &Path) -> Result<PcmAudio> {
     }
 }
 
+/// Decode only `[start_seconds, end_seconds)` of the first audio stream.
+///
+/// The source-reader seek is moved back by four AAC access units and those
+/// samples are discarded. One access unit is enough for AAC overlap-add in
+/// steady state; the wider preroll absorbs seek-to-frame rounding and encoder
+/// priming at stream starts. Output sample zero is the 48 kHz frame nearest to
+/// `start_seconds`, so callers can use absolute source-frame indices without
+/// allocating or decoding the unused head of a long recording.
+pub fn decode_audio_file_range(
+    path: &Path,
+    start_seconds: f64,
+    end_seconds: f64,
+) -> Result<PcmAudio> {
+    if !start_seconds.is_finite()
+        || !end_seconds.is_finite()
+        || start_seconds < 0.0
+        || end_seconds <= start_seconds
+    {
+        bail!(
+            "invalid audio decode range {start_seconds}..{end_seconds} for {}",
+            path.display()
+        );
+    }
+    let reader = open_pcm_reader(path)?;
+    let decode_start = (start_seconds - AAC_DECODE_PREROLL_SECONDS).max(0.0);
+    if decode_start > 0.0 {
+        let position_100ns = (decode_start * 10_000_000.0).round() as i64;
+        let position = PROPVARIANT::from(position_100ns);
+        unsafe {
+            reader
+                .SetCurrentPosition(&windows::core::GUID::zeroed(), &position)
+                .context("seek audio source reader to range preroll")?;
+        }
+    }
+
+    let first_frame = (start_seconds * AUDIO_SAMPLE_RATE as f64).round() as usize;
+    let end_frame = (end_seconds * AUDIO_SAMPLE_RATE as f64)
+        .round()
+        .max(first_frame as f64 + 1.0) as usize;
+    let output_frames = end_frame - first_frame;
+    let channels = AUDIO_CHANNELS as usize;
+    let mut samples = vec![0i16; output_frames * channels];
+    unsafe {
+        loop {
+            let mut flags = 0u32;
+            let mut timestamp = 0i64;
+            let mut sample = None;
+            reader
+                .ReadSample(
+                    MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32,
+                    0,
+                    None,
+                    Some(&mut flags),
+                    Some(&mut timestamp),
+                    Some(&mut sample),
+                )
+                .context("read ranged decoded audio sample")?;
+            if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
+                break;
+            }
+            if flags & MF_SOURCE_READERF_ERROR.0 as u32 != 0 {
+                bail!("source reader reported an audio stream error");
+            }
+            let Some(sample) = sample else {
+                continue;
+            };
+            let decoded = read_pcm_sample(&sample)?;
+            let decoded_frames = decoded.len() / channels;
+            if decoded_frames == 0 {
+                continue;
+            }
+            let sample_first = timestamp_to_frame(timestamp);
+            let sample_end = sample_first + decoded_frames;
+            if sample_end <= first_frame {
+                continue;
+            }
+            if sample_first >= end_frame {
+                break;
+            }
+            let copy_first = sample_first.max(first_frame);
+            let copy_end = sample_end.min(end_frame);
+            for frame in copy_first..copy_end {
+                let src = (frame - sample_first) * channels;
+                let dst = (frame - first_frame) * channels;
+                samples[dst..dst + channels].copy_from_slice(&decoded[src..src + channels]);
+            }
+            if sample_end >= end_frame {
+                break;
+            }
+        }
+    }
+    Ok(PcmAudio {
+        samples,
+        sample_rate: AUDIO_SAMPLE_RATE,
+        channels: AUDIO_CHANNELS,
+    })
+}
+
 struct ClipAudioRange<'a> {
     clip: &'a hl_editlist::Clip,
     output_start: f64,
@@ -206,6 +413,15 @@ pub fn build_audio_timeline(
     edit: &EditList,
     game_audio: &HashMap<String, PcmAudio>,
     music_audio: &HashMap<String, PcmAudio>,
+    output_duration: f64,
+) -> Result<AudioTimeline> {
+    build_audio_timeline_impl(edit, game_audio, music_audio, output_duration)
+}
+
+fn build_audio_timeline_impl<G: PcmSource, M: PcmSource>(
+    edit: &EditList,
+    game_audio: &HashMap<String, G>,
+    music_audio: &HashMap<String, M>,
     output_duration: f64,
 ) -> Result<AudioTimeline> {
     if output_duration <= 0.0 || !output_duration.is_finite() {
@@ -277,7 +493,12 @@ pub fn build_audio_timeline(
     })
 }
 
-fn mix_music_track(track: &AudioTrack, pcm: &PcmAudio, output_duration: f64, mix: &mut [f32]) {
+fn mix_music_track<P: PcmSource + ?Sized>(
+    track: &AudioTrack,
+    pcm: &P,
+    output_duration: f64,
+    mix: &mut [f32],
+) {
     let output_start = track.start.seconds();
     let source_start = track.source_start.seconds();
     if output_start >= output_duration || source_start >= pcm.duration_seconds() {
@@ -391,6 +612,11 @@ pub fn synthetic_click_track(duration_seconds: f64, bpm: f64) -> Vec<i16> {
 /// Decode source/music audio and build the complete output-time audio timeline.
 /// This lives outside `render` so smart rendering can use the same timeline
 /// without creating a pipeline/render module cycle.
+///
+/// Only source ranges that can appear in the output are decoded. Ranges are
+/// keyed by canonical path before role assignment, so a replay used both as
+/// game audio and as a music bed is decoded once; the sparse PCM keeps absolute
+/// source-time indices without allocating the unused portions of the file.
 pub(crate) fn prepare_audio(
     edit: &EditList,
     base_dir: &Path,
@@ -399,35 +625,134 @@ pub(crate) fn prepare_audio(
     if edit.project.audio_policy != AudioPolicy::Keep && edit.audio_tracks.is_empty() {
         return Ok(None);
     }
-    let mut game_audio = HashMap::new();
+
+    let mut ranges_by_path: HashMap<PathBuf, Vec<(f64, f64)>> = HashMap::new();
+    let mut open_paths: HashMap<PathBuf, PathBuf> = HashMap::new();
+    let mut source_paths = HashMap::new();
+    let mut music_paths = HashMap::new();
     if edit.project.audio_policy == AudioPolicy::Keep {
-        for source in &edit.sources {
-            if !edit.tracks[0]
-                .clips
-                .iter()
-                .any(|clip| clip.source_id == source.id)
-            {
+        for clip in &edit.tracks[0].clips {
+            if !time_map_can_hit_unit_speed(&clip.time_map) {
                 continue;
             }
+            let Some(source) = edit
+                .sources
+                .iter()
+                .find(|source| source.id == clip.source_id)
+            else {
+                continue;
+            };
             let path = resolve_path(base_dir, &source.path);
-            let pcm = decode_audio_file(&path)
-                .with_context(|| format!("decode game audio for source '{}'", source.id))?;
-            game_audio.insert(source.id.clone(), pcm);
+            let key = path_key(&path);
+            source_paths.insert(source.id.clone(), key.clone());
+            open_paths.entry(key.clone()).or_insert(path);
+            let start = clip.source_range.start.seconds();
+            let end = start + clip.source_range.duration.seconds();
+            ranges_by_path.entry(key).or_default().push((start, end));
+        }
+    }
+    for track in &edit.audio_tracks {
+        let Some((start, end)) = music_source_range(track, output_duration) else {
+            continue;
+        };
+        let path = resolve_path(base_dir, &track.path);
+        let key = path_key(&path);
+        music_paths.insert(track.id.clone(), key.clone());
+        open_paths.entry(key.clone()).or_insert(path);
+        ranges_by_path.entry(key).or_default().push((start, end));
+    }
+
+    let mut decoded_by_path: HashMap<PathBuf, Arc<SparsePcmAudio>> = HashMap::new();
+    for (path, ranges) in ranges_by_path {
+        let open_path = open_paths.get(&path).unwrap_or(&path).clone();
+        let mut sparse = SparsePcmAudio::new();
+        for (start, end) in merge_ranges(ranges) {
+            let pcm = decode_audio_file_range(&open_path, start, end).with_context(|| {
+                format!(
+                    "decode audio range {start:.6}..{end:.6} in {}",
+                    open_path.display()
+                )
+            })?;
+            sparse.push_segment(start, pcm);
+        }
+        decoded_by_path.insert(path, Arc::new(sparse));
+    }
+
+    let mut game_audio = HashMap::new();
+    for (source_id, path) in source_paths {
+        if let Some(pcm) = decoded_by_path.get(&path) {
+            game_audio.insert(source_id, pcm.clone());
         }
     }
     let mut music_audio = HashMap::new();
-    for track in &edit.audio_tracks {
-        let path = resolve_path(base_dir, &track.path);
-        let pcm = decode_audio_file(&path)
-            .with_context(|| format!("decode audio track '{}' {}", track.id, path.display()))?;
-        music_audio.insert(track.id.clone(), pcm);
+    for (track_id, path) in music_paths {
+        if let Some(pcm) = decoded_by_path.get(&path) {
+            music_audio.insert(track_id, pcm.clone());
+        }
     }
-    Ok(Some(build_audio_timeline(
+    Ok(Some(build_audio_timeline_impl(
         edit,
         &game_audio,
         &music_audio,
         output_duration,
     )?))
+}
+
+fn path_key(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn merge_ranges(mut ranges: Vec<(f64, f64)>) -> Vec<(f64, f64)> {
+    ranges.retain(|(start, end)| end > start && *start >= 0.0);
+    ranges.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    let mut merged: Vec<(f64, f64)> = Vec::new();
+    for (start, end) in ranges {
+        if let Some(last) = merged.last_mut()
+            && start <= last.1 + AAC_DECODE_PREROLL_SECONDS
+        {
+            last.1 = last.1.max(end);
+            continue;
+        }
+        merged.push((start, end));
+    }
+    merged
+}
+
+fn music_source_range(track: &AudioTrack, output_duration: f64) -> Option<(f64, f64)> {
+    let output_start = track.start.seconds();
+    if output_start >= output_duration {
+        return None;
+    }
+    let output_available = output_duration - output_start;
+    let wanted = track
+        .duration
+        .map(|duration| duration.seconds().min(output_available))
+        .unwrap_or(output_available);
+    if wanted <= 0.0 || !wanted.is_finite() {
+        return None;
+    }
+    let source_start = track.source_start.seconds();
+    Some((source_start, source_start + wanted))
+}
+
+fn time_map_can_hit_unit_speed(time_map: &hl_editlist::TimeMap) -> bool {
+    if time_map.keyframes.is_empty() {
+        return true;
+    }
+    let mut keys = time_map.keyframes.clone();
+    keys.sort_by(|a, b| {
+        a.t.seconds()
+            .partial_cmp(&b.t.seconds())
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    if keys.iter().any(|key| (key.speed - 1.0).abs() <= 1e-9) {
+        return true;
+    }
+    keys.windows(2).any(|pair| {
+        let a = pair[0].speed - 1.0;
+        let b = pair[1].speed - 1.0;
+        a * b <= 0.0
+    })
 }
 
 fn resolve_path(base_dir: &Path, raw: &str) -> PathBuf {

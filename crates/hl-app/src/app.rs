@@ -31,8 +31,12 @@ use crate::ui::{
     TimelinePaint,
 };
 
+mod av_sync;
 mod panels;
 mod view;
+
+pub use av_sync::measure_preview_av_sync;
+use av_sync::write_av_sync_log;
 
 #[derive(Clone, Debug, Default)]
 pub struct Options {
@@ -621,6 +625,7 @@ impl HlAppView {
                 generation,
                 stop,
                 tx,
+                av_sync_log_path: None,
             });
         });
     }
@@ -1394,6 +1399,7 @@ struct PlaybackWorkerParams {
     generation: u64,
     stop: Arc<AtomicBool>,
     tx: async_channel::Sender<WorkEvent>,
+    av_sync_log_path: Option<PathBuf>,
 }
 
 fn playback_worker(params: PlaybackWorkerParams) {
@@ -1457,13 +1463,29 @@ fn run_playback_worker(params: &PlaybackWorkerParams) -> anyhow::Result<()> {
         generation,
         stop,
         tx,
+        av_sync_log_path,
     } = params;
     let start_time = *start_time;
     let quality = *quality;
     let prefetch = *prefetch;
     let generation = *generation;
+    let worker_started = Instant::now();
     let edit = serde_json::from_str::<hl_editlist::EditList>(edit_json)
         .map_err(|e| anyhow::anyhow!("EditList を解釈できません: {e}"))?;
+    let audio_needed = edit.project.audio_policy == hl_editlist::AudioPolicy::Keep
+        || !edit.audio_tracks.is_empty();
+    // Start the ranged audio decode before decoder/shader creation so the two
+    // startup costs overlap. Playback then waits for the first audible audio
+    // sample before starting the video clock, so a slow mix becomes startup
+    // latency rather than silent video.
+    let (audio_tx, audio_rx) = std::sync::mpsc::channel();
+    let audio_edit = edit.clone();
+    let audio_base = base.to_path_buf();
+    std::thread::spawn(move || {
+        let result =
+            build_preview_audio_timeline(&audio_edit, &audio_base).map_err(|e| format!("{e:#}"));
+        let _ = audio_tx.send(result);
+    });
     let mut renderer = TimelinePreviewRenderer::new(&edit, base, quality)?;
     let fps = renderer.output_fps();
     let total_frames = renderer.total_frames();
@@ -1473,23 +1495,16 @@ fn run_playback_worker(params: &PlaybackWorkerParams) -> anyhow::Result<()> {
     let start_frame = ((start_time * fps).round() as usize).min(total_frames - 1);
     renderer.seek_output_frame(start_frame);
 
-    // Decode and mix audio off the video playback thread. Source videos can be
-    // several minutes long, so doing this synchronously delayed the first
-    // composited frame far beyond one output-frame interval. When the mix is
-    // ready, its stream starts at the playback clock's current output time.
-    let (audio_tx, audio_rx) = std::sync::mpsc::channel();
-    let audio_edit = edit.clone();
-    let audio_base = base.to_path_buf();
-    std::thread::spawn(move || {
-        let result =
-            build_preview_audio_timeline(&audio_edit, &audio_base).map_err(|e| format!("{e:#}"));
-        let _ = audio_tx.send(result);
-    });
     let mut audio_player = None;
     let mut audio_launch_attempted = false;
+    let mut audio_startup_seconds = None;
+    let mut audio_mix_wait_seconds = 0.0;
+    let mut audio_device_start_seconds = 0.0;
+    let mut audio_sync_priming_seconds = 0.0;
 
     let mut skipped_frames = 0usize;
     let mut produced_times = std::collections::VecDeque::new();
+    let mut av_sync_samples: Vec<(f64, f64, f64, f64, f64)> = Vec::new();
     let mut cache = std::collections::BTreeMap::new();
     // Keep the lookahead small. A deep queue is counterproductive here: when
     // rendering is close to realtime, frames near the front of a deep queue go
@@ -1515,7 +1530,86 @@ fn run_playback_worker(params: &PlaybackWorkerParams) -> anyhow::Result<()> {
             cache.insert(frame.timeline_frame, frame);
         }
     }
+    if audio_needed {
+        let sync_started = Instant::now();
+        match audio_rx.recv() {
+            Ok(result) => {
+                audio_launch_attempted = true;
+                match result {
+                    Ok(Some(timeline)) => {
+                        audio_mix_wait_seconds = sync_started.elapsed().as_secs_f64();
+                        let device_started = Instant::now();
+                        match PreviewAudioPlayer::start(Arc::new(timeline), start_time) {
+                            Ok(player) => {
+                                let callback_deadline = Instant::now() + Duration::from_secs(2);
+                                while player.playback_timing().is_none()
+                                    && player.error().is_none()
+                                    && Instant::now() < callback_deadline
+                                {
+                                    std::thread::sleep(Duration::from_millis(1));
+                                }
+                                if let Some(error) = player.error() {
+                                    let _ = tx.send_blocking(WorkEvent::PlaybackAudio {
+                                        generation,
+                                        result: Err(error),
+                                    });
+                                } else if player.playback_timing().is_none() {
+                                    let _ = tx.send_blocking(WorkEvent::PlaybackAudio {
+                                        generation,
+                                        result: Err(
+                                            "音声デバイスの再生開始がタイムアウトしました".into()
+                                        ),
+                                    });
+                                } else {
+                                    if let (Some(position), Some((callback_at, playback_delay))) =
+                                        (player.timeline_position(), player.playback_timing())
+                                        && position <= start_time + 1e-9
+                                    {
+                                        let remaining =
+                                            playback_delay.saturating_sub(callback_at.elapsed());
+                                        if !remaining.is_zero() {
+                                            std::thread::sleep(remaining);
+                                        }
+                                    }
+                                    audio_device_start_seconds =
+                                        device_started.elapsed().as_secs_f64();
+                                    audio_player = Some(player);
+                                    let _ = tx.send_blocking(WorkEvent::PlaybackAudio {
+                                        generation,
+                                        result: Ok(()),
+                                    });
+                                }
+                            }
+                            Err(e) => {
+                                let _ = tx.send_blocking(WorkEvent::PlaybackAudio {
+                                    generation,
+                                    result: Err(e),
+                                });
+                            }
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        let _ = tx.send_blocking(WorkEvent::PlaybackAudio {
+                            generation,
+                            result: Err(e),
+                        });
+                    }
+                }
+            }
+            Err(_) => {
+                audio_launch_attempted = true;
+                let _ = tx.send_blocking(WorkEvent::PlaybackAudio {
+                    generation,
+                    result: Err("音声ミックス処理が途中で終了しました".into()),
+                });
+            }
+        }
+        audio_sync_priming_seconds = sync_started.elapsed().as_secs_f64();
+    }
+    let playback_start_seconds = worker_started.elapsed().as_secs_f64();
     let started = Instant::now();
+    let first_video_position = first_frame.timeline_frame as f64 / fps;
     if !deliver_playback_frame(
         first_frame,
         fps,
@@ -1526,6 +1620,13 @@ fn run_playback_worker(params: &PlaybackWorkerParams) -> anyhow::Result<()> {
     ) {
         return Ok(());
     }
+    record_av_sync_sample(
+        &audio_player,
+        start_time,
+        first_video_position,
+        fps,
+        &mut av_sync_samples,
+    );
     while !stop.load(Ordering::Relaxed) {
         if !audio_launch_attempted {
             match audio_rx.try_recv() {
@@ -1569,6 +1670,14 @@ fn run_playback_worker(params: &PlaybackWorkerParams) -> anyhow::Result<()> {
                 }
             }
         }
+        if audio_startup_seconds.is_none()
+            && audio_player
+                .as_ref()
+                .and_then(PreviewAudioPlayer::timeline_position)
+                .is_some()
+        {
+            audio_startup_seconds = Some(started.elapsed().as_secs_f64());
+        }
         let elapsed = started.elapsed().as_secs_f64();
         let target = start_frame + (elapsed * fps).floor() as usize;
         if target >= total_frames {
@@ -1587,6 +1696,7 @@ fn run_playback_worker(params: &PlaybackWorkerParams) -> anyhow::Result<()> {
             }
         }
         if let Some(frame) = cache.remove(&target) {
+            let video_position = frame.timeline_frame as f64 / fps;
             if !deliver_playback_frame(
                 frame,
                 fps,
@@ -1597,6 +1707,13 @@ fn run_playback_worker(params: &PlaybackWorkerParams) -> anyhow::Result<()> {
             ) {
                 break;
             }
+            record_av_sync_sample(
+                &audio_player,
+                start_time + started.elapsed().as_secs_f64(),
+                video_position,
+                fps,
+                &mut av_sync_samples,
+            );
             continue;
         }
 
@@ -1611,6 +1728,17 @@ fn run_playback_worker(params: &PlaybackWorkerParams) -> anyhow::Result<()> {
             let Some(frame) = renderer.render_next()? else {
                 return Ok(());
             };
+            // Composition itself can cost a nontrivial part of a frame. If the
+            // output clock advanced while this frame was being composited,
+            // discard it instead of presenting late video behind the audio
+            // clock; the skip path below will catch the decoder up.
+            let current_target =
+                start_frame + (started.elapsed().as_secs_f64() * fps).floor() as usize;
+            if frame.timeline_frame < current_target {
+                skipped_frames += 1;
+                continue;
+            }
+            let video_position = frame.timeline_frame as f64 / fps;
             if !deliver_playback_frame(
                 frame,
                 fps,
@@ -1621,6 +1749,13 @@ fn run_playback_worker(params: &PlaybackWorkerParams) -> anyhow::Result<()> {
             ) {
                 break;
             }
+            record_av_sync_sample(
+                &audio_player,
+                start_time + started.elapsed().as_secs_f64(),
+                video_position,
+                fps,
+                &mut av_sync_samples,
+            );
             continue;
         }
 
@@ -1636,8 +1771,34 @@ fn run_playback_worker(params: &PlaybackWorkerParams) -> anyhow::Result<()> {
             std::thread::sleep(Duration::from_millis(1));
         }
     }
+    write_av_sync_log(
+        &av_sync_samples,
+        audio_startup_seconds,
+        playback_start_seconds,
+        audio_mix_wait_seconds,
+        audio_device_start_seconds,
+        audio_sync_priming_seconds,
+        av_sync_log_path.as_deref(),
+    );
     drop(audio_player);
     Ok(())
+}
+
+fn record_av_sync_sample(
+    player: &Option<PreviewAudioPlayer>,
+    elapsed: f64,
+    video_position: f64,
+    fps: f64,
+    samples: &mut Vec<(f64, f64, f64, f64, f64)>,
+) {
+    let Some(player) = player else {
+        return;
+    };
+    let Some(audio_position) = player.timeline_position() else {
+        return;
+    };
+    let diff = video_position - audio_position;
+    samples.push((elapsed, video_position, audio_position, diff, diff * fps));
 }
 
 impl Render for HlAppView {

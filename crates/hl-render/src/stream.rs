@@ -102,10 +102,10 @@ impl<'a> ClipFrameStream<'a> {
             if guard > 20_000 {
                 bail!("decoder made no progress while waiting for frame {presentation}");
             }
-            if self.feed_one(gpu, store)? {
+            if self.feed_one(gpu, store, presentation)? {
                 continue;
             }
-            self.finish_drain(gpu, store)?;
+            self.finish_drain(gpu, store, presentation)?;
             if !self.cache.contains_key(&presentation) {
                 bail!(
                     "source ended before presentation frame {presentation} was decoded (cached {} frames)",
@@ -161,11 +161,11 @@ impl<'a> ClipFrameStream<'a> {
             if guard > 20_000 {
                 bail!("decoder made no progress while waiting for frame {max}");
             }
-            if self.feed_one(gpu, store)? {
+            if self.feed_one(gpu, store, max)? {
                 self.release_below(store, min_keep);
                 continue;
             }
-            self.finish_drain(gpu, store)?;
+            self.finish_drain(gpu, store, max)?;
             self.release_below(store, min_keep);
             if !self.cache.contains_key(&max) {
                 bail!(
@@ -202,7 +202,12 @@ impl<'a> ClipFrameStream<'a> {
         self.cache.len()
     }
 
-    fn feed_one(&mut self, gpu: &Gpu, store: &mut FrameStore) -> Result<bool> {
+    fn feed_one(
+        &mut self,
+        gpu: &Gpu,
+        store: &mut FrameStore,
+        needed_presentation: usize,
+    ) -> Result<bool> {
         if self.next_decode >= self.input.frame_count {
             return Ok(false);
         }
@@ -220,17 +225,25 @@ impl<'a> ClipFrameStream<'a> {
             .decoder
             .make_sample(&self.packet, pts_100ns, duration_100ns)?;
         loop {
+            if self.cache.contains_key(&needed_presentation) {
+                return Ok(true);
+            }
             if self.decoder.process_input(&sample)? {
                 break;
             }
-            self.receive_available(gpu, store)?;
+            self.receive_available(gpu, store, needed_presentation)?;
         }
         self.next_decode += 1;
-        self.receive_available(gpu, store)?;
+        self.receive_available(gpu, store, needed_presentation)?;
         Ok(true)
     }
 
-    fn finish_drain(&mut self, gpu: &Gpu, store: &mut FrameStore) -> Result<()> {
+    fn finish_drain(
+        &mut self,
+        gpu: &Gpu,
+        store: &mut FrameStore,
+        needed_presentation: usize,
+    ) -> Result<()> {
         if !self.drain_started {
             self.decoder.drain();
             self.drain_started = true;
@@ -240,7 +253,12 @@ impl<'a> ClipFrameStream<'a> {
         }
         for _ in 0..4096 {
             match self.decoder.receive()? {
-                Some(frame) => self.insert_frame(gpu, store, frame)?,
+                Some(frame) => {
+                    self.insert_frame(gpu, store, frame)?;
+                    if self.cache.contains_key(&needed_presentation) {
+                        return Ok(());
+                    }
+                }
                 None => {
                     self.drained = true;
                     return Ok(());
@@ -250,10 +268,24 @@ impl<'a> ClipFrameStream<'a> {
         bail!("decoder drain did not finish after 4096 outputs")
     }
 
-    fn receive_available(&mut self, gpu: &Gpu, store: &mut FrameStore) -> Result<()> {
+    fn receive_available(
+        &mut self,
+        gpu: &Gpu,
+        store: &mut FrameStore,
+        needed_presentation: usize,
+    ) -> Result<()> {
         for _ in 0..64 {
             match self.decoder.receive()? {
-                Some(frame) => self.insert_frame(gpu, store, frame)?,
+                Some(frame) => {
+                    self.insert_frame(gpu, store, frame)?;
+                    // Leave frames after the requested time window inside the
+                    // decoder. Pulling a whole hardware-decoder burst into the
+                    // fixed atlas can fill all slots before playback has a
+                    // chance to release older frames.
+                    if self.cache.contains_key(&needed_presentation) {
+                        return Ok(());
+                    }
+                }
                 None => return Ok(()),
             }
         }

@@ -248,6 +248,13 @@ pub struct PacketAudioCopySegment {
     pub input: usize,
     pub audio_first: usize,
     pub audio_count: usize,
+    /// Offset from the first copied packet's PTS to the first presented audio
+    /// time, in the input audio track's timescale. This carries hidden AAC
+    /// preroll packets while letting edit-list entries skip them in playback.
+    pub presentation_start_ticks: i64,
+    /// Presented duration in the input audio track's timescale. Zero selects
+    /// the physically copied span after `presentation_start_ticks`.
+    pub presentation_duration_ticks: i64,
 }
 
 #[derive(Clone, Debug)]
@@ -286,11 +293,25 @@ struct TrackOut {
     is_video: bool,
     samples: Vec<OutSample>,
     entries: Vec<EntryRef>,
+    /// Audio edit-list entries as (media_time, duration) in this track's
+    /// output timescale. Empty means one no-op edit over the physical media.
+    edit_entries: Vec<(i64, i64)>,
 }
 
 impl TrackOut {
     fn total_ticks(&self) -> i64 {
         self.samples.iter().map(|s| i64::from(s.duration)).sum()
+    }
+
+    fn presented_ticks(&self) -> i64 {
+        if self.edit_entries.is_empty() {
+            self.total_ticks()
+        } else {
+            self.edit_entries
+                .iter()
+                .map(|(_, duration)| *duration)
+                .sum()
+        }
     }
 }
 
@@ -320,6 +341,8 @@ pub fn mux_copy_segments(
                 input: segment.input,
                 audio_first: segment.audio_first.expect("checked audio presence"),
                 audio_count: segment.audio_count,
+                presentation_start_ticks: 0,
+                presentation_duration_ticks: 0,
             })
             .collect()
     } else {
@@ -674,6 +697,7 @@ fn build_video_track(
         is_video: true,
         samples,
         entries: entries.to_vec(),
+        edit_entries: Vec::new(),
     })
 }
 
@@ -684,6 +708,27 @@ fn build_audio_track(
     entries: &[EntryRef],
 ) -> Result<TrackOut> {
     let mut samples = Vec::new();
+    let mut edit_entries = Vec::new();
+    let use_edit_entries = segments.iter().any(|segment| {
+        let Some(track) = inputs[segment.input].audio_track() else {
+            return false;
+        };
+        if segment.audio_count == 0
+            || segment.audio_first + segment.audio_count > track.sample_count()
+        {
+            return false;
+        }
+        let first_pts = track.sample_at(segment.audio_first).pts;
+        let last = track.sample_at(segment.audio_first + segment.audio_count - 1);
+        let physical_span = last.pts + i64::from(last.duration) - first_pts;
+        let start = segment.presentation_start_ticks.max(0);
+        let duration = if segment.presentation_duration_ticks <= 0 {
+            physical_span - start
+        } else {
+            segment.presentation_duration_ticks
+        };
+        start > 0 || duration != physical_span - start
+    });
     let mut decode_base = 0i64;
     for segment in segments {
         let input = &inputs[segment.input];
@@ -714,6 +759,31 @@ fn build_audio_track(
             .ok_or_else(|| anyhow!("missing canonical audio sample description"))?
             as u32
             + 1;
+        let first_source_pts = track.sample_at(first).pts;
+        let last = track.sample_at(first + segment.audio_count - 1);
+        let physical_span = last.pts + i64::from(last.duration) - first_source_pts;
+        let presentation_start = segment.presentation_start_ticks.max(0);
+        if presentation_start >= physical_span {
+            bail!(
+                "audio presentation start {presentation_start} exceeds physical span {physical_span}"
+            );
+        }
+        let requested_duration = if segment.presentation_duration_ticks <= 0 {
+            physical_span - presentation_start
+        } else {
+            segment.presentation_duration_ticks
+        };
+        let presentation_duration = requested_duration.min(physical_span - presentation_start);
+        if presentation_duration <= 0 {
+            bail!("audio segment has no presented duration");
+        }
+        let media_time =
+            decode_base + scale_ticks(presentation_start, track.time_scale, output_timescale)?;
+        let edit_duration = scale_ticks(presentation_duration, track.time_scale, output_timescale)?;
+        if use_edit_entries {
+            edit_entries.push((media_time, edit_duration));
+        }
+
         for i in 0..segment.audio_count {
             let sample = track.sample_at(first + i);
             if sample.pts != sample.dts {
@@ -725,12 +795,10 @@ fn build_audio_track(
                 track.time_scale,
                 output_timescale,
             )?;
-            // Rebase every segment's first audio PTS to the continuous output base.
-            let first_pts = scale_ticks(
-                track.sample_at(first).pts,
-                track.time_scale,
-                output_timescale,
-            )?;
+            // Rebase every segment's first audio PTS to the continuous physical
+            // output base. Presentation starts are represented separately in
+            // edit_entries so hidden AAC preroll remains decodable.
+            let first_pts = scale_ticks(first_source_pts, track.time_scale, output_timescale)?;
             let out_time = decode_base + (pts - first_pts);
             samples.push(OutSample {
                 input: segment.input,
@@ -745,12 +813,7 @@ fn build_audio_track(
                 description_index,
             });
         }
-        let first_pts = scale_ticks(
-            track.sample_at(first).pts,
-            track.time_scale,
-            output_timescale,
-        )?;
-        let last = track.sample_at(first + segment.audio_count - 1);
+        let first_pts = scale_ticks(first_source_pts, track.time_scale, output_timescale)?;
         let last_end = scale_ticks(
             last.pts + i64::from(last.duration),
             track.time_scale,
@@ -768,6 +831,7 @@ fn build_audio_track(
         is_video: false,
         samples,
         entries: entries.to_vec(),
+        edit_entries,
     })
 }
 
@@ -1068,12 +1132,20 @@ fn build_moov(
 }
 
 fn presented_movie_duration(track: &TrackOut) -> u64 {
-    let physical = track.total_ticks();
-    if physical <= 0 {
+    let presented = track.presented_ticks();
+    if presented <= 0 {
         return 0;
     }
-    ((physical as i128 * i128::from(MOVIE_TIMESCALE) + i128::from(track.timescale) / 2)
+    ((presented as i128 * i128::from(MOVIE_TIMESCALE) + i128::from(track.timescale) / 2)
         / i128::from(track.timescale)) as u64
+}
+
+fn movie_duration_from_track_ticks(ticks: i64, timescale: u32) -> u64 {
+    if ticks <= 0 {
+        return 0;
+    }
+    ((ticks as i128 * i128::from(MOVIE_TIMESCALE) + i128::from(timescale) / 2)
+        / i128::from(timescale)) as u64
 }
 
 fn build_trak(
@@ -1101,13 +1173,26 @@ fn build_trak(
         width: source_tkhd.width,
         height: source_tkhd.height,
     };
+    let edit_entries = if track.edit_entries.is_empty() {
+        vec![ElstEntry {
+            edit_duration: presented,
+            media_time: 0,
+            media_rate: FixedPointNumber::new(1i16, 0i16),
+        }]
+    } else {
+        track
+            .edit_entries
+            .iter()
+            .map(|(media_time, duration)| ElstEntry {
+                edit_duration: movie_duration_from_track_ticks(*duration, track.timescale),
+                media_time: *media_time,
+                media_rate: FixedPointNumber::new(1i16, 0i16),
+            })
+            .collect()
+    };
     let edts_box = Some(EdtsBox {
         elst_box: Some(ElstBox {
-            entries: vec![ElstEntry {
-                edit_duration: presented,
-                media_time: 0,
-                media_rate: FixedPointNumber::new(1i16, 0i16),
-            }],
+            entries: edit_entries,
         }),
         unknown_boxes: Vec::new(),
     });

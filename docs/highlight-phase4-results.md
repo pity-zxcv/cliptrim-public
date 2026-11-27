@@ -151,7 +151,7 @@ GOP の途中で始まる/終わる無加工カットについて、両端の pa
 - `hl-editlist` の smart-render 判定 JSON に `bridgePossible` と `bridgeReencodeSeconds` を追加した。`bridgeReencodeSeconds` は両端 GOP で再エンコードされる source-duration 秒数で、完全にキーフレーム境界へ乗る clip は bridge 不要として false/0 を返す
 - `SmartRenderEvaluation` は従来どおり codec/fps/size/color/effects/speed/frame alignment/B-frame reordering を純粋関数で判定し、StartNotKeyframe/EndNotKeyframe だけが残る場合に bridge 計画を許可する
 - `packetmux` の video segment と audio segment を独立させ、video を bridge/copy/bridge に分けながら audio は別 input・別 packet range から 1 本連続で供給できるようにした
-- GOP bridge の音声は、video boundary で AAC packet を切らない。代わりに `prepare_audio` が作る出力時間全体の PCM を standalone MF AAC encoder で 1 本の AAC stream として書き、それを packetmux へ copy する。これにより AAC frame boundary/priming を境界ごとに合成せず、priming は通常の単一エンコード stream だけになる。合成試験では video/audio duration の差が 1 frame 未満であることを確認した
+- GOP bridge の音声は、当初は video boundary で AAC packet を切らず、`prepare_audio` が作る出力時間全体の PCM を standalone MF AAC encoder で 1 本の AAC stream として書き、それを packetmux へ copy していた。これにより AAC frame boundary/priming を境界ごとに合成せず、priming は通常の単一エンコード stream だけになった。後述の同日追記で、条件を満たす copy/bridge-only timeline では source AAC packet copy へ置き換えた。music bed や混在再エンコードを含む fallback ではこの連続 AAC を今も使う
 - AMD HW encoder と MF software encoder の両方を 1 フレーム probe し、source と parameter set key が一致する方を優先する。一致しなくても複数 sample description にし、独立エンコード piece の先頭 packet にはその piece の VPS/SPS/PPS または SPS/PPS を length-prefixed bitstream として挿入する
 - HEVC では OBS 実素材が `hev1`、MF 出力が `hvc1` だった。ffmpeg の MOV demuxer は `hev1`/`hvc1` が交互する複数 sample description の packet を正しく expose しなかったため、non-empty `hvcC` を持つ `hev1` entry は出力内で構造的に同一な `hvc1` へ正規化した。これは parameter set を out-of-band に持つ合法な表現で、ffmpeg/ffprobe は 480/480 packet を読めるようになった
 - profile/SPS/PPS が一致しないこと自体は hard block にしない。複数 sample description で表現できるためで、mux か full-decode validation が失敗した場合のみ全再エンコードへ fallback する。HW/SW encoder の SPS/PPS を source と一致させる手段は見つからなかった
@@ -187,6 +187,30 @@ GOP の途中で始まる/終わる無加工カットについて、両端の pa
 ### 残作業・制限（GOP bridge）
 
 - B-frame reordering のある source は引き続き copy/bridge しない。対応には decode-order cutting と presentation closed range のより詳細な検証が必要
-- 音声は copy ではなく出力全体を AAC 再エンコードするため、video は無劣化でも audio は再エンコードである。bit-exact な AAC join を目指すなら priming/edit-list を packetmux 側で実装する必要がある
-- `prepare_audio` は source audio を全文 decode する。長尺実素材ではこれが smart render の固定コストになっており、range decode は Phase 1 からの残課題でもある
+- 音声は 2026-11-30 追記の条件では AAC packet copy になった。music bed や混在再エンコードを含む場合は連続 AAC 再エンコードへ fallback する
+- `prepare_audio` は 2026-11-30 追記で必要範囲だけ decode する。連続 AAC fallback を使う混在条件でも全長 decode はしない
+- 複数 `stsd` entry を ClipTrim `sample_table` が読めない制限は残る。今回は仕様どおり複数 description を使ったため、ffmpeg 系の全デコードを強検証代わりにしている
+
+
+## 2026-11-30 追記: GOP bridge 音声の AAC packet copy
+
+### 実装
+
+`PacketAudioCopySegment` に input audio timescale 基準の `presentation_start_ticks` / `presentation_duration_ticks` を追加し、packetmux が audio edit list entries を書けるようにした。物理 media には AAC decoder context となる先行 access unit や境界をまたぐ access unit も残し、edit list の `media_time` で提示開始位置だけをずらす。これにより AAC frame boundary が video frame boundary と一致しない cut でも、encoder priming を新たに合成せず source AAC access unit を保持する。
+
+smart render では、全 clip が packet copy または GOP bridge で構成でき、追加 music bed がなく、`audioPolicy=keep` の場合に独立 audio copy plan を作る。各 clip について cut 内に重なる最初の AAC access unit の 1 つ前から copy し、cut 終端を覆う最後の access unit までを contiguous range として渡す。先頭の隠し packet は MDCT overlap-add の context で、edit list が正確な source start/end を提示する。複数 clip 境界では context packet が重複して物理 stream に残ることがあるが、提示面では連続した無音なしの range になる。
+
+`render_smart` の AAC 付き GOP bridge 試験を強化し、出力 AAC payload 列が source の連続 packet range の byte-for-byte subsequence であること、audio edit list が boundary context を隠す nonzero `media_time` を持つことを確認する。video/audio duration がそろう従来試験も残る。全区間 copy の従来試験でも AAC packet 数と各 payload が source と一致する。
+
+### 制限
+
+- 追加 music bed がある場合は mixing が必要なため、GOP bridge では従来どおり連続 AAC 再エンコードへ fallback する
+- copy/bridge で構成できない clip（速度変化・Blend など）が混ざる場合も、現状は連続 AAC を使う。copy span と再エンコード span を audio sample 単位で継ぐ混合構成は未実装
+- 入力 audio track に非 trivial edit list がある場合は packet copy しない。packetmux が自分で書いた range copy 出力を再入力するネスト用途は対象外
+- AAC decoder priming そのものを消すのではなく、必要な context packet を残して提示から除外する方式である。再生側が edit list を無視すると先頭/境界がずれて聞こえる
+
+### 残作業・制限（GOP bridge、更新）
+
+- B-frame reordering のある source は引き続き copy/bridge しない。対応には decode-order cutting と presentation closed range のより詳細な検証が必要
+- 追加 music bed や speed/Blend を含む混在タイムラインでは音声を再エンコードする。copy span と reencode span を継ぐ audio junction は未実装
 - 複数 `stsd` entry を ClipTrim `sample_table` が読めない制限は残る。今回は仕様どおり複数 description を使ったため、ffmpeg 系の全デコードを強検証代わりにしている
