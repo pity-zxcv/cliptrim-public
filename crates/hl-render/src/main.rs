@@ -28,6 +28,7 @@ fn main() -> Result<()> {
         &RenderOptions {
             frames_png_dir: args.frames_png,
             png_every: args.every,
+            ..RenderOptions::default()
         },
     )?;
     println!("output: {}", report.output_path);

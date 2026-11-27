@@ -79,12 +79,15 @@ blur_frames が偶数なら +1
 
 `.cube` の 3D LUT（17 / 33 / 65）を読む。red fastest・green・blue の標準順で、domain は 0..1 のみ。`clips[].lut` をクリップごとに、`project.lut` を出力全体に置ける。クリップ LUT を先に適用し、その結果へ project LUT を適用する。`intensity` 0 は元の色、1 は LUT そのもの、中間値は線形補間。設計既定は 0.6。
 
+## analysisRef
+
+`clips[].analysisRef` は Phase 3 で実装済みの解析参照である。`path` には EditList からの相対パスで `hl-analysis` が出力した `AnalysisDocument` JSON を指す。renderer は参照先を直接描画には使わないが、MCP の `validate_editlist` はこの文書を読み、impact とキル/命中イベント・ビートの時間差を `audioAlignment` として返す。空文字列は validation error。
+
 ## 予約済みだが未実装の機能
 
 スキーマには置くが、使うと場所付きの validation error になるもの:
 
 - `clips[].interpolate`
-- `clips[].analysisRef`
 - ルートの `delivery`（9:16 など）
 - ルートの `smartRender`
 - `punchKind: "trackPunch"`（物体追跡付き punch。`impact` / `cinematicPush` は実装済み）
@@ -98,7 +101,7 @@ blur_frames が偶数なら +1
 - timeMap の先頭・単調性・速度範囲
 - audioTracks の時刻・音量・ダッキング範囲、LUT パスと intensity
 - impact の時刻・強さ、shake パラメータ範囲、予約済み `trackPunch`
-- 予約機能の使用
+- 予約機能の使用（`analysisRef` は Phase 3 で実装済み）
 - 実効 fps（素材 fps × speed）が出力 fps の半分を下回る区間の警告
 
 ## 例 1: 等速トリムの連結

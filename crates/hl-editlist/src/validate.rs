@@ -492,10 +492,12 @@ fn validate_reserved_clip(clip: &Clip, clip_path: &str, report: &mut ValidationR
         );
     }
     // LUTs are implemented in Phase 1b and are validated above.
-    if clip.analysis_ref.is_some() {
+    if let Some(analysis_ref) = &clip.analysis_ref
+        && analysis_ref.path.trim().is_empty()
+    {
         report.error(
-            format!("{base}.analysisRef"),
-            "analysisRef is reserved but not supported in Phase 1",
+            format!("{base}.analysisRef.path"),
+            "analysisRef path must not be empty",
         );
     }
 }
@@ -666,6 +668,25 @@ mod tests {
                 .errors
                 .iter()
                 .any(|e| e.path == "tracks[0].clips[0].effects[0].punchKind")
+        );
+    }
+
+    #[test]
+    fn analysis_ref_is_supported_when_path_is_nonempty() {
+        let mut edit = valid_edit();
+        edit.tracks[0].clips[0].analysis_ref = Some(crate::AnalysisRef {
+            path: "analysis/a.json".into(),
+        });
+        let report = validate_editlist(&edit);
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+
+        edit.tracks[0].clips[0].analysis_ref = Some(crate::AnalysisRef { path: " ".into() });
+        let report = validate_editlist(&edit);
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|e| e.path == "tracks[0].clips[0].analysisRef.path")
         );
     }
 

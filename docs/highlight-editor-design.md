@@ -275,6 +275,7 @@ eguiは毎フレーム描き直す即時モードで、待機中の軽さで劣�
 - **Phase 2**: GUI(タイムライン・波形・プレビュー・音楽)
   実測結果: [highlight-phase2-results.md](highlight-phase2-results.md)。現状: GPUI/Frost の `hl-app`、タイムライン・波形・速度グラフ・停止時合成プレビュー・非同期書き出しは完了。Phase 1b merge 済み。残作業は BGM/音声トラック・impact/LUT の編集 UI、マーカー編集、正確な連続プレビュー、先読みキャッシュなど(結果文書の一覧)
 - **Phase 3**: MCPサーバー+解析ツール群
+  実測結果: [highlight-phase3-results.md](highlight-phase3-results.md)。現状: `hl-analysis`（メディア情報・音声オンセット/ビート・シーンチェンジ・動き量・Valorant イベント候補）と `hl-mcp`（stdio、7 ツール、validation、取引 receipt、proxy render）が動く。`analysisRef` は実装済み。残作業はキルログ候補の false positive 削減と confidence 校正、音声イベントの実音検証、timeMap を通した厳密な音合わせ差分など(結果文書の一覧)
 - **Phase 4**: スマートレンダリング。キーフレーム位置限定のパケットコピーは前倒し可(ClipTrimの資産で足りる)。
   GOP途中の部分再エンコードは最後
 

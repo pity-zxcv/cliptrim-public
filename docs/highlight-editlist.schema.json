@@ -343,7 +343,7 @@
           ]
         },
         "analysisRef": {
-          "description": "Reserved reference to event/beat analysis.",
+          "description": "Reference to event/beat analysis produced by hl-analysis.",
           "anyOf": [
             {
               "$ref": "#/$defs/AnalysisRef"

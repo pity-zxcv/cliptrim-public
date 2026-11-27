@@ -1,0 +1,23 @@
+[package]
+name = "hl-mcp"
+version.workspace = true
+edition.workspace = true
+publish = false
+description = "MCP server for highlight-editor analysis, EditList mutation, and proxy rendering"
+
+[dependencies]
+anyhow = { workspace = true }
+cliptrim-storage = { workspace = true }
+hl-analysis = { workspace = true }
+hl-editlist = { workspace = true }
+hl-render = { workspace = true }
+rmcp = { version = "3.12.0", default-features = false, features = ["macros", "server", "transport-io", "schemars"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+schemars = "1.2.3"
+sha2 = { workspace = true }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std", "io-util", "process", "time", "sync"] }
+uuid = { workspace = true }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-util", "process", "time"] }

@@ -6,8 +6,8 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow, bail};
 use hl_editlist::{
-    AudioPolicy, Clip, EditList, EncoderKind, FrameSynthesis, Source, evaluate_effects,
-    validate_editlist, window_frame_count, window_weights,
+    AudioPolicy, Clip, EditList, EncoderKind, FrameSynthesis, RationalRate, Source,
+    evaluate_effects, validate_editlist, window_frame_count, window_weights,
 };
 use serde::Serialize;
 use windows::Win32::Graphics::Direct3D11::*;
@@ -31,6 +31,11 @@ const CACHE_SLOTS: u32 = 64;
 pub struct RenderOptions {
     pub frames_png_dir: Option<PathBuf>,
     pub png_every: usize,
+    /// Internal proxy-render override applied after validating the authored EditList.
+    /// The schema remains the authoritative full-output contract.
+    pub output_size_override: Option<(u32, u32)>,
+    /// Internal proxy-render fps override applied after validation.
+    pub output_fps_override: Option<RationalRate>,
 }
 
 impl Default for RenderOptions {
@@ -38,6 +43,8 @@ impl Default for RenderOptions {
         Self {
             frames_png_dir: None,
             png_every: 30,
+            output_size_override: None,
+            output_fps_override: None,
         }
     }
 }
@@ -113,7 +120,7 @@ fn render_inner(
     let wall = Instant::now();
     let edit_text = std::fs::read_to_string(editlist_path)
         .with_context(|| format!("read EditList {}", editlist_path.display()))?;
-    let edit: EditList = serde_json::from_str(&edit_text)
+    let mut edit: EditList = serde_json::from_str(&edit_text)
         .with_context(|| format!("parse EditList {}", editlist_path.display()))?;
     let validation = validate_editlist(&edit);
     if !validation.errors.is_empty() {
@@ -132,6 +139,14 @@ fn render_inner(
         .collect();
     if let Some(dir) = &options.frames_png_dir {
         std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+    }
+
+    if let Some((width, height)) = options.output_size_override {
+        edit.project.output.width = width;
+        edit.project.output.height = height;
+    }
+    if let Some(fps) = options.output_fps_override {
+        edit.project.output.fps = fps;
     }
 
     let base_dir = editlist_path

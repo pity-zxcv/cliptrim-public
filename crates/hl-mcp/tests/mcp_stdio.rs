@@ -1,0 +1,234 @@
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use hl_render::synthetic::write_synthetic_av_video;
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::time::timeout;
+
+fn workspace() -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("hl-mcp-it-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn editlist(video_path: &Path) -> Value {
+    json!({
+        "schemaVersion": 1,
+        "project": {
+            "output": {"width": 1920, "height": 1080, "fps": {"num": 60, "den": 1}, "codec": "h264", "bitrate": 36000000, "encoder": "hardware"},
+            "audioPolicy": "mute"
+        },
+        "sources": [{
+            "id": "src", "path": video_path.to_string_lossy(), "fps": 30.0, "width": 320, "height": 192,
+            "duration": {"value": 2, "rate": 1}, "colorSpace": "bt709Limited", "sourceType": "replayPov"
+        }],
+        "tracks": [{"id": "v", "kind": "video", "clips": [{
+            "id": "c0", "sourceId": "src",
+            "sourceRange": {"start": {"value": 0, "rate": 1}, "duration": {"value": 2, "rate": 1}},
+            "timeMap": {"keyframes": [{"t": {"value": 0, "rate": 1}, "speed": 1.0, "ease": "linear"}]},
+            "frameSynthesis": {"mode": "nearest"}
+        }]}]
+    })
+}
+
+struct McpChild {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+    next_id: u64,
+}
+
+impl McpChild {
+    async fn spawn(workspace: &Path) -> Result<Self> {
+        let exe = env!("CARGO_BIN_EXE_hl-mcp");
+        let mut child = Command::new(exe)
+            .arg("--workspace")
+            .arg(workspace)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()?;
+        let stdin = child.stdin.take().context("stdin")?;
+        let stdout = BufReader::new(child.stdout.take().context("stdout")?);
+        Ok(Self {
+            child,
+            stdin,
+            stdout,
+            next_id: 1,
+        })
+    }
+
+    async fn request(&mut self, method: &str, params: Value) -> Result<Value> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let message = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        self.stdin
+            .write_all(serde_json::to_string(&message)?.as_bytes())
+            .await?;
+        self.stdin.write_all(b"\n").await?;
+        self.stdin.flush().await?;
+        let mut line = String::new();
+        timeout(Duration::from_secs(60), self.stdout.read_line(&mut line)).await??;
+        if line.trim().is_empty() {
+            bail!("empty MCP response for {method}");
+        }
+        let response: Value = serde_json::from_str(&line)?;
+        if let Some(error) = response.get("error") {
+            bail!("MCP error for {method}: {error}");
+        }
+        Ok(response.get("result").cloned().unwrap_or(Value::Null))
+    }
+
+    async fn notify(&mut self, method: &str) -> Result<()> {
+        let message = json!({"jsonrpc": "2.0", "method": method, "params": {}});
+        self.stdin
+            .write_all(serde_json::to_string(&message)?.as_bytes())
+            .await?;
+        self.stdin.write_all(b"\n").await?;
+        self.stdin.flush().await?;
+        Ok(())
+    }
+
+    async fn call_tool(&mut self, name: &str, arguments: Value) -> Result<Value> {
+        let result = self
+            .request("tools/call", json!({"name": name, "arguments": arguments}))
+            .await?;
+        if result
+            .get("isError")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            bail!("tool {name} failed: {result}");
+        }
+        Ok(result.get("structuredContent").cloned().unwrap_or(result))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stdio_server_runs_required_tool_flow() -> Result<()> {
+    let workspace = workspace();
+    let video = workspace.join("synthetic.mp4");
+    write_synthetic_av_video(&video, 320, 192, 30, 60)?;
+    let edit = editlist(&video);
+
+    let mut mcp = McpChild::spawn(&workspace).await?;
+    let initialize = mcp
+        .request(
+            "initialize",
+            json!({
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "hl-mcp-integration-test", "version": "0.1"}
+            }),
+        )
+        .await?;
+    assert!(
+        initialize.get("serverInfo").is_some(),
+        "initialize: {initialize}"
+    );
+    mcp.notify("notifications/initialized").await?;
+
+    let tools = mcp.request("tools/list", json!({})).await?;
+    let names = tools["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect::<Vec<_>>();
+    for expected in [
+        "inspect_editlist",
+        "analyze_media",
+        "get_frames",
+        "set_editlist",
+        "validate_editlist",
+        "render_proxy_segment",
+        "get_rendered_frames",
+    ] {
+        assert!(names.contains(&expected), "missing {expected} in {names:?}");
+    }
+    assert_eq!(names.len(), 7, "unexpected tools: {names:?}");
+
+    let analysis = mcp.call_tool("analyze_media", json!({
+        "path": video.to_string_lossy(), "maxDurationSeconds": 1.0, "sampleFps": 2.0, "sampleWidth": 160
+    })).await?;
+    assert_eq!(analysis["analysis"]["schemaVersion"], 1);
+    assert!(analysis["analysis"]["media"]["video"]["width"].as_u64() == Some(320));
+    let output_path = analysis["outputPath"].as_str().unwrap().to_string();
+    let cache_metadata = PathBuf::from(&output_path).with_extension("cache.json");
+    assert!(
+        cache_metadata.exists(),
+        "cache metadata missing: {}",
+        cache_metadata.display()
+    );
+
+    let cached = mcp.call_tool("analyze_media", json!({
+        "path": video.to_string_lossy(), "maxDurationSeconds": 1.0, "sampleFps": 2.0, "sampleWidth": 160
+    })).await?;
+    assert_eq!(cached["cached"], true);
+
+    let different_options = mcp.call_tool("analyze_media", json!({
+        "path": video.to_string_lossy(), "maxDurationSeconds": 1.0, "sampleFps": 4.0, "sampleWidth": 160
+    })).await?;
+    assert_eq!(different_options["cached"], false);
+    assert_eq!(different_options["analysis"]["video"]["sampleFps"], 4.0);
+
+    let outside_editlist =
+        std::env::temp_dir().join(format!("hl-mcp-outside-{}.json", std::process::id()));
+    std::fs::write(&outside_editlist, serde_json::to_string_pretty(&edit)?)?;
+    let outside_render = mcp.request("tools/call", json!({
+        "name": "render_proxy_segment",
+        "arguments": {"editlistPath": outside_editlist.to_string_lossy(), "start": 0.0, "end": 0.2}
+    })).await;
+    assert!(
+        outside_render.is_err(),
+        "outside EditList render unexpectedly succeeded"
+    );
+
+    let set = mcp
+        .call_tool(
+            "set_editlist",
+            json!({"path": "editlist.json", "editlist": edit}),
+        )
+        .await?;
+    assert_eq!(set["written"], true);
+    assert!(set["transactionId"].as_str().is_some());
+    let receipt = PathBuf::from(set["receiptPath"].as_str().unwrap());
+    assert!(receipt.exists(), "receipt missing: {}", receipt.display());
+
+    let inspected = mcp
+        .call_tool("inspect_editlist", json!({"path": "editlist.json"}))
+        .await?;
+    assert_eq!(inspected["summary"]["clips"], 1);
+    let validated = mcp
+        .call_tool("validate_editlist", json!({"path": "editlist.json"}))
+        .await?;
+    assert_eq!(validated["validation"]["valid"], true);
+
+    let rendered = mcp
+        .call_tool(
+            "render_proxy_segment",
+            json!({
+                "editlistPath": "editlist.json", "start": 0.0, "end": 0.6,
+                "width": 640, "height": 360, "fps": 10.0
+            }),
+        )
+        .await?;
+    assert_eq!(rendered["rendered"], true, "{rendered}");
+    let rendered_path = rendered["outputPath"].as_str().unwrap().to_string();
+    assert!(Path::new(&rendered_path).exists());
+
+    let frames = mcp.call_tool("get_rendered_frames", json!({
+        "videoPath": rendered_path, "times": [0.1], "width": 160, "outputDir": "rendered-frames-test"
+    })).await?;
+    assert_eq!(frames["frames"].as_array().unwrap().len(), 1);
+    assert!(Path::new(frames["frames"][0].as_str().unwrap()).exists());
+
+    let _ = std::fs::remove_file(&outside_editlist);
+    mcp.child.kill().await.ok();
+    Ok(())
+}

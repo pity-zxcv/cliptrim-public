@@ -186,7 +186,7 @@ pub struct Clip {
     /// Per-clip color LUT, applied before the project-wide LUT.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lut: Option<Lut>,
-    /// Reserved reference to event/beat analysis.
+    /// Reference to event/beat analysis produced by hl-analysis.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub analysis_ref: Option<AnalysisRef>,
 }
