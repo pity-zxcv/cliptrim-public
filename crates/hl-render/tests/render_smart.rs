@@ -8,6 +8,7 @@ use hl_editlist::{
     Project, RationalRate, RationalTime, SmartRender, Source, SourceType, TimeMap, TimeRange,
     Track, TrackKind,
 };
+use hl_render::input::VideoInput;
 use hl_render::packetmux::{PacketMuxInput, mux_whole_files};
 use hl_render::render::{RenderOptions, render_editlist};
 use hl_render::synthetic::{
@@ -465,6 +466,337 @@ fn raw_frame_index(frame: &[u8], width: usize, height: usize) -> usize {
         }
     }
     value
+}
+
+fn write_barcode_nv12_raw(path: &Path, width: usize, height: usize, frame_count: usize) {
+    let mut data = Vec::with_capacity(width * height * 3 / 2 * frame_count);
+    for frame in 0..frame_count {
+        let mut nv12 = vec![0u8; width * height * 3 / 2];
+        let y_size = width * height;
+        for v in &mut nv12[..y_size] {
+            *v = 72 + (frame % 24) as u8;
+        }
+        for v in &mut nv12[y_size..] {
+            *v = 128;
+        }
+        let band_height = height / 4;
+        for y in 0..band_height {
+            for x in 0..width {
+                let bit = (x * 8 / width).min(7);
+                let white = (frame as u8) & (0x80 >> bit) != 0;
+                let inset = x > width / 32 && x < width - width / 32;
+                if inset {
+                    nv12[y * width + x] = if white { 224 } else { 24 };
+                }
+            }
+        }
+        let marker_x = (frame * 5) % width;
+        for y in band_height..height {
+            for dx in 0..3 {
+                let x = (marker_x + dx) % width;
+                nv12[y * width + x] = 150 + (frame % 40) as u8;
+            }
+        }
+        data.extend_from_slice(&nv12);
+    }
+    std::fs::write(path, data).unwrap();
+}
+
+fn write_open_gop_bframe_input(
+    path: &Path,
+    width: usize,
+    height: usize,
+    frames: usize,
+    hevc: bool,
+) {
+    let raw = path.with_extension("nv12");
+    write_barcode_nv12_raw(&raw, width, height, frames);
+    let size = format!("{width}x{height}");
+    let frame_text = frames.to_string();
+    let mut command = std::process::Command::new("ffmpeg");
+    command.args([
+        "-v",
+        "error",
+        "-y",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "nv12",
+        "-s",
+        size.as_str(),
+        "-r",
+        "60",
+        "-i",
+    ]);
+    command.arg(&raw).args([
+        "-frames:v",
+        frame_text.as_str(),
+        "-c:v",
+        if hevc { "libx265" } else { "libx264" },
+        "-preset",
+        "veryfast",
+        "-g",
+        "60",
+        "-bf",
+        "2",
+    ]);
+    if hevc {
+        command.args([
+            "-x265-params",
+            "open-gop=1:scenecut=0:b-adapt=0:log-level=error",
+        ]);
+    } else {
+        command.args(["-x264-params", "open-gop=1:scenecut=0:b-adapt=0"]);
+    }
+    command
+        .args(["-pix_fmt", "yuv420p", "-movflags", "negative_cts_offsets"])
+        .arg(path);
+    let output = command.output().unwrap();
+    assert!(
+        output.status.success(),
+        "ffmpeg B-frame synthesis failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn ffprobe_video_packet_timing(path: &Path) -> Vec<(i64, i64)> {
+    let output = std::process::Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "packet=pts,dts",
+            "-of",
+            "json",
+        ])
+        .arg(path)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "ffprobe packet timing failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    json["packets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|packet| {
+            let read = |key: &str| {
+                packet[key]
+                    .as_i64()
+                    .or_else(|| packet[key].as_str().and_then(|s| s.parse().ok()))
+                    .unwrap()
+            };
+            (read("pts"), read("dts"))
+        })
+        .collect()
+}
+
+fn assert_open_gop_bframe_bridge(dir_name: &str, hevc: bool) {
+    let _guard = gpu_test_lock().lock().unwrap();
+    let dir = test_dir(dir_name);
+    let input = dir.join(if hevc {
+        "input-x265-open.mp4"
+    } else {
+        "input-x264-open.mp4"
+    });
+    write_open_gop_bframe_input(&input, 320, 192, 150, hevc);
+    let source_probe = VideoInput::open(&input).unwrap();
+    assert!(source_probe.has_b_frame_reordering());
+    assert_eq!(
+        source_probe.keyframe_presentation_ordinals(),
+        vec![0, 60, 120]
+    );
+
+    // Source frames [20,120): 40 head frames, copy frames 60..117,
+    // then re-encode the two open-GOP leading pictures 118/119. The keyframe
+    // at presentation frame 120 stays outside the copied span.
+    let edit = editlist(
+        &input,
+        320,
+        192,
+        60.0,
+        150,
+        vec![clip("bridge", 20, 100, FrameSynthesis::Nearest)],
+    );
+    let mut edit = edit;
+    if hevc {
+        edit.project.output.codec = Codec::Hevc;
+    }
+    let edit_path = write_edit(&edit, &dir);
+    let output = dir.join("bridge-bframes.mp4");
+    let report = render_editlist(
+        &edit_path,
+        &output,
+        &RenderOptions {
+            output_size_override: Some((320, 192)),
+            ..RenderOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        report.encoder_name, "smart-copy+gop-bridge",
+        "warnings: {:?}",
+        report.warnings
+    );
+    assert_eq!(report.frames, 100);
+    let evaluation = report.smart_render.unwrap();
+    let decision = &evaluation.clips[0];
+    assert!(decision.has_b_frames);
+    assert!(decision.bridge_possible);
+    assert!((decision.bridge_reencode_seconds - 42.0 / 60.0).abs() < 1e-6);
+    assert_eq!(decision.bridge_expansion_frames, 2);
+    assert!((decision.bridge_expansion_seconds - 2.0 / 60.0).abs() < 1e-6);
+
+    let copy_start = 60usize;
+    let copy_end = 118usize;
+    let mut selected_decode: Vec<_> = (copy_start..copy_end)
+        .map(|presentation| source_probe.presentation_to_decode(presentation))
+        .collect();
+    selected_decode.sort_unstable();
+    assert_eq!(selected_decode.len(), copy_end - copy_start);
+    assert!(
+        selected_decode.windows(2).any(|pair| pair[1] - pair[0] > 1),
+        "open-GOP leading pictures should leave a decode-order hole: {selected_decode:?}"
+    );
+
+    let source_packets = ffprobe_video_packets(&input);
+    let output_packets = ffprobe_video_packets(&output);
+    assert_eq!(output_packets.len(), 100);
+    let output_copy_start = copy_start - 20;
+    for (copy_index, source_decode) in selected_decode.iter().copied().enumerate() {
+        let output_decode = output_copy_start + copy_index;
+        let (source_pos, source_size) = source_packets[source_decode];
+        let (output_pos, output_size) = output_packets[output_decode];
+        assert_eq!(
+            source_size, output_size,
+            "copied B-frame packet decode {source_decode} size"
+        );
+        assert_eq!(
+            sample_bytes(&input, source_pos as i64, source_size as i32),
+            sample_bytes(&output, output_pos as i64, output_size as i32),
+            "copied B-frame packet decode {source_decode} payload"
+        );
+    }
+
+    let timing = ffprobe_video_packet_timing(&output);
+    assert_eq!(timing.len(), 100);
+    assert!(
+        timing.windows(2).all(|pair| pair[1].1 > pair[0].1),
+        "output DTS is not strictly increasing in decode order: {timing:?}"
+    );
+    assert!(
+        timing[output_copy_start..]
+            .windows(2)
+            .any(|pair| pair[1].0 < pair[0].0),
+        "copied span should retain B-frame presentation reordering"
+    );
+    let mut presentation_pts: Vec<_> = timing.iter().map(|(pts, _)| *pts).collect();
+    presentation_pts.sort_unstable();
+    assert_eq!(presentation_pts[0], 0);
+    let pts_delta = presentation_pts[1] - presentation_pts[0];
+    assert!(pts_delta > 0);
+    assert!(
+        presentation_pts
+            .windows(2)
+            .all(|pair| pair[1] - pair[0] == pts_delta),
+        "presentation-order PTS is not uniformly increasing: {presentation_pts:?}"
+    );
+
+    let decoded = ffmpeg_decode_nv12(&output, 320, 192);
+    assert_eq!(decoded.len(), 100);
+    for (index, frame) in decoded.iter().enumerate() {
+        assert_eq!(
+            raw_frame_index(frame, 320, 192),
+            (20 + index) % 256,
+            "decoded open-GOP B-frame output frame {index}"
+        );
+    }
+
+    // The same copy-safe span is also a complete packet-copy clip when the
+    // cut starts exactly on the open-GOP random-access point.
+    let copy_only_edit = editlist(
+        &input,
+        320,
+        192,
+        60.0,
+        150,
+        vec![clip("copy", 60, 58, FrameSynthesis::Nearest)],
+    );
+    let mut copy_only_edit = copy_only_edit;
+    if hevc {
+        copy_only_edit.project.output.codec = Codec::Hevc;
+    }
+    let copy_only_edit_path = write_edit(&copy_only_edit, &dir);
+    let copy_only_output = dir.join("copy-bframes.mp4");
+    let copy_only_report = render_editlist(
+        &copy_only_edit_path,
+        &copy_only_output,
+        &RenderOptions {
+            output_size_override: Some((320, 192)),
+            ..RenderOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        copy_only_report.encoder_name, "smart-copy",
+        "warnings: {:?}",
+        copy_only_report.warnings
+    );
+    assert_eq!(copy_only_report.frames, 58);
+    let copy_only_evaluation = copy_only_report.smart_render.unwrap();
+    assert_eq!(copy_only_evaluation.copy_clips, 1);
+    assert!(copy_only_evaluation.clips[0].copy);
+    assert!(copy_only_evaluation.clips[0].has_b_frames);
+
+    let copy_only_packets = ffprobe_video_packets(&copy_only_output);
+    assert_eq!(copy_only_packets.len(), selected_decode.len());
+    for (output_decode, source_decode) in selected_decode.iter().copied().enumerate() {
+        let (source_pos, source_size) = source_packets[source_decode];
+        let (output_pos, output_size) = copy_only_packets[output_decode];
+        assert_eq!(source_size, output_size);
+        assert_eq!(
+            sample_bytes(&input, source_pos as i64, source_size as i32),
+            sample_bytes(&copy_only_output, output_pos as i64, output_size as i32),
+            "copy-only B-frame packet decode {source_decode} payload"
+        );
+    }
+    let copy_only_timing = ffprobe_video_packet_timing(&copy_only_output);
+    assert!(
+        copy_only_timing
+            .windows(2)
+            .all(|pair| pair[1].1 > pair[0].1),
+        "copy-only output DTS is not strictly increasing: {copy_only_timing:?}"
+    );
+    assert!(
+        copy_only_timing
+            .windows(2)
+            .any(|pair| pair[1].0 < pair[0].0),
+        "copy-only output should retain B-frame presentation reordering"
+    );
+    let copy_only_decoded = ffmpeg_decode_nv12(&copy_only_output, 320, 192);
+    assert_eq!(copy_only_decoded.len(), 58);
+    for (index, frame) in copy_only_decoded.iter().enumerate() {
+        assert_eq!(
+            raw_frame_index(frame, 320, 192),
+            (60 + index) % 256,
+            "decoded copy-only B-frame output frame {index}"
+        );
+    }
+}
+
+#[test]
+fn smart_render_gop_bridge_copies_open_gop_bframe_h264_packets() {
+    assert_open_gop_bframe_bridge("smart-bframe-h264", false);
+}
+
+#[test]
+fn smart_render_gop_bridge_copies_open_gop_bframe_hevc_packets() {
+    assert_open_gop_bframe_bridge("smart-bframe-hevc", true);
 }
 
 #[test]

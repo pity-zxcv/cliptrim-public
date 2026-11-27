@@ -11,7 +11,7 @@ Phase 4 として、キーフレーム境界限定のスマートレンダリン
 - 判定条件は次のとおり:
   - `frameSynthesis=nearest`、timeMap の速度が全キーフレームでちょうど 1.0、effects / interpolate / clip LUT / project LUT なし
   - 素材と出力の fps・解像度・コーデックが一致し、素材色が renderer 出力の BT.709 limited と一致する。プロファイル/SPS/PPS の差は後述の複数 sample description で表現する
-  - B フレーム並べ替えがなく、開始・終了がソースフレーム境界かつキーフレーム境界に乗っている
+  - 開始・終了がソースフレーム境界かつ copy-safe 境界に乗っている。B フレーム並べ替え素材では後述の aligned boundary を使い、B フレームなし素材では従来どおりキーフレーム境界を使う
 - プロファイルは platform encoder で 1 フレームだけ実際に書いて probe し、推測ではなく出力側の実値を使う。profile idc と level を混同しないよう、ここでは profile を比較し、混在出力では後述の SPS/PPS 完全一致を別途要求する
 - スキーマ文書と `docs/highlight-editlist.schema.json` を更新した
 
@@ -118,7 +118,7 @@ parallel encode の各 segment を scoped thread ではなく独立した `hl-re
 - parallel は一定速度かつ追加音声床なしに限る。speed curve、time-dependent effects、interpolation、複雑な音声床は serial fallback
 - parallel の画質は HW/SW encoder が区間ごとに切り替わる。同じ bitrate だが quantization の癖は同一ではない。seam PNG と再生可能性は確認したが、PSNR/VMAF などの定量画質比較は未実施
 - parallel encode の AMD driver crash は上記のとおり子プロセス化で回避し、結合試験の `#[ignore]` は外した。ドライバ本体の race そのものは AMD 側の不具合であり、アプリ側は process isolation で回避している。子プロセス化後の実測では parallel は 240fps 単一素材で serial より低速だった（下の 2026-11-27 追記）。なお本タスクで VideoProcessorBlt 自体を使わない deterministic NV12 converter に置き換えたため、当時の crash 経路は production render から消えている
-- GOP bridge は実装済み（下の 2026-11-30 追記）。B フレーム並べ替え素材はコピーしない
+- GOP bridge は実装済み（下の 2026-11-30 追記）。B フレーム並べ替え素材の copy/bridge も同日追記で実装済み
 - smart render の音声は、キーフレーム境界のみの単純連結では packet copy、GOP bridge では出力時間に連続した 1 本の AAC を再エンコードする。無音/フェードをまたぐ高度な音声編集は対象外。追加音声床は parallel fallback と同様に制限される
 - 実素材の現行録画は HEVC 240fps で、H.264 60fps 出力では smart copy は構造的に効かない。60fps H.264 素材を 60fps H.264 で出す場合に効く
 
@@ -186,7 +186,7 @@ GOP の途中で始まる/終わる無加工カットについて、両端の pa
 
 ### 残作業・制限（GOP bridge）
 
-- B-frame reordering のある source は引き続き copy/bridge しない。対応には decode-order cutting と presentation closed range のより詳細な検証が必要
+- B-frame reordering のある source の copy/bridge は下の同日追記で実装した。残る制限は reference picture list を parse していない保守的判定と、nonzero `media_time` video edit list の拒否である
 - 音声は 2026-11-30 追記の条件では AAC packet copy になった。music bed や混在再エンコードを含む場合は連続 AAC 再エンコードへ fallback する
 - `prepare_audio` は 2026-11-30 追記で必要範囲だけ decode する。連続 AAC fallback を使う混在条件でも全長 decode はしない
 - 複数 `stsd` entry を ClipTrim `sample_table` が読めない制限は残る。今回は仕様どおり複数 description を使ったため、ffmpeg 系の全デコードを強検証代わりにしている
@@ -211,6 +211,37 @@ smart render では、全 clip が packet copy または GOP bridge で構成で
 
 ### 残作業・制限（GOP bridge、更新）
 
-- B-frame reordering のある source は引き続き copy/bridge しない。対応には decode-order cutting と presentation closed range のより詳細な検証が必要
 - 追加 music bed や speed/Blend を含む混在タイムラインでは音声を再エンコードする。copy span と reencode span を継ぐ audio junction は未実装
 - 複数 `stsd` entry を ClipTrim `sample_table` が読めない制限は残る。今回は仕様どおり複数 description を使ったため、ffmpeg 系の全デコードを強検証代わりにしている
+
+## 2026-11-30 追記: B フレーム並べ替え素材の packet copy
+
+B フレームで presentation order と decode order がずれる素材について、copy 可能な presentation 境界を timestamp permutation から計算し、GOP bridge 中央部と copy-only clip の両方で compressed packet を保持するようにした。オープン GOP の leading picture は copy span に入れず、bridge の再エンコード側へ寄せる。
+
+### 実装
+
+- `SmartRenderSourceInfo` に `copyStartKeyframes` / `copyEndBoundaries` を追加した。renderer は presentation ordinal → decode ordinal の permutation について prefix-max/suffix-min を取り、ある boundary より前の presentation frame がすべて boundary 以降の packet より decode order で前にある aligned boundary を end 候補にする。B フレームなし素材では従来どおり keyframe 境界だけを使う
+- copy start は sync sample とする。オープン GOP の random-access point では、keyframe より presentation time が早く decode order では後ろに来る leading picture を copy list から外し、その分を head bridge が受け持つ。copy end がオープン GOP の keyframe presentation position にちょうど乗る場合は aligned boundary ではないため、leading picture 分だけ tail bridge が広がる
+- `SmartRenderClipDecision` / report JSON に `hasBFrames`、`bridgeExpansionFrames`、`bridgeExpansionSeconds` を追加した。`BFrameReordering` は hard block ではなくなり、copy-safe boundary だけで判定する
+- `copy_segment_for_frames` は presentation ordinal 範囲を decode ordinal へ写像し、decode order に並べ直した explicit packet list を作る。`PacketCopySegment` は `video_indices` で非連続 decode ordinal を保持でき、packetmux は strict increasing・先頭 keyframe・closed presentation range を検査してから `ctts` v0/v1 を書く。出力 DTS は連続した decode timeline に張り直し、composition offset で元の presentation順を保持する
+- オープン GOP leading picture を bridge で再エンコードするときは、decode order で最も近い次 GOP keyframe から始めると参照が欠ける。clip decode stream は presentation order で見た直近 keyframe からデコードし、不要な先行 frame を捨てるようにした
+
+### 合成素材試験
+
+MF の HW/software encoder には B フレーム数やオープン GOP を指定する経路がなく、Media Foundation 既定出力は PTS=DTS だった。そのため B フレーム素材は ffmpeg libx264/libx265 で生成した。320x192/60fps/150 frame、`-bf 2`、adaptive B 無効、`open-gop=1`、`negative_cts_offsets` の barcode 素材で、keyframe は presentation 0/60/120、2 つ目以降の keyframe は decode order 58/118 にあり、presentation 118/119 がオープン GOP leading picture になる。
+
+`render_smart` の H.264/HEVC 2 件で次を確認した。
+
+1. source frames `[20,120)` は head 40 frame + copy `[60,118)` + tail 2 frame になる。copy の 58 packet はソース packet と byte-for-byte 一致し、explicit decode ordinal list には leading picture を落とした hole が残る
+2. smart 判定は `hasBFrames=true`、`bridgeReencodeSeconds=42/60`、`bridgeExpansionFrames=2`、`bridgeExpansionSeconds=2/60` を返す
+3. bridge 出力は 100 frame で、decode-order DTS が狭義単調、presentation-order PTS が等間隔かつ単調、copy span 内では decode-order PTS の下降（B フレーム並べ替え）が保持される
+4. copy-only の `[60,118)` も `smart-copy` になり、58 packet すべてが byte-for-byte 一致する
+5. 両出力とも ffmpeg で全デコードでき、焼き込んだ frame number barcode が H.264/HEVC とも全 frame 正しい
+
+成果物は `%LOCALAPPDATA%\ClipTrim-dev-artifacts\bframe-smart\test-x264-open-*.mp4` と `test-x265-open-*.mp4` に保存した。
+
+### 制限
+
+- 実ビットストリームの reference picture list は parse していない。copy end の安全性は stss/sync sample と timestamp permutation の aligned boundary による保守的判定で、valid な H.264/HEVC の decode-order 参照規則を前提にする
+- ffmpeg が通常書く nonzero `media_time` の video edit list は引き続き packet copy 入力として拒否する。試験は `negative_cts_offsets` で no-op edit list の素材を作り、ctts v1 の負 offset を通した
+- MF encoder 側の出力 GOP は従来どおり B フレームなしなので、bridge piece は B フレームを含まない。無劣化で保持されるのは source から copy した span だけである

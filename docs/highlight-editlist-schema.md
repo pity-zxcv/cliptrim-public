@@ -104,11 +104,11 @@ blur_frames が偶数なら +1
 ルートの `smartRender` は `"auto"` または `"off"`。`off`（省略時も同じ）は常に全再エンコード、`auto` は条件を満たすクリップだけ圧縮パケットをコピーする。コピー条件は次のとおりである。
 
 - `frameSynthesis` が `nearest`、速度が全キーフレームでちょうど 1.0、effects / interpolate / clip LUT / project LUT / 追加 audioTracks がない
-- 素材と出力の fps・解像度・コーデック・プロファイル・色空間が一致する
-- ソースに B フレーム並べ替えがなく、クリップの開始・終了がソースフレーム境界かつキーフレーム境界に乗っている
-- 混在出力では再エンコード区間の H.264 SPS/PPS がコピー区間と一致する。一致しなければ renderer は全体を通常の再エンコードへ落とす
+- 素材と出力の fps・解像度・コーデック・色空間が一致する
+- クリップの開始・終了がソースフレーム境界かつ copy-safe 境界に乗っている。B フレーム並べ替え素材では presentation/decode permutation の aligned boundary を使い、オープン GOP leading picture を copy span に含めない。B フレームなし素材では従来どおりキーフレーム境界を使う
+- 混在出力で再エンコード区間の SPS/PPS/VPS がコピー区間と一致しない場合は、複数 sample description と独立 segment 先頭への parameter set 挿入で表現する。mux・検証に失敗した場合だけ renderer は全体を通常の再エンコードへ落とす
 
-判定は `hl_editlist::evaluate_smart_render` が行う。入力は probe 済みの `SmartRenderSourceInfo` で、結果は `SmartRenderEvaluation` として serde JSON にできる。renderer の report JSONにも同じ判定結果が入る。GUI/MCP はこの関数で「どのクリップがなぜコピーできないか」を表示できる。
+判定は `hl_editlist::evaluate_smart_render` が行う。入力は probe 済みの `SmartRenderSourceInfo` で、結果は `SmartRenderEvaluation` として serde JSON にできる。クリップごとの判定には `hasBFrames`、`bridgePossible`、`bridgeReencodeSeconds`、オープン GOP/並べ替えで広がった `bridgeExpansionFrames` / `bridgeExpansionSeconds` が入る。renderer の report JSONにも同じ判定結果が入る。GUI/MCP はこの関数で「どのクリップがなぜコピーできないか」を表示できる。
 
 ## 予約済みだが未実装の機能
 

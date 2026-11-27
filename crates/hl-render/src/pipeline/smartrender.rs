@@ -51,6 +51,7 @@ pub(crate) fn evaluate_sources(
         .filter_map(|source| {
             let input = inputs.get(&source.id)?;
             let codec = input.codec();
+            let (copy_start_keyframes, copy_end_boundaries) = copy_boundary_info(input);
             Some(SmartRenderSourceInfo {
                 source_id: source.id.clone(),
                 fps: input.fps,
@@ -61,11 +62,64 @@ pub(crate) fn evaluate_sources(
                 profile: codec.profile().to_string(),
                 color_space: input.color_space().unwrap_or(source.color_space),
                 keyframes: input.keyframe_presentation_ordinals(),
-                has_b_frames: input.has_b_frame_reordering(),
+                copy_start_keyframes: Some(copy_start_keyframes),
+                copy_end_boundaries: Some(copy_end_boundaries),
+                has_b_frames: has_presentation_reordering(input),
             })
         })
         .collect();
     evaluate_smart_render(edit, &probes, expected_output_profile)
+}
+
+/// Calculate copy-safe boundaries from the presentation/decode permutation.
+/// A boundary is aligned when every frame before it in presentation order is
+/// also before every later frame in decode order. Ending a copied span there
+/// cannot leave a copied frame dependent on a future packet that was cut away.
+/// Starts are the sync samples themselves: open-GOP random-access points are
+/// usable because leading pictures before their presentation time belong to
+/// the re-encoded head and are omitted from the copied packet list. Ends use
+/// every aligned presentation boundary in reordered streams; in un-reordered
+/// streams the historical keyframe boundary rule is retained.
+fn has_presentation_reordering(input: &VideoInput) -> bool {
+    (0..input.frame_count)
+        .any(|presentation| input.presentation_to_decode(presentation) != presentation)
+}
+
+fn copy_boundary_info(input: &VideoInput) -> (Vec<u64>, Vec<u64>) {
+    let frame_count = input.frame_count;
+    if frame_count == 0 {
+        return (Vec::new(), Vec::new());
+    }
+    let permutation: Vec<isize> = (0..frame_count)
+        .map(|presentation| input.presentation_to_decode(presentation) as isize)
+        .collect();
+    let mut prefix_max_decode = vec![-1isize; frame_count + 1];
+    for presentation in 0..frame_count {
+        prefix_max_decode[presentation + 1] =
+            prefix_max_decode[presentation].max(permutation[presentation]);
+    }
+    let mut suffix_min_decode = vec![frame_count as isize; frame_count + 1];
+    for presentation in (0..frame_count).rev() {
+        suffix_min_decode[presentation] =
+            suffix_min_decode[presentation + 1].min(permutation[presentation]);
+    }
+    let mut aligned = vec![false; frame_count + 1];
+    for boundary in 0..=frame_count {
+        aligned[boundary] = prefix_max_decode[boundary] < suffix_min_decode[boundary];
+    }
+
+    let mut keyframes = input.keyframe_presentation_ordinals();
+    keyframes.sort_unstable();
+    keyframes.dedup();
+    let copy_ends = if has_presentation_reordering(input) {
+        (1..=frame_count)
+            .filter(|boundary| aligned[*boundary])
+            .map(|boundary| boundary as u64)
+            .collect()
+    } else {
+        keyframes.clone()
+    };
+    (keyframes, copy_ends)
 }
 
 pub(crate) fn try_smart_render(request: SmartRenderRequest<'_>) -> Result<SmartRenderOutcome> {
@@ -422,22 +476,24 @@ fn bridge_plan(input: &VideoInput, clip: &Clip) -> Result<Option<BridgePlan>> {
         return Ok(None);
     }
     let end = start + count;
-    let mut keyframes: Vec<usize> = input
-        .keyframe_presentation_ordinals()
+    let (copy_start_keyframes, copy_end_boundaries) = copy_boundary_info(input);
+    let copy_start_keyframes: Vec<usize> = copy_start_keyframes
         .into_iter()
         .map(|frame| frame as usize)
         .collect();
-    keyframes.sort_unstable();
-    keyframes.dedup();
-    let copy_start = keyframes
+    let copy_end_boundaries: Vec<usize> = copy_end_boundaries
+        .into_iter()
+        .map(|frame| frame as usize)
+        .collect();
+    let copy_start = copy_start_keyframes
         .iter()
         .copied()
         .find(|frame| *frame >= start)
         .unwrap_or(input.frame_count);
-    let copy_end = if end == input.frame_count || keyframes.contains(&end) {
+    let copy_end = if end == input.frame_count || copy_end_boundaries.contains(&end) {
         end
     } else {
-        keyframes
+        copy_end_boundaries
             .iter()
             .copied()
             .filter(|frame| *frame <= end)
@@ -622,6 +678,7 @@ fn rendered_packet_segment(input: usize, frame_count: usize) -> PacketCopySegmen
         input,
         video_first: 0,
         video_count: frame_count,
+        video_indices: None,
         audio_first: None,
         audio_count: 0,
         inject_video_parameter_sets: true,
@@ -805,12 +862,22 @@ fn copy_segment_for_frames(
     if first + count > input.frame_count || count == 0 {
         bail!("copy range {first} + {count} exceeds input frames");
     }
-    let decode_first = input.presentation_to_decode(first);
-    let decode_end = input.presentation_to_decode(first + count - 1);
-    if decode_end < decode_first {
-        bail!("copy range is reordered and cannot be represented as one decode range");
+    // Select packets by their presentation ordinals, then emit them in decode
+    // order. For a closed GOP this is the old contiguous decode range. At an
+    // open-GOP copy start it also drops the leading pictures whose
+    // presentation belongs to the re-encoded head, while keeping the random
+    // access keyframe and all decodable trailing pictures.
+    let mut video_indices: Vec<usize> = (first..first + count)
+        .map(|presentation| input.presentation_to_decode(presentation))
+        .collect();
+    video_indices.sort_unstable();
+    if video_indices.windows(2).any(|pair| pair[0] == pair[1]) {
+        bail!("copy range maps multiple presentation frames to one packet");
     }
-    let video_count = decode_end + 1 - decode_first;
+    let video_first = *video_indices
+        .first()
+        .ok_or_else(|| anyhow!("copy range selected no video packets"))?;
+    let video_count = video_indices.len();
     let (audio_first, audio_count) = if include_audio && audio_policy == AudioPolicy::Keep {
         match packet_input.audio_track() {
             Some(track) => audio_range(track, first as f64 / fps, (first + count) as f64 / fps),
@@ -821,8 +888,9 @@ fn copy_segment_for_frames(
     };
     Ok(PacketCopySegment {
         input: input_index,
-        video_first: decode_first,
+        video_first,
         video_count,
+        video_indices: Some(video_indices),
         audio_first,
         audio_count,
         inject_video_parameter_sets: false,

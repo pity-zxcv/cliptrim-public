@@ -18,8 +18,22 @@ pub struct SmartRenderSourceInfo {
     pub color_space: ColorSpace,
     /// Keyframe positions in presentation-frame units.
     pub keyframes: Vec<u64>,
-    /// Copying an arbitrary presentation range through reordering is not safe;
-    /// Phase 4 accepts only streams without B-frame reordering.
+    /// Keyframes at which a copied stream can start. Open-GOP random-access
+    /// points are included: leading pictures before their presentation time
+    /// belong to the re-encoded head and are omitted from the copied packets.
+    /// `None` means every keyframe is usable, matching pre-B-frame probes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copy_start_keyframes: Option<Vec<u64>>,
+    /// Presentation positions at which a copied stream can end without a
+    /// forward-reference or reordering break. Reordered streams can use
+    /// aligned positions inside a GOP as well as the first leading-picture
+    /// position of an open GOP. `None` means the keyframe list, matching
+    /// pre-B-frame probes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copy_end_boundaries: Option<Vec<u64>>,
+    /// Whether compressed timestamps reorder presentation relative to decode
+    /// order. B frames no longer block copying by themselves; the boundary
+    /// lists above describe where copying is safe.
     pub has_b_frames: bool,
 }
 
@@ -57,13 +71,24 @@ pub struct SmartRenderClipDecision {
     pub copy: bool,
     /// Whether the clip can use GOP-bridge partial re-encoding when its cut
     /// points do not land on keyframes. This is false when a non-keyframe
-    /// prerequisite (codec, size, effects, speed, color, B-frame ordering, or
-    /// frame alignment) already prevents smart rendering, and also when the
+    /// prerequisite (codec, size, effects, speed, color, or frame alignment)
+    /// already prevents smart rendering, and also when the
     /// selected range contains no complete copyable GOP span.
     pub bridge_possible: bool,
     /// Source-duration seconds that GOP bridging has to re-encode at the two
     /// edge GOPs. Fully copyable clips report zero.
     pub bridge_reencode_seconds: f64,
+    /// Whether the source uses presentation reordering (normally B frames).
+    #[serde(default)]
+    pub has_b_frames: bool,
+    /// Additional source frames that must be re-encoded because reordering or
+    /// open-GOP leading pictures make the nominal keyframe-boundary bridge
+    /// unsafe. This is the expanded minus nominal edge re-encode length.
+    #[serde(default)]
+    pub bridge_expansion_frames: u64,
+    /// `bridge_expansion_frames` expressed in source-duration seconds.
+    #[serde(default)]
+    pub bridge_expansion_seconds: f64,
     pub blocks: Vec<SmartRenderBlock>,
 }
 
@@ -113,7 +138,7 @@ pub fn evaluate_smart_render(
                     clip.source_id
                 ),
             );
-            decisions.push(decision(clip, false, 0.0, blocks));
+            decisions.push(decision(clip, false, BridgeMetrics::default(), blocks));
             continue;
         };
 
@@ -195,31 +220,31 @@ pub fn evaluate_smart_render(
                 "source color space is not BT.709 limited, which is the renderer's output color space",
             );
         }
-        if probe.has_b_frames {
-            push_block(
-                &mut blocks,
-                SmartRenderBlockReason::BFrameReordering,
-                "source uses B-frame reordering",
-            );
-        }
-
         let fps = probe.fps;
         let start = exact_frame(clip.source_range.start.seconds() * fps);
         let duration = exact_frame(clip.source_range.duration.seconds() * fps);
+        let copy_start_keyframes = probe
+            .copy_start_keyframes
+            .clone()
+            .unwrap_or_else(|| probe.keyframes.clone());
+        let copy_end_boundaries = probe
+            .copy_end_boundaries
+            .clone()
+            .unwrap_or_else(|| probe.keyframes.clone());
         if let (Some(start), Some(duration)) = (start, duration) {
             let end = start.saturating_add(duration);
-            if !probe.keyframes.contains(&start) {
+            if !copy_start_keyframes.contains(&start) {
                 push_block(
                     &mut blocks,
                     SmartRenderBlockReason::StartNotKeyframe,
-                    format!("source frame {start} at the cut start is not a keyframe"),
+                    format!("source frame {start} at the cut start is not a copy-safe keyframe"),
                 );
             }
-            if end < probe.frame_count && !probe.keyframes.contains(&end) {
+            if end < probe.frame_count && !copy_end_boundaries.contains(&end) {
                 push_block(
                     &mut blocks,
                     SmartRenderBlockReason::EndNotKeyframe,
-                    format!("source frame {end} at the cut end is not a keyframe"),
+                    format!("source frame {end} at the cut end is not a copy-safe boundary"),
                 );
             }
         } else {
@@ -229,14 +254,8 @@ pub fn evaluate_smart_render(
                 "sourceRange start/duration is not exactly on source frame boundaries",
             );
         }
-        let (bridge_possible, bridge_reencode_seconds) =
-            bridge_metrics(probe, &blocks, start, duration);
-        decisions.push(decision(
-            clip,
-            bridge_possible,
-            bridge_reencode_seconds,
-            blocks,
-        ));
+        let bridge = bridge_metrics(probe, &blocks, start, duration);
+        decisions.push(decision(clip, probe.has_b_frames, bridge, blocks));
     }
     let copy_clips = decisions.iter().filter(|d| d.copy).count();
     SmartRenderEvaluation {
@@ -247,20 +266,70 @@ pub fn evaluate_smart_render(
     }
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct BridgeMetrics {
+    possible: bool,
+    reencode_seconds: f64,
+    expansion_frames: u64,
+    expansion_seconds: f64,
+}
+
 fn decision(
     clip: &crate::model::Clip,
-    bridge_possible: bool,
-    bridge_reencode_seconds: f64,
+    has_b_frames: bool,
+    bridge: BridgeMetrics,
     blocks: Vec<SmartRenderBlock>,
 ) -> SmartRenderClipDecision {
     SmartRenderClipDecision {
         clip_id: clip.id.clone(),
         source_id: clip.source_id.clone(),
         copy: blocks.is_empty(),
-        bridge_possible,
-        bridge_reencode_seconds,
+        bridge_possible: bridge.possible,
+        bridge_reencode_seconds: bridge.reencode_seconds,
+        has_b_frames,
+        bridge_expansion_frames: bridge.expansion_frames,
+        bridge_expansion_seconds: bridge.expansion_seconds,
         blocks,
     }
+}
+
+fn sorted_unique(values: &[u64]) -> Vec<u64> {
+    let mut values = values.to_vec();
+    values.sort_unstable();
+    values.dedup();
+    values
+}
+
+/// Plan the copyable presentation span for one cut. `end_boundaries` does not
+/// need to contain EOF; the final frame of the stream is always a safe end.
+/// Returns `(copy_start, copy_end, edge_reencode_frames)`.
+fn copy_span(
+    start: u64,
+    end: u64,
+    frame_count: u64,
+    start_keyframes: &[u64],
+    end_boundaries: &[u64],
+) -> Option<(u64, u64, u64)> {
+    let copy_start = start_keyframes
+        .iter()
+        .copied()
+        .find(|keyframe| *keyframe >= start)
+        .unwrap_or(frame_count);
+    let copy_end = if end == frame_count || end_boundaries.contains(&end) {
+        end
+    } else {
+        end_boundaries
+            .iter()
+            .copied()
+            .filter(|boundary| *boundary <= end)
+            .max()
+            .unwrap_or(0)
+    };
+    if copy_end <= copy_start {
+        return None;
+    }
+    let bridge_frames = copy_start.saturating_sub(start) + end.saturating_sub(copy_end);
+    Some((copy_start, copy_end, bridge_frames))
 }
 
 fn bridge_metrics(
@@ -268,57 +337,61 @@ fn bridge_metrics(
     blocks: &[SmartRenderBlock],
     start: Option<u64>,
     duration: Option<u64>,
-) -> (bool, f64) {
-    // GOP bridging only has to answer keyframe-boundary failures. Every other
+) -> BridgeMetrics {
+    // GOP bridging only has to answer copy-boundary failures. Every other
     // block means the range must go through the ordinary renderer instead. A
     // clip with no blocks is already fully copyable and does not need a bridge.
-    if blocks.is_empty() {
-        return (false, 0.0);
-    }
-    if !blocks.iter().all(|block| {
-        matches!(
-            block.code,
-            SmartRenderBlockReason::StartNotKeyframe | SmartRenderBlockReason::EndNotKeyframe
-        )
-    }) {
-        return (false, 0.0);
+    if blocks.is_empty()
+        || !blocks.iter().all(|block| {
+            matches!(
+                block.code,
+                SmartRenderBlockReason::StartNotKeyframe | SmartRenderBlockReason::EndNotKeyframe
+            )
+        })
+    {
+        return BridgeMetrics::default();
     }
     let (Some(start), Some(duration)) = (start, duration) else {
-        return (false, 0.0);
+        return BridgeMetrics::default();
     };
     if duration == 0 {
-        return (false, 0.0);
+        return BridgeMetrics::default();
     }
     let end = start.saturating_add(duration);
     if end > probe.frame_count {
-        return (false, 0.0);
+        return BridgeMetrics::default();
     }
-    let mut keyframes = probe.keyframes.clone();
-    keyframes.sort_unstable();
-    keyframes.dedup();
-    let copy_start = keyframes
-        .iter()
-        .copied()
-        .find(|keyframe| *keyframe >= start)
-        .unwrap_or(probe.frame_count);
-    // At a keyframe boundary the copy ends before that keyframe. At EOF the
-    // compressed GOP is complete even though no next keyframe exists.
-    let copy_end = if end == probe.frame_count || keyframes.contains(&end) {
-        end
-    } else {
-        keyframes
-            .iter()
-            .copied()
-            .filter(|keyframe| *keyframe <= end)
-            .max()
-            .unwrap_or(0)
+
+    let keyframes = sorted_unique(&probe.keyframes);
+    let start_keyframes = probe
+        .copy_start_keyframes
+        .as_deref()
+        .map(sorted_unique)
+        .unwrap_or_else(|| keyframes.clone());
+    let end_boundaries = probe
+        .copy_end_boundaries
+        .as_deref()
+        .map(sorted_unique)
+        .unwrap_or_else(|| keyframes.clone());
+    let Some((_, _, bridge_frames)) = copy_span(
+        start,
+        end,
+        probe.frame_count,
+        &start_keyframes,
+        &end_boundaries,
+    ) else {
+        return BridgeMetrics::default();
     };
-    let copy_frames = copy_end.saturating_sub(copy_start);
-    if copy_frames == 0 {
-        return (false, 0.0);
+    let nominal_frames = copy_span(start, end, probe.frame_count, &keyframes, &keyframes)
+        .map(|(_, _, frames)| frames)
+        .unwrap_or(bridge_frames);
+    let expansion_frames = bridge_frames.saturating_sub(nominal_frames);
+    BridgeMetrics {
+        possible: true,
+        reencode_seconds: bridge_frames as f64 / probe.fps,
+        expansion_frames,
+        expansion_seconds: expansion_frames as f64 / probe.fps,
     }
-    let bridge_frames = copy_start.saturating_sub(start) + end.saturating_sub(copy_end);
-    (true, bridge_frames as f64 / probe.fps)
 }
 
 fn push_block(
@@ -363,6 +436,8 @@ mod tests {
             profile: "baseline".into(),
             color_space: ColorSpace::Bt709Limited,
             keyframes: vec![0, 60, 120, 180],
+            copy_start_keyframes: None,
+            copy_end_boundaries: None,
             has_b_frames: false,
         }
     }
@@ -451,6 +526,46 @@ mod tests {
         assert_eq!(
             json["clips"][0]["bridgeReencodeSeconds"].as_f64(),
             Some(1.5)
+        );
+    }
+
+    #[test]
+    fn bframe_copy_safe_boundaries_allow_copying_reordered_spans() {
+        let mut probe = info();
+        probe.has_b_frames = true;
+        probe.copy_start_keyframes = Some(vec![0, 60, 120]);
+        probe.copy_end_boundaries = Some(vec![59, 119]);
+        let mut edit = edit(1.0);
+        edit.tracks[0].clips[0].source_range.start = RationalTime::new(60, 60);
+        edit.tracks[0].clips[0].source_range.duration = RationalTime::new(59, 60);
+        let evaluation = evaluate_smart_render(&edit, &[probe], None);
+        let clip = &evaluation.clips[0];
+        assert!(clip.copy);
+        assert!(clip.has_b_frames);
+        assert_eq!(evaluation.to_json()["clips"][0]["hasBFrames"], true);
+    }
+
+    #[test]
+    fn open_gop_bridge_expansion_is_reported_as_json() {
+        let mut probe = info();
+        probe.has_b_frames = true;
+        probe.copy_start_keyframes = Some(vec![0, 60, 120]);
+        probe.copy_end_boundaries = Some(vec![59, 119]);
+        let mut edit = edit(1.0);
+        edit.tracks[0].clips[0].source_range.start = RationalTime::new(20, 60);
+        edit.tracks[0].clips[0].source_range.duration = RationalTime::new(100, 60);
+        let evaluation = evaluate_smart_render(&edit, &[probe], None);
+        let clip = &evaluation.clips[0];
+        assert!(!clip.copy);
+        assert!(clip.bridge_possible);
+        assert!((clip.bridge_reencode_seconds - 41.0 / 60.0).abs() < 1e-9);
+        assert_eq!(clip.bridge_expansion_frames, 1);
+        let json = evaluation.to_json();
+        assert_eq!(json["clips"][0]["hasBFrames"], true);
+        assert_eq!(json["clips"][0]["bridgeExpansionFrames"], 1);
+        assert!(
+            (json["clips"][0]["bridgeExpansionSeconds"].as_f64().unwrap() - 1.0 / 60.0).abs()
+                < 1e-9
         );
     }
 
