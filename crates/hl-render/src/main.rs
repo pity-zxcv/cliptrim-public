@@ -19,10 +19,11 @@ struct Args {
     #[arg(long, default_value_t = 30)]
     every: usize,
     /// Split supported constant-speed timelines across hardware and software H.264 encoders.
-    /// This is the measured default; the flag remains useful for scripts and clarity.
+    /// Opt-in: about 15-20% faster in Phase 4 measurements, but a rare native access violation
+    /// in the AMD/MF path is still unexplained, and HW/SW segments differ in quantization.
     #[arg(long, conflicts_with = "no_parallel_encode")]
     parallel_encode: bool,
-    /// Disable the default HW+SW parallel encode path.
+    /// Force the serial path (the default; kept so existing scripts keep working).
     #[arg(long)]
     no_parallel_encode: bool,
     /// Number of timeline segments used with --parallel-encode.
@@ -38,7 +39,7 @@ fn main() -> Result<()> {
         &RenderOptions {
             frames_png_dir: args.frames_png,
             png_every: args.every,
-            parallel_encode: args.parallel_encode || !args.no_parallel_encode,
+            parallel_encode: args.parallel_encode && !args.no_parallel_encode,
             parallel_segments: args.parallel_segments,
             ..RenderOptions::default()
         },

@@ -28,7 +28,7 @@ Phase 4 として、キーフレーム境界限定のスマートレンダリン
 
 ### 3. HW + CPU エンコードの並列化
 
-- `--parallel-encode --parallel-segments N` を追加した。hl-render CLI では既定 ON・2 segment で、`--no-parallel-encode` で無効化できる。埋め込み用の `RenderOptions::default()` は複数 sample description の再入力制限があるため conservative に OFF のままにした
+- `--parallel-encode --parallel-segments N` を追加した。hl-render CLI では既定 OFF（`--parallel-encode` で有効、2 segment）。埋め込み用の `RenderOptions::default()` は複数 sample description の再入力制限があるため conservative に OFF のままにした
 - 対応するのは speed が一定で、time-dependent effects / interpolation / 追加音声床を含まないタイムライン。それ以外は通常の serial renderer へフォールバックする
 - 分割は出力フレーム単位で行い、60fps では AAC 1024 sample / 48kHz と整合する 32 フレーム境界へ丸める。偶数 segment を HW、奇数 segment を MF software H.264 に割り当て、scoped thread で同時に書き出す
 - 各 segment を同じ解像度・fps・bitrateで独立にエンコードし、最後は packet level で連結する。独立 encoder の segment 先頭にはその segment の SPS/PPS を挿入する。HW/SW の parameter set は一致しないため、現状は 2 つの video sample description を持つ合法な MP4 になる
@@ -85,7 +85,7 @@ Phase 0 と同じ `Replay 2026-11-20 20-35-00.mp4` 先頭 60 秒、240fps → 60
 
 parallel は HW 単独比で **1440p +20.6%、1080p +14.2%**、SW 単独比では **+24.8% / +31.3%**。CPU は SW 単独より少なく、1440p では HW 単独より 1.6 コア程度増えるが 24 コア機では全体利用率としては小さい。unified video engine は parallel でも 81–84% 平均で、Phase 0 どおり decode/encode 共有エンジンが主要ボトルネックである。encoder を半分 CPU へ逃がすだけで engine 自体は空かないため、2 倍ではなく 1.14–1.21 倍の改善に留まった。
 
-この結果から hl-render CLI の parallel encode を既定 ON にした。ただし `smartRender:auto` の EditList では無劣化コピーを優先し parallel は使わない。serial が必要な場合は `--no-parallel-encode` を使う。埋め込み側は parallel 出力の複数 sample description を ClipTrim `sample_table` が再入力できない制限を考慮し、`RenderOptions::default()` では OFF のままにした
+この結果から一度は hl-render CLI の parallel encode を既定 ON にしたが、指揮役のレビューで **既定 OFF（`--parallel-encode` で opt-in）** に戻した。理由: 改善は 14〜21% に留まる一方、まれな native access violation の原因が未解明で、HW/SW の区間で量子化の癖も変わるため。ただし `smartRender:auto` の EditList では無劣化コピーを優先し parallel は使わない。serial が必要な場合は `--no-parallel-encode` を使う。埋め込み側は parallel 出力の複数 sample description を ClipTrim `sample_table` が再入力できない制限を考慮し、`RenderOptions::default()` では OFF のままにした
 
 ## 出力検証と成果物
 
