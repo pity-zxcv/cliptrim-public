@@ -273,9 +273,9 @@ eguiは毎フレーム描き直す即時モードで、待機中の軽さで劣�
   補間(動き推定)は Phase 1 の後半か Phase 2 と並行。
   実測結果: [highlight-phase1-results.md](highlight-phase1-results.md)。現状: スキーマとヘッドレス書き出し・合成素材試験・実素材デモは完了。Phase 1b で `audioPolicy=keep`、BGM/ducking、impact（punch/shake/flash）、clip/project LUT も完了。残作業は BT.2020/full range、64 tap 超過、HEVC 出力、音声 range decode など(結果文書の一覧)
 - **Phase 2**: GUI(タイムライン・波形・プレビュー・音楽)
-  実測結果: [highlight-phase2-results.md](highlight-phase2-results.md)。現状: GPUI/Frost の `hl-app`、タイムライン・波形・速度グラフ・停止時合成プレビュー・非同期書き出しは完了。Phase 1b merge 済み。残作業は BGM/音声トラック・impact/LUT の編集 UI、マーカー編集、正確な連続プレビュー、先読みキャッシュなど(結果文書の一覧)
+  実測結果: [highlight-phase2-results.md](highlight-phase2-results.md)。現状: GPUI/Frost の `hl-app`、タイムライン・波形・速度グラフ・停止時合成プレビュー・非同期書き出しは完了。Phase 2b で音声トラック・BGM 波形・マーカー(±1 フレーム・ずれの色分け)・impact/LUT・出力設定・個別ファイル追加の編集 UI も完了。残作業は解析(Phase 3)との接続、再生中の完全合成プレビュー、先読みキャッシュなど(結果文書の一覧)
 - **Phase 3**: MCPサーバー+解析ツール群
-  実測結果: [highlight-phase3-results.md](highlight-phase3-results.md)。現状: `hl-analysis`（メディア情報・音声オンセット/ビート・シーンチェンジ・動き量・Valorant イベント候補）と `hl-mcp`（stdio、7 ツール、validation、取引 receipt、proxy render）が動く。`analysisRef` は実装済み。残作業はキルログ候補の false positive 削減と confidence 校正、音声イベントの実音検証、timeMap を通した厳密な音合わせ差分など(結果文書の一覧)
+  実測結果: [highlight-phase3-results.md](highlight-phase3-results.md)。現状: `hl-analysis`（メディア情報・音声オンセット/ビート・シーンチェンジ・動き量・Valorant イベント候補）と `hl-mcp`（stdio、7 ツール、validation、取引 receipt、proxy render）が動く。`analysisRef` は実装済み。Phase 3b で手付けラベル 3 本と評価器を作り、自分のキルは precision 0.846 / recall 0.786(目標 0.8)。残作業は行の同一性追跡による recall 改善と全行の重複除去、音声イベントの実音検証、timeMap を通した厳密な音合わせ差分など(結果文書の一覧)
 - **Phase 4**: スマートレンダリング。キーフレーム位置限定のパケットコピーは前倒し可(ClipTrimの資産で足りる)。
   GOP途中の部分再エンコードは最後
 
