@@ -6,6 +6,7 @@
 //! effect transforms, and LUT application are shared with the renderer.
 
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, mpsc};
 
 use anyhow::{Context, Result, anyhow, bail};
 use hl_editlist::{AudioPolicy, Clip, EditList, validate_editlist};
@@ -354,6 +355,43 @@ impl ClipPlayback {
     }
 }
 
+// Media Foundation interfaces are not marked Send by windows-rs because COM
+// threading cannot be proven for every object. These objects are created in
+// the multi-threaded apartment, are never accessed concurrently, and ownership
+// is transferred exactly once from the preroll worker to the playback thread.
+struct SendClipPlayback(ClipPlayback);
+unsafe impl Send for SendClipPlayback {}
+
+struct SharedGpu(Arc<Gpu>);
+unsafe impl Send for SharedGpu {}
+unsafe impl Sync for SharedGpu {}
+
+struct PrefetchInput {
+    gpu: SharedGpu,
+    base_dir: PathBuf,
+    edit: EditList,
+    project_lut: Option<LutBinding>,
+    quality: PlaybackPreviewQuality,
+    output_fps: f64,
+    output_size: (u32, u32),
+    next_index: usize,
+}
+unsafe impl Send for PrefetchInput {}
+
+impl PrefetchInput {
+    fn gpu(&self) -> &Gpu {
+        &self.gpu.0
+    }
+}
+
+struct PendingClipPrefetch {
+    clip_index: usize,
+    receiver: mpsc::Receiver<std::result::Result<SendClipPlayback, String>>,
+}
+
+const CLIP_PREFETCH_LEAD_SECONDS: f64 = 1.0;
+const CLIP_PREFETCH_WARM_INPUT_FRAMES: usize = 12;
+
 /// Forward-only renderer for a concatenated output timeline. It is stateful so
 /// playback does not pay the one-frame preview's device/decoder setup cost for
 /// every frame. Random access is represented as a seek followed by sequential
@@ -361,16 +399,18 @@ impl ClipPlayback {
 pub struct TimelinePreviewRenderer {
     edit: EditList,
     base_dir: PathBuf,
-    gpu: Gpu,
+    gpu: Arc<Gpu>,
     project_lut: Option<LutBinding>,
     quality: PlaybackPreviewQuality,
     output_fps: f64,
     total_frames: usize,
     next_frame: usize,
     clip: Option<ClipPlayback>,
+    prefetch: Option<PendingClipPrefetch>,
 }
 
 impl TimelinePreviewRenderer {
+    #[allow(clippy::arc_with_non_send_sync)]
     pub fn new(edit: &EditList, base_dir: &Path, quality: PlaybackPreviewQuality) -> Result<Self> {
         let validation = validate_editlist(edit);
         if !validation.errors.is_empty() {
@@ -383,7 +423,7 @@ impl TimelinePreviewRenderer {
             bail!("EditList validation failed:\n{details}");
         }
         let quality = quality.normalized();
-        let gpu = Gpu::create()?;
+        let gpu = Arc::new(Gpu::create()?);
         let project_lut = match &edit.project.lut {
             Some(lut) => Some(load_lut_binding(&gpu, base_dir, lut)?),
             None => None,
@@ -404,6 +444,7 @@ impl TimelinePreviewRenderer {
             total_frames,
             next_frame: 0,
             clip: None,
+            prefetch: None,
         })
     }
 
@@ -435,6 +476,7 @@ impl TimelinePreviewRenderer {
     pub fn seek_output_frame(&mut self, frame: usize) {
         self.next_frame = frame.min(self.total_frames);
         self.clip = None;
+        self.prefetch = None;
     }
 
     pub fn render_next(&mut self) -> Result<Option<PlaybackPreviewFrame>> {
@@ -484,6 +526,7 @@ impl TimelinePreviewRenderer {
             }
         };
         debug_assert_eq!(state.clip_frames, clip_frames);
+        self.maybe_start_prefetch(clip_index, clip_start, clip_frames);
         Ok(Some(PlaybackPreviewFrame {
             timeline_frame,
             clip_index,
@@ -505,92 +548,215 @@ impl TimelinePreviewRenderer {
     }
 
     fn open_clip(&mut self, clip_index: usize, local_frame: usize) -> Result<()> {
-        let clip = self.edit.tracks[0]
-            .clips
-            .get(clip_index)
-            .ok_or_else(|| anyhow!("clip index {clip_index} is out of range"))?
-            .clone();
-        let source = self
-            .edit
-            .sources
-            .iter()
-            .find(|source| source.id == clip.source_id)
-            .ok_or_else(|| anyhow!("missing source '{}'", clip.source_id))?;
-        let input = VideoInput::open(&resolve_source_path(&self.base_dir, source))?;
-        let input_fps = input.fps;
-        let input_width = input.width;
-        let input_height = input.height;
-        let source_duration = clip.source_range.duration.seconds();
-        let start_frame = (clip.source_range.start.seconds() * input_fps + 1e-7).floor() as usize;
-        let range_frames = (source_duration * input_fps).round().max(1.0) as usize;
-        let end_frame = (start_frame + range_frames - 1).min(input.frame_count.saturating_sub(1));
-        if start_frame >= input.frame_count || end_frame < start_frame {
-            bail!(
-                "clip source range resolves to invalid frame span {}..={} of {} frames",
-                start_frame,
-                end_frame,
-                input.frame_count
-            );
+        let had_matching_prefetch = self
+            .prefetch
+            .as_ref()
+            .is_some_and(|pending| pending.clip_index == clip_index);
+        if let Some(state) = self.take_ready_prefetch(clip_index, local_frame) {
+            self.clip = Some(state);
+            return Ok(());
         }
-        let clip_frames = clip_output_frame_count(&clip, self.output_fps);
-        let local_frame = local_frame.min(clip_frames.saturating_sub(1));
-        let output_time = local_frame as f64 / self.output_fps;
-        let mapped_seconds = clip.time_map.map_output_time(output_time);
-        let source_time = clip.source_range.start.seconds() + mapped_seconds;
-        let speed = clip.time_map.speed_at(output_time);
-        let initial = tap_indices(
-            &clip.frame_synthesis,
-            source_time * input_fps,
-            speed,
-            input_fps,
+        if had_matching_prefetch {
+            // The boundary arrived before preroll finished. Open synchronously
+            // now rather than letting the late worker block prefetching the
+            // following clip; dropping the receiver makes the worker discard
+            // its result when it completes.
+            self.prefetch = None;
+        }
+        self.clip = Some(build_clip_playback(
+            &self.gpu,
+            &self.base_dir,
+            &self.edit,
+            self.project_lut.as_ref(),
+            self.quality,
             self.output_fps,
-            start_frame,
-            end_frame,
-        )?;
-        let decode_start = initial
-            .iter()
-            .map(|(index, _)| *index)
-            .min()
-            .unwrap_or(start_frame);
-        let source_color_space = effective_color_space(source, &input, None);
-        let stream = ClipFrameStream::new_owned(&self.gpu, input, decode_start)?;
-        let cache_slots = (self.quality.max_taps + 12).clamp(16, MAX_TAPS) as u32;
-        let store = FrameStore::new(&self.gpu, input_width, input_height, cache_slots)?;
-        let clip_lut = match &clip.lut {
-            Some(lut) => Some(load_lut_binding(&self.gpu, &self.base_dir, lut)?),
-            None => None,
-        };
-        let blend_width = scaled_dimension(input_width, self.quality.resolution_denominator);
-        let blend_height = scaled_dimension(input_height, self.quality.resolution_denominator);
-        let blender = Blender::new(
-            &self.gpu,
-            blend_width,
-            blend_height,
-            source_color_space,
-            clip_lut,
-            self.project_lut.clone(),
-        )?;
-        let (output_width, output_height) = self.output_size();
-        let converter = BgraPreviewConverter::new(
-            &self.gpu,
-            &blender.float_texture(),
-            output_width,
-            output_height,
-        )?;
-        self.clip = Some(ClipPlayback {
-            stream,
-            store,
-            blender,
-            converter,
+            self.output_size(),
             clip_index,
-            next_local_frame: local_frame,
-            clip_frames,
-            input_fps,
-            start_frame,
-            end_frame,
-        });
+            local_frame,
+        )?);
         Ok(())
     }
+
+    fn take_ready_prefetch(
+        &mut self,
+        clip_index: usize,
+        local_frame: usize,
+    ) -> Option<ClipPlayback> {
+        let pending = self.prefetch.as_ref()?;
+        if pending.clip_index != clip_index {
+            return None;
+        }
+        let result = pending.receiver.try_recv().ok()?;
+        self.prefetch = None;
+        match result {
+            Ok(state) if local_frame == 0 => Some(state.0),
+            Ok(_) => None,
+            Err(error) => {
+                eprintln!("clip prefetch failed for clip {clip_index}: {error}");
+                None
+            }
+        }
+    }
+
+    fn maybe_start_prefetch(&mut self, clip_index: usize, clip_start: usize, clip_frames: usize) {
+        if std::env::var_os("HL_PREVIEW_DISABLE_CLIP_PREFETCH").is_some() {
+            return;
+        }
+        if self.edit.tracks[0].clips.len() <= clip_index + 1 {
+            return;
+        }
+        if self.prefetch.is_some() {
+            return;
+        }
+        let current_end = clip_start + clip_frames;
+        let remaining_seconds =
+            current_end.saturating_sub(self.next_frame) as f64 / self.output_fps;
+        if remaining_seconds > CLIP_PREFETCH_LEAD_SECONDS {
+            return;
+        }
+        let next_index = clip_index + 1;
+        let input = PrefetchInput {
+            gpu: SharedGpu(Arc::clone(&self.gpu)),
+            base_dir: self.base_dir.clone(),
+            edit: self.edit.clone(),
+            project_lut: self.project_lut.clone(),
+            quality: self.quality,
+            output_fps: self.output_fps,
+            output_size: self.output_size(),
+            next_index,
+        };
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            let result = (|| {
+                let mut state = build_clip_playback(
+                    input.gpu(),
+                    &input.base_dir,
+                    &input.edit,
+                    input.project_lut.as_ref(),
+                    input.quality,
+                    input.output_fps,
+                    input.output_size,
+                    input.next_index,
+                    0,
+                )
+                .map_err(|error| format!("{error:#}"))?;
+                // Advance compressed decode through the first frames of the
+                // next clip. The small frame set stays in the slot cache; the
+                // expensive keyframe walk and decoder state must not start at
+                // the boundary.
+                let warm_target =
+                    (state.start_frame + CLIP_PREFETCH_WARM_INPUT_FRAMES).min(state.end_frame);
+                let _ = state
+                    .stream
+                    .slots_releasing(
+                        input.gpu(),
+                        &mut state.store,
+                        &[warm_target],
+                        state.start_frame,
+                    )
+                    .map_err(|error| format!("warm next clip: {error:#}"))?;
+                Ok(SendClipPlayback(state))
+            })();
+            let _ = sender.send(result);
+        });
+        self.prefetch = Some(PendingClipPrefetch {
+            clip_index: next_index,
+            receiver,
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_clip_playback(
+    gpu: &Gpu,
+    base_dir: &Path,
+    edit: &EditList,
+    project_lut: Option<&LutBinding>,
+    quality: PlaybackPreviewQuality,
+    output_fps: f64,
+    output_size: (u32, u32),
+    clip_index: usize,
+    local_frame: usize,
+) -> Result<ClipPlayback> {
+    let clip = edit.tracks[0]
+        .clips
+        .get(clip_index)
+        .ok_or_else(|| anyhow!("clip index {clip_index} is out of range"))?
+        .clone();
+    let source = edit
+        .sources
+        .iter()
+        .find(|source| source.id == clip.source_id)
+        .ok_or_else(|| anyhow!("missing source '{}'", clip.source_id))?;
+    let input = VideoInput::open(&resolve_source_path(base_dir, source))?;
+    let input_fps = input.fps;
+    let input_width = input.width;
+    let input_height = input.height;
+    let source_duration = clip.source_range.duration.seconds();
+    let start_frame = (clip.source_range.start.seconds() * input_fps + 1e-7).floor() as usize;
+    let range_frames = (source_duration * input_fps).round().max(1.0) as usize;
+    let end_frame = (start_frame + range_frames - 1).min(input.frame_count.saturating_sub(1));
+    if start_frame >= input.frame_count || end_frame < start_frame {
+        bail!(
+            "clip source range resolves to invalid frame span {}..={} of {} frames",
+            start_frame,
+            end_frame,
+            input.frame_count
+        );
+    }
+    let clip_frames = clip_output_frame_count(&clip, output_fps);
+    let local_frame = local_frame.min(clip_frames.saturating_sub(1));
+    let output_time = local_frame as f64 / output_fps;
+    let mapped_seconds = clip.time_map.map_output_time(output_time);
+    let source_time = clip.source_range.start.seconds() + mapped_seconds;
+    let speed = clip.time_map.speed_at(output_time);
+    let initial = tap_indices(
+        &clip.frame_synthesis,
+        source_time * input_fps,
+        speed,
+        input_fps,
+        output_fps,
+        start_frame,
+        end_frame,
+    )?;
+    let decode_start = initial
+        .iter()
+        .map(|(index, _)| *index)
+        .min()
+        .unwrap_or(start_frame);
+    let source_color_space = effective_color_space(source, &input, None);
+    let stream = ClipFrameStream::new_owned(gpu, input, decode_start)?;
+    let cache_slots = (quality.max_taps + 12).clamp(16, MAX_TAPS) as u32;
+    let store = FrameStore::new(gpu, input_width, input_height, cache_slots)?;
+    let clip_lut = match &clip.lut {
+        Some(lut) => Some(load_lut_binding(gpu, base_dir, lut)?),
+        None => None,
+    };
+    let blend_width = scaled_dimension(input_width, quality.resolution_denominator);
+    let blend_height = scaled_dimension(input_height, quality.resolution_denominator);
+    let blender = Blender::new(
+        gpu,
+        blend_width,
+        blend_height,
+        source_color_space,
+        clip_lut,
+        project_lut.cloned(),
+    )?;
+    let (output_width, output_height) = output_size;
+    let converter =
+        BgraPreviewConverter::new(gpu, &blender.float_texture(), output_width, output_height)?;
+    Ok(ClipPlayback {
+        stream,
+        store,
+        blender,
+        converter,
+        clip_index,
+        next_local_frame: local_frame,
+        clip_frames,
+        input_fps,
+        start_frame,
+        end_frame,
+    })
 }
 
 fn scaled_dimension(value: u32, denominator: u32) -> u32 {

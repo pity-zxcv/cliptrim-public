@@ -611,7 +611,7 @@ impl HlAppView {
                     source_duration: info.map(|i| i.duration_seconds).unwrap_or(1.0),
                     selected: self.model.selected_audio_track() == Some(index),
                     label: track.id.clone(),
-                    peaks: info.map(|i| i.peaks.clone()),
+                    peaks: self.waveforms.get(&key).cloned(),
                     ducking: track
                         .ducking
                         .iter()
@@ -655,6 +655,7 @@ impl HlAppView {
 
     pub(super) fn render_timeline(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.pal;
+        self.ensure_visible_waveform_chunks();
         let data = self.timeline_paint_data();
         let label_data = data.clips.clone();
         let view_start = self.model.view_start();

@@ -5,6 +5,7 @@ use std::sync::Arc;
 use gpui_kit::*;
 use hl_editlist::{MarkerKind, TimeMap};
 
+use crate::media::WaveformPeaks;
 use crate::model::MarkerDeviationLevel;
 use crate::theme::{self, Palette};
 
@@ -46,7 +47,7 @@ pub struct TimelineClipPaint {
     pub source_duration: f64,
     pub selected: bool,
     pub label: String,
-    pub peaks: Option<Arc<[f32]>>,
+    pub peaks: Option<WaveformPeaks>,
     pub time_map: TimeMap,
     pub impacts: Vec<ImpactPaint>,
 }
@@ -60,7 +61,7 @@ pub struct AudioTrackPaint {
     pub source_duration: f64,
     pub selected: bool,
     pub label: String,
-    pub peaks: Option<Arc<[f32]>>,
+    pub peaks: Option<WaveformPeaks>,
     pub ducking: Vec<(f64, f64, f64)>,
 }
 
@@ -280,7 +281,7 @@ pub fn paint_timeline(window: &mut Window, b: Bounds<Pixels>, d: &TimelinePaint,
     ));
     for clip in &d.clips {
         let Some(peaks) = &clip.peaks else { continue };
-        if peaks.is_empty() || clip.source_duration <= 0.0 {
+        if clip.source_duration <= 0.0 {
             continue;
         }
         let x0 = x_of(clip.start);
@@ -300,14 +301,7 @@ pub fn paint_timeline(window: &mut Window, b: Bounds<Pixels>, d: &TimelinePaint,
             let u1 = ((x + col - x0) / cw).clamp(0.0, 1.0) as f64;
             let st0 = clip.source_start + clip.time_map.map_output_time(u0 * clip.duration);
             let st1 = clip.source_start + clip.time_map.map_output_time(u1 * clip.duration);
-            let n = peaks.len();
-            let i0 = ((st0 / clip.source_duration) * n as f64).floor() as usize;
-            let i1 = (((st1 / clip.source_duration) * n as f64).ceil() as usize).clamp(i0 + 1, n);
-            if i0 < n {
-                let a = peaks[i0.min(n - 1)..i1]
-                    .iter()
-                    .copied()
-                    .fold(0.0f32, f32::max);
+            if let Some(a) = peaks.peak_range(st0, st1) {
                 let hh = (a * (WAVE_H - 8.0)).max(2.0);
                 window.paint_quad(
                     fill(
@@ -344,7 +338,6 @@ pub fn paint_timeline(window: &mut Window, b: Bounds<Pixels>, d: &TimelinePaint,
             BorderStyle::Solid,
         ));
         if let Some(peaks) = &track.peaks
-            && !peaks.is_empty()
             && track.source_duration > 0.0
             && tw > 2.0
         {
@@ -359,15 +352,7 @@ pub fn paint_timeline(window: &mut Window, b: Bounds<Pixels>, d: &TimelinePaint,
                 let u1 = ((x + col - x0) / tw).clamp(0.0, 1.0) as f64;
                 let st0 = track.source_start + u0 * track.duration;
                 let st1 = track.source_start + u1 * track.duration;
-                let n = peaks.len();
-                let i0 = ((st0 / track.source_duration) * n as f64).floor() as usize;
-                let i1 =
-                    (((st1 / track.source_duration) * n as f64).ceil() as usize).clamp(i0 + 1, n);
-                if i0 < n {
-                    let a = peaks[i0.min(n - 1)..i1]
-                        .iter()
-                        .copied()
-                        .fold(0.0f32, f32::max);
+                if let Some(a) = peaks.peak_range(st0, st1) {
                     let hh = (a * (AUDIO_H - 14.0)).max(2.0);
                     window.paint_quad(
                         fill(

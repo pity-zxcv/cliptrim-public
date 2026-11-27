@@ -33,6 +33,11 @@ pub(super) fn playback_worker(params: PlaybackWorkerParams) {
     });
 }
 
+fn audio_position_sample(player: &Option<PreviewAudioPlayer>) -> Option<(f64, Instant)> {
+    let position = player.as_ref()?.timeline_position()?;
+    Some((position, Instant::now()))
+}
+
 fn deliver_playback_frame(
     frame: PlaybackPreviewFrame,
     fps: f64,
@@ -40,6 +45,7 @@ fn deliver_playback_frame(
     produced_times: &mut std::collections::VecDeque<Instant>,
     generation: u64,
     tx: &async_channel::Sender<WorkEvent>,
+    audio_sample: Option<(f64, Instant)>,
 ) -> bool {
     let now = Instant::now();
     produced_times.push_back(now);
@@ -67,6 +73,9 @@ fn deliver_playback_frame(
         frame: frame.frame,
         effective_fps,
         skipped_frames,
+        emitted_at: now,
+        audio_position: audio_sample.map(|(position, _)| position),
+        audio_sampled_at: audio_sample.map(|(_, instant)| instant),
     };
     tx.send_blocking(WorkEvent::PlaybackFrame {
         generation,
@@ -284,6 +293,7 @@ pub(crate) fn run_playback_worker(params: &PlaybackWorkerParams) -> anyhow::Resu
         &mut produced_times,
         generation,
         tx,
+        audio_position_sample(&audio_player),
     ) {
         return Ok(());
     }
@@ -371,6 +381,7 @@ pub(crate) fn run_playback_worker(params: &PlaybackWorkerParams) -> anyhow::Resu
                 &mut produced_times,
                 generation,
                 tx,
+                audio_position_sample(&audio_player),
             ) {
                 break;
             }
@@ -413,6 +424,7 @@ pub(crate) fn run_playback_worker(params: &PlaybackWorkerParams) -> anyhow::Resu
                 &mut produced_times,
                 generation,
                 tx,
+                audio_position_sample(&audio_player),
             ) {
                 break;
             }

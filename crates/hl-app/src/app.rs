@@ -2,7 +2,7 @@
 //! ここは描画・ファイル dialog・裏仕事（probe/波形/preview/render）の接着だけを持つ。
 
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,10 +17,10 @@ use hl_render::preview_playback::PlaybackPreviewQuality;
 use hl_render::render::{RenderOptions, render_editlist_with_progress, render_preview_frame};
 
 use crate::analysis::{self, CachedAnalysis};
-use crate::media;
+use crate::media::{self, WaveformPeaks};
 use crate::model::{
     ClipEdge, EditorModel, LutTarget, SourceMeta, format_time, marker_deviation_level,
-    marker_deviation_ms, onset_candidates,
+    marker_deviation_ms,
 };
 use crate::theme::{self, Palette};
 use crate::ui::{
@@ -66,9 +66,17 @@ enum PanelTab {
 }
 
 struct AudioBedInfo {
-    peaks: Arc<[f32]>,
     duration_seconds: f64,
     onsets: Vec<f64>,
+}
+
+#[derive(Default)]
+struct WaveformJobState {
+    needed: BTreeSet<usize>,
+    active: usize,
+    priority_chunk: usize,
+    failed: HashSet<usize>,
+    path: PathBuf,
 }
 
 #[derive(Clone, Debug)]
@@ -111,11 +119,12 @@ enum WorkEvent {
     },
     Waveform {
         key: String,
-        peaks: Option<Arc<[f32]>>,
+        chunk: usize,
+        peaks: Option<Vec<f32>>,
     },
     AudioBed {
         key: String,
-        info: Option<(Arc<[f32]>, f64)>,
+        duration_seconds: Option<f64>,
     },
     AnalysisStarted {
         key: String,
@@ -162,6 +171,19 @@ struct PlaybackFramePayload {
     frame: hl_render::render::PreviewFrame,
     effective_fps: f64,
     skipped_frames: usize,
+    emitted_at: Instant,
+    audio_position: Option<f64>,
+    audio_sampled_at: Option<Instant>,
+}
+
+#[derive(Clone, Copy)]
+struct PresentSyncMeasurement {
+    timeline_frame: usize,
+    output_time: f64,
+    output_fps: f64,
+    emitted_at: Instant,
+    audio_position: f64,
+    audio_sampled_at: Instant,
 }
 
 #[derive(Clone, Debug)]
@@ -217,8 +239,8 @@ pub struct HlAppView {
     selected_bin: Option<usize>,
     scanning: bool,
     notice: String,
-    waveforms: HashMap<String, Arc<[f32]>>,
-    waveform_pending: HashSet<String>,
+    waveforms: HashMap<String, WaveformPeaks>,
+    waveform_jobs: HashMap<String, WaveformJobState>,
     audio_beds: HashMap<String, AudioBedInfo>,
     audio_bed_pending: HashSet<String>,
     analysis: HashMap<String, AnalysisEntry>,
@@ -240,6 +262,7 @@ pub struct HlAppView {
     playback_prefetch: bool,
     playback_fps: f64,
     playback_skipped_frames: usize,
+    present_measurement_pending: Option<PresentSyncMeasurement>,
     playback_error: Option<String>,
     playback_audio_error: Option<String>,
     export: Option<ExportState>,
@@ -319,7 +342,7 @@ impl HlAppView {
             scanning: false,
             notice: "素材を足すとここに表示します".into(),
             waveforms: HashMap::new(),
-            waveform_pending: HashSet::new(),
+            waveform_jobs: HashMap::new(),
             audio_beds: HashMap::new(),
             audio_bed_pending: HashSet::new(),
             analysis: HashMap::new(),
@@ -341,6 +364,7 @@ impl HlAppView {
             playback_prefetch: true,
             playback_fps: 0.0,
             playback_skipped_frames: 0,
+            present_measurement_pending: None,
             playback_error: None,
             playback_audio_error: None,
             export: None,
@@ -366,7 +390,12 @@ impl HlAppView {
         this.start_listening(wake_rx, cx);
         for i in 0..this.model.source_count() {
             if let Some(path) = this.model.source_path(i).map(str::to_owned) {
-                this.request_waveform(&path);
+                let duration = this
+                    .model
+                    .source_info(i)
+                    .map(|(_, _, _, _, duration)| duration)
+                    .unwrap_or(1.0);
+                this.request_waveform(&path, duration);
                 this.enqueue_video_analysis(&path);
             }
         }
@@ -441,17 +470,11 @@ impl HlAppView {
         });
     }
 
-    fn request_waveform(&mut self, source_path: &str) {
+    fn request_waveform(&mut self, source_path: &str, duration_seconds: f64) {
         let key = source_key(source_path);
-        if self.waveforms.contains_key(&key) || !self.waveform_pending.insert(key.clone()) {
-            return;
-        }
-        let path = resolve_path(&self.model.base_dir(), source_path);
-        let tx = self.wake_tx.clone();
-        std::thread::spawn(move || {
-            let peaks = media::waveform_peaks(&path);
-            let _ = tx.send_blocking(WorkEvent::Waveform { key, peaks });
-        });
+        self.waveforms
+            .entry(key)
+            .or_insert_with(|| WaveformPeaks::new(duration_seconds));
     }
 
     fn request_audio_bed(&mut self, track_path: &str) {
@@ -462,9 +485,140 @@ impl HlAppView {
         let path = resolve_path(&self.model.base_dir(), track_path);
         let tx = self.wake_tx.clone();
         std::thread::spawn(move || {
-            let info = media::audio_peaks_and_duration(&path);
-            let _ = tx.send_blocking(WorkEvent::AudioBed { key, info });
+            let duration_seconds = media::probe_audio_duration(&path);
+            let _ = tx.send_blocking(WorkEvent::AudioBed {
+                key,
+                duration_seconds,
+            });
         });
+    }
+
+    fn ensure_visible_waveform_chunks(&mut self) {
+        let mut requests = Vec::new();
+        let margin = self.model.view_len() * 0.25;
+        let view_start = self.model.view_start() - margin;
+        let view_end = self.model.view_start() + self.model.view_len() + margin;
+        for (index, clip) in self.model.video_clips().iter().enumerate() {
+            let Some((clip_start, duration)) = self.model.clip_span(index) else {
+                continue;
+            };
+            let clip_end = clip_start + duration;
+            if clip_end < view_start || clip_start > view_end {
+                continue;
+            }
+            let Some(source) = self.model.source_of(index) else {
+                continue;
+            };
+            let local0 = (view_start - clip_start).clamp(0.0, duration);
+            let local1 = (view_end - clip_start).clamp(0.0, duration);
+            if local1 <= local0 {
+                continue;
+            }
+            let source_start = clip.source_range.start.seconds();
+            let st0 = source_start + clip.time_map.map_output_time(local0);
+            let st1 = source_start + clip.time_map.map_output_time(local1);
+            let (st0, st1) = if st0 <= st1 { (st0, st1) } else { (st1, st0) };
+            let path = resolve_path(&self.model.base_dir(), &source.path);
+            requests.push((source_key(&source.path), path, st0, st1));
+        }
+        for (index, track) in self.model.audio_tracks().iter().enumerate() {
+            let duration = self.audio_effective_duration(index);
+            let start = track.start.seconds();
+            let end = start + duration;
+            if end < view_start || start > view_end {
+                continue;
+            }
+            let local0 = (view_start - start).clamp(0.0, duration);
+            let local1 = (view_end - start).clamp(0.0, duration);
+            if local1 <= local0 {
+                continue;
+            }
+            let st0 = track.source_start.seconds() + local0;
+            let st1 = track.source_start.seconds() + local1;
+            let path = resolve_path(&self.model.base_dir(), &track.path);
+            requests.push((source_key(&track.path), path, st0, st1));
+        }
+        for (key, path, start, end) in requests {
+            self.request_waveform_range(&key, path, start, end);
+        }
+    }
+
+    fn request_waveform_range(
+        &mut self,
+        key: &str,
+        path: PathBuf,
+        start_seconds: f64,
+        end_seconds: f64,
+    ) {
+        if end_seconds <= start_seconds {
+            return;
+        }
+        let Some(waveform) = self.waveforms.get(key) else {
+            return;
+        };
+        let first = waveform.chunk_at_time(start_seconds);
+        let last = waveform.chunk_at_time((end_seconds - 1e-9).max(start_seconds));
+        let priority = waveform.chunk_at_time((start_seconds + end_seconds) * 0.5);
+        let missing: Vec<usize> = (first..=last)
+            .filter(|chunk| !waveform.chunk_loaded(*chunk))
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+        let state = self.waveform_jobs.entry(key.to_string()).or_default();
+        state.path = path;
+        state.priority_chunk = priority;
+        for chunk in missing {
+            if !state.failed.contains(&chunk) {
+                state.needed.insert(chunk);
+            }
+        }
+        self.pump_waveform_jobs(key);
+    }
+
+    fn pump_waveform_jobs(&mut self, key: &str) {
+        loop {
+            let next = {
+                let Some(state) = self.waveform_jobs.get_mut(key) else {
+                    return;
+                };
+                if state.active >= 2 {
+                    return;
+                }
+                let priority = state.priority_chunk;
+                let next = state
+                    .needed
+                    .iter()
+                    .copied()
+                    .min_by_key(|chunk| chunk.abs_diff(priority));
+                if let Some(chunk) = next {
+                    state.needed.remove(&chunk);
+                    state.active += 1;
+                }
+                next
+            };
+            let Some(chunk) = next else {
+                return;
+            };
+            let Some(waveform) = self.waveforms.get(key) else {
+                return;
+            };
+            let (start, end) = waveform.chunk_time_range(chunk);
+            let Some(state) = self.waveform_jobs.get(key) else {
+                return;
+            };
+            let path = state.path.clone();
+            let key_owned = key.to_string();
+            let tx = self.wake_tx.clone();
+            std::thread::spawn(move || {
+                let peaks = media::decode_waveform_chunk(&path, start, end);
+                let _ = tx.send_blocking(WorkEvent::Waveform {
+                    key: key_owned,
+                    chunk,
+                    peaks,
+                });
+            });
+        }
     }
 
     fn analysis_key_for_text(&self, path: &str) -> String {
@@ -574,20 +728,45 @@ impl HlAppView {
                 }
                 Err(e) => self.notice = format!("素材を読めません: {e}"),
             },
-            WorkEvent::Waveform { key, peaks } => {
-                self.waveform_pending.remove(&key);
+            WorkEvent::Waveform { key, chunk, peaks } => {
                 if let Some(peaks) = peaks {
-                    self.waveforms.insert(key, peaks);
+                    if let Some(existing) = self.waveforms.get(&key) {
+                        let updated = existing.with_chunk(chunk, &peaks);
+                        let onsets = self
+                            .audio_beds
+                            .get(&key)
+                            .map(|_| media::waveform_onset_candidates(&updated));
+                        self.waveforms.insert(key.clone(), updated);
+                        if let (Some(info), Some(onsets)) = (self.audio_beds.get_mut(&key), onsets)
+                        {
+                            info.onsets = onsets;
+                        }
+                    }
+                } else if let Some(state) = self.waveform_jobs.get_mut(&key) {
+                    state.failed.insert(chunk);
                 }
+                if let Some(state) = self.waveform_jobs.get_mut(&key) {
+                    state.active = state.active.saturating_sub(1);
+                }
+                self.pump_waveform_jobs(&key);
             }
-            WorkEvent::AudioBed { key, info } => {
+            WorkEvent::AudioBed {
+                key,
+                duration_seconds,
+            } => {
                 self.audio_bed_pending.remove(&key);
-                if let Some((peaks, duration_seconds)) = info {
-                    let onsets = onset_candidates(&peaks, duration_seconds);
+                if let Some(duration_seconds) = duration_seconds {
+                    self.waveforms
+                        .entry(key.clone())
+                        .or_insert_with(|| WaveformPeaks::new(duration_seconds));
+                    let onsets = self
+                        .waveforms
+                        .get(&key)
+                        .map(media::waveform_onset_candidates)
+                        .unwrap_or_default();
                     self.audio_beds.insert(
                         key,
                         AudioBedInfo {
-                            peaks,
                             duration_seconds,
                             onsets,
                         },
@@ -696,6 +875,19 @@ impl HlAppView {
                 match result {
                     Ok(payload) => {
                         record_playback_stats(&payload);
+                        if present_sync_log_path().is_some()
+                            && let (Some(audio_position), Some(audio_sampled_at)) =
+                                (payload.audio_position, payload.audio_sampled_at)
+                        {
+                            self.present_measurement_pending = Some(PresentSyncMeasurement {
+                                timeline_frame: payload.timeline_frame,
+                                output_time: payload.output_time,
+                                output_fps: self.model.output_fps(),
+                                emitted_at: payload.emitted_at,
+                                audio_position,
+                                audio_sampled_at,
+                            });
+                        }
                         if let Some(img) = preview_render_image(payload.frame) {
                             if let Some(old) = self.player_img.replace(img) {
                                 self.retired_images.push(old);
@@ -825,6 +1017,8 @@ impl HlAppView {
         self.playback_audio_error = None;
         self.playback_fps = 0.0;
         self.playback_skipped_frames = 0;
+        self.present_measurement_pending = None;
+        reset_present_sync_log();
         let tx = self.wake_tx.clone();
         std::thread::spawn(move || {
             playback_worker(PlaybackWorkerParams {
@@ -935,7 +1129,7 @@ impl HlAppView {
             Ok(index) => {
                 self.notice = "クリップを追加しました".into();
                 self.model.seek(self.model.clip_start_time(index));
-                self.request_waveform(&meta.path.to_string_lossy());
+                self.request_waveform(&meta.path.to_string_lossy(), meta.duration_seconds);
                 self.enqueue_video_analysis(&meta.path.to_string_lossy());
                 self.request_preview();
             }
@@ -950,7 +1144,12 @@ impl HlAppView {
                 self.populate_bin_from_model();
                 for i in 0..self.model.source_count() {
                     if let Some(p) = self.model.source_path(i).map(str::to_owned) {
-                        self.request_waveform(&p);
+                        let duration = self
+                            .model
+                            .source_info(i)
+                            .map(|(_, _, _, _, duration)| duration)
+                            .unwrap_or(1.0);
+                        self.request_waveform(&p, duration);
                         self.enqueue_video_analysis(&p);
                     }
                 }
@@ -1607,6 +1806,57 @@ impl HlAppView {
     }
 }
 
+fn present_sync_log_path() -> Option<PathBuf> {
+    std::env::var_os("HL_PRESENT_AV_SYNC_LOG").map(PathBuf::from)
+}
+
+fn reset_present_sync_log() {
+    let Some(path) = present_sync_log_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(
+        path,
+        "frame,video_position,audio_position_at_present,diff_seconds,diff_output_frames,emit_to_present_ms
+",
+    );
+}
+
+fn record_present_sync_measurement(measurement: PresentSyncMeasurement, presented_at: Instant) {
+    let Some(path) = present_sync_log_path() else {
+        return;
+    };
+    let audio_position = measurement.audio_position
+        + presented_at
+            .duration_since(measurement.audio_sampled_at)
+            .as_secs_f64();
+    let diff = measurement.output_time - audio_position;
+    let emit_to_present_ms = presented_at
+        .duration_since(measurement.emitted_at)
+        .as_secs_f64()
+        * 1000.0;
+    let line = format!(
+        "{},{:.6},{:.6},{:.6},{:.3},{:.3}
+",
+        measurement.timeline_frame,
+        measurement.output_time,
+        audio_position,
+        diff,
+        diff * measurement.output_fps,
+        emit_to_present_ms
+    );
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        use std::io::Write;
+        let _ = file.write_all(line.as_bytes());
+    }
+}
+
 fn record_playback_stats(payload: &PlaybackFramePayload) {
     if !payload.timeline_frame.is_multiple_of(30) {
         return;
@@ -1638,6 +1888,11 @@ impl Render for HlAppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         for img in self.retired_images.drain(..) {
             let _ = window.drop_image(img);
+        }
+        if let Some(measurement) = self.present_measurement_pending.take() {
+            window.on_next_frame(move |_, _| {
+                record_present_sync_measurement(measurement, Instant::now());
+            });
         }
         if !self.preview_pending.is_empty() {
             // 裏仕事の完了通知で再描画する。ここでは毎フレーム回さない。

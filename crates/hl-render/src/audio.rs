@@ -2,11 +2,12 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use hl_editlist::{AudioPolicy, AudioTrack, EditList};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+use windows::core::Interface;
 
 pub const AUDIO_SAMPLE_RATE: u32 = 48_000;
 pub const AUDIO_CHANNELS: u32 = 2;
@@ -398,6 +399,99 @@ pub fn decode_audio_file_range(
         sample_rate: AUDIO_SAMPLE_RATE,
         channels: AUDIO_CHANNELS,
     })
+}
+
+/// Peak amplitudes decoded from one source-time range. Buckets are relative to
+/// `start_seconds`; each value is the maximum absolute sample in that bucket.
+#[derive(Clone, Debug)]
+pub struct AudioPeakBatch {
+    pub start_seconds: f64,
+    pub end_seconds: f64,
+    pub bucket_seconds: f64,
+    pub peaks: Vec<f32>,
+}
+
+fn peaks_from_pcm(pcm: &PcmAudio, bucket_seconds: f64) -> Vec<f32> {
+    if pcm.samples.is_empty() || bucket_seconds <= 0.0 || !bucket_seconds.is_finite() {
+        return Vec::new();
+    }
+    let channels = pcm.channels.max(1) as usize;
+    let frames = pcm.frame_count();
+    let bucket_frames = (bucket_seconds * pcm.sample_rate as f64).round().max(1.0) as usize;
+    let buckets = frames.div_ceil(bucket_frames);
+    let mut peaks = vec![0.0f32; buckets];
+    for frame in 0..frames {
+        let bucket = (frame / bucket_frames).min(buckets - 1);
+        let base = frame * channels;
+        let mut amplitude = 0.0f32;
+        for channel in 0..channels {
+            amplitude = amplitude.max((pcm.samples[base + channel] as f32 / 32768.0).abs());
+        }
+        peaks[bucket] = peaks[bucket].max(amplitude);
+    }
+    peaks
+}
+
+/// Decode only a source-time range and fold it directly into display peaks.
+/// Waveform callers use this so the cost of opening a long recording follows
+/// the visible source range instead of the file length.
+pub fn decode_audio_peaks_range(
+    path: &Path,
+    start_seconds: f64,
+    end_seconds: f64,
+    bucket_seconds: f64,
+) -> Result<AudioPeakBatch> {
+    if bucket_seconds <= 0.0 || !bucket_seconds.is_finite() {
+        bail!("invalid waveform bucket seconds {bucket_seconds}");
+    }
+    let pcm = decode_audio_file_range(path, start_seconds, end_seconds)?;
+    Ok(AudioPeakBatch {
+        start_seconds,
+        end_seconds,
+        bucket_seconds,
+        peaks: peaks_from_pcm(&pcm, bucket_seconds),
+    })
+}
+
+/// Read the media duration without decoding the stream. This is used to size
+/// progressive waveform caches for audio-only files whose duration is not in
+/// the video probe metadata.
+pub fn probe_audio_duration_seconds(path: &Path) -> Result<f64> {
+    ensure_media_foundation()?;
+    unsafe {
+        let wide: Vec<u16> = path
+            .to_string_lossy()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let resolver = MFCreateSourceResolver().context("MFCreateSourceResolver")?;
+        let mut object_type = MF_OBJECT_TYPE::default();
+        let mut object = None;
+        resolver
+            .CreateObjectFromURL(
+                windows::core::PCWSTR::from_raw(wide.as_ptr()),
+                MF_RESOLUTION_MEDIASOURCE.0 as u32,
+                None,
+                &mut object_type,
+                &mut object,
+            )
+            .with_context(|| format!("open media source {}", path.display()))?;
+        let object = object.ok_or_else(|| anyhow!("media source resolver returned no object"))?;
+        let source = object
+            .cast::<IMFMediaSource>()
+            .context("resolved object is not an IMFMediaSource")?;
+        let descriptor = source
+            .CreatePresentationDescriptor()
+            .context("create audio presentation descriptor")?;
+        let duration_100ns = descriptor
+            .GetUINT64(&MF_PD_DURATION)
+            .context("read audio presentation duration")?;
+        let _ = source.Shutdown();
+        if duration_100ns == 0 {
+            bail!("{} has no positive audio duration", path.display());
+        }
+        Ok(duration_100ns as f64 / 10_000_000.0)
+    }
 }
 
 struct ClipAudioRange<'a> {
@@ -919,5 +1013,28 @@ mod tests {
             at(0.3),
             at(0.75)
         );
+    }
+
+    #[test]
+    fn pcm_peaks_use_max_absolute_sample_per_bucket() {
+        let mut pcm = pcm_constant(AUDIO_SAMPLE_RATE as usize, 0);
+        pcm.samples[0] = 1_000;
+        pcm.samples[2 * (AUDIO_SAMPLE_RATE as usize / 2) + 1] = -2_000;
+        let peaks = peaks_from_pcm(&pcm, 0.5);
+        assert_eq!(peaks.len(), 2);
+        assert!((peaks[0] - 1_000.0 / 32768.0).abs() < 1e-6);
+        assert!((peaks[1] - 2_000.0 / 32768.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn wav_duration_probe_does_not_decode() {
+        let dir = std::env::temp_dir().join(format!("hl-audio-probe-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wav = dir.join("duration.wav");
+        let pcm = pcm_constant(AUDIO_SAMPLE_RATE as usize / 2, 1_000);
+        write_wav_pcm16(&wav, &pcm.samples, AUDIO_SAMPLE_RATE, AUDIO_CHANNELS as u16).unwrap();
+        let duration = probe_audio_duration_seconds(&wav).unwrap();
+        assert!((duration - 0.5).abs() < 0.03, "duration {duration}");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
