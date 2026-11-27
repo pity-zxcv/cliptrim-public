@@ -81,6 +81,31 @@ impl PlaybackSyncControl {
     }
 }
 
+/// Device-clock anchor for converting a QPC timestamp into the output timeline
+/// position audible at that instant. WASAPI QPC timestamps and DXGI scanout
+/// timestamps share this time base.
+#[derive(Clone, Copy, Debug)]
+pub struct AudioClockAnchor {
+    playback_qpc_nanos: u128,
+    first_frame: u64,
+    output_rate: f64,
+    start_seconds: f64,
+}
+
+impl AudioClockAnchor {
+    pub(crate) fn position_at_qpc_nanos(
+        self,
+        qpc_nanos: u128,
+        sync_control: &PlaybackSyncControl,
+    ) -> f64 {
+        let since_playback = qpc_nanos as i128 - self.playback_qpc_nanos as i128;
+        let frame =
+            self.first_frame as f64 + since_playback as f64 * self.output_rate / 1_000_000_000.0;
+        let elapsed = frame / self.output_rate;
+        self.start_seconds + elapsed - sync_control.delay_seconds_at_elapsed(elapsed)
+    }
+}
+
 pub struct PreviewAudioPlayer {
     _stream: Stream,
     error: Arc<Mutex<Option<String>>>,
@@ -93,6 +118,7 @@ struct AudioClockSnapshot {
     host_instant: Instant,
     first_frame: u64,
     playback_delay: Duration,
+    playback_qpc_nanos: u128,
     output_rate: f64,
     start_seconds: f64,
 }
@@ -158,6 +184,16 @@ impl PreviewAudioPlayer {
         self.error.lock().ok()?.clone()
     }
 
+    pub(crate) fn clock_anchor(&self) -> Option<AudioClockAnchor> {
+        let snapshot = (*self.clock.lock().ok()?)?;
+        Some(AudioClockAnchor {
+            playback_qpc_nanos: snapshot.playback_qpc_nanos,
+            first_frame: snapshot.first_frame,
+            output_rate: snapshot.output_rate,
+            start_seconds: snapshot.start_seconds,
+        })
+    }
+
     /// Current output-timeline position audible at the device. The first cpal
     /// playback timestamp anchors the clock; after that the stream is a
     /// continuous sequence of frames, so extrapolating that anchor avoids the
@@ -221,6 +257,7 @@ where
                     host_instant: Instant::now(),
                     first_frame,
                     playback_delay,
+                    playback_qpc_nanos: info.timestamp().playback.as_nanos(),
                     output_rate,
                     start_seconds,
                 };

@@ -1,13 +1,17 @@
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::time::Instant;
+use std::sync::mpsc::{Receiver, Sender};
+use std::time::{Duration, Instant};
 
+use gpui_windows::ScanoutAfter;
 use hl_editlist::{AudioPolicy, EncoderKind, OutputTransfer};
 use hl_render::preview_playback::PlaybackPreviewQuality;
 
 use super::playback::{PlaybackWorkerParams, run_playback_worker};
 use crate::preview_audio::PlaybackSyncControl;
+use crate::qpc;
 
 fn present_sync_log_path() -> Option<PathBuf> {
     std::env::var_os("HL_PRESENT_AV_SYNC_LOG").map(PathBuf::from)
@@ -22,49 +26,163 @@ pub(super) fn reset_present_sync_log() {
     }
     let _ = std::fs::write(
         path,
-        "frame,video_position,audio_position_at_present,diff_seconds,diff_output_frames,emit_to_present_ms,audio_delay_ms
-",
+        "frame,video_position,audio_position_at_scanout,diff_seconds,diff_output_frames,emit_to_scanout_ms,present_to_scanout_ms,audio_delay_ms,present_count,scanout_qpc_ticks\n",
     );
 }
 
-pub(super) fn present_diff_seconds(
-    measurement: &super::PresentSyncMeasurement,
-    presented_at: Instant,
-) -> f64 {
-    let audio_position = measurement.audio_position
-        + presented_at
-            .duration_since(measurement.audio_sampled_at)
-            .as_secs_f64();
-    measurement.output_time - audio_position
+pub(super) struct ScanoutSyncDispatcher {
+    tx: Sender<ScanoutJob>,
 }
 
-pub(super) fn record_present_sync_measurement(
+struct ScanoutJob {
+    hwnd: isize,
+    submitted_after_qpc: u64,
     measurement: super::PresentSyncMeasurement,
-    presented_at: Instant,
+    sync_control: Arc<PlaybackSyncControl>,
+    observe_sync: bool,
+    correct_error: bool,
+}
+
+struct ActiveScanoutJob {
+    job: ScanoutJob,
+    queued_at: Instant,
+}
+
+impl ScanoutSyncDispatcher {
+    pub(super) fn new() -> Self {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("hl-scanout-sync".to_string())
+            .spawn(move || scanout_worker_loop(rx))
+            .expect("failed to spawn scanout sync worker");
+        Self { tx }
+    }
+
+    pub(super) fn submit(
+        &self,
+        hwnd: isize,
+        submitted_after_qpc: u64,
+        measurement: super::PresentSyncMeasurement,
+        sync_control: Arc<PlaybackSyncControl>,
+        observe_sync: bool,
+        correct_error: bool,
+    ) {
+        let _ = self.tx.send(ScanoutJob {
+            hwnd,
+            submitted_after_qpc,
+            measurement,
+            sync_control,
+            observe_sync,
+            correct_error,
+        });
+    }
+}
+
+fn scanout_worker_loop(rx: Receiver<ScanoutJob>) {
+    let mut active: VecDeque<ActiveScanoutJob> = VecDeque::new();
+    let mut channel_open = true;
+    loop {
+        while channel_open {
+            match rx.try_recv() {
+                Ok(job) => active.push_back(ActiveScanoutJob {
+                    job,
+                    queued_at: Instant::now(),
+                }),
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    channel_open = false;
+                    break;
+                }
+            }
+        }
+        if active.is_empty() {
+            if !channel_open {
+                return;
+            }
+            match rx.recv() {
+                Ok(job) => {
+                    active.push_back(ActiveScanoutJob {
+                        job,
+                        queued_at: Instant::now(),
+                    });
+                    continue;
+                }
+                Err(_) => return,
+            }
+        }
+
+        let mut index = 0;
+        while index < active.len() {
+            let outcome = gpui_windows::scanout_after(
+                active[index].job.hwnd,
+                active[index].job.submitted_after_qpc,
+            );
+            let timed_out = active[index].queued_at.elapsed() > Duration::from_millis(250);
+            let terminal = !matches!(outcome, ScanoutAfter::Waiting) || timed_out;
+            if terminal {
+                let active_job = active.remove(index).expect("active scanout job missing");
+                finish_scanout_job(active_job.job, outcome);
+            } else {
+                index += 1;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn finish_scanout_job(job: ScanoutJob, outcome: ScanoutAfter) {
+    let ScanoutAfter::Scanout(timing) = outcome else {
+        return;
+    };
+    let measurement = job.measurement;
+    let scanout_qpc_nanos = qpc::ticks_to_nanos(timing.scanout_qpc);
+    let audio_position = measurement
+        .audio_clock
+        .position_at_qpc_nanos(scanout_qpc_nanos, &job.sync_control);
+    let diff = measurement.output_time - audio_position;
+    if job.observe_sync {
+        job.sync_control.observe_present_measurement(
+            qpc::signed_ticks_duration_seconds(timing.scanout_qpc, measurement.emitted_qpc_ticks),
+            diff,
+            job.correct_error,
+        );
+    }
+    record_scanout_sync_measurement(
+        measurement,
+        timing,
+        audio_position,
+        diff,
+        job.sync_control.lead_seconds(),
+    );
+}
+
+fn record_scanout_sync_measurement(
+    measurement: super::PresentSyncMeasurement,
+    timing: gpui_windows::ScanoutFrameTiming,
+    audio_position: f64,
+    diff: f64,
     audio_delay_seconds: f64,
 ) {
     let Some(path) = present_sync_log_path() else {
         return;
     };
-    let audio_position = measurement.audio_position
-        + presented_at
-            .duration_since(measurement.audio_sampled_at)
-            .as_secs_f64();
-    let diff = measurement.output_time - audio_position;
-    let emit_to_present_ms = presented_at
-        .duration_since(measurement.emitted_at)
-        .as_secs_f64()
-        * 1000.0;
+    let emit_to_scanout_ms =
+        qpc::signed_ticks_duration_seconds(timing.scanout_qpc, measurement.emitted_qpc_ticks)
+            * 1000.0;
+    let present_to_scanout_ms =
+        qpc::signed_ticks_duration_seconds(timing.scanout_qpc, timing.submitted_qpc) * 1000.0;
     let line = format!(
-        "{},{:.6},{:.6},{:.6},{:.3},{:.3},{:.3}
-",
+        "{},{:.6},{:.6},{:.6},{:.3},{:.3},{:.3},{:.3},{},{}\n",
         measurement.timeline_frame,
         measurement.output_time,
         audio_position,
         diff,
         diff * measurement.output_fps,
-        emit_to_present_ms,
-        audio_delay_seconds * 1000.0
+        emit_to_scanout_ms,
+        present_to_scanout_ms,
+        audio_delay_seconds * 1000.0,
+        timing.present_count,
+        timing.scanout_qpc,
     );
     if let Ok(mut file) = std::fs::OpenOptions::new()
         .create(true)
