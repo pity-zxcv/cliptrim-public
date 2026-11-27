@@ -244,7 +244,7 @@ OK: build / clippy / fmt / deslop / test all passed
 
 再生中プレビューを alhazen の元素材再生から、`hl-render` と同じ合成パイプラインを使う専用経路へ置き換えた。`TimelinePreviewRenderer` は出力時刻ごとに timeMap・windowed frame synthesis・impact effect・clip/project LUT を評価し、D3D11 上で FP16 に合成する。GPUI の公開画像 API は CPU 画像ベースで、DirectX 共有テクスチャや内部 atlas をアプリ側から差し込む口がないため、再生表示だけは GPU 上で小さい BGRA に変換して staging texture から読み戻す。書き出し用 NV12 パイプラインは従来どおり D3D11 テクスチャのままである。
 
-再生ワーカーは出力時刻基準で進行し、遅れたら圧縮フレームだけを読み進めて合成を飛ばす。decoder は source ごとに保持し、clip 境界では別 keyframe からの preroll を short-lived decoder に任せる。品質は `フル`（出力解像度、最大 64 taps）と `1/2`（半解像度、最大 3 taps）を切り替えられる。`先読み` は 1/2 で最大 4 フレーム、フルで最大 3 フレームの小さい先読み窓を有効/無効化する。UI には 2 秒窓の実効 fps と累計ドロップ数を表示する。再生イベント到着時だけ再描画し、停止・待機中の連続 animation frame は行わない。
+再生ワーカーは出力時刻基準で進行し、遅れたら圧縮フレームだけを読み進めて合成を飛ばす。decoder は source ごとに保持し、clip 境界では別 keyframe からの preroll を short-lived decoder に任せる。品質は `フル`（出力解像度、プレビュー負荷軽減のため最大 64 taps）と `1/2`（半解像度、最大 3 taps）を切り替えられる。これは再生プレビューだけの制限で、最終書き出しは 64 tap 超過を部分和 pass に分割する。`先読み` は 1/2 で最大 4 フレーム、フルで最大 3 フレームの小さい先読み窓を有効/無効化する。UI には 2 秒窓の実効 fps と累計ドロップ数を表示する。再生イベント到着時だけ再描画し、停止・待機中の連続 animation frame は行わない。
 
 音声は CPAL 出力で、書き出しと同じ出力時刻のミックス規則を使う。timeMap の瞬時速度が 1.0 の範囲だけゲーム音を出し、速度変更区間は無音、音楽床はフェードと ducking を反映する。現在はゲーム音を source path ごとに一度だけ decode して共有する。開始時は既に decode 済みの位置から再生するが、長い source では最初の数秒だけ音声準備を待つ場合がある。実機で映像と音のズレを聴覚的に定量確認したわけではない。
 

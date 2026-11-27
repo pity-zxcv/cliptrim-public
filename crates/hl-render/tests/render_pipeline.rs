@@ -44,6 +44,7 @@ fn editlist(
                 codec: Codec::H264,
                 bitrate: 12_000_000,
                 encoder: EncoderKind::Hardware,
+                ..Default::default()
             },
             audio_policy: AudioPolicy::Mute,
             lut: None,

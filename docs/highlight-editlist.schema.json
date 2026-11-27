@@ -121,6 +121,19 @@
         "encoder": {
           "$ref": "#/$defs/EncoderKind",
           "default": "hardware"
+        },
+        "bitDepth": {
+          "description": "Encoded luma/chroma bit depth. Version-1 documents that predate this\nfield are 8-bit SDR BT.709 output.",
+          "type": "integer",
+          "format": "uint8",
+          "minimum": 0,
+          "maximum": 255,
+          "default": 8
+        },
+        "transfer": {
+          "description": "Output transfer function. `sdr` is BT.709; `pq` and `hlg` are BT.2020 HDR.",
+          "$ref": "#/$defs/OutputTransfer",
+          "default": "sdr"
         }
       },
       "required": [
@@ -163,6 +176,14 @@
       "enum": [
         "hardware",
         "software"
+      ]
+    },
+    "OutputTransfer": {
+      "type": "string",
+      "enum": [
+        "sdr",
+        "pq",
+        "hlg"
       ]
     },
     "AudioPolicy": {

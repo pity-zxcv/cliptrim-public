@@ -500,6 +500,7 @@ mod tests {
                     codec: hl_editlist::Codec::H264,
                     bitrate: 1_000_000,
                     encoder: EncoderKind::Hardware,
+                    ..Default::default()
                 },
                 audio_policy: hl_editlist::AudioPolicy::Mute,
                 lut: None,
@@ -560,6 +561,7 @@ mod tests {
                     codec: hl_editlist::Codec::H264,
                     bitrate: 1_000_000,
                     encoder: EncoderKind::Hardware,
+                    ..Default::default()
                 },
                 audio_policy: hl_editlist::AudioPolicy::Mute,
                 lut: None,

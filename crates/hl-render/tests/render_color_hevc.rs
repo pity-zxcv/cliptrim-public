@@ -55,6 +55,7 @@ fn editlist(source_path: &Path, codec: Codec) -> EditList {
                 codec,
                 bitrate: 12_000_000,
                 encoder: EncoderKind::Hardware,
+                ..Default::default()
             },
             audio_policy: AudioPolicy::Mute,
             lut: None,

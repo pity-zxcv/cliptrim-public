@@ -43,6 +43,7 @@ fn editlist(
                 codec: Codec::H264,
                 bitrate: 12_000_000,
                 encoder: EncoderKind::Hardware,
+                ..Default::default()
             },
             audio_policy: AudioPolicy::Mute,
             lut: None,
@@ -108,7 +109,7 @@ fn write_and_render(
 
 #[test]
 fn windowed_equal_average_matches_transformed_source_mean() {
-    let _guard = gpu_test_lock().lock().unwrap();
+    let _guard = gpu_test_lock().lock().unwrap_or_else(|e| e.into_inner());
     let dir = test_dir("windowed");
     let input = dir.join("input240.mp4");
     write_synthetic_video(&input, 320, 192, 240, 240).unwrap();
@@ -129,8 +130,8 @@ fn windowed_equal_average_matches_transformed_source_mean() {
     let (windowed_output, report) = write_and_render(&windowed_edit, &dir, "windowed");
     assert_eq!(report.frames, 60);
 
-    // The FP16 -> NV12 video-processor transfer on AMD is empirically not the
-    // ideal BT.709 round trip. Calibrate that static transfer with a nearest
+    // The FP16 -> NV12 conversion and H.264 encode/decode round trip is not
+    // bit-exact. Calibrate that static transfer with a nearest
     // render of the same frames; the remaining difference is the temporal
     // average this test is meant to verify.
     let nearest_edit = editlist(
@@ -206,4 +207,81 @@ fn interpolate_calibration(calibration: &[(f64, f64)], x: f64) -> f64 {
         }
     }
     calibration.last().unwrap().1
+}
+
+#[test]
+fn windowed_65_taps_render_and_match_source_mean() {
+    let _guard = gpu_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let dir = test_dir("windowed65");
+    let input = dir.join("input240x4.mp4");
+    write_synthetic_video(&input, 320, 192, 240, 960).unwrap();
+    let synthesis = FrameSynthesis::Windowed {
+        blur_amount: 4.0,
+        weighting: Weighting::Equal,
+    };
+    assert_eq!(hl_editlist::window_frame_count(240.0 * 4.0, 60.0, 4.0), 65);
+    let windowed_edit = editlist(
+        &input,
+        240.0,
+        4,
+        vec![clip("blend65", 4, TimeMap::constant(4.0), synthesis)],
+    );
+    let (windowed_output, report) = write_and_render(&windowed_edit, &dir, "windowed65");
+    assert_eq!(report.frames, 60);
+
+    let nearest_edit = editlist(
+        &input,
+        240.0,
+        4,
+        vec![clip(
+            "nearest65",
+            4,
+            TimeMap::constant(4.0),
+            FrameSynthesis::Nearest,
+        )],
+    );
+    let (nearest_output, _) = write_and_render(&nearest_edit, &dir, "nearest65");
+
+    let source = decode_nv12_frames(&input, 960).unwrap();
+    let nearest = decode_nv12_frames(&nearest_output, 60).unwrap();
+    let rendered = decode_nv12_frames(&windowed_output, 60).unwrap();
+    assert_eq!(rendered.len(), 60);
+
+    fn lower_mean(frame: &hl_render::synthetic::CpuNv12Frame) -> f64 {
+        frame.mean_luma_rows(frame.height as usize / 4, frame.height as usize)
+    }
+    fn gamma_luma(encoded_luma: f64) -> f64 {
+        ((encoded_luma - 16.0) / 219.0).max(0.0)
+    }
+
+    // At output frame 30 with speed=4 the center source frame is 480. The
+    // 65-tap window is 448..=512, so every tap is inside the 960-frame input.
+    let output_index = 30;
+    let center = output_index * 16;
+    let source_mean = (center - 32..=center + 32)
+        .map(|i| lower_mean(&source[i]))
+        .sum::<f64>()
+        / 65.0;
+    let source_gamma_average = gamma_luma(source_mean);
+
+    let mut calibration: Vec<(f64, f64)> = (0..60)
+        .map(|i| {
+            let center = i * 16;
+            (
+                gamma_luma(lower_mean(&source[center])),
+                lower_mean(&nearest[i]),
+            )
+        })
+        .collect();
+    calibration.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let expected_encoded_luma = interpolate_calibration(&calibration, source_gamma_average);
+    let actual = lower_mean(&rendered[output_index]);
+    let delta = (actual - expected_encoded_luma).abs();
+    println!(
+        "65-tap output mean {actual:.3}, expected {expected_encoded_luma:.3}, delta {delta:.3} luma codes"
+    );
+    assert!(
+        delta <= 8.0,
+        "65-tap output mean {actual:.3}, expected {expected_encoded_luma:.3} (window source mean {source_mean:.3})"
+    );
 }

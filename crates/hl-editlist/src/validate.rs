@@ -88,6 +88,21 @@ fn validate_output(edit: &EditList, report: &mut ValidationReport) {
             "bitrate must be between 1 Mbps and 200 Mbps",
         );
     }
+    if !matches!(output.bit_depth, 8 | 10) {
+        report.error("project.output.bitDepth", "output bitDepth must be 8 or 10");
+    }
+    if output.bit_depth == 10 && !matches!(output.codec, crate::Codec::Hevc) {
+        report.error(
+            "project.output.bitDepth",
+            "10bit output requires codec 'hevc' (HEVC Main10)",
+        );
+    }
+    if !matches!(output.transfer, crate::OutputTransfer::Sdr) && output.bit_depth != 10 {
+        report.error(
+            "project.output.transfer",
+            "PQ/HLG output requires bitDepth 10",
+        );
+    }
 }
 
 fn validate_project(edit: &EditList, report: &mut ValidationReport) {
@@ -589,6 +604,7 @@ mod tests {
                     codec: Codec::H264,
                     bitrate: 36_000_000,
                     encoder: EncoderKind::Hardware,
+                    ..Default::default()
                 },
                 audio_policy: AudioPolicy::Mute,
                 lut: None,
@@ -644,6 +660,48 @@ mod tests {
         let report = validate_editlist(&valid_edit());
         assert!(report.errors.is_empty(), "{:?}", report.errors);
         assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    }
+
+    #[test]
+    fn missing_output_bit_depth_and_transfer_default_to_8bit_sdr() {
+        let mut json = serde_json::to_value(valid_edit()).unwrap();
+        let output = json
+            .pointer_mut("/project/output")
+            .and_then(|v| v.as_object_mut())
+            .unwrap();
+        output.remove("bitDepth");
+        output.remove("transfer");
+        let decoded: EditList = serde_json::from_value(json).unwrap();
+        assert_eq!(decoded.project.output.bit_depth, 8);
+        assert_eq!(decoded.project.output.transfer, crate::OutputTransfer::Sdr);
+        assert!(validate_editlist(&decoded).errors.is_empty());
+    }
+
+    #[test]
+    fn output_bit_depth_and_transfer_combinations_are_validated() {
+        let mut edit = valid_edit();
+        edit.project.output.bit_depth = 10;
+        edit.project.output.transfer = crate::OutputTransfer::Pq;
+        let report = validate_editlist(&edit);
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|e| e.path == "project.output.bitDepth")
+        );
+
+        edit.project.output.codec = Codec::Hevc;
+        let report = validate_editlist(&edit);
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+
+        edit.project.output.bit_depth = 8;
+        let report = validate_editlist(&edit);
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|e| e.path == "project.output.transfer")
+        );
     }
 
     #[test]
