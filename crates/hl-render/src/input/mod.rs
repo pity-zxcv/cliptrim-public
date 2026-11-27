@@ -1,3 +1,5 @@
+pub mod mp4color;
+
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};

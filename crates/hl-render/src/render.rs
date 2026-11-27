@@ -58,6 +58,17 @@ pub fn render_editlist_with_progress(
     let result = render_inner(editlist_path, &temp_path, output_path, options, progress);
     match result {
         Ok(report) => {
+            let color_result = crate::input::mp4color::ensure_bt709_limited_colr(&temp_path)
+                .with_context(|| {
+                    format!(
+                        "write deterministic BT.709 color metadata to {}",
+                        temp_path.display()
+                    )
+                });
+            if let Err(error) = color_result {
+                let _ = std::fs::remove_file(&temp_path);
+                return Err(error);
+            }
             std::fs::rename(&temp_path, output_path).with_context(|| {
                 format!(
                     "rename completed temporary output {} to {}",

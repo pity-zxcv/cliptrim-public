@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
 use windows::Win32::Foundation::PROPERTYKEY;
@@ -490,6 +490,7 @@ pub struct AacEncoderSettings {
 
 pub struct Nv12Encoder {
     writer: IMFSinkWriter,
+    path: PathBuf,
     pub encoder_name: String,
     pub codec_api_log: String,
     stream_index: u32,
@@ -643,6 +644,7 @@ impl Nv12Encoder {
             writer.BeginWriting().context("sink BeginWriting")?;
             Ok(Self {
                 writer,
+                path: path.to_path_buf(),
                 encoder_name,
                 codec_api_log,
                 stream_index,
@@ -741,9 +743,17 @@ impl Nv12Encoder {
     }
 
     pub fn finalize(self) -> Result<()> {
+        let Self { writer, path, .. } = self;
         unsafe {
-            self.writer.Finalize().context("sink Finalize")?;
+            writer.Finalize().context("sink Finalize")?;
         }
+        drop(writer);
+        crate::input::mp4color::ensure_bt709_limited_colr(&path).with_context(|| {
+            format!(
+                "write deterministic BT.709 color metadata to {}",
+                path.display()
+            )
+        })?;
         Ok(())
     }
 }
