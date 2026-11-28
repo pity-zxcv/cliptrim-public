@@ -2,7 +2,8 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::Parser;
-use hl_render::render::{RenderOptions, render_editlist};
+use hl_render::amf::AmfPreset;
+use hl_render::render::{RenderOptions, VideoEncoderBackend, render_editlist};
 
 #[derive(Parser)]
 #[command(about = "Render a highlight-editor JSON EditList headlessly")]
@@ -29,6 +30,15 @@ struct Args {
     /// Number of timeline segments used with --parallel-encode.
     #[arg(long, default_value_t = 2)]
     parallel_segments: usize,
+    /// Experimental encoder backend: mf (default) or amf.
+    #[arg(long, default_value = "mf")]
+    encoder_backend: String,
+    /// AMF usage/quality combination: transcoding-balanced, transcoding-speed, or lowlatency-speed.
+    #[arg(long, default_value = "transcoding-balanced")]
+    amf_preset: String,
+    /// Experimental AMF application-side input queue depth.
+    #[arg(long, default_value_t = 8)]
+    amf_queue_depth: usize,
     /// Internal serialized RenderOptions used by process-isolated parallel child renders.
     #[arg(long, hide = true)]
     render_options_json: Option<PathBuf>,
@@ -48,6 +58,21 @@ fn main() -> Result<()> {
             ..RenderOptions::default()
         }
     };
+    let mut options = options;
+    if args.render_options_json.is_none() {
+        options.video_encoder_backend = match args.encoder_backend.as_str() {
+            "mf" => VideoEncoderBackend::Mf,
+            "amf" => VideoEncoderBackend::Amf,
+            other => anyhow::bail!("unknown encoder backend {other}"),
+        };
+        options.amf_preset = match args.amf_preset.as_str() {
+            "transcoding-balanced" => AmfPreset::TranscodingBalanced,
+            "transcoding-speed" => AmfPreset::TranscodingSpeed,
+            "lowlatency-speed" => AmfPreset::LowLatencySpeed,
+            other => anyhow::bail!("unknown AMF preset {other}"),
+        };
+        options.amf_queue_depth = args.amf_queue_depth;
+    }
     let report = render_editlist(&args.editlist, &args.output, &options)?;
     println!("output: {}", report.output_path);
     println!(

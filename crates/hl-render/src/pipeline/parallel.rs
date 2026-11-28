@@ -265,6 +265,7 @@ pub(crate) fn render_parallel_inner(
             .unwrap_or(edit.project.output.height),
         fps: output_fps,
         encoder_name: "parallel(hw+sw)".to_string(),
+        amf_stats: None,
         warnings: Vec::new(),
         smart_render: None,
         parallel: Some(ParallelRenderReport {

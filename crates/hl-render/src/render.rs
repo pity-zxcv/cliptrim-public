@@ -11,6 +11,7 @@ use hl_editlist::{
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
+use crate::amf::{AmfEncoderSettings, AmfH264Encoder, AmfPreset};
 use crate::audio::{AAC_BITRATE, AUDIO_CHANNELS, AUDIO_SAMPLE_RATE, AudioTimeline};
 use crate::blend::{Blender, LutBinding};
 use crate::color::InputColorimetry;
@@ -28,7 +29,7 @@ pub mod synthetic;
 
 pub(crate) use crate::render_types::clip_output_frame_count;
 pub use crate::render_types::{
-    ParallelRenderReport, RenderOptions, RenderProgressCallback, RenderReport,
+    ParallelRenderReport, RenderOptions, RenderProgressCallback, RenderReport, VideoEncoderBackend,
 };
 
 pub fn render_editlist(
@@ -221,31 +222,61 @@ pub(crate) fn render_inner(
         }
     }
     let audio_timeline = crate::audio::prepare_audio(&edit, &base_dir, expected_duration)?;
-    let mut encoder = Nv12Encoder::new_with_audio_and_color(
-        &gpu,
-        temp_output_path,
-        &Nv12EncoderSettings {
-            codec: match output.codec {
-                hl_editlist::Codec::H264 => "h264",
-                hl_editlist::Codec::Hevc => "hevc",
-            }
-            .into(),
-            width: output.width,
-            height: output.height,
-            fps_num: output.fps.num,
-            fps_den: output.fps.den,
-            bitrate: output.bitrate,
-            use_hardware: output.encoder == EncoderKind::Hardware,
-        },
-        audio_timeline.as_ref().map(|_| AacEncoderSettings {
-            sample_rate: AUDIO_SAMPLE_RATE,
-            channels: AUDIO_CHANNELS,
-            bitrate: AAC_BITRATE,
-        }),
-        output.bit_depth,
-        output.transfer,
-    )?;
-    let encoder_name = encoder.encoder_name.clone();
+    if options.video_encoder_backend == VideoEncoderBackend::Amf {
+        if output.codec != hl_editlist::Codec::H264
+            || output.bit_depth != 8
+            || output.transfer != OutputTransfer::Sdr
+        {
+            bail!("experimental AMF output currently supports only 8-bit SDR H.264");
+        }
+        if audio_timeline.is_some() {
+            bail!("experimental AMF output is video-only; set audioPolicy to mute for measurement");
+        }
+    }
+    let video_settings = Nv12EncoderSettings {
+        codec: match output.codec {
+            hl_editlist::Codec::H264 => "h264",
+            hl_editlist::Codec::Hevc => "hevc",
+        }
+        .into(),
+        width: output.width,
+        height: output.height,
+        fps_num: output.fps.num,
+        fps_den: output.fps.den,
+        bitrate: output.bitrate,
+        use_hardware: output.encoder == EncoderKind::Hardware,
+    };
+    let mut encoder = match options.video_encoder_backend {
+        VideoEncoderBackend::Mf => RenderVideoEncoder::Mf(Nv12Encoder::new_with_audio_and_color(
+            &gpu,
+            temp_output_path,
+            &video_settings,
+            audio_timeline.as_ref().map(|_| AacEncoderSettings {
+                sample_rate: AUDIO_SAMPLE_RATE,
+                channels: AUDIO_CHANNELS,
+                bitrate: AAC_BITRATE,
+            }),
+            output.bit_depth,
+            output.transfer,
+        )?),
+        VideoEncoderBackend::Amf => RenderVideoEncoder::Amf(
+            AmfH264Encoder::new(
+                &gpu,
+                temp_output_path,
+                AmfEncoderSettings {
+                    width: output.width,
+                    height: output.height,
+                    fps_num: output.fps.num,
+                    fps_den: output.fps.den,
+                    bitrate: output.bitrate,
+                    preset: options.amf_preset,
+                    queue_depth: options.amf_queue_depth,
+                },
+            )?,
+            options.amf_preset,
+        ),
+    };
+    let encoder_name = encoder.encoder_name();
     let mut total_frames = 0usize;
     let project_lut = match &edit.project.lut {
         Some(lut) => Some(load_lut_binding(&gpu, &base_dir, lut)?),
@@ -298,7 +329,7 @@ pub(crate) fn render_inner(
         bail!("rendered {total_frames} frames, expected {expected_frames}");
     }
 
-    encoder.finalize().context("finalize encoder")?;
+    let amf_stats = encoder.finalize().context("finalize encoder")?;
     validate_encoded_output(
         temp_output_path,
         total_frames,
@@ -322,6 +353,7 @@ pub(crate) fn render_inner(
         height: output.height,
         fps: output_fps,
         encoder_name,
+        amf_stats,
         warnings,
         parallel: None,
         smart_render: smart_evaluation,
@@ -341,6 +373,44 @@ pub(crate) fn load_lut_binding(
     })
 }
 
+enum RenderVideoEncoder {
+    Mf(Nv12Encoder),
+    Amf(AmfH264Encoder, AmfPreset),
+}
+
+impl RenderVideoEncoder {
+    fn encoder_name(&self) -> String {
+        match self {
+            Self::Mf(encoder) => encoder.encoder_name.clone(),
+            Self::Amf(_, preset) => preset.label().to_string(),
+        }
+    }
+
+    fn write_frame(&mut self, texture: &ID3D11Texture2D) -> Result<()> {
+        match self {
+            Self::Mf(encoder) => encoder.write_frame(texture),
+            Self::Amf(encoder, _) => encoder.write_frame(texture),
+        }
+    }
+
+    fn write_audio_pcm(&mut self, samples: &[i16]) -> Result<()> {
+        match self {
+            Self::Mf(encoder) => encoder.write_audio_pcm(samples),
+            Self::Amf(..) => bail!("experimental AMF output has no AAC stream"),
+        }
+    }
+
+    fn finalize(self) -> Result<Option<crate::amf::AmfEncoderStats>> {
+        match self {
+            Self::Mf(encoder) => {
+                encoder.finalize()?;
+                Ok(None)
+            }
+            Self::Amf(encoder, _) => encoder.finalize().map(|(_, stats)| Some(stats)),
+        }
+    }
+}
+
 struct AudioFeeder<'a> {
     timeline: &'a AudioTimeline,
     next_frame: usize,
@@ -354,7 +424,7 @@ impl<'a> AudioFeeder<'a> {
         }
     }
 
-    fn write_until(&mut self, encoder: &mut Nv12Encoder, output_time: f64) -> Result<()> {
+    fn write_until(&mut self, encoder: &mut RenderVideoEncoder, output_time: f64) -> Result<()> {
         let total = self.timeline.frame_count();
         let target = ((output_time * self.timeline.sample_rate as f64) + 1e-6)
             .floor()
@@ -368,7 +438,7 @@ impl<'a> AudioFeeder<'a> {
         Ok(())
     }
 
-    fn finish(&mut self, encoder: &mut Nv12Encoder) -> Result<()> {
+    fn finish(&mut self, encoder: &mut RenderVideoEncoder) -> Result<()> {
         let total = self.timeline.frame_count();
         if self.next_frame < total {
             let start = self.next_frame;
@@ -380,7 +450,7 @@ impl<'a> AudioFeeder<'a> {
 
     fn write_range(
         &self,
-        encoder: &mut Nv12Encoder,
+        encoder: &mut RenderVideoEncoder,
         start_frame: usize,
         end_frame: usize,
     ) -> Result<()> {
@@ -396,7 +466,7 @@ struct ClipRenderContext<'a> {
     input: &'a VideoInput,
     output_fps: f64,
     output_size: (u32, u32),
-    encoder: &'a mut Nv12Encoder,
+    encoder: &'a mut RenderVideoEncoder,
     options: &'a RenderOptions,
     total_frames: &'a mut usize,
     progress: &'a Option<RenderProgressCallback>,

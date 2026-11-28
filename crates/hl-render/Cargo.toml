@@ -6,6 +6,7 @@ publish = false
 description = "Headless EditList renderer using Media Foundation and D3D11"
 
 [dependencies]
+amffi = { version = "=0.1.0", default-features = false }
 anyhow = { workspace = true }
 clap = { workspace = true }
 cliptrim-media = { workspace = true }
@@ -14,6 +15,7 @@ png = "0.18.0"
 serde = { workspace = true }
 serde_json = { workspace = true }
 shiguredo_mp4 = { workspace = true }
+widestring = "1"
 windows = { version = "0.62.2", features = [
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",

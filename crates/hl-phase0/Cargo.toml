@@ -6,6 +6,7 @@ publish = false
 description = "Phase 0 throughput benchmark for the highlight editor GPU pipeline"
 
 [dependencies]
+hl-render.workspace = true
 anyhow = { workspace = true }
 clap = { workspace = true }
 cliptrim-media = { workspace = true }
