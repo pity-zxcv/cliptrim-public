@@ -3753,6 +3753,23 @@ ClipTrim がクリップを保存し終えた直後に、ハイライトエデ�
 
 4.0 秒・347,526 bytes の `input-av.mp4` で、公開 cache API そのものを通る proxy 計測をした。cache miss で解析してキル候補配列までそろえる冷時は **624.7ms**、同じ実体キーの cache hit では **3.38ms** だった（`measure_analysis_cache`、1 回ずつ。この短い素材に実際のキル候補は無く、候補有無に関係なく同じ解析文書を返す経路の待ち時間として読む）。保存完了処理に足される `enqueue` の測定値は `%LOCALAPPDATA%\ClipTrim-dev-artifacts\hl-u2-preanalysis\preanalysis-enqueue-cost.json` に残し、確認再生開始を待たせないことを試験でも閾値化した。生データは `%LOCALAPPDATA%\ClipTrim-dev-artifacts\hl-u2-preanalysis\cache-measurenalysis-cache-measurement.json` にある。
 
+## ClipTrim: 学習の効果を直近の数字で見る（2026-11-29）
+
+提案がどれだけ当たっているかを、端末内の記録だけで見られるようにした。外部送信はなく、学習・指標記録の失敗で編集や保存を止めない不変条件は変えていない。
+
+### 修正
+
+- `learning/metrics/` に 1 録画 1 ファイルの指標を追加した。保存ごとに提案範囲・最終範囲・両端の修正秒数・そのまま採用か・プリセット使用らしさ・範囲数・学習対象外理由・モデル世代を残す。2 範囲以上や手動除外の保存は学習例にしないまま、指標には対象外として残る
+- 既存の学習例から過去分を復元する。1 計画だけの例では保存範囲をそのまま使い、複数計画の例では残っている保存計画ファイルから各保存時の範囲を読む。計画も無い複数計画の和集合からは推測で埋めない。receipt には範囲 PTS が残らないため復元には使わない
+- 「あなたの切り方」ポップオーバーに、提案が出ていた直近の保存の採用率・修正量中央値・修正量の推移（小さな棒）を追加した。採用は黄色、学習対象外は薄い棒で示す。新しい画面や操作は増やしていない
+- 学習データの全消去では指標ファイルもいっしょに消す。壊れた指標ファイルは消さず読み飛ばす
+
+### 回帰試験
+
+- cliptrim-storage: 指標 JSON の往復と同じ計画 ID の重複排除、壊れた指標の読み飛ばし、学習例の全消去に伴う指標消去
+- cliptrim-learn: 保存時の指標作成（採用・修正・対象外・失敗時なし）、末尾プリセット推定、既存学習例からの復元、計画ファイルがある複数回保存の復元、曖昧な複数計画を推測で復元しないこと
+- 集計: 直近 N 本への切り詰め、提案なしを分母へ入れない採用率、修正量中央値、時系列の順序
+
 ### 検証
 
 `powershell -File tools/rust-check.ps1` 完走: build / clippy / fmt / deslop / test all passed
@@ -3775,3 +3792,4 @@ GitHub 非公開リポジトリで、手元の共有 target や GPU・実素材�
 - 1023 件 passed / 0 failed。GPU・AMF・実素材・ffmpeg/ffprobe/mpv・.NET 差分の実行時 skip 理由が 127 行ログに出た
 - `concurrent_saves_leave_one_complete_json_document` が通り、同時保存で完全な JSON だけが残ることを確認した
 - actionlint 1.7.12（SHA-256 確認済み）で `.github/workflows/rust-check.yml` を検査し、違反 0
+

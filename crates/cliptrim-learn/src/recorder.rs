@@ -28,10 +28,12 @@ use cliptrim_storage::learning_domain::{
     ExclusionReason, LearningCommit, LearningExample, LearningOutcome, LearningOutcomeResult,
     LearningProfile, LearningRange, LearningSuggestion,
 };
+use cliptrim_storage::learning_metrics_store::{LearningMetricEligibility, LearningMetricsStore};
 use cliptrim_storage::learning_store::{LearningExampleStore, is_usable_key};
 use cliptrim_storage::paths::ClipTrimPaths;
 use uuid::Uuid;
 
+use crate::metrics;
 use crate::shared_task::{SharedTask, TaskFailure, WaitOutcome};
 use crate::signal_cache::LearningSignalCache;
 
@@ -118,6 +120,10 @@ pub struct LearningRecorder {
     index_factory: Option<IndexFactory>,
     /// 録画の SHA-256 → 走っている抽出処理。削除前の待ち合わせに使う。
     pending: Arc<Mutex<HashMap<String, PendingTask>>>,
+    /// 学習の効果を見る記録。作成に失敗しても学習例の記録は続ける（I5）。
+    metrics: Option<Arc<LearningMetricsStore>>,
+    /// 保存時の計画ファイル（過去の指標を復元するときだけ読む）。
+    plans_directory: std::path::PathBuf,
     /// 録画の実体キー（パス・サイズ・更新時刻）→ 直近に画面へ出した提案一式。
     suggestions: Mutex<HashMap<String, PendingSuggestion>>,
     log: Log,
@@ -135,36 +141,49 @@ impl LearningRecorder {
         signal_cache: Arc<LearningSignalCache>,
     ) -> std::io::Result<Arc<Self>> {
         let examples = LearningExampleStore::new(paths.clone())?;
-        let features = FeatureStore::new(paths)?;
-        Ok(Arc::new(Self {
+        let features = FeatureStore::new(paths.clone())?;
+        let metrics = LearningMetricsStore::new(paths.clone()).ok().map(Arc::new);
+        let plans_directory = paths.base_directory().join("app").join("plans");
+        let recorder = Arc::new(Self {
             examples: Arc::new(examples),
             features: Arc::new(features),
+            metrics,
+            plans_directory,
             signal_cache,
             index_factory,
             pending: Arc::new(Mutex::new(HashMap::new())),
             suggestions: Mutex::new(HashMap::new()),
             log: Arc::new(Mutex::new(None)),
             retrain_listeners: Mutex::new(Vec::new()),
-        }))
+        });
+        let _ = std::panic::catch_unwind(AssertUnwindSafe(|| recorder.restore_metrics()));
+        Ok(recorder)
     }
 
     /// 試験・組み立て用: 既存のストアを共有して作る。
     pub fn with_stores(
         examples: Arc<LearningExampleStore>,
         features: Arc<FeatureStore>,
+        paths: ClipTrimPaths,
         index_factory: Option<IndexFactory>,
         signal_cache: Arc<LearningSignalCache>,
     ) -> Arc<Self> {
-        Arc::new(Self {
+        let metrics = LearningMetricsStore::new(paths.clone()).ok().map(Arc::new);
+        let plans_directory = paths.base_directory().join("app").join("plans");
+        let recorder = Arc::new(Self {
             examples,
             features,
+            metrics,
+            plans_directory,
             signal_cache,
             index_factory,
             pending: Arc::new(Mutex::new(HashMap::new())),
             suggestions: Mutex::new(HashMap::new()),
             log: Arc::new(Mutex::new(None)),
             retrain_listeners: Mutex::new(Vec::new()),
-        })
+        });
+        let _ = std::panic::catch_unwind(AssertUnwindSafe(|| recorder.restore_metrics()));
+        recorder
     }
 
     /// ログの出力先を設定する。
@@ -185,6 +204,13 @@ impl LearningRecorder {
 
     pub fn features(&self) -> &Arc<FeatureStore> {
         &self.features
+    }
+
+    /// 直近の学習効果（記録が無ければ None）。失敗は空集計に倒さず None にする。
+    pub fn effectiveness(&self, window: usize) -> Option<metrics::LearningEffectivenessSummary> {
+        let metrics = self.metrics.as_ref()?;
+        let summary = metrics::effectiveness_summary(&metrics.load_all(), window);
+        (summary.sample_count > 0).then_some(summary)
     }
 
     /// 画面へ出した提案一式を控える（提案との差分を保存時に計算するため）。
@@ -271,6 +297,27 @@ impl LearningRecorder {
                 return;
             }
 
+            let suggestion = self
+                .suggestions
+                .lock()
+                .unwrap()
+                .remove(&LearningSignalCache::key_of(&plan.source));
+            let commit = build_commit(plan, &ranges, suggestion.as_ref());
+            let eligibility = if ranges.len() >= 2 {
+                LearningMetricEligibility::MultipleRanges
+            } else if self.is_training_excluded(&plan.source) {
+                LearningMetricEligibility::ManualExclusion
+            } else {
+                LearningMetricEligibility::Included
+            };
+            if std::panic::catch_unwind(AssertUnwindSafe(|| {
+                self.record_metric(plan, &ranges, &commit, eligibility);
+            }))
+            .is_err()
+            {
+                self.write_owned("learning metrics record failed: panic");
+            }
+
             if ranges.len() >= 2 {
                 // 範囲が 2 つ以上の保存は学習例にしない（ui-spec v4 の規則）。
                 // 癖の違う録画を平均して学ぶと普通の録画の提案が悪くなるため。
@@ -302,12 +349,6 @@ impl LearningRecorder {
                 return;
             }
 
-            let suggestion = self
-                .suggestions
-                .lock()
-                .unwrap()
-                .remove(&LearningSignalCache::key_of(&plan.source));
-            let commit = build_commit(plan, &ranges, suggestion.as_ref());
             self.record_example(plan, &ranges, commit);
             self.write_owned(&format!(
                 "record commit: plan={} ranges={} suggestion={}",
@@ -382,6 +423,94 @@ impl LearningRecorder {
     }
 
     // ---- 内部 ----
+
+    /// 既存の学習例から、一意に分かる過去分を指標へ復元する。
+    /// 復元の失敗は無視する（学習は fail-open）。
+    fn restore_metrics(&self) {
+        let Some(metrics) = &self.metrics else {
+            return;
+        };
+        let examples = self.examples.load_all();
+        if examples.is_empty() {
+            return;
+        }
+        let features = self.features.clone();
+        let plans_directory = self.plans_directory.clone();
+        let restored = metrics::restore_missing_metrics(
+            metrics,
+            &examples,
+            |sha| {
+                features
+                    .try_load(sha)
+                    .map(|signals| signals.header.video_end_pts)
+            },
+            |plan_id| metrics::plan_ranges_in(&plans_directory, plan_id),
+        );
+        if restored > 0 {
+            self.write_owned(&format!(
+                "learning metrics: 過去の保存から {restored} 件を復元しました"
+            ));
+        }
+    }
+
+    /// 保存 1 件分の指標を残す。失敗しても保存・学習例の記録は止めない（I5）。
+    fn record_metric(
+        &self,
+        plan: &ExportPlan,
+        ranges: &[LearningRange],
+        commit: &LearningCommit,
+        eligibility: LearningMetricEligibility,
+    ) {
+        let Some(metrics) = &self.metrics else {
+            return;
+        };
+        let file_name = Path::new(&plan.source.canonical_path)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let entry = metrics::metric_entry_of(
+            &plan.plan_id,
+            commit.committed_at,
+            commit
+                .suggestion
+                .as_ref()
+                .map(|suggestion| suggestion.ranges.clone())
+                .unwrap_or_default(),
+            ranges.to_vec(),
+            eligibility,
+            commit
+                .suggestion
+                .as_ref()
+                .map(|suggestion| suggestion.model_id.clone()),
+            self.video_end_pts(&plan.source),
+        );
+        if let Err(error) = metrics.record(
+            &LearningSignalCache::key_of(&plan.source),
+            &plan.source.sha256,
+            &file_name,
+            entry,
+        ) {
+            self.write_owned(&format!("learning metrics record failed: {error}"));
+        }
+    }
+
+    /// プリセット推定に使う映像終端。既存の特徴・完成済みの抽出・索引を使い、
+    /// 分からなければ None（推定で埋めない）。
+    fn video_end_pts(&self, source: &SourceIdentity) -> Option<i64> {
+        if let Some(signals) = self.features.try_load(&source.sha256) {
+            return Some(signals.header.video_end_pts);
+        }
+        if let Some(task) = self.signal_cache.try_get(source)
+            && task.is_ready()
+            && let Ok(signals) = task.wait()
+        {
+            return Some(signals.header.video_end_pts);
+        }
+        self.index_factory
+            .as_ref()
+            .and_then(|factory| factory(&source.canonical_path))
+            .map(|index| index.video_end().ticks())
+    }
 
     fn record_example(&self, plan: &ExportPlan, ranges: &[LearningRange], commit: LearningCommit) {
         let source = &plan.source;
