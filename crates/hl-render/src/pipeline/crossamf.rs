@@ -40,6 +40,8 @@ impl Drop for SharedTexture11 {
 struct CrossSlot {
     source11: SharedTexture11,
     source12: ID3D12Resource,
+    local11: SharedTexture11,
+    local12: ID3D12Resource,
     _heap_dgpu: ID3D12Heap,
     _heap_igpu: ID3D12Heap,
     cross_dgpu: ID3D12Resource,
@@ -64,6 +66,7 @@ pub struct CrossAmfEncoderInit {
     encoder: AmfH264Encoder,
     width: u32,
     height: u32,
+    queue_depth: usize,
 }
 
 impl CrossAmfEncoderInit {
@@ -73,7 +76,7 @@ impl CrossAmfEncoderInit {
     /// must be created as early as possible and then attached to the renderer.
     pub fn new(output: &Path, settings: AmfEncoderSettings) -> Result<Self> {
         if std::env::var_os("HL_RENDER_PRINT_CROSS_MARKER").is_some() {
-            eprintln!("hlq4-cross-early-v7");
+            eprintln!("hlq4-cross-early-v8");
         }
         let igpu = Gpu::create_with_adapter(AdapterSelection::Integrated)
             .context("create iGPU D3D11 device")?;
@@ -83,6 +86,7 @@ impl CrossAmfEncoderInit {
             encoder,
             width: settings.width,
             height: settings.height,
+            queue_depth: settings.queue_depth,
         })
     }
 
@@ -95,7 +99,7 @@ pub struct CrossAmfEncoder {
     dgpu_context: ID3D11DeviceContext,
     dgpu12: ID3D12Device,
     dgpu_queue: ID3D12CommandQueue,
-    igpu: Gpu,
+    _igpu: Gpu,
     igpu12: ID3D12Device,
     igpu_queue: ID3D12CommandQueue,
     transfer_fence_dgpu: ID3D12Fence,
@@ -106,8 +110,6 @@ pub struct CrossAmfEncoder {
     slots: Vec<CrossSlot>,
     next_slot: usize,
     encoder: Option<AmfH264Encoder>,
-    width: u32,
-    height: u32,
 }
 
 impl Drop for CrossAmfEncoder {
@@ -125,6 +127,7 @@ impl CrossAmfEncoder {
             encoder,
             width,
             height,
+            queue_depth,
         } = init;
         let dgpu12 = create_d3d12(AdapterSelection::Luid(dgpu.adapter_luid))
             .context("create matching dGPU D3D12 device")?;
@@ -157,14 +160,14 @@ impl CrossAmfEncoder {
             unsafe { CreateEventW(None, false, false, None) }.context("create fence event")?;
 
         let mut slots = Vec::new();
-        for _ in 0..RING_SLOTS {
-            slots.push(create_slot(dgpu, &dgpu12, &igpu12, width, height)?);
+        for _ in 0..queue_depth.max(RING_SLOTS) {
+            slots.push(create_slot(dgpu, &dgpu12, &igpu, &igpu12, width, height)?);
         }
-        Ok(Self {
+        let mut encoder = Self {
             dgpu_context: dgpu.context(),
             dgpu12,
             dgpu_queue,
-            igpu,
+            _igpu: igpu,
             igpu12,
             igpu_queue,
             transfer_fence_dgpu,
@@ -175,12 +178,59 @@ impl CrossAmfEncoder {
             slots,
             next_slot: 0,
             encoder: Some(encoder),
-            width,
-            height,
-        })
+        };
+        encoder
+            .self_test(dgpu, width, height)
+            .context("cross-adapter copy self-test")?;
+        Ok(encoder)
+    }
+
+    fn self_test(&mut self, dgpu: &Gpu, width: u32, height: u32) -> Result<()> {
+        // Exercise the exact first-frame sequence before exposing the encoder:
+        // a D3D11 copy into a shared texture after D3D12 has opened it, followed
+        // by both cross-adapter copies. If the driver is going to remove either
+        // device for this basic sequence, fail here while dGPU AMF fallback is
+        // still possible.
+        let input = create_private_nv12(dgpu, width, height)?;
+        let slot = &self.slots[0];
+        unsafe {
+            self.dgpu_context.CopySubresourceRegion(
+                &slot.source11.texture,
+                0,
+                0,
+                0,
+                0,
+                &input,
+                0,
+                None,
+            );
+        }
+        wait_d3d11_copy(&self.dgpu_context)?;
+        self.fence_value += 1;
+        let value = self.fence_value;
+        copy_dgpu_to_cross(
+            &self.dgpu12,
+            &self.dgpu_queue,
+            slot,
+            value,
+            &self.transfer_fence_dgpu,
+        )?;
+        self.copy_cross_to_local(slot, value)
     }
 
     pub fn write_frame(&mut self, input: &ID3D11Texture2D) -> Result<()> {
+        // Do not overwrite a slot while AMF may still hold its local texture.
+        // Inputs are submitted in presentation order and this H.264 configuration
+        // emits them in the same order, so ring-depth credits are sufficient.
+        while self
+            .encoder
+            .as_ref()
+            .ok_or_else(|| anyhow!("cross AMF encoder already finalized"))?
+            .in_flight()
+            >= self.slots.len()
+        {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
         let slot_index = self.next_slot % self.slots.len();
         self.next_slot += 1;
         let slot = &self.slots[slot_index];
@@ -206,23 +256,14 @@ impl CrossAmfEncoder {
             value,
             &self.transfer_fence_dgpu,
         )?;
-        let local = create_shared_nv12(&self.igpu, self.width, self.height)
-            .context("create iGPU-local NV12")?;
-        self.copy_cross_to_local(slot, value, &local)?;
+        self.copy_cross_to_local(slot, value)?;
         self.encoder
             .as_mut()
             .ok_or_else(|| anyhow!("cross AMF encoder already finalized"))?
-            .write_frame(&local.texture)
+            .write_frame(&slot.local11.texture)
     }
 
-    fn copy_cross_to_local(
-        &self,
-        slot: &CrossSlot,
-        fence_value: u64,
-        local: &SharedTexture11,
-    ) -> Result<()> {
-        let local12 = open_d3d12_shared(&self.igpu12, local.handle)
-            .context("open iGPU-local NV12 in D3D12")?;
+    fn copy_cross_to_local(&self, slot: &CrossSlot, fence_value: u64) -> Result<()> {
         let (_allocator, list) = command_list(&self.igpu12, "iGPU")?;
         unsafe {
             self.igpu_queue
@@ -230,7 +271,7 @@ impl CrossAmfEncoder {
                 .context("wait transfer fence")?;
             list.CopyBufferRegion(&slot.stage_igpu, 0, &slot.cross_igpu, 0, slot.stage_bytes);
             for plane in 0..2u32 {
-                let dst = location(&local12, plane);
+                let dst = location(&slot.local12, plane);
                 let src = footprint_location(&slot.stage_igpu, slot.footprints[plane as usize]);
                 list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
             }
@@ -274,13 +315,38 @@ fn create_d3d12(selection: AdapterSelection) -> Result<ID3D12Device> {
 
 fn create_copy_queue(device: &ID3D12Device) -> Result<ID3D12CommandQueue> {
     let desc = D3D12_COMMAND_QUEUE_DESC {
-        Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+        Type: D3D12_COMMAND_LIST_TYPE_COPY,
         ..Default::default()
     };
     unsafe {
         device
             .CreateCommandQueue(&desc)
             .context("CreateCommandQueue(copy)")
+    }
+}
+
+fn create_private_nv12(gpu: &Gpu, width: u32, height: u32) -> Result<ID3D11Texture2D> {
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: width,
+        Height: height,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_NV12,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: 0,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+    };
+    unsafe {
+        let mut texture = None;
+        gpu.device()
+            .CreateTexture2D(&desc, None, Some(&mut texture))
+            .context("create private NV12 self-test input")?;
+        texture.ok_or_else(|| anyhow!("private NV12 texture was null"))
     }
 }
 
@@ -385,6 +451,7 @@ fn copy_layouts(
 fn create_slot(
     dgpu: &Gpu,
     dgpu12: &ID3D12Device,
+    igpu: &Gpu,
     igpu12: &ID3D12Device,
     width: u32,
     height: u32,
@@ -392,6 +459,9 @@ fn create_slot(
     let source11 = create_shared_nv12(dgpu, width, height)?;
     let source12 =
         open_d3d12_shared(dgpu12, source11.handle).context("open source NV12 in dGPU D3D12")?;
+    let local11 = create_shared_nv12(igpu, width, height)?;
+    let local12 =
+        open_d3d12_shared(igpu12, local11.handle).context("open local NV12 in iGPU D3D12")?;
     let texture_desc = nv12_desc(width, height);
     let (dgpu_layouts, dgpu_bytes) = copy_layouts(dgpu12, &texture_desc);
     let (igpu_layouts, igpu_bytes) = copy_layouts(igpu12, &texture_desc);
@@ -472,6 +542,8 @@ fn create_slot(
     Ok(CrossSlot {
         source11,
         source12,
+        local11,
+        local12,
         _heap_dgpu: heap_dgpu,
         _heap_igpu: heap_igpu,
         cross_dgpu,
@@ -579,10 +651,10 @@ fn command_list(
 ) -> Result<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)> {
     unsafe {
         let allocator: ID3D12CommandAllocator = device
-            .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+            .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)
             .with_context(|| format!("create {label} copy command allocator"))?;
         let list: ID3D12GraphicsCommandList = device
-            .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
+            .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)
             .with_context(|| format!("create {label} copy command list"))?;
         Ok((allocator, list))
     }

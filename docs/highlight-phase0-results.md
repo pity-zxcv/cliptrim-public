@@ -260,3 +260,24 @@ fail-open smoke（cross 初期化失敗後、dGPU AMF に戻ったもの。cross
 | igpu4 fallback | 1080p60 | 2.734x | `amf-transcoding-speed` |
 
 したがって cross-adapter 経路の end-to-end 速度・画質・PSNR/SSIM は未測定で、既定化もしていない。raw artifact は `%LOCALAPPDATA%\ClipTrim-dev-artifacts\hl-q4-cross\smoke\`。
+
+## SHARED_CROSS_ADAPTER probe と打ち切り判定（2026-11-28、hl-q4 最終試行）
+
+本体から切り離した `hl-render/examples/cross_probe.rs` を作り、D3D12 Debug Layer・synchronized queue validation・DRED breadcrumb/page-fault 取得を有効にして 1920x1080 NV12 1 frame の round trip を検証した。probe は copy footprint を `GetCopyableFootprints` から取得し、Y plane（`DXGI_FORMAT_R8` 1920x1080、rowPitch 2048）と UV plane（`DXGI_FORMAT_R8G8` 960x540、rowPitch 2048）を合計 3,317,632 bytes、64KiB align 後 3,342,336 bytes の `SHARED | SHARED_CROSS_ADAPTER` buffer 経由で転送する。CPU が触れるのは初期 pattern と最終 validation だけで、転送自体は GPU copy command のみである。
+
+| probe 条件 | 結果 |
+|---|---|
+| direct texture-footprint copy / COPY queue / queue wait | PASS |
+| staged same-adapter buffer copy / COPY queue / queue wait | PASS |
+| direct・staged × COPY・DIRECT queue × queue wait・CPU wait・cross-queue chain の 12 組合せ | 12/12 PASS |
+| D3D11 shared NV12 source + D3D12 local | PASS |
+| D3D12 source + D3D11 shared NV12 local | PASS |
+| D3D11 shared NV12 source/local 両方 | PASS |
+| iGPU AMF encoder を D3D12 device より先に初期化 + D3D11 shared source/local | PASS |
+| D3D12 で開いた後の D3D11 shared NV12 source を D3D11 から更新して転送 | PASS |
+
+最初の D3D11 source 版で出た `E_INVALIDARG` は cross-adapter 転送ではなく probe 側の staging 初期化ミスだった。D3D11 の NV12 は plane ごとの subresource ではなく subresource 0 へ Y+UV が連続した layout で Map されるため、plane 1 を Map していた実装を直すと PASS した。したがって footprint alignment・linear buffer copy・cross-adapter heap・shared fence・COPY queue の基本構成は、この AMD driver 上で少なくとも単発 round trip は成立する。
+
+一方、同じ staged COPY queue 構成を本体へ反映した v8 では、1080p60 smoke が 6.694 秒・0 frame で失敗し、最初の `create dGPU copy command allocator` が `DXGI_ERROR_DEVICE_REMOVED (0x887A0005)` になった。`--amf-queue-depth 1` でも同じ箇所で失敗した。attach 時に「D3D12 で開いた shared texture へ D3D11 copy → cross copy → iGPU local copy」の self-test を行う v9 も試した。probe では同じ post-open 更新が PASS したが、本体 v9 は 30 秒以内に output packet を 1 つも出せず、temporary elementary stream は 0 bytes のままだった。self-test 内で停止したのか実デコード/ブレンド後の copy で停止したのかはログだけでは区別できない。probe では再現しないため、原因は footprint/fence/heap そのものではなく、実デコード/ブレンドを伴う D3D11 workload との共存、または renderer/AMF/process 内の device 状態との相互作用に限定できる。ただし今回の範囲ではさらなる切り分けには至らず、cross-encoded output は 1 frame も得られなかった。したがって end-to-end fps、PSNR/SSIM、画質検証は測定不能であり、cross-adapter 経路は **打ち切り** とする。
+
+`--encoder-adapter igpu` は experimental opt-in のまま残し、Auto/dGPU には影響しないことを v8 control で確認した。同じ 1080p60・60 秒素材で `--encoder-adapter dgpu` は exit 0、3600 frame/60.0 秒、2.829x、warnings なしだった。iGPU 指定時の attach 初期化失敗は従来どおり dGPU AMF へ fail-open するが、cross copy 開始後の device removed は既に書き出し途中のため production fallback 対象にせず、experimental 経路の失敗として報告する。raw artifact は `%LOCALAPPDATA%\ClipTrim-dev-artifacts\hl-q4-probe\` と `%LOCALAPPDATA%\ClipTrim-dev-artifacts\hl-q4-final\smoke\` にある。
