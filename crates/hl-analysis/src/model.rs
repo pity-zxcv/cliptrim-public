@@ -203,6 +203,19 @@ pub struct AnalyzeOptions {
     pub source_type: Option<String>,
 }
 
+impl AnalyzeOptions {
+    /// ハイライトエディタが映像素材へ使う条件。保存後解析も同じ条件にして cache key を共有する。
+    pub fn highlight_video() -> Self {
+        Self {
+            sample_fps: 2.0,
+            max_duration_seconds: None,
+            sample_width: 480,
+            evidence_dir: None,
+            source_type: Some("replayPov".into()),
+        }
+    }
+}
+
 impl Default for AnalyzeOptions {
     fn default() -> Self {
         Self {

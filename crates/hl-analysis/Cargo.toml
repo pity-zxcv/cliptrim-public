@@ -13,6 +13,8 @@ png = "0.18.0"
 rustfft = "6.4.1"
 serde = { workspace = true }
 serde_json = { workspace = true }
+uuid = { workspace = true }
+windows-sys = { workspace = true }
 windows = { version = "0.62.2", features = [
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",

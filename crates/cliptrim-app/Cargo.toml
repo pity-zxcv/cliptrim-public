@@ -5,6 +5,10 @@ edition.workspace = true
 publish = false
 description = "ClipTrim app: GPUI + gpui-kit 画面。backend を同じプロセス内で直接呼ぶ"
 
+[features]
+default = ["highlight-preanalysis"]
+highlight-preanalysis = ["dep:hl-analysis"]
+
 [lib]
 name = "cliptrim_app"
 path = "src/lib.rs"
@@ -19,6 +23,7 @@ cliptrim-media = { workspace = true }
 cliptrim-storage = { workspace = true }
 cliptrim-learn = { workspace = true }
 cliptrim-pipeline = { workspace = true }
+hl-analysis = { workspace = true, optional = true }
 gpui-kit = { workspace = true }
 raw-window-handle = { workspace = true }
 serde = { workspace = true }

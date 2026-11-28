@@ -62,11 +62,8 @@ impl HlAppView {
         std::thread::spawn(move || {
             let AnalysisJob { key, path, video } = job;
             let options = AnalyzeOptions {
-                sample_fps: 2.0,
-                max_duration_seconds: None,
-                sample_width: 480,
-                evidence_dir: None,
                 source_type: video.then(|| "replayPov".to_string()),
+                ..AnalyzeOptions::highlight_video()
             };
             let cache_dir = analysis::default_cache_dir();
             let _ = tx.send_blocking(WorkEvent::AnalysisStarted { key: key.clone() });

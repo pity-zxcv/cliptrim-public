@@ -3731,3 +3731,28 @@ astra 第 2 レビューの順位 1 に対応した。提案・自動化は必�
 ### 検証
 
 `powershell -File tools/rust-check.ps1` 完走: build / clippy / fmt / deslop / test all passed
+
+## ClipTrim: 保存後ハイライト事前解析と共有解析キャッシュ（2026-11-28）
+
+ClipTrim がクリップを保存し終えた直後に、ハイライトエディタと同じ解析条件・同じ cache key で解析結果を `%LOCALAPPDATA%\ClipTrim-dev-artifacts\gui-analysis\cache` へ置くようにした。解析は任意機能（既定オン）で、保存・台帳・学習・強検証へ結果を返さない fail-open の境界である。
+
+### 修正
+
+- `hl-analysis` に解析キャッシュの公開 API（実体キー、既定 cache 先、`analyze_cached` / `analyze_cached_with_cancel`）を移した。形式・場所・パス正規化・FNV-1a key・一時ファイルからの置換は既存 hl-app 実装をそのまま正本化し、利用者の確認状態 sidecar だけは hl-app 側に残した
+- `AnalyzeOptions::highlight_video()` を追加し、hl-app の素材解析と ClipTrim の保存後解析が同じ `sample_fps=2.0`・`sample_width=480`・`source_type=replayPov` を使うようにした。音声解析と映像フレーム抽出の前後・フレーム抽出ループに協調取消を入れ、取消時は未完成 cache を書かない
+- ClipTrim 側は `highlight-preanalysis` feature（default）の薄い worker に閉じ込めた。保存成功した出力クリップだけを dedupe して 1 本ずつ解析し、worker は Windows の below-normal priority で動かす。エラー・panic・missing file は stderr に落とすだけで保存処理へ返さない。無効化すると待行列と実行中仕事を破棄する
+- 確認再生の状態を Model から Controller 経由で Backend へ伝え、確認再生中は事前解析を開始しない。実行中なら cancel し、再生が終わったあと同じ実体を再 queue する。設定は C# 互換の `settings.json` を変えず、画面専用の `ui-settings.json` に保持する。設定 UI はショートカット一覧の下に「クリップを先に解析する」を追加した
+
+### 回帰試験
+
+- `hl-analysis`: cache key がオプションと実体署名で変わること、有効な cache では不正 MP4 を decode せず命中すること
+- `hl-app`: 共有 cache を decode 前に使うこと、kill event 名と cache key の互換
+- `cliptrim-app`: 確認再生で実行中解析を cancel して再 queue すること、失敗を retry しないこと、無効化で queue を捨てること、確認再生の開始/終了が Backend へ届くこと、`enqueue` が保存完了処理を遅らせないこと
+
+### 測定
+
+4.0 秒・347,526 bytes の `input-av.mp4` で、公開 cache API そのものを通る proxy 計測をした。cache miss で解析してキル候補配列までそろえる冷時は **624.7ms**、同じ実体キーの cache hit では **3.38ms** だった（`measure_analysis_cache`、1 回ずつ。この短い素材に実際のキル候補は無く、候補有無に関係なく同じ解析文書を返す経路の待ち時間として読む）。保存完了処理に足される `enqueue` の測定値は `%LOCALAPPDATA%\ClipTrim-dev-artifacts\hl-u2-preanalysis\preanalysis-enqueue-cost.json` に残し、確認再生開始を待たせないことを試験でも閾値化した。生データは `%LOCALAPPDATA%\ClipTrim-dev-artifacts\hl-u2-preanalysis\cache-measurenalysis-cache-measurement.json` にある。
+
+### 検証
+
+`powershell -File tools/rust-check.ps1` 完走: build / clippy / fmt / deslop / test all passed

@@ -1,4 +1,5 @@
 mod audio;
+mod cache;
 mod eval;
 mod killfeed;
 mod model;
@@ -8,11 +9,16 @@ mod video;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
+use cliptrim_media::CancelToken;
 use cliptrim_media::native::NativeProbe;
 use hl_render::audio::decode_audio_file;
 use hl_render::input::VideoInput;
 
-pub use audio::analyze_pcm;
+pub use audio::{analyze_pcm, analyze_pcm_with_cancel};
+pub use cache::{
+    CachedAnalysis, analyze_cached, analyze_cached_with_cancel, cache_file_path, cache_key,
+    cache_path_text, default_cache_dir, is_kill_event, normalized_path,
+};
 pub use eval::{
     AudioEvaluationWindow, AudioEventEvaluation, AudioLabel, AudioLabelDocument,
     KillfeedEvaluation, KillfeedLabelDocument, evaluate_audio_events, evaluate_killfeed,
@@ -23,10 +29,28 @@ pub use model::*;
 pub use scaler::RgbFrame;
 pub use video::{
     BOTTOM_HUD_ROI, KILL_FEED_ROI, TimedRgbFrame, analyze_video_samples, extract_video_frames,
-    write_contact_sheet, write_rgb_png,
+    extract_video_frames_with_cancel, write_contact_sheet, write_rgb_png,
 };
 
+pub const ANALYSIS_CANCELLED: &str = "analysis cancelled";
+
+pub(crate) fn check_cancel(cancel: &CancelToken) -> Result<()> {
+    if cancel.is_cancelled() {
+        anyhow::bail!(ANALYSIS_CANCELLED);
+    }
+    Ok(())
+}
+
 pub fn analyze_media(path: &Path, options: &AnalyzeOptions) -> Result<AnalysisDocument> {
+    analyze_media_with_cancel(path, options, CancelToken::none())
+}
+
+pub fn analyze_media_with_cancel(
+    path: &Path,
+    options: &AnalyzeOptions,
+    cancel: &CancelToken,
+) -> Result<AnalysisDocument> {
+    check_cancel(cancel)?;
     let path = path
         .canonicalize()
         .with_context(|| format!("input not found: {}", path.display()))?;
@@ -49,7 +73,12 @@ pub fn analyze_media(path: &Path, options: &AnalyzeOptions) -> Result<AnalysisDo
         }
         pcm
     });
-    let audio_analysis = pcm.as_ref().map(analyze_pcm);
+    check_cancel(cancel)?;
+    let audio_analysis = match pcm.as_ref() {
+        Some(pcm_audio) => Some(analyze_pcm_with_cancel(pcm_audio, cancel)?),
+        None => None,
+    };
+    check_cancel(cancel)?;
     let probe = NativeProbe::new()
         .probe_document(&path.to_string_lossy())
         .ok();
@@ -73,19 +102,23 @@ pub fn analyze_media(path: &Path, options: &AnalyzeOptions) -> Result<AnalysisDo
         let times = (0..count)
             .map(|index| (index as f64 / sample_fps).min(input.duration_seconds - 1e-6))
             .collect::<Vec<_>>();
-        let frames = extract_video_frames(&path, &times, options.sample_width)?;
+        check_cancel(cancel)?;
+        let frames = extract_video_frames_with_cancel(&path, &times, options.sample_width, cancel)?;
+        check_cancel(cancel)?;
         let (analysis, visual_events) = analyze_video_samples(
             &frames,
             sample_fps,
             options.source_type.as_deref(),
             options.evidence_dir.as_deref(),
         )?;
+        check_cancel(cancel)?;
         video_analysis = Some(analysis);
         events.extend(visual_events);
         video_frames = frames;
     }
 
     if let (Some(audio), Some(pcm_audio)) = (&audio_analysis, pcm.as_ref()) {
+        check_cancel(cancel)?;
         let guided_visual_times = events
             .iter()
             .filter(|event| event.kind == "ownKillCandidate")

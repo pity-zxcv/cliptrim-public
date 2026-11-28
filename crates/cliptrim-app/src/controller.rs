@@ -75,6 +75,8 @@ pub struct Controller {
     delete_batch: Option<DeleteBatch>,
     /// 最後に容量を見積もった範囲（同じなら見積もり直さない）。
     estimated: Option<(PathBuf, Vec<Range>)>,
+    /// Backend へ伝えた確認再生の状態。
+    review_playback_active: bool,
     started: Instant,
 }
 
@@ -103,6 +105,7 @@ impl Controller {
             sug_job: None,
             delete_batch: None,
             estimated: None,
+            review_playback_active: false,
             started: Instant::now(),
         }
     }
@@ -288,7 +291,16 @@ impl Controller {
             }
         }
         // 作用の処理中に Model が積んだもの（通知など）は次の apply で拾う。
+        self.sync_confirmation_playback(model);
         out
+    }
+
+    fn sync_confirmation_playback(&mut self, model: &Model) {
+        let active = model.confirmation_playback_active();
+        if active != self.review_playback_active {
+            self.review_playback_active = active;
+            self.backend.set_confirmation_playback_active(active);
+        }
     }
 
     fn delete(&mut self, model: &mut Model, items: Vec<(PathBuf, u64)>) {
@@ -873,6 +885,36 @@ mod tests {
             .filter(|r| r.status == RecStatus::Saved)
             .count();
         assert_eq!(saved, 4);
+    }
+
+    #[test]
+    fn confirmation_playback_state_is_forwarded_to_backend() {
+        let b = FakeBackend::instant();
+        b.set_recordings_dir(PathBuf::from(r"D:\obs")).unwrap();
+        let probe = b.confirmation_playback_probe();
+        let (mut c, mut m) = setup_with(b);
+        let mut sim = SimPlayer::default();
+        sim.seek(m.t);
+        let mut saw_active = false;
+        for _ in 0..20_000 {
+            let fx = m.take_effects();
+            for cmd in c.apply(&mut m, fx) {
+                sim.on_cmd(&cmd);
+            }
+            if probe.load(std::sync::atomic::Ordering::SeqCst) {
+                saw_active = true;
+            } else if saw_active {
+                break;
+            }
+            sim.advance(0.016);
+            let now = m.now_ms + 16.0;
+            m.tick(now, Some(sim.t));
+        }
+        assert!(saw_active, "確認再生の開始が Backend へ届く");
+        assert!(
+            !probe.load(std::sync::atomic::Ordering::SeqCst),
+            "確認再生の終了も Backend へ届く"
+        );
     }
 
     #[test]

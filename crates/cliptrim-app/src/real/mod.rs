@@ -25,6 +25,7 @@
 mod attention;
 mod ledger;
 mod media;
+mod preanalysis;
 mod save;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -204,6 +205,8 @@ pub(crate) struct Shared {
     pub wake: (Mutex<bool>, Condvar),
     /// 強検証の列（1 本ずつ）。
     pub verify_queue: (Mutex<VecDeque<PathBuf>>, Condvar),
+    /// 保存済みクリップのハイライト事前解析（任意機能）。
+    pub preanalysis: preanalysis::HighlightPreanalysis,
     settings_dirty: AtomicBool,
 }
 
@@ -385,6 +388,9 @@ impl RealBackend {
             shutdown: AtomicBool::new(false),
             wake: (Mutex::new(false), Condvar::new()),
             verify_queue: (Mutex::new(VecDeque::new()), Condvar::new()),
+            preanalysis: preanalysis::HighlightPreanalysis::production(
+                crate::ui_prefs::load().highlight_preanalysis,
+            ),
             settings_dirty: AtomicBool::new(false),
         });
         if shared.ledger.load_problem().is_some() {
@@ -448,6 +454,7 @@ impl RealBackend {
         self.s.wake_worker();
         self.s.watch_control.signal();
         self.s.verify_queue.1.notify_all();
+        self.s.preanalysis.shutdown();
         if let Some(l) = self.s.learning.get() {
             l.trainer.shutdown_now();
         }
@@ -722,6 +729,7 @@ impl Backend for RealBackend {
             last_output_dir: st.last_output_directory().map(PathBuf::from),
             theme_dark: crate::ui_prefs::load().theme_dark,
             glass: crate::ui_prefs::load().glass,
+            highlight_preanalysis_enabled: crate::ui_prefs::load().highlight_preanalysis,
         }
     }
 
@@ -755,6 +763,16 @@ impl Backend for RealBackend {
     fn set_glass(&self, enabled: bool) {
         crate::ui_prefs::set_glass(enabled);
         self.s.emit(BackendEvent::SettingsChanged);
+    }
+
+    fn set_highlight_preanalysis_enabled(&self, enabled: bool) {
+        crate::ui_prefs::set_highlight_preanalysis(enabled);
+        self.s.preanalysis.set_enabled(enabled);
+        self.s.emit(BackendEvent::SettingsChanged);
+    }
+
+    fn set_confirmation_playback_active(&self, active: bool) {
+        self.s.preanalysis.set_confirmation_playback_active(active);
     }
 
     fn job_status(&self, job: JobId) -> JobStatus {

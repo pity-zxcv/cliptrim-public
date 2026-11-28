@@ -124,6 +124,7 @@ pub struct AppView {
     retired_video_imgs: Vec<Arc<RenderImage>>,
     pub(crate) ambient: background::Ambient,
     pub(crate) glass: bool,
+    pub(crate) preanalysis: bool,
     pub(crate) fx: HoverFx,
     /// タイムライン（`.tl`）の位置と大きさ（前のフレーム）。
     pub(crate) tl_bounds: Rc<Cell<Bounds<Pixels>>>,
@@ -167,7 +168,9 @@ impl AppView {
             Some(false) => Palette::light(),
             None => Palette::for_appearance(window.appearance()),
         };
-        let glass0 = opts.glass.unwrap_or_else(|| backend.settings().glass);
+        let settings = backend.settings();
+        let glass0 = opts.glass.unwrap_or(settings.glass);
+        let preanalysis0 = settings.highlight_preanalysis_enabled;
         let mut ctl = Controller::boxed(backend);
         // 通知が積まれたら起こす（溜まった合図は 1 つにまとまる）。
         let (wake_tx, wake_rx) = async_channel::bounded::<()>(1);
@@ -193,6 +196,7 @@ impl AppView {
             retired_video_imgs: Vec::new(),
             ambient: background::Ambient::default(),
             glass: glass0,
+            preanalysis: preanalysis0,
             fx: HoverFx::default(),
             tl_bounds: Rc::new(Cell::new(Bounds::default())),
             tip_bounds: Rc::new(Cell::new(None)),
@@ -1093,6 +1097,33 @@ impl AppView {
                         this.set_glass(next, cx);
                     })),
             );
+        let preanalysis_on = self.preanalysis;
+        let preanalysis_toggle = h_flex()
+            .mt(px(8.))
+            .pt(px(8.))
+            .border_t_1()
+            .border_color(p.separator)
+            .justify_between()
+            .items_center()
+            .child(div().text_color(p.label_2).child("クリップを先に解析する"))
+            .child(
+                div()
+                    .id("preanalysis-toggle")
+                    .h(px(24.))
+                    .px(px(10.))
+                    .rounded(theme::R12)
+                    .flex()
+                    .items_center()
+                    .bg(if preanalysis_on { p.inv } else { p.fill_2 })
+                    .text_color(if preanalysis_on { p.inv_fg } else { p.label_2 })
+                    .text_size(theme::T12)
+                    .cursor_pointer()
+                    .child(if preanalysis_on { "オン" } else { "オフ" })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let next = !this.preanalysis;
+                        this.set_preanalysis(next, cx);
+                    })),
+            );
         v_flex()
             .gap(px(8.))
             .children(KEYS.iter().map(|(ks, d)| {
@@ -1124,6 +1155,7 @@ impl AppView {
                     .child(div().text_color(p.label_2).child(*d))
             }))
             .child(glass_toggle)
+            .child(preanalysis_toggle)
     }
 
     fn set_theme_dark(&mut self, dark: bool, cx: &mut Context<Self>) {
@@ -1141,6 +1173,12 @@ impl AppView {
         self.glass = enabled;
         self.opts.glass = Some(enabled);
         self.ctl.backend.set_glass(enabled);
+        cx.notify();
+    }
+
+    fn set_preanalysis(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.preanalysis = enabled;
+        self.ctl.backend.set_highlight_preanalysis_enabled(enabled);
         cx.notify();
     }
 

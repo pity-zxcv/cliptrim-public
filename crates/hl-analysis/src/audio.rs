@@ -1,13 +1,23 @@
+use anyhow::Result;
+use cliptrim_media::CancelToken;
 use hl_render::audio::PcmAudio;
 use rustfft::Fft;
 use rustfft::num_complex::Complex32;
 use std::sync::OnceLock;
 
+use crate::check_cancel;
 use crate::model::{AudioAnalysis, AudioOnset, Beat, Envelope, SignalSeries, TempoEstimate};
 
 const FFT_SIZE: usize = 1024;
 const FFT_HOP: usize = 512;
 const ENVELOPE_HOP: usize = 512;
+
+pub fn analyze_pcm_with_cancel(pcm: &PcmAudio, cancel: &CancelToken) -> Result<AudioAnalysis> {
+    check_cancel(cancel)?;
+    let analysis = analyze_pcm(pcm);
+    check_cancel(cancel)?;
+    Ok(analysis)
+}
 
 pub fn analyze_pcm(pcm: &PcmAudio) -> AudioAnalysis {
     let mono = mono_samples(pcm);

@@ -386,6 +386,14 @@ fn finish_export(s: &Arc<Shared>, req: &ExportRequest, outcome: ExportOutcomeRes
                 e.result = Some(outcome_of(&run));
             }
             drop(st);
+            // ハイライトエディタの共有キャッシュだけを裏で温める。失敗しても保存へは返さない。
+            if crate::ui_prefs::load().highlight_preanalysis {
+                s.preanalysis.enqueue(run.clips.iter().filter_map(|clip| {
+                    clip.succeeded
+                        .then(|| PathBuf::from(&clip.output_path))
+                        .filter(|path| path.is_file())
+                }));
+            }
             (true, None)
         }
         Ok((_, run)) => {

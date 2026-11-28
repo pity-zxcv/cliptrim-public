@@ -3,10 +3,12 @@ use std::fs::File;
 use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, bail};
+use cliptrim_media::CancelToken;
 use hl_render::decoder::Decoder;
 use hl_render::gpu::Gpu;
 use hl_render::input::VideoInput;
 
+use crate::check_cancel;
 use crate::killfeed::{KillfeedFrame, detect_killfeed};
 use crate::model::{
     AnalysisEvent, MotionSample, NormalizedRoi, RoiSummary, SceneChange, VideoAnalysis,
@@ -39,6 +41,16 @@ pub fn extract_video_frames(
     times_seconds: &[f64],
     output_width: u32,
 ) -> Result<Vec<TimedRgbFrame>> {
+    extract_video_frames_with_cancel(path, times_seconds, output_width, CancelToken::none())
+}
+
+pub fn extract_video_frames_with_cancel(
+    path: &Path,
+    times_seconds: &[f64],
+    output_width: u32,
+    cancel: &CancelToken,
+) -> Result<Vec<TimedRgbFrame>> {
+    check_cancel(cancel)?;
     if times_seconds.is_empty() {
         return Ok(Vec::new());
     }
@@ -91,6 +103,7 @@ pub fn extract_video_frames(
     };
 
     while decoded.len() < target_indices.len() {
+        check_cancel(cancel)?;
         let mut made_progress = false;
         if next_decode < input.frame_count {
             let decode = next_decode;
