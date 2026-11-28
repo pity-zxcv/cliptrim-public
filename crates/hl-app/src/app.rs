@@ -16,7 +16,10 @@ use crate::kill_review::{
 };
 use gpui_kit::*;
 use hl_analysis::{AnalysisDocument, AnalyzeOptions};
-use hl_editlist::{AudioPolicy, Ease, EncoderKind, MarkerKind, PunchKind};
+use hl_editlist::{
+    AudioPolicy, Ease, EncoderKind, EncoderQuality, HighlightStyleLibrary, KillGrade, MarkerKind,
+    PunchKind, builtin_style_library, load_style_library, save_style_library,
+};
 use hl_render::preview_playback::PlaybackPreviewQuality;
 use hl_render::render::{
     RenderOptions, RenderReport, RenderStage, render_preview_frame,
@@ -319,6 +322,9 @@ pub struct HlAppView {
     marker_kind: MarkerKind,
     selected_impact: Option<(usize, usize)>,
     selected_ducking: usize,
+    style_library: HighlightStyleLibrary,
+    style_path: Option<PathBuf>,
+    style_grade: KillGrade,
     clip_lut_bounds: Rc<Cell<Bounds<Pixels>>>,
     project_lut_bounds: Rc<Cell<Bounds<Pixels>>>,
     tl_bounds: Rc<Cell<Bounds<Pixels>>>,
@@ -442,6 +448,9 @@ impl HlAppView {
             marker_kind: MarkerKind::Downbeat,
             selected_impact: initial_impact,
             selected_ducking: 0,
+            style_library: builtin_style_library(),
+            style_path: None,
+            style_grade: KillGrade::Normal,
             clip_lut_bounds: Rc::new(Cell::new(Bounds::default())),
             project_lut_bounds: Rc::new(Cell::new(Bounds::default())),
             tl_bounds: Rc::new(Cell::new(Bounds::default())),

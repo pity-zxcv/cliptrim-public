@@ -1,0 +1,277 @@
+{
+  "schemaVersion": 1,
+  "styles": [
+    {
+      "id": "clean-impact",
+      "name": "クリーン",
+      "description": "通常キル向けの小さな速度変化と控えめなパンチ",
+      "speedCurve": {
+        "approachSpeed": 1.1,
+        "slowSpeed": 0.55,
+        "exitSpeed": 1.15,
+        "brakeSeconds": 0.22,
+        "holdSeconds": 0.32,
+        "releaseSeconds": 0.28,
+        "brakeEase": "smooth",
+        "releaseEase": "easeOut"
+      },
+      "frameSynthesis": {
+        "mode": "blend2"
+      },
+      "impact": {
+        "punch": 0.55,
+        "punchKind": "impact",
+        "shake": 0.2,
+        "shakeParams": {
+          "seed": 11,
+          "amplitudePx": 10,
+          "frequencyHz": 11,
+          "decaySeconds": 0.34,
+          "x": 1,
+          "y": 0.5,
+          "rotation": 0.08
+        },
+        "flash": 0,
+        "intensity": 0.65
+      },
+      "effectBudget": {
+        "normal": {
+          "punch": 0.7,
+          "shake": 0.4,
+          "flash": 0,
+          "intensity": 0.75,
+          "lut": 0.7
+        },
+        "multi": {
+          "punch": 0.9,
+          "shake": 0.7,
+          "flash": 0.15,
+          "intensity": 0.9,
+          "lut": 0.9
+        },
+        "clutch": {
+          "punch": 1,
+          "shake": 1,
+          "flash": 0.55,
+          "intensity": 1,
+          "lut": 1
+        },
+        "final": {
+          "punch": 1.1,
+          "shake": 1.1,
+          "flash": 0.8,
+          "intensity": 1,
+          "lut": 1
+        },
+        "targetEffectsPer10Seconds": 2
+      }
+    },
+    {
+      "id": "frost-velocity",
+      "name": "Frost velocity",
+      "description": "急なブレーキと windowed ブラーを合わせた基準の型",
+      "speedCurve": {
+        "approachSpeed": 1.5,
+        "slowSpeed": 0.25,
+        "exitSpeed": 1.6,
+        "brakeSeconds": 0.24,
+        "holdSeconds": 0.46,
+        "releaseSeconds": 0.36,
+        "brakeEase": "smooth",
+        "releaseEase": "easeOut"
+      },
+      "frameSynthesis": {
+        "mode": "windowed",
+        "blurAmount": 1,
+        "weighting": {
+          "kind": "gaussianSym"
+        }
+      },
+      "impact": {
+        "punch": 0.85,
+        "punchKind": "impact",
+        "shake": 0.55,
+        "shakeParams": {
+          "seed": 202,
+          "amplitudePx": 14,
+          "frequencyHz": 13,
+          "decaySeconds": 0.42,
+          "x": 1,
+          "y": 0.55,
+          "rotation": 0.16
+        },
+        "flash": 0.25,
+        "intensity": 0.8
+      },
+      "effectBudget": {
+        "normal": {
+          "punch": 0.6,
+          "shake": 0.3,
+          "flash": 0,
+          "intensity": 0.7,
+          "lut": 0.6
+        },
+        "multi": {
+          "punch": 0.85,
+          "shake": 0.7,
+          "flash": 0.35,
+          "intensity": 0.9,
+          "lut": 0.85
+        },
+        "clutch": {
+          "punch": 1,
+          "shake": 1,
+          "flash": 0.85,
+          "intensity": 1,
+          "lut": 1
+        },
+        "final": {
+          "punch": 1.15,
+          "shake": 1.1,
+          "flash": 1,
+          "intensity": 1,
+          "lut": 1
+        },
+        "targetEffectsPer10Seconds": 2.4
+      }
+    },
+    {
+      "id": "cinematic-push",
+      "name": "シネマティック",
+      "description": "長めのスローと cinematicPush を使う静かな型",
+      "speedCurve": {
+        "approachSpeed": 1,
+        "slowSpeed": 0.35,
+        "exitSpeed": 1.05,
+        "brakeSeconds": 0.48,
+        "holdSeconds": 0.8,
+        "releaseSeconds": 0.52,
+        "brakeEase": "easeOut",
+        "releaseEase": "smooth"
+      },
+      "frameSynthesis": {
+        "mode": "windowed",
+        "blurAmount": 0.8,
+        "weighting": {
+          "kind": "pyramid"
+        }
+      },
+      "impact": {
+        "punch": 0.7,
+        "punchKind": "cinematicPush",
+        "shake": 0.18,
+        "shakeParams": {
+          "seed": 77,
+          "amplitudePx": 8,
+          "frequencyHz": 8,
+          "decaySeconds": 0.55,
+          "x": 0.8,
+          "y": 0.4,
+          "rotation": 0.06
+        },
+        "flash": 0,
+        "intensity": 0.72
+      },
+      "effectBudget": {
+        "normal": {
+          "punch": 0.65,
+          "shake": 0.3,
+          "flash": 0,
+          "intensity": 0.7,
+          "lut": 0.6
+        },
+        "multi": {
+          "punch": 0.85,
+          "shake": 0.6,
+          "flash": 0.1,
+          "intensity": 0.85,
+          "lut": 0.8
+        },
+        "clutch": {
+          "punch": 1,
+          "shake": 0.9,
+          "flash": 0.35,
+          "intensity": 1,
+          "lut": 1
+        },
+        "final": {
+          "punch": 1.1,
+          "shake": 1,
+          "flash": 0.5,
+          "intensity": 1,
+          "lut": 1
+        },
+        "targetEffectsPer10Seconds": 1.6
+      }
+    },
+    {
+      "id": "final-flash",
+      "name": "最終キル",
+      "description": "クラッチと最終キルだけ強くなるフラッシュ型",
+      "speedCurve": {
+        "approachSpeed": 1.8,
+        "slowSpeed": 0.22,
+        "exitSpeed": 1.8,
+        "brakeSeconds": 0.2,
+        "holdSeconds": 0.52,
+        "releaseSeconds": 0.34,
+        "brakeEase": "smooth",
+        "releaseEase": "easeOut"
+      },
+      "frameSynthesis": {
+        "mode": "windowed",
+        "blurAmount": 1.15,
+        "weighting": {
+          "kind": "gaussianSym"
+        }
+      },
+      "impact": {
+        "punch": 1.05,
+        "punchKind": "impact",
+        "shake": 0.85,
+        "shakeParams": {
+          "seed": 404,
+          "amplitudePx": 18,
+          "frequencyHz": 14,
+          "decaySeconds": 0.46,
+          "x": 1,
+          "y": 0.65,
+          "rotation": 0.2
+        },
+        "flash": 0.75,
+        "intensity": 0.92
+      },
+      "effectBudget": {
+        "normal": {
+          "punch": 0.35,
+          "shake": 0.15,
+          "flash": 0,
+          "intensity": 0.45,
+          "lut": 0.3
+        },
+        "multi": {
+          "punch": 0.75,
+          "shake": 0.55,
+          "flash": 0.35,
+          "intensity": 0.75,
+          "lut": 0.7
+        },
+        "clutch": {
+          "punch": 1.1,
+          "shake": 1.1,
+          "flash": 1,
+          "intensity": 1,
+          "lut": 1
+        },
+        "final": {
+          "punch": 1.25,
+          "shake": 1.2,
+          "flash": 1.2,
+          "intensity": 1,
+          "lut": 1
+        },
+        "targetEffectsPer10Seconds": 1.8
+      }
+    }
+  ]
+}

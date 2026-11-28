@@ -289,6 +289,12 @@ impl AmfH264Encoder {
             ),
             ("pre_analysis", AMF_VIDEO_ENCODER_PRE_ANALYSIS_ENABLE),
             ("preencode", AMF_VIDEO_ENCODER_PREENCODE_ENABLE),
+            ("vbaq", AMF_VIDEO_ENCODER_ENABLE_VBAQ),
+            (
+                "high_motion_quality_boost",
+                AMF_VIDEO_ENCODER_HIGH_MOTION_QUALITY_BOOST_ENABLE,
+            ),
+            ("cabac", AMF_VIDEO_ENCODER_CABAC_ENABLE),
             ("adaptive_minigop", AMF_VIDEO_ENCODER_ADAPTIVE_MINIGOP),
             ("profile", AMF_VIDEO_ENCODER_PROFILE),
             ("profile_level", AMF_VIDEO_ENCODER_PROFILE_LEVEL),
@@ -651,6 +657,10 @@ fn usage_quality(preset: AmfPreset) -> (i64, i64) {
             AMFVideoEncoderUsage::Transcoding as i64,
             AMFVideoEncoderQualityPreset::Speed as i64,
         ),
+        AmfPreset::TranscodingQuality => (
+            AMFVideoEncoderUsage::Transcoding as i64,
+            AMFVideoEncoderQualityPreset::Quality as i64,
+        ),
         AmfPreset::LowLatencySpeed => (
             AMFVideoEncoderUsage::LowLatency as i64,
             AMFVideoEncoderQualityPreset::Speed as i64,
@@ -677,7 +687,11 @@ fn configure(component: &AMFComponent, settings: &AmfEncoderSettings) -> Result<
     set_i64(
         component,
         AMF_VIDEO_ENCODER_PROFILE,
-        AMFVideoEncoderProfile::Baseline as i64,
+        if matches!(settings.preset, AmfPreset::TranscodingQuality) {
+            AMFVideoEncoderProfile::High as i64
+        } else {
+            AMFVideoEncoderProfile::Baseline as i64
+        },
     )?;
     set_i64(
         component,
@@ -696,7 +710,11 @@ fn configure(component: &AMFComponent, settings: &AmfEncoderSettings) -> Result<
     set_i64(
         component,
         AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD,
-        AMFVideoEncoderRateControlMethod::Cbr as i64,
+        if matches!(settings.preset, AmfPreset::TranscodingQuality) {
+            AMFVideoEncoderRateControlMethod::PeakConstrainedVbr as i64
+        } else {
+            AMFVideoEncoderRateControlMethod::Cbr as i64
+        },
     )?;
     set_i64(
         component,
@@ -706,14 +724,23 @@ fn configure(component: &AMFComponent, settings: &AmfEncoderSettings) -> Result<
     set_i64(
         component,
         AMF_VIDEO_ENCODER_PEAK_BITRATE,
-        i64::from(settings.bitrate),
+        if matches!(settings.preset, AmfPreset::TranscodingQuality) {
+            i64::from(settings.bitrate.saturating_mul(3) / 2)
+        } else {
+            i64::from(settings.bitrate)
+        },
     )?;
     set_i64(
         component,
         AMF_VIDEO_ENCODER_VBV_BUFFER_SIZE,
-        i64::from(settings.bitrate),
+        if matches!(settings.preset, AmfPreset::TranscodingQuality) {
+            i64::from(settings.bitrate.saturating_mul(2))
+        } else {
+            i64::from(settings.bitrate)
+        },
     )?;
     set_i64(component, AMF_VIDEO_ENCODER_INITIAL_VBV_BUFFER_FULLNESS, 64)?;
+    let quality_priority = matches!(settings.preset, AmfPreset::TranscodingQuality);
     set_bool(component, AMF_VIDEO_ENCODER_PRE_ANALYSIS_ENABLE, false)?;
     set_i64(
         component,
@@ -724,15 +751,38 @@ fn configure(component: &AMFComponent, settings: &AmfEncoderSettings) -> Result<
     set_i64(component, AMF_VIDEO_ENCODER_B_PIC_PATTERN, 0)?;
     set_i64(component, AMF_VIDEO_ENCODER_MAX_CONSECUTIVE_BPICTURES, 0)?;
     set_bool(component, AMF_VIDEO_ENCODER_B_REFERENCE_ENABLE, false)?;
-    set_i64(component, AMF_VIDEO_ENCODER_MAX_NUM_REFRAMES, 1)?;
+    set_i64(
+        component,
+        AMF_VIDEO_ENCODER_MAX_NUM_REFRAMES,
+        if quality_priority { 2 } else { 1 },
+    )?;
     set_i64(component, AMF_VIDEO_ENCODER_MAX_LTR_FRAMES, 0)?;
     set_bool(
         component,
         AMF_VIDEO_ENCODER_RATE_CONTROL_SKIP_FRAME_ENABLE,
         false,
     )?;
-    set_bool(component, AMF_VIDEO_ENCODER_FILLER_DATA_ENABLE, true)?;
-    set_bool(component, AMF_VIDEO_ENCODER_ENFORCE_HRD, true)?;
+    set_bool(
+        component,
+        AMF_VIDEO_ENCODER_FILLER_DATA_ENABLE,
+        !quality_priority,
+    )?;
+    set_bool(component, AMF_VIDEO_ENCODER_ENFORCE_HRD, !quality_priority)?;
+    set_bool(component, AMF_VIDEO_ENCODER_ENABLE_VBAQ, false)?;
+    set_bool(
+        component,
+        AMF_VIDEO_ENCODER_HIGH_MOTION_QUALITY_BOOST_ENABLE,
+        false,
+    )?;
+    if quality_priority {
+        set_i64(
+            component,
+            AMF_VIDEO_ENCODER_CABAC_ENABLE,
+            AMFVideoEncoderCoding::Cabac as i64,
+        )?;
+    }
+    set_bool(component, AMF_VIDEO_ENCODER_MOTION_HALF_PIXEL, true)?;
+    set_bool(component, AMF_VIDEO_ENCODER_MOTION_QUARTERPIXEL, true)?;
     // MF's AMD H.264 output in the Phase 0/4 baseline contains only the
     // initial keyframe in a 60 second export. Use a period far beyond the
     // benchmark length so both encoders are compared at the same effective

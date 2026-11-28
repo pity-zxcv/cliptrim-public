@@ -10,9 +10,10 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, anyhow, bail};
 use hl_editlist::{
     AnalysisRef, AudioPolicy, AudioTrack, Clip, Codec, ColorSpace, DuckingRegion, Ease, EditList,
-    Effect, EncoderKind, FrameSynthesis, Lut, Marker, MarkerKind, OutputSettings, Project,
-    PunchKind, RationalTime, SCHEMA_VERSION, ShakeParams, Source, SourceType, SpeedKeyframe,
-    TimeMap, TimeRange, Track, TrackKind, rebase_editlist_paths, validate_editlist,
+    Effect, EncoderKind, EncoderQuality, FrameSynthesis, HighlightStyle, KillGrade, Lut, Marker,
+    MarkerKind, OutputSettings, Project, PunchKind, RationalTime, SCHEMA_VERSION, ShakeParams,
+    Source, SourceType, SpeedKeyframe, StyleApplication, StyleTarget, TimeMap, TimeRange, Track,
+    TrackKind, apply_style_to_editlist, effect_density, rebase_editlist_paths, validate_editlist,
 };
 
 /// JSON に書く時刻の分解能（マイクロ秒）。240fps のフレーム境界を十分に正確に表せる。
@@ -20,6 +21,10 @@ pub const TIME_RATE: i64 = 1_000_000;
 const MIN_CLIP_OUTPUT_SECONDS: f64 = 0.05;
 const MIN_SPEED: f64 = 0.05;
 const MAX_SPEED: f64 = 10.0;
+
+pub use crate::analysis::{
+    MarkerDeviationLevel, marker_deviation_level, marker_deviation_ms, onset_candidates,
+};
 
 pub fn rational(seconds: f64) -> RationalTime {
     RationalTime::new((seconds * TIME_RATE as f64).round() as i64, TIME_RATE)
@@ -67,13 +72,6 @@ pub enum ClipEdge {
 pub enum LutTarget {
     Clip(usize),
     Project,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MarkerDeviationLevel {
-    Green,
-    Yellow,
-    Red,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1374,6 +1372,73 @@ impl EditorModel {
         true
     }
 
+    pub fn effect_density_report(&self) -> hl_editlist::EffectDensity {
+        effect_density(&self.edit)
+    }
+
+    pub fn set_encoder_quality(&mut self, quality: EncoderQuality) {
+        if self.edit.project.output.encoder_quality == quality {
+            return;
+        }
+        self.record_undo();
+        self.edit.project.output.encoder_quality = quality;
+        self.mark_dirty();
+    }
+
+    pub fn apply_style_no_record(
+        &mut self,
+        style: &HighlightStyle,
+        target: StyleTarget,
+    ) -> Result<StyleApplication> {
+        let mut edit = self.edit.clone();
+        let application =
+            apply_style_to_editlist(&mut edit, style, target).map_err(|e| anyhow!("{e}"))?;
+        let report = validate_editlist(&edit);
+        if !report.errors.is_empty() {
+            bail!("スタイル適用後の EditList が不正です");
+        }
+        self.edit = edit;
+        self.selected_clip = Some(application.clip_index);
+        self.mark_dirty();
+        Ok(application)
+    }
+
+    pub fn apply_style(
+        &mut self,
+        style: &HighlightStyle,
+        target: StyleTarget,
+    ) -> Result<StyleApplication> {
+        self.record_undo();
+        match self.apply_style_no_record(style, target) {
+            Ok(application) => Ok(application),
+            Err(error) => {
+                self.undo.pop();
+                Err(error)
+            }
+        }
+    }
+
+    pub fn apply_style_to_clip(
+        &mut self,
+        style: &HighlightStyle,
+        clip_index: usize,
+        anchor_source_time: f64,
+        grade: KillGrade,
+    ) -> Result<StyleApplication> {
+        let clip_id = self
+            .video_clips()
+            .get(clip_index)
+            .map(|clip| clip.id.clone())
+            .ok_or_else(|| anyhow!("clip index out of range"))?;
+        self.apply_style(
+            style,
+            StyleTarget::Clip {
+                clip_id,
+                anchor_source_time,
+                grade,
+            },
+        )
+    }
     pub fn output_settings(&self) -> &OutputSettings {
         &self.edit.project.output
     }
@@ -1808,51 +1873,6 @@ fn split_effects(effects: &[Effect], split: f64) -> (Vec<Effect>, Vec<Effect>) {
         }
     }
     (first, second)
-}
-
-pub fn marker_deviation_ms(time: f64, references: &[f64]) -> Option<f64> {
-    references
-        .iter()
-        .map(|reference| (time - reference) * 1000.0)
-        .min_by(|a, b| a.abs().total_cmp(&b.abs()))
-}
-
-pub fn marker_deviation_level(deviation_ms: f64, output_fps: f64) -> MarkerDeviationLevel {
-    let frame_ms = 1000.0 / output_fps.max(1.0);
-    let abs = deviation_ms.abs();
-    if abs <= frame_ms * 2.0 + 1e-6 {
-        MarkerDeviationLevel::Green
-    } else if abs <= frame_ms * 4.0 + 1e-6 {
-        MarkerDeviationLevel::Yellow
-    } else {
-        MarkerDeviationLevel::Red
-    }
-}
-
-pub fn onset_candidates(peaks: &[f32], duration_seconds: f64) -> Vec<f64> {
-    if peaks.len() < 3 || duration_seconds <= 0.0 {
-        return Vec::new();
-    }
-    let mean = peaks.iter().copied().sum::<f32>() / peaks.len() as f32;
-    let threshold = (mean * 1.35).max(0.16);
-    let bucket_seconds = duration_seconds / peaks.len() as f64;
-    let minimum_separation = 0.08_f64;
-    let mut out: Vec<f64> = Vec::new();
-    for i in 1..peaks.len() - 1 {
-        let peak = peaks[i];
-        if peak < threshold || peak <= peaks[i - 1] || peak < peaks[i + 1] {
-            continue;
-        }
-        let time = (i as f64 + 0.5) * bucket_seconds;
-        if out
-            .last()
-            .is_some_and(|last| time - *last < minimum_separation)
-        {
-            continue;
-        }
-        out.push(time);
-    }
-    out
 }
 
 fn sort_time_keys(map: &mut TimeMap) {

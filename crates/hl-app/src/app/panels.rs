@@ -1015,7 +1015,6 @@ impl HlAppView {
             .selected_impact
             .filter(|(clip, _)| Some(*clip) == selected_clip)
             .map(|(_, effect)| effect);
-        let density = self.model.effect_density_per_10s();
         let mut rows: Vec<AnyElement> = Vec::new();
         if let Some(clip_index) = selected_clip
             && let Some(clip) = self.model.video_clips().get(clip_index)
@@ -1064,6 +1063,62 @@ impl HlAppView {
             );
         }
 
+        let density_report = self.model.effect_density_report();
+        let has_target = selected_clip.is_some()
+            || self.selected_kill.is_some()
+            || self.kill_for_selected_clip().is_some();
+        let grade_buttons = [
+            ("通常", KillGrade::Normal),
+            ("マルチ", KillGrade::Multi),
+            ("クラッチ", KillGrade::Clutch),
+            ("最終", KillGrade::Final),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, (label, grade))| {
+            self.choice_button(
+                ("style-grade", i),
+                label,
+                self.style_grade == grade,
+                true,
+                cx,
+                move |this, _, cx| {
+                    this.style_grade = grade;
+                    cx.notify();
+                },
+            )
+            .into_any_element()
+        })
+        .collect::<Vec<_>>();
+        let mut style_rows: Vec<AnyElement> = Vec::new();
+        let style_entries = self
+            .style_library
+            .styles
+            .iter()
+            .enumerate()
+            .map(|(i, style)| (i, style.name.clone()))
+            .collect::<Vec<_>>();
+        for pair in style_entries.chunks(2) {
+            let buttons = pair
+                .iter()
+                .map(|(i, name)| {
+                    let index = *i;
+                    self.mini_button(
+                        ("style-apply", index),
+                        name.clone(),
+                        has_target,
+                        cx,
+                        move |this, _, cx| {
+                            this.apply_highlight_style(index);
+                            cx.notify();
+                        },
+                    )
+                    .into_any_element()
+                })
+                .collect::<Vec<_>>();
+            style_rows.push(h_flex().gap(px(4.)).children(buttons).into_any_element());
+        }
+
         let mut panel = v_flex()
             .gap(px(8.))
             .child(
@@ -1099,7 +1154,40 @@ impl HlAppView {
                 div()
                     .text_size(theme::T12)
                     .text_color(p.label_3)
-                    .child(format!("密度 {density:.1} 件 / 10秒")),
+                    .child(format!(
+                        "密度 {:.1}/10秒・shake {:.1}・flash {:.1}・速度 {:.1}",
+                        density_report.effects_per_10_seconds,
+                        density_report.shakes_per_10_seconds,
+                        density_report.flashes_per_10_seconds,
+                        density_report.speed_changes_per_10_seconds
+                    )),
+            )
+            .child(
+                div()
+                    .pt(px(4.))
+                    .text_size(theme::T12)
+                    .text_color(p.label_2)
+                    .child("型"),
+            )
+            .child(h_flex().gap(px(4.)).children(grade_buttons))
+            .child(v_flex().gap(px(4.)).children(style_rows))
+            .child(
+                h_flex()
+                    .gap(px(4.))
+                    .child(self.mini_button(
+                        "style-open",
+                        "型を開く",
+                        true,
+                        cx,
+                        |this, _, cx| this.open_style_dialog(cx),
+                    ))
+                    .child(self.mini_button(
+                        "style-save",
+                        "型を保存",
+                        true,
+                        cx,
+                        |this, _, cx| this.save_style_dialog(cx),
+                    )),
             )
             .child(v_flex().gap(px(4.)).children(rows));
 
@@ -1602,6 +1690,38 @@ impl HlAppView {
                         cx,
                         |this, _, cx| {
                             this.model.set_output_encoder(EncoderKind::Software);
+                            cx.notify();
+                        },
+                    )),
+            )
+            .child(
+                div()
+                    .text_size(theme::T12)
+                    .text_color(p.label_2)
+                    .child("書き出し"),
+            )
+            .child(
+                h_flex()
+                    .gap(px(4.))
+                    .child(self.choice_button(
+                        ("encoder-quality", 0usize),
+                        "速さ優先",
+                        output.encoder_quality == EncoderQuality::Speed,
+                        output.encoder == EncoderKind::Hardware,
+                        cx,
+                        |this, _, cx| {
+                            this.model.set_encoder_quality(EncoderQuality::Speed);
+                            cx.notify();
+                        },
+                    ))
+                    .child(self.choice_button(
+                        ("encoder-quality", 1usize),
+                        "品質優先",
+                        output.encoder_quality == EncoderQuality::Quality,
+                        output.encoder == EncoderKind::Hardware,
+                        cx,
+                        |this, _, cx| {
+                            this.model.set_encoder_quality(EncoderQuality::Quality);
                             cx.notify();
                         },
                     )),

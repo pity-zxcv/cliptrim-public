@@ -249,6 +249,7 @@ pub fn measure_preview_av_sync(root: &Path) -> anyhow::Result<String> {
                 codec: Codec::H264,
                 bitrate: 2_000_000,
                 encoder: EncoderKind::Hardware,
+                encoder_quality: hl_editlist::EncoderQuality::Speed,
                 bit_depth: 8,
                 transfer: OutputTransfer::Sdr,
             },

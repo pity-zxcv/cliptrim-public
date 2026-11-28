@@ -11,6 +11,7 @@ pub enum AmfPreset {
     TranscodingBalanced,
     #[default]
     TranscodingSpeed,
+    TranscodingQuality,
     LowLatencySpeed,
 }
 
@@ -19,6 +20,7 @@ impl AmfPreset {
         match self {
             Self::TranscodingBalanced => "amf-transcoding-balanced",
             Self::TranscodingSpeed => "amf-transcoding-speed",
+            Self::TranscodingQuality => "amf-transcoding-quality",
             Self::LowLatencySpeed => "amf-lowlatency-speed",
         }
     }
