@@ -25,7 +25,7 @@ use gpui_kit::*;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use crate::backend::Backend;
-use crate::controller::Controller;
+use crate::controller::{Controller, PlayerCmd};
 use crate::model::{Key, Model, Pop, Screen, Toast};
 use crate::player::{PhysRect, Player};
 use crate::theme::{self, Palette};
@@ -121,6 +121,7 @@ pub struct AppView {
     /// alhazen の描画: 最後に描いたフレームの画像とその pts（同じ pts では作り直さない）。
     pub(crate) video_img: Option<Arc<RenderImage>>,
     pub(crate) video_img_pts: Option<f64>,
+    retired_video_imgs: Vec<Arc<RenderImage>>,
     pub(crate) ambient: background::Ambient,
     pub(crate) glass: bool,
     pub(crate) fx: HoverFx,
@@ -189,6 +190,7 @@ impl AppView {
             images: ImageCache::default(),
             video_img: None,
             video_img_pts: None,
+            retired_video_imgs: Vec::new(),
             ambient: background::Ambient::default(),
             glass: glass0,
             fx: HoverFx::default(),
@@ -377,6 +379,12 @@ impl AppView {
                 break;
             }
             for c in self.ctl.apply(&mut self.m, fx) {
+                if matches!(&c, PlayerCmd::Unload) {
+                    if let Some(img) = self.video_img.take() {
+                        self.retired_video_imgs.push(img);
+                    }
+                    self.video_img_pts = None;
+                }
                 self.player.handle(c);
             }
         }
@@ -1307,9 +1315,16 @@ impl Render for AppView {
         let now = self.now();
         self.images.flush(window);
         self.ambient.flush(window);
+        if !self.retired_video_imgs.is_empty() {
+            for img in self.retired_video_imgs.drain(..) {
+                let _ = window.drop_image(img);
+            }
+        }
         // 確認再生も通常再生も、プレーヤー（mpv の time-pos の通知・無ければ模擬の再生）の位置で進む。
+        // 停止中も time だけは読み、シーク完了を待って遅らせた出力サイズの変更を確定させる。
+        let player_time = self.player.time();
         let pt = if self.m.playing || self.m.preview.is_some() {
-            self.player.time()
+            player_time
         } else {
             None
         };
