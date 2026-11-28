@@ -231,6 +231,15 @@ impl HlAppView {
     }
 
     pub(super) fn current_analysis_source_index(&self) -> Option<usize> {
+        if let Some(bin) = self.selected_bin.and_then(|i| self.bin.get(i))
+            && let Some(source) = (0..self.model.source_count()).find(|index| {
+                self.model
+                    .source_path(*index)
+                    .is_some_and(|path| self.media_paths_equal(path, &bin.path.to_string_lossy()))
+            })
+        {
+            return Some(source);
+        }
         if let Some(clip) = self.model.selected_clip()
             && let Some(source) = self.source_index_for_clip(clip)
         {
@@ -242,13 +251,6 @@ impl HlAppView {
             .filter(|index| *index < self.model.source_count())
         {
             return Some(source);
-        }
-        if let Some(bin) = self.selected_bin.and_then(|i| self.bin.get(i)) {
-            return (0..self.model.source_count()).find(|index| {
-                self.model
-                    .source_path(*index)
-                    .is_some_and(|path| self.media_paths_equal(path, &bin.path.to_string_lossy()))
-            });
         }
         (self.model.source_count() > 0).then_some(0)
     }
@@ -771,7 +773,20 @@ impl HlAppView {
             .clone()
             .or_else(|| self.kill_for_selected_clip())
         {
-            if let Some(clip_index) = row.clip_index {
+            let placed_clip = row
+                .clip_index
+                .filter(|clip_index| {
+                    self.clip_matches_source(*clip_index, row.source_index)
+                        && self
+                            .model
+                            .source_time_to_output(*clip_index, row.source_time)
+                            .is_some()
+                })
+                .or_else(|| {
+                    self.refresh_kill_output(&row)
+                        .map(|(clip_index, _)| clip_index)
+                });
+            if let Some(clip_index) = placed_clip {
                 self.model.apply_style_to_clip(
                     &style,
                     clip_index,
@@ -807,12 +822,14 @@ impl HlAppView {
         };
         match result {
             Ok(application) => {
-                self.model.seek(application.event_output_time);
+                let event_output_time = self.model.clip_start_time(application.clip_index)
+                    + application.event_output_time;
+                self.model.seek(event_output_time);
                 self.selected_impact = Some((application.clip_index, application.effect_index));
                 if let Some(row) = self.selected_kill.clone() {
                     self.selected_kill = Some(KillCandidateRow {
                         clip_index: Some(application.clip_index),
-                        output_time: Some(application.event_output_time),
+                        output_time: Some(event_output_time),
                         ..row
                     });
                 }

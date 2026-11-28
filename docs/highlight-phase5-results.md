@@ -40,3 +40,7 @@
 - `hl-render`: `encoderQuality` が `transcoding-quality` を選び、CLI 明示 preset が優先されること。既存 AMF mock/fault injection と実 AMF render tests は従来どおり。
 - `hl-mcp`: 9 道具の列挙、`list_styles`、kill への `apply_style`、transaction/readback/density。
 - 最終検証: `powershell -File tools/rust-check.ps1` が build / clippy / fmt / deslop / test まで完走し、末尾は `OK: build / clippy / fmt / deslop / test all passed`。最終 binary で EditList の `encoderQuality=quality` が report encoder `amf-transcoding-quality` と AMF readback `quality_preset=2` を出すことを確認した。
+
+## Dogfood follow-up（2026-11-29）
+
+GUI/MCP で実素材 4 本から highlight Edit を通し作りした記録を `docs/highlight-dogfood.md` に追加した。dogfood で見つかった小さい問題として、解析対象 source の focus 順、古い clip index での style 適用失敗、style 適用後の output time が clip-local だった問題、MCP write verification の過剰な厳密等値を修正した。大きい課題（アクセシビリティ、kill 候補の整理、batch beat alignment、MCP batch/scaffold API）は同文書に提案として残した。
