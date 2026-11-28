@@ -2,8 +2,8 @@
 
 use std::sync::Arc;
 
+use crate::frame::{h_flex, v_flex};
 use cliptrim_core::{MediaTime, TimeBase};
-use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 

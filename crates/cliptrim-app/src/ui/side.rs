@@ -1,6 +1,6 @@
 //! サイドバー（リプレイの受信箱）: これから / 保存済み・進み具合・片付けへの入口。
 
-use gpui_kit::component::{h_flex, v_flex};
+use crate::frame::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 

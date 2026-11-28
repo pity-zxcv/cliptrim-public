@@ -261,3 +261,59 @@ MF の HW/software encoder には B フレーム数やオープン GOP を指定
 - `render_smart` の試験用 MF 固定を外し、`RenderOptions::default()`（全体 encoder は `auto`）のままにした。MF 合成素材の copy+reencode と GOP bridge では、出力 video track の `stsd` entry が 1 件で、ClipTrim `sample_table::try_read` が成功することを確認する
 - `--encoder amf` 相当の `VideoEncoderBackend::Amf` を指定した場合でも smart render piece が MF に固定され、警告が出ることを確認する試験を追加した
 - 全体再エンコードでは `render_amf` の既存試験どおり、既定 `auto` で AMF `transcoding-speed` が選ばれる。今回の変更は smart render の子レンダーだけに限定し、parallel encode と全体再エンコードの backend 選択は変えていない
+
+
+## 2026-11-28 追記: hl-app 配布物と両アプリの軽量化
+
+### 実装
+
+- `tools/publish-highlight.ps1` を追加した。`cargo build --release --locked -p hl-app`、`hl-app.exe`、VC ランタイムの app-local 配置、Rust 依存ライセンス一覧、`build-info.json`、`README-FIRST.txt`、`Highlight-win-x64.zip` を `out/dist-highlight/Highlight` に作る。ffmpeg/mpv は同梱しない。AMF は従来どおり AMD ドライバー側の `amfrt64.dll` を動的に使う
+- `tools/publish-rust.ps1` は従来どおり ClipTrim を `out/dist-rust/ClipTrim` に出す。mpv を同梱する場合に license 出力先を作る前の変数を参照していた問題を直した
+- `gpui-kit` は既定 feature (`component` + `assets`) を外し、両アプリが実際に使う `h_flex` / `v_flex` と client-decorated frame だけをローカル実装へ置き換えた。`gpui-component` の通知・tooltip・menu・touch overlay・markdown/html 系依存を起動時初期化から外し、埋め込み Lucide フォントもリンクしない
+- hl-app から legacy player spike 専用だった `alhazen-core` 依存を外した。ClipTrim は alhazen が既定プレビュー再生エンジンのため残す
+- `tools/measure-footprint.ps1` を追加し、`--startup-report` による process start→main→first paint、空画面でアイドル化した後の Working Set / Private / CPU を複数回測る。ClipTrim は isolated `CLIPTRIM_DATA_DIR` を使う
+- release profile は `opt-level=3, lto="thin", codegen-units=16, strip=true` のままにした。`panic="abort"` は学習・media の `catch_unwind` と相性が悪く、static CRT は C# 版との数値差分試験へ影響するため採用しない
+- この環境では `embed-resource` が Windows SDK の `rc.exe` 探索中に `0xc0000005` で落ちた。publish/rust-check では見つかった最新 Windows 10 SDK の `rc.exe` を `RC` に設定して回避する（`CARGO_TARGET_DIR` は従来どおりスクリプト内の固定 shared target。外側では設定しない）
+
+### 測定条件
+
+Windows x64、同一マシン、空画面、5–7 回起動の中央値。first paint は process start から最初の frame paint まで。Working Set / Private は起動報告後にアイドル化したプロセスの終了前値。CPU はアイドル 4 秒の全論理コア平均。したがって OS のファイルキャッシュが効いた warm start に近く、初回 cold run は中央値から外れる傾向がある。測定 JSON は `%LOCALAPPDATA%\ClipTrim-dev-artifacts\hl-q1-distaseline*`, `after-controlled`, `after-hl-controlled2`、依存 DLL 一覧は同じ場所の `*-dependents.txt`。
+
+### 配布物サイズ
+
+| アプリ | 指標 | 変更前 | 変更後 | 増減 |
+|---|---:|---:|---:|---:|
+| hl-app | 配布フォルダー | 25.599 MiB / 15 files | 17.187 MiB / 15 files | **-32.9%** |
+| hl-app | zip | 9.273 MiB | 6.467 MiB | **-30.3%** |
+| hl-app | exe | 23.831 MiB | 15.428 MiB | **-35.3%** |
+| hl-app | Rust 依存ライセンス行数 | 627 行 | 356 行 | -43.2% |
+| ClipTrim | 配布フォルダー | 46.609 MiB / 15 files | 38.202 MiB / 16 files | **-18.0%** |
+| ClipTrim | zip | 15.952 MiB | 13.145 MiB | **-17.6%** |
+| ClipTrim | cliptrim-app.exe | 39.910 MiB | 31.505 MiB | **-21.1%** |
+
+変更後 ClipTrim では `cliptrim.exe` 用 manifest が増えたため 16 files だが、総サイズは減っている。
+
+### 起動・アイドル時フットプリント
+
+| アプリ | 指標 | 変更前 | 変更後 | 増減 |
+|---|---:|---:|---:|---:|
+| hl-app | first paint 中央値 | 188.505 ms | 207.874 ms | +10.2%（差は run 内ばらつき程度） |
+| hl-app | Working Set | 58.543 MiB | 55.770 MiB | **-4.7%** |
+| hl-app | Private | 84.980 MiB | 84.715 MiB | -0.3% |
+| hl-app | idle CPU | 0.00% | 0.00% | 変化なし |
+| ClipTrim | first paint 中央値 | 294.303 ms | 239.581 ms | **-18.6%** |
+| ClipTrim | Working Set | 57.164 MiB | 54.422 MiB | **-4.8%** |
+| ClipTrim | Private | 91.840 MiB | 91.504 MiB | -0.4% |
+| ClipTrim | idle CPU | 0.00% | 0.00% | 変化なし |
+
+first paint は同条件でも 150–650 ms に散る run があった。hl-app の all-run 中央値は悪化して見えるが、初回を除く warm run では変更前 168–273 ms、変更後 155–226 ms で、明確な退行とは断定できない。少なくとも ClipTrim では中央値が改善した。CPU は変更前から測定下限の 0.00% で、これ以上削れる値ではなかった。
+
+### VC ランタイム未導入前提の確認
+
+`dumpbin /dependents` では hl-app の CRT 依存は `VCRUNTIME140.dll` と Windows 10/11 既定の UCRT / OS DLL のみで、MSVCP 系の直接依存はなかった。配布フォルダーには `vcruntime140.dll`/`vcruntime140_1.dll`/`vcruntime140_threads.dll` と MSVCP/ConcRT 一式を exe と同じ場所へ置く。Windows の DLL search order では exe 隣接が優先されるため、VC redistributable 未導入でも OS 標準 UCRT だけで起動できる前提になる。実際に配布フォルダーの exe を孤立データディレクトリーで 5–7 回起動し、first paint まで到達した。
+
+### 残作業・制限
+
+- 起動時間の差は測定ばらつきが大きく、hl-app については有意な改善としては扱わない。比較するなら reboot 後 cold start と warm start を分け、交互起動で測り直す
+- アイドル Private memory の改善は小さい。GPUI 本体・font/text/layout 系が支配的なので、さらに減らすには GPUI 側の画像/テキスト/アクセシビリティ初期化を調べる必要がある
+- `gpui-component` の Root を外したため、将来 component UI を使う場合は必要な plugin/overlay だけを個別に戻す。現行画面の client border、edge resize、titlebar drag、dark/light palette はローカル frame/palette で維持している

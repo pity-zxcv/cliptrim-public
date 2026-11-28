@@ -37,6 +37,27 @@ if (-not $env:CARGO_TARGET_DIR) {
     Write-Host "CARGO_TARGET_DIR is unset; using $env:CARGO_TARGET_DIR"
 }
 
+
+function Resolve-WindowsResourceCompiler {
+    # embed-resource's SDK lookup can crash on this machine; prefer the newest
+    # installed Windows 10 SDK rc.exe when one is present.
+    $kitRoots = @(
+        'C:\Program Files (x86)\Windows Kits\10\bin',
+        'C:\Program Files\Windows Kits\10\bin'
+    )
+    foreach ($kitRoot in $kitRoots) {
+        if (-not (Test-Path -LiteralPath $kitRoot -PathType Container)) { continue }
+        foreach ($version in (Get-ChildItem -LiteralPath $kitRoot -Directory | Sort-Object Name -Descending)) {
+            $rc = Join-Path $version.FullName 'x64\rc.exe'
+            if (Test-Path -LiteralPath $rc -PathType Leaf) { return $rc }
+        }
+    }
+    return ''
+}
+
+$rcCompiler = Resolve-WindowsResourceCompiler
+if ($rcCompiler -and -not $env:RC) { $env:RC = $rcCompiler }
+
 function Invoke-Step($name, [scriptblock]$body) {
     Write-Host ""
     Write-Host "=== $name ==="
