@@ -44,6 +44,9 @@ struct CrossSlot {
     _heap_igpu: ID3D12Heap,
     cross_dgpu: ID3D12Resource,
     cross_igpu: ID3D12Resource,
+    stage_dgpu: ID3D12Resource,
+    stage_igpu: ID3D12Resource,
+    stage_bytes: u64,
     heap_handle: HANDLE,
     footprints: [D3D12_PLACED_SUBRESOURCE_FOOTPRINT; 2],
 }
@@ -53,6 +56,38 @@ impl Drop for CrossSlot {
         unsafe {
             let _ = CloseHandle(self.heap_handle);
         }
+    }
+}
+
+pub struct CrossAmfEncoderInit {
+    igpu: Gpu,
+    encoder: AmfH264Encoder,
+    width: u32,
+    height: u32,
+}
+
+impl CrossAmfEncoderInit {
+    /// Create the iGPU AMF context/component before any dGPU D3D11/MF/AMF
+    /// device exists in this process. AMD loads parts of its user-mode encode
+    /// stack using the first device/driver combination it sees, so this object
+    /// must be created as early as possible and then attached to the renderer.
+    pub fn new(output: &Path, settings: AmfEncoderSettings) -> Result<Self> {
+        if std::env::var_os("HL_RENDER_PRINT_CROSS_MARKER").is_some() {
+            eprintln!("hlq4-cross-early-v7");
+        }
+        let igpu = Gpu::create_with_adapter(AdapterSelection::Integrated)
+            .context("create iGPU D3D11 device")?;
+        let encoder = AmfH264Encoder::new(&igpu, output, settings.clone())?;
+        Ok(Self {
+            igpu,
+            encoder,
+            width: settings.width,
+            height: settings.height,
+        })
+    }
+
+    pub fn attach_dgpu(self, dgpu: &Gpu) -> Result<CrossAmfEncoder> {
+        CrossAmfEncoder::attach_dgpu(self, dgpu)
     }
 }
 
@@ -84,13 +119,13 @@ impl Drop for CrossAmfEncoder {
 }
 
 impl CrossAmfEncoder {
-    pub fn new(dgpu: &Gpu, output: &Path, settings: AmfEncoderSettings) -> Result<Self> {
-        let igpu = Gpu::create_with_adapter(AdapterSelection::Integrated)
-            .context("create iGPU D3D11 device")?;
-        // Create the AMF component before touching D3D12 on the iGPU. AMD's
-        // driver otherwise reports CodecNotSupported for the same adapter even
-        // though the encode-only benchmark succeeds.
-        let encoder = AmfH264Encoder::new(&igpu, output, settings.clone())?;
+    fn attach_dgpu(init: CrossAmfEncoderInit, dgpu: &Gpu) -> Result<Self> {
+        let CrossAmfEncoderInit {
+            igpu,
+            encoder,
+            width,
+            height,
+        } = init;
         let dgpu12 = create_d3d12(AdapterSelection::Luid(dgpu.adapter_luid))
             .context("create matching dGPU D3D12 device")?;
         let igpu12 =
@@ -123,13 +158,7 @@ impl CrossAmfEncoder {
 
         let mut slots = Vec::new();
         for _ in 0..RING_SLOTS {
-            slots.push(create_slot(
-                dgpu,
-                &dgpu12,
-                &igpu12,
-                settings.width,
-                settings.height,
-            )?);
+            slots.push(create_slot(dgpu, &dgpu12, &igpu12, width, height)?);
         }
         Ok(Self {
             dgpu_context: dgpu.context(),
@@ -146,8 +175,8 @@ impl CrossAmfEncoder {
             slots,
             next_slot: 0,
             encoder: Some(encoder),
-            width: settings.width,
-            height: settings.height,
+            width,
+            height,
         })
     }
 
@@ -194,14 +223,15 @@ impl CrossAmfEncoder {
     ) -> Result<()> {
         let local12 = open_d3d12_shared(&self.igpu12, local.handle)
             .context("open iGPU-local NV12 in D3D12")?;
-        let (_allocator, list) = command_list(&self.igpu12)?;
+        let (_allocator, list) = command_list(&self.igpu12, "iGPU")?;
         unsafe {
             self.igpu_queue
                 .Wait(&self.transfer_fence_igpu, fence_value)
                 .context("wait transfer fence")?;
+            list.CopyBufferRegion(&slot.stage_igpu, 0, &slot.cross_igpu, 0, slot.stage_bytes);
             for plane in 0..2u32 {
                 let dst = location(&local12, plane);
-                let src = footprint_location(&slot.cross_igpu, slot.footprints[plane as usize]);
+                let src = footprint_location(&slot.stage_igpu, slot.footprints[plane as usize]);
                 list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
             }
             list.Close().context("close iGPU copy list")?;
@@ -244,7 +274,7 @@ fn create_d3d12(selection: AdapterSelection) -> Result<ID3D12Device> {
 
 fn create_copy_queue(device: &ID3D12Device) -> Result<ID3D12CommandQueue> {
     let desc = D3D12_COMMAND_QUEUE_DESC {
-        Type: D3D12_COMMAND_LIST_TYPE_COPY,
+        Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
         ..Default::default()
     };
     unsafe {
@@ -435,6 +465,10 @@ fn create_slot(
             .context("create iGPU cross-adapter buffer")?;
         resource.ok_or_else(|| anyhow!("iGPU cross-adapter buffer was null"))?
     };
+    let stage_dgpu = create_stage_buffer(dgpu12, allocation_size, D3D12_RESOURCE_STATE_COPY_DEST)
+        .context("create dGPU staging buffer")?;
+    let stage_igpu = create_stage_buffer(igpu12, allocation_size, D3D12_RESOURCE_STATE_COPY_DEST)
+        .context("create iGPU staging buffer")?;
     Ok(CrossSlot {
         source11,
         source12,
@@ -442,9 +476,51 @@ fn create_slot(
         _heap_igpu: heap_igpu,
         cross_dgpu,
         cross_igpu,
+        stage_dgpu,
+        stage_igpu,
+        stage_bytes: allocation_size,
         heap_handle,
         footprints: dgpu_layouts,
     })
+}
+
+fn create_stage_buffer(
+    device: &ID3D12Device,
+    bytes: u64,
+    state: D3D12_RESOURCE_STATES,
+) -> Result<ID3D12Resource> {
+    let heap_properties = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_DEFAULT,
+        ..Default::default()
+    };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: bytes,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_UNKNOWN,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        ..Default::default()
+    };
+    unsafe {
+        let mut resource = None;
+        device
+            .CreateCommittedResource(
+                &heap_properties,
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                state,
+                None,
+                &mut resource,
+            )
+            .context("create staging buffer")?;
+        resource.ok_or_else(|| anyhow!("staging buffer was null"))
+    }
 }
 
 fn wait_d3d11_copy(context: &ID3D11DeviceContext) -> Result<()> {
@@ -499,14 +575,15 @@ fn footprint_location(
 
 fn command_list(
     device: &ID3D12Device,
+    label: &str,
 ) -> Result<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)> {
     unsafe {
         let allocator: ID3D12CommandAllocator = device
-            .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)
-            .context("create copy command allocator")?;
+            .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+            .with_context(|| format!("create {label} copy command allocator"))?;
         let list: ID3D12GraphicsCommandList = device
-            .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)
-            .context("create copy command list")?;
+            .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
+            .with_context(|| format!("create {label} copy command list"))?;
         Ok((allocator, list))
     }
 }
@@ -526,13 +603,14 @@ fn copy_dgpu_to_cross(
     fence_value: u64,
     fence: &ID3D12Fence,
 ) -> Result<()> {
-    let (_allocator, list) = command_list(device)?;
+    let (_allocator, list) = command_list(device, "dGPU")?;
     unsafe {
         for plane in 0..2u32 {
-            let dst = footprint_location(&slot.cross_dgpu, slot.footprints[plane as usize]);
+            let dst = footprint_location(&slot.stage_dgpu, slot.footprints[plane as usize]);
             let src = location(&slot.source12, plane);
             list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
         }
+        list.CopyBufferRegion(&slot.cross_dgpu, 0, &slot.stage_dgpu, 0, slot.stage_bytes);
         list.Close().context("close dGPU copy list")?;
         execute_list(queue, &list)?;
         queue

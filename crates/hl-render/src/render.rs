@@ -15,7 +15,7 @@ use crate::amf::{AmfEncoderSettings, AmfH264Encoder, AmfPreset};
 use crate::audio::{AAC_BITRATE, AUDIO_CHANNELS, AUDIO_SAMPLE_RATE, AudioTimeline};
 use crate::blend::{Blender, LutBinding};
 use crate::color::InputColorimetry;
-use crate::crossamf::CrossAmfEncoder;
+use crate::crossamf::{CrossAmfEncoder, CrossAmfEncoderInit};
 use crate::encoder::{AacEncoderSettings, Nv12Converter, Nv12Encoder, Nv12EncoderSettings};
 use crate::framestore::{FrameStore, YuvPixelFormat};
 use crate::gpu::Gpu;
@@ -147,6 +147,25 @@ pub(crate) fn render_inner(
         edit.project.output.fps = fps;
     }
 
+    // AMD loads part of its AMF encode driver stack according to the first
+    // D3D11 adapter initialized in the process.  When the experimental iGPU
+    // encoder is requested, create its AMF context/component before probing
+    // inputs or creating the rendering dGPU device; attach the cross-adapter
+    // copy machinery to the dGPU later.
+    let mut early_cross_encoder = if matches!(options.encoder_adapter, EncoderAdapter::Igpu)
+        && !matches!(options.video_encoder_backend, VideoEncoderBackend::Mf)
+        && amf_unsupported_reason(&edit.project.output).is_none()
+        && !options.amf_force_init_failure
+    {
+        let settings = amf_encoder_settings(&edit.project.output, options);
+        Some(
+            CrossAmfEncoderInit::new(temp_output_path, settings)
+                .map_err(|error| format!("{error:#}")),
+        )
+    } else {
+        None
+    };
+
     let base_dir = editlist_path
         .parent()
         .unwrap_or_else(|| Path::new("."))
@@ -245,6 +264,7 @@ pub(crate) fn render_inner(
         options,
         audio_timeline.is_some(),
         &mut warnings,
+        early_cross_encoder.take(),
     )?;
     let encoder_name = encoder.encoder_name();
     let mut total_frames = 0usize;
@@ -386,18 +406,8 @@ fn mf_render_encoder(
     ))
 }
 
-fn amf_render_encoder(
-    gpu: &Gpu,
-    output_path: &Path,
-    output: &OutputSettings,
-    options: &RenderOptions,
-    has_audio: bool,
-    warnings: &mut Vec<String>,
-) -> Result<RenderVideoEncoder> {
-    if options.amf_force_init_failure {
-        bail!("forced AMF encoder initialization failure");
-    }
-    let settings = AmfEncoderSettings {
+fn amf_encoder_settings(output: &OutputSettings, options: &RenderOptions) -> AmfEncoderSettings {
+    AmfEncoderSettings {
         width: output.width,
         height: output.height,
         fps_num: output.fps.num,
@@ -405,16 +415,44 @@ fn amf_render_encoder(
         bitrate: output.bitrate,
         preset: options.amf_preset,
         queue_depth: options.amf_queue_depth,
-    };
+    }
+}
+
+fn amf_render_encoder(
+    gpu: &Gpu,
+    output_path: &Path,
+    output: &OutputSettings,
+    options: &RenderOptions,
+    has_audio: bool,
+    warnings: &mut Vec<String>,
+    early_cross_encoder: Option<Result<CrossAmfEncoderInit, String>>,
+) -> Result<RenderVideoEncoder> {
+    if options.amf_force_init_failure {
+        bail!("forced AMF encoder initialization failure");
+    }
+    let settings = amf_encoder_settings(output, options);
     let video = if matches!(options.encoder_adapter, EncoderAdapter::Igpu) {
-        match CrossAmfEncoder::new(gpu, output_path, settings.clone()) {
-            Ok(encoder) => AmfVideoEncoder::Cross(encoder),
-            Err(error) => {
+        let cross = match early_cross_encoder {
+            Some(Ok(init)) => match init.attach_dgpu(gpu) {
+                Ok(encoder) => Some(encoder),
+                Err(error) => {
+                    warnings.push(format!(
+                        "iGPU cross-adapter attach failed; using dGPU AMF encoding: {error:#}"
+                    ));
+                    None
+                }
+            },
+            Some(Err(error)) => {
                 warnings.push(format!(
-                    "iGPU cross-adapter encoder initialization failed; using dGPU AMF encoding: {error:#}"
+                    "early iGPU AMF initialization failed; using dGPU AMF encoding: {error}"
                 ));
-                AmfVideoEncoder::Direct(AmfH264Encoder::new(gpu, output_path, settings)?)
+                None
             }
+            None => None,
+        };
+        match cross {
+            Some(encoder) => AmfVideoEncoder::Cross(encoder),
+            None => AmfVideoEncoder::Direct(AmfH264Encoder::new(gpu, output_path, settings)?),
         }
     } else {
         AmfVideoEncoder::Direct(AmfH264Encoder::new(gpu, output_path, settings)?)
@@ -441,6 +479,7 @@ fn amf_render_encoder(
     })))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn create_render_encoder(
     gpu: &Gpu,
     output_path: &Path,
@@ -449,6 +488,7 @@ fn create_render_encoder(
     options: &RenderOptions,
     has_audio: bool,
     warnings: &mut Vec<String>,
+    early_cross_encoder: Option<Result<CrossAmfEncoderInit, String>>,
 ) -> Result<RenderVideoEncoder> {
     match options.video_encoder_backend {
         VideoEncoderBackend::Mf => {
@@ -458,7 +498,15 @@ fn create_render_encoder(
             if let Some(reason) = amf_unsupported_reason(output) {
                 bail!("direct AMF encoder cannot be used: {reason}");
             }
-            amf_render_encoder(gpu, output_path, output, options, has_audio, warnings)
+            amf_render_encoder(
+                gpu,
+                output_path,
+                output,
+                options,
+                has_audio,
+                warnings,
+                early_cross_encoder,
+            )
         }
         VideoEncoderBackend::Auto => {
             if let Some(reason) = amf_unsupported_reason(output) {
@@ -467,7 +515,15 @@ fn create_render_encoder(
                 ));
                 return mf_render_encoder(gpu, output_path, output, video_settings, has_audio);
             }
-            match amf_render_encoder(gpu, output_path, output, options, has_audio, warnings) {
+            match amf_render_encoder(
+                gpu,
+                output_path,
+                output,
+                options,
+                has_audio,
+                warnings,
+                early_cross_encoder,
+            ) {
                 Ok(encoder) => Ok(encoder),
                 Err(error) => {
                     warnings.push(format!(
