@@ -23,7 +23,7 @@ Phase 4 として、キーフレーム境界限定のスマートレンダリン
   - `ctts` v0/v1、audio interleave、複数 H.264 sample description に対応する
   - 非キーフレーム開始、非 no-op edit list、開かれた presentation range などは fail-closed に拒否する
 - 全区間がコピー可なら再エンコードせずに連結する。混在時は再エンコード区間だけ通常 renderer で書き、コピー区間と packet concatenation する
-- 混在時は platform encoder の H.264/HEVC parameter set を probe し、コピー元と一致しない場合でも **複数 sample description と independent segment 先頭への parameter set 挿入**で表現する。mux・全デコード検証に失敗した場合だけ、全体を通常の全再エンコードへ自動で落とす
+- 混在時は smart render 用の MF platform encoder の H.264/HEVC parameter set を probe し、コピー元と一致しない場合でも **複数 sample description と independent segment 先頭への parameter set 挿入**で表現する。mux・全デコード検証に失敗した場合だけ、全体を通常の全再エンコードへ自動で落とす。2026-11-28 以降、smart render の再エンコード piece に AMF 直結は使わない（末尾の追記）
 - 連結後は ffprobe で video packet 数・duration・音声ストリーム有無を検査する。複数 sample description は MP4 として有効だが、ClipTrim の `sample_table` は無劣化検証を fail-closed にするため複数 `stsd` entry を拒否する。その制限を緩めず、hl-render 側では ffprobe による検査に分けた
 
 ### 3. HW + CPU エンコードの並列化
@@ -189,7 +189,7 @@ GOP の途中で始まる/終わる無加工カットについて、両端の pa
 - B-frame reordering のある source の copy/bridge は下の同日追記で実装した。残る制限は reference picture list を parse していない保守的判定と、nonzero `media_time` video edit list の拒否である
 - 音声は 2026-11-30 追記の条件では AAC packet copy になった。music bed や混在再エンコードを含む場合は連続 AAC 再エンコードへ fallback する
 - `prepare_audio` は 2026-11-30 追記で必要範囲だけ decode する。連続 AAC fallback を使う混在条件でも全長 decode はしない
-- 複数 `stsd` entry を ClipTrim `sample_table` が読めない制限は残る。今回は仕様どおり複数 description を使ったため、ffmpeg 系の全デコードを強検証代わりにしている
+- 複数 `stsd` entry を ClipTrim `sample_table` が読めない制限自体は残る。ただし MF 素材へ MF bridge を使う既定経路では単一 description になり再入力できる。x264 など parameter set が一致しない入力や parallel 出力では複数 description になるため、ffmpeg 系の全デコードを強検証代わりにしている
 
 
 ## 2026-11-30 追記: GOP bridge 音声の AAC packet copy
@@ -212,7 +212,7 @@ smart render では、全 clip が packet copy または GOP bridge で構成で
 ### 残作業・制限（GOP bridge、更新）
 
 - 追加 music bed や speed/Blend を含む混在タイムラインでは音声を再エンコードする。copy span と reencode span を継ぐ audio junction は未実装
-- 複数 `stsd` entry を ClipTrim `sample_table` が読めない制限は残る。今回は仕様どおり複数 description を使ったため、ffmpeg 系の全デコードを強検証代わりにしている
+- 複数 `stsd` entry を ClipTrim `sample_table` が読めない制限自体は残る。ただし MF 素材へ MF bridge を使う既定経路では単一 description になり再入力できる。x264 など parameter set が一致しない入力や parallel 出力では複数 description になるため、ffmpeg 系の全デコードを強検証代わりにしている
 
 ## 2026-11-30 追記: B フレーム並べ替え素材の packet copy
 
@@ -245,3 +245,19 @@ MF の HW/software encoder には B フレーム数やオープン GOP を指定
 - 実ビットストリームの reference picture list は parse していない。copy end の安全性は stss/sync sample と timestamp permutation の aligned boundary による保守的判定で、valid な H.264/HEVC の decode-order 参照規則を前提にする
 - ffmpeg が通常書く nonzero `media_time` の video edit list は引き続き packet copy 入力として拒否する。試験は `negative_cts_offsets` で no-op edit list の素材を作り、ctts v1 の負 offset を通した
 - MF encoder 側の出力 GOP は従来どおり B フレームなしなので、bridge piece は B フレームを含まない。無劣化で保持されるのは source から copy した span だけである
+
+
+## 2026-11-28 追記: smart render の再エンコード片は MF に戻す
+
+### 原因と決定
+
+81e3164 で全体書き出しの H.264 既定を AMF 直結（`--encoder auto`）にしたとき、smart render の子レンダーも同じ `RenderOptions::video_encoder_backend` を引き継いでいた。そのため GOP bridge や copy 区間と連結される再エンコード piece が AMF で書かれ、MF で作られた素材と SPS/PPS が合わず、出力が複数 sample description になった。MP4 としては合法でも、ClipTrim の fail-closed `sample_table` は複数 `stsd` entry を読めないため、その出力を再入力できなかった。従来の試験は smart render 側だけ MF に固定していたため、実動作との差を見逃していた。
+
+利用者の決定は次のとおり: **全体を再エンコードする書き出しは AMF（auto）のまま、smart render の bridge / copy 区間と連結される再エンコード片は MF を既定にする**。現時点では smart render 側に override はない。利用者が明示的に `--encoder amf` を指定した場合も smart render 内の piece だけは MF に固定し、`smart render re-encode pieces use Media Foundation...` の警告をレポートへ残す。全体再エンコードへの fallback や `smartRender` を使わない書き出しでは、指定どおり AMF を使う。
+
+### 実装と試験
+
+- `render_child_edit` では、smart render 用の子 `RenderOptions` を作る時点で `video_encoder_backend` を `Mf` に差し替える。MF hardware / MF software のどちらを使うかは従来どおりで、1 フレーム probe した parameter set が素材と一致する方を優先する。一致しない場合は複数 sample description を許す従来の安全側 fallback も残る
+- `render_smart` の試験用 MF 固定を外し、`RenderOptions::default()`（全体 encoder は `auto`）のままにした。MF 合成素材の copy+reencode と GOP bridge では、出力 video track の `stsd` entry が 1 件で、ClipTrim `sample_table::try_read` が成功することを確認する
+- `--encoder amf` 相当の `VideoEncoderBackend::Amf` を指定した場合でも smart render piece が MF に固定され、警告が出ることを確認する試験を追加した
+- 全体再エンコードでは `render_amf` の既存試験どおり、既定 `auto` で AMF `transcoding-speed` が選ばれる。今回の変更は smart render の子レンダーだけに限定し、parallel encode と全体再エンコードの backend 選択は変えていない

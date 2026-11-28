@@ -70,8 +70,11 @@ pub struct RenderOptions {
     /// resolve the hl-render binary automatically.
     #[doc(hidden)]
     pub parallel_child_exe: Option<PathBuf>,
-    /// Video encoder implementation. `auto` prefers direct AMF for supported
-    /// hardware H.264 output and falls back to Media Foundation.
+    /// Video encoder implementation for full re-encode output. `auto` prefers
+    /// direct AMF for supported hardware H.264 output and falls back to Media
+    /// Foundation. Smart-render child pieces do not inherit this selection;
+    /// they use Media Foundation so copied segments can keep one sample
+    /// description.
     #[serde(default)]
     pub video_encoder_backend: VideoEncoderBackend,
     #[serde(default = "default_amf_queue_depth")]

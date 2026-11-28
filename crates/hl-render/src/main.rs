@@ -30,7 +30,8 @@ struct Args {
     /// Number of timeline segments used with --parallel-encode.
     #[arg(long, default_value_t = 2)]
     parallel_segments: usize,
-    /// Video encoder implementation: auto (default), amf, or mf.
+    /// Video encoder implementation for full re-encode output: auto (default), amf, or mf.
+    /// Smart-render bridge/reencode pieces always use Media Foundation.
     #[arg(long = "encoder", alias = "encoder-backend", default_value = "auto")]
     encoder: String,
     /// AMF usage/quality combination: transcoding-balanced, transcoding-speed, or lowlatency-speed.

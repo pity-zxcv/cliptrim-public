@@ -17,7 +17,9 @@ use crate::packetmux::{
     PacketAudioCopySegment, PacketCopySegment, PacketMuxInput, VideoParameterSets,
     mux_copy_segments, mux_copy_segments_with_audio, validate_packet_output,
 };
-use crate::render_types::{RenderOptions, RenderReport, SerialRenderFn, clip_output_frame_count};
+use crate::render_types::{
+    RenderOptions, RenderReport, SerialRenderFn, VideoEncoderBackend, clip_output_frame_count,
+};
 
 pub(crate) enum SmartRenderOutcome {
     Rendered(Box<RenderReport>),
@@ -196,12 +198,19 @@ fn smart_render_inner(request: &SmartRenderRequest<'_>, work_dir: &Path) -> Resu
     let mut segments = Vec::new();
     let mut rendered_reports = Vec::new();
     let mut warnings = Vec::new();
+    if options.video_encoder_backend == VideoEncoderBackend::Amf
+        && evaluation.clips.iter().any(|decision| !decision.copy)
+    {
+        warnings.push(
+            "smart render re-encode pieces use Media Foundation; the direct AMF encoder setting applies to full re-encode output".to_string(),
+        );
+    }
     let mut rendered_any = false;
     let mut copied_audio_segments = Vec::new();
 
-    // Probe both encoder implementations before rendering bridge pieces. When
-    // one of them happens to produce parameter sets identical to the source,
-    // prefer that single-description output; otherwise the preferred encoder is
+    // Probe both Media Foundation encoder implementations before rendering
+    // bridge pieces. When one of them produces parameter sets identical to
+    // the source, prefer that single-description output; otherwise the preferred encoder is
     // used and the mux carries/injects the differing parameter sets explicitly.
     let hardware_parameters =
         probe_reencode_parameters(&gpu, edit, work_dir, EncoderKind::Hardware)
@@ -646,6 +655,11 @@ fn render_child_edit(
         serde_json::to_string_pretty(&serialized_edit)?,
     )?;
     let mut child_options = options.clone();
+    // Smart-render pieces are concatenated with compressed source packets.
+    // Keep them on Media Foundation independently of the full-render backend:
+    // AMF's SPS/PPS differ from MF-encoded sources and produce multiple sample
+    // descriptions that ClipTrim's sample_table reader rejects.
+    child_options.video_encoder_backend = VideoEncoderBackend::Mf;
     child_options.parallel_encode = false;
     child_options.frames_png_dir = None;
     rendered_reports.push(serial_render(

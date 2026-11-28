@@ -34,15 +34,10 @@ fn test_dir(name: &str) -> PathBuf {
     dir
 }
 
-// 入力素材は MF (Nv12Encoder) で書き出している。コピー系の検証は sample table を
-// 読めること（単一 sample description）を前提にするので、再エンコード側も MF に固定する。
-// 既定の auto では AMF になり、パラメータ集合の違いで複数 sample description になり、
-// cliptrim-media の sample table リーダーが fail-closed で読めなくなる。
-fn mf_options() -> RenderOptions {
-    RenderOptions {
-        video_encoder_backend: VideoEncoderBackend::Mf,
-        ..RenderOptions::default()
-    }
+// 入力素材は MF (Nv12Encoder) で書き出している。smart render の再エンコード片は
+// 本番既定でも MF を使うので、試験も全体エンコーダー既定 (auto) のままにする。
+fn default_options() -> RenderOptions {
+    RenderOptions::default()
 }
 
 fn clip(id: &str, start: i64, duration: i64, synthesis: FrameSynthesis) -> Clip {
@@ -150,6 +145,29 @@ fn write_edit(edit: &EditList, dir: &Path) -> PathBuf {
     path
 }
 
+fn video_sample_description_count(path: &Path) -> usize {
+    let header = cliptrim_media::native::mp4::read_header(path).unwrap();
+    header
+        .moov
+        .trak_boxes
+        .iter()
+        .find(|trak| cliptrim_media::native::mp4::handler_type(trak) == *b"vide")
+        .map(|trak| trak.mdia_box.minf_box.stbl_box.stsd_box.entries.len())
+        .unwrap_or(0)
+}
+
+fn assert_single_description_sample_table_input(path: &Path) {
+    assert_eq!(
+        video_sample_description_count(path),
+        1,
+        "smart output should have one video sample description"
+    );
+    assert!(
+        sample_table::try_read(&path.to_string_lossy()).is_some(),
+        "ClipTrim sample_table must accept the smart output as a re-input"
+    );
+}
+
 #[test]
 fn smart_render_copies_keyframe_aligned_unprocessed_clips_byte_for_byte() {
     let _guard = gpu_test_lock().lock().unwrap();
@@ -174,7 +192,7 @@ fn smart_render_copies_keyframe_aligned_unprocessed_clips_byte_for_byte() {
         &output,
         &RenderOptions {
             output_size_override: Some((320, 192)),
-            ..mf_options()
+            ..default_options()
         },
     )
     .unwrap();
@@ -225,7 +243,7 @@ fn smart_render_full_range_copy_preserves_audio_packets_byte_for_byte() {
         &output,
         &RenderOptions {
             output_size_override: Some((320, 192)),
-            ..mf_options()
+            ..default_options()
         },
     )
     .unwrap();
@@ -266,7 +284,7 @@ fn smart_render_mixes_compatible_copy_and_reencoded_segments() {
     );
     let edit_path = write_edit(&edit, &dir);
     let output = dir.join("mixed.mp4");
-    let report = render_editlist(&edit_path, &output, &mf_options()).unwrap();
+    let report = render_editlist(&edit_path, &output, &default_options()).unwrap();
     assert_eq!(report.encoder_name, "smart-copy+reencode");
     let evaluation = report.smart_render.unwrap();
     assert_eq!(evaluation.copy_clips, 1);
@@ -277,6 +295,7 @@ fn smart_render_mixes_compatible_copy_and_reencoded_segments() {
     let source_video = source_table.video_tracks()[0].clone();
     let output_video = output_table.video_tracks()[0].clone();
     assert_eq!(output_video.sample_count(), 60);
+    assert_single_description_sample_table_input(&output);
     for ordinal in 0..30 {
         let source = source_video.sample_at(ordinal);
         let copied = output_video.sample_at(ordinal);
@@ -287,6 +306,47 @@ fn smart_render_mixes_compatible_copy_and_reencoded_segments() {
             "copied sample {ordinal} payload"
         );
     }
+}
+
+#[test]
+fn explicit_amf_encoder_keeps_smart_reencode_pieces_on_mf() {
+    let _guard = gpu_test_lock().lock().unwrap();
+    let dir = test_dir("smart-explicit-amf");
+    let input = dir.join("input.mp4");
+    write_keyframed_input(&input, 320, 192, 30, 2);
+    let edit = editlist(
+        &input,
+        320,
+        192,
+        60.0,
+        60,
+        vec![
+            clip("copy", 0, 30, FrameSynthesis::Nearest),
+            clip("reencode", 30, 30, FrameSynthesis::Blend2),
+        ],
+    );
+    let edit_path = write_edit(&edit, &dir);
+    let output = dir.join("explicit-amf-smart.mp4");
+    let report = render_editlist(
+        &edit_path,
+        &output,
+        &RenderOptions {
+            output_size_override: Some((320, 192)),
+            video_encoder_backend: VideoEncoderBackend::Amf,
+            ..default_options()
+        },
+    )
+    .unwrap();
+    assert_eq!(report.encoder_name, "smart-copy+reencode");
+    assert_eq!(report.frames, 60);
+    assert!(
+        report.warnings.iter().any(|warning| {
+            warning.contains("smart render re-encode pieces use Media Foundation")
+        }),
+        "warnings: {:?}",
+        report.warnings
+    );
+    assert_single_description_sample_table_input(&output);
 }
 
 #[test]
@@ -310,7 +370,7 @@ fn fps_mismatched_240fps_material_is_correctly_not_copied() {
         &output,
         &RenderOptions {
             output_size_override: Some((320, 192)),
-            ..mf_options()
+            ..default_options()
         },
     )
     .unwrap();
@@ -372,7 +432,7 @@ fn mixed_render_uses_multiple_sample_descriptions_when_reencoded_sps_pps_differ(
     );
     let edit_path = write_edit(&edit, &dir);
     let output = dir.join("fallback.mp4");
-    let report = render_editlist(&edit_path, &output, &mf_options()).unwrap();
+    let report = render_editlist(&edit_path, &output, &default_options()).unwrap();
     // Different independently encoded parameter sets are represented as
     // multiple sample descriptions and re-injected at segment boundaries, so
     // this is no longer a reason to discard the copyable half of the clip.
@@ -645,7 +705,7 @@ fn assert_open_gop_bframe_bridge(dir_name: &str, hevc: bool) {
         &output,
         &RenderOptions {
             output_size_override: Some((320, 192)),
-            ..mf_options()
+            ..default_options()
         },
     )
     .unwrap();
@@ -749,7 +809,7 @@ fn assert_open_gop_bframe_bridge(dir_name: &str, hevc: bool) {
         &copy_only_output,
         &RenderOptions {
             output_size_override: Some((320, 192)),
-            ..mf_options()
+            ..default_options()
         },
     )
     .unwrap();
@@ -835,7 +895,7 @@ fn smart_render_gop_bridge_reencodes_only_partial_edge_gops() {
         &output,
         &RenderOptions {
             output_size_override: Some((320, 192)),
-            ..mf_options()
+            ..default_options()
         },
     )
     .unwrap();
@@ -845,6 +905,7 @@ fn smart_render_gop_bridge_reencodes_only_partial_edge_gops() {
         report.warnings
     );
     assert_eq!(report.frames, 150);
+    assert_single_description_sample_table_input(&output);
     let evaluation = report.smart_render.unwrap();
     assert!(evaluation.clips[0].bridge_possible);
     assert!((evaluation.clips[0].bridge_reencode_seconds - 1.5).abs() < 1e-6);
@@ -946,7 +1007,7 @@ fn smart_render_gop_bridge_keeps_continuous_aac_audio() {
         &output,
         &RenderOptions {
             output_size_override: Some((320, 192)),
-            ..mf_options()
+            ..default_options()
         },
     )
     .unwrap();
@@ -1035,7 +1096,7 @@ fn smart_render_gop_bridge_supports_hevc_packets() {
         &output,
         &RenderOptions {
             output_size_override: Some((320, 192)),
-            ..mf_options()
+            ..default_options()
         },
     )
     .unwrap();
@@ -1090,7 +1151,7 @@ fn smart_render_gop_bridge_supports_mf_software_h264() {
         &output,
         &RenderOptions {
             output_size_override: Some((320, 192)),
-            ..mf_options()
+            ..default_options()
         },
     )
     .unwrap();
