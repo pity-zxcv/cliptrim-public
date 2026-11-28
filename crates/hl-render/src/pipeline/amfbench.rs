@@ -12,11 +12,13 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 
 use crate::amf::{AmfEncoderSettings, AmfH264Encoder, AmfPreset};
 use crate::encoder::{Nv12Encoder, Nv12EncoderSettings};
-use crate::gpu::Gpu;
+use crate::gpu::{AdapterSelection, Gpu};
 
 #[derive(Clone, Debug, Serialize)]
 pub struct EncodeOnlyReport {
     pub backend: String,
+    pub adapter_name: String,
+    pub adapter_luid: String,
     pub width: u32,
     pub height: u32,
     pub fps: u32,
@@ -48,8 +50,9 @@ pub fn run_encode_only(
     bitrate: u32,
     queue_depth: usize,
     output: &Path,
+    adapter: AdapterSelection,
 ) -> Result<EncodeOnlyReport> {
-    let gpu = Gpu::create()?;
+    let gpu = Gpu::create_with_adapter(adapter)?;
     let textures = make_synthetic_textures(&gpu, width, height, 16)?;
     if output.exists() {
         std::fs::remove_file(output)?;
@@ -109,6 +112,11 @@ pub fn run_encode_only(
         } else {
             backend.to_string()
         },
+        adapter_name: gpu.adapter_name.clone(),
+        adapter_luid: format!(
+            "0x{:08x}/0x{:08x}",
+            gpu.adapter_luid.HighPart as u32, gpu.adapter_luid.LowPart
+        ),
         width,
         height,
         fps,

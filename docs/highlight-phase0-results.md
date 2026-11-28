@@ -157,8 +157,9 @@ AMF 側の実効設定は readback で確認した。`usage=Transcoding`、`qual
 
 **判定: 不合格。** 1080p60 は MF より約 17% 速いが 3.0x に届かず、20.0 秒を切れなかった。1440p60 は MF より約 26% 速い 2.496x。正式 run の PDH では video codec unified が MF 1080p 86.96%、AMF 1080p 87.13%、MF 1440p 88.18%、AMF 1440p 87.82%（平均。ピーク 95〜100%）だった。3D は 3〜5%、copy は 1% 未満。AMF の app queue blocked は 1080p で約 14.1〜14.3 秒、1440pで約 18.4〜18.5 秒あり、encoder 投入側は unified VCN の処理待ちで止まっている。残りのボトルネックは AMF API や mux ではなく、240 fps HEVC decode と 60 fps H.264 encode が同じ VCN を分け合う点である。
 
-画質は MF 出力と AMF 出力の同じ frame を PNG で比較した。frame 600/1200 の PSNR は 1080pで 39.33/39.52 dB、1440pで 38.79/39.06 dB、SSIM はそれぞれ 0.981822/0.985211、0.978386/0.982719。目視でも色ずれ・帯域化・顕著な block 差はない。比較 PNG と metric は `%LOCALAPPDATA%\ClipTrim-dev-artifactsmf-direct\quality`、raw report は `...mf-direct
-un2mf-bench-report.json` と `...mf-directinalmf-bench-report.json` にある。
+画質は MF 出力と AMF 出力の同じ frame を PNG で比較した。frame 600/1200 の PSNR は 1080pで 39.33/39.52 dB、1440pで 38.79/39.06 dB、SSIM はそれぞれ 0.981822/0.985211、0.978386/0.982719。目視でも色ずれ・帯域化・顕著な block 差はない。比較 PNG と metric は `%LOCALAPPDATA%\ClipTrim-dev-artifacts\amf-direct\quality`、raw report は `...\amf-direct
+un2\amf-bench-report.json` と `...\amf-direct
+inal\amf-bench-report.json` にある。
 
 ## 追測定（60 秒窓・レート制御修正・CPU encode・Vegas 比較）
 
@@ -212,3 +213,27 @@ HW encode の producer/consumer 化（decode+blend 側と encoder worker を bou
 最速 end-to-end は **H.264 HW sync 1080p60 の 2.58x**、native 1440p60 は **H.264 HW sync の 2.15x** である。厳密な「数倍」基準では不合格だが、Vegas 比では native 1440p で **約 5.2–5.9 倍**、1080p でも約 7 倍と大きい。したがって「Vegas より速いハイライト書き出し」を作る動機は成立する一方、Phase 0 の目標を数倍速のままにするなら設計見直しが必要である。
 
 設計上の対策は次のとおりである。HW encode では unified video engine が支配的なので、直接 MFT 化や細かい pipeline よりも、encoder 負荷を減らす・1080p を使う・segment ごとに複数 encoder へ並列化する・必要なら CPU encoder を併用する方が効く。CPU encoder は low-latency を外せば HW に近い 2.0–2.2x まで来るが、MF SinkWriter 経路では CPU をまだ 2–3 コア程度しか使えず、単独で HW 1080p を超えなかった。decode を間引くと 4tap frame blend の時間密度と見た目が変わるため、同じハイライト品質を保つ設計では間引けない。readback 経路は 1.35x で最悪なので、D3D11 texture のまま流す方針自体は維持すべきである。
+
+## iGPU AMF 単体と cross-adapter 検討（2026-11-28、hl-q4）
+
+`hl-phase0 --encode-only amf --adapter integrated|discrete` を追加し、エンコード入力は事前生成した動きのある NV12 texture、H.264 36Mbps CBR・60fps・600 frame・AMF transcoding+speed・queue depth 8で測った。対象 iGPU は Ryzen 9 9900X 内蔵の `AMD Radeon(TM) Graphics`（LUID low `0x000148d9`）、dGPU control は RX 9070 XT。raw report は `%LOCALAPPDATA%\ClipTrim-dev-artifacts\hl-q4-igpu-amf\matrix\`。
+
+| adapter | 解像度 | fps（3 run） | 平均 fps | 平均実時間倍率 |
+|---|---|---:|---:|---:|
+| iGPU | 2560x1440 | 193.2 / 189.2 / 180.4 | **187.6** | **3.13x** |
+| iGPU | 1920x1080 | 247.0 / 320.8 / 316.5 | **294.7** | **4.91x** |
+| dGPU control | 2560x1440 | 292.9 / 311.5 / 298.6 | 301.0 | 5.02x |
+| dGPU control | 1920x1080 | 423.3 / 451.0 / 247.8 | 374.1 | 6.23x |
+
+判定: **1440p は実装継続条件の 200fps 未満なので SHARED_CROSS_ADAPTER 経路は実装しない**。1080p は 200fps を超えたが、プロジェクトの継続基準である 1440p60 では平均 187.6fps、最悪 run は 180.4fps だった。187.6fps は 60fps 出力の 3.13x で現行 end-to-end より高い一方、依頼の明示条件では 200fps 以上のみ実装、180fps 以下は打ち切りであり、180–200fps は明示されていない。今回は最悪 run が 180fps 近く、GPU間転送・同期・decode 同時実行を足すと 200fps 条件を安定して満たさないと判断し、実装しない側に倒した。この判断は閾値ルールの解釈であり、iGPU offload の理論上の上限を否定するものではない。なお測定中は別プロセスの GPU 負荷があり、dGPU control の 1080p 3 run 目にも大きな外れが出ている。
+
+dGPU 側の copy 削減も再確認した。decoder output は MF decoder 所有の NV12 texture array slice で、Phase 0 の slice SRV 作成は失敗し `direct_inputs=0` のままだった。decoder が surface を所有するためアプリ側は shader-resource bind flag を選べず、直接 SRV 化はこの構成では成立しない。ただし中間 NV12/atlas への `CopySubresourceRegion` は既存 PDH で copy engine 0〜2%程度、3D engine も数%で、end-to-end を支配していない。NV12 変換先の reuse も試作したが、AMF input の非同期保持に対する完了同期が必要なうえ、削減できるのは VCN 外の小さい負荷だけなので既定化せず取り下げた。
+
+同じ 60 秒窓・同素材・3 run で AMF 直結の control を再測した。測定中は別 worker の `hl_audio_eval` や Minecraft が GPU を使っており、外れ run を含むが、中央値は既存 baseline を再現している。production 経路には変更を入れていないので、採用後の before/after 差はない。
+
+| 解像度 | 既存 baseline | hl-q4 control 3 run | 中央値 |
+|---|---:|---:|---:|
+| 2560x1440 60fps | 2.50x | 1.839x / 2.465x / 2.570x | **2.465x** |
+| 1920x1080 60fps | 2.88x | 2.894x / 2.934x / 1.948x | **2.894x** |
+
+したがって今回の高速化差分は **0%（変更なし）** である。安定して速い経路は見つからず、既定の AMF 直結を維持する。raw measurement は `%LOCALAPPDATA%\ClipTrim-dev-artifacts\hl-q4-e2e\before-*run*.result.json` に保存した。

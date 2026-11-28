@@ -11,7 +11,7 @@
 > （エンコード単体は MF の約 2.1 倍速、画質差は PSNR 約 39dB・SSIM 0.98 前後）。利用者が「1440p60 で 2.5 倍なら十分」と判断し、
 > **基準を「1440p60 で実時間 2.5 倍以上（AMF 直結）」に改めて再開**した。参考: Vegas Pro 2026 は同条件で 0.33〜0.41x。
 > 頭打ちは RX 9070 XT の映像エンジン（VCN 5.0 が 1 基、デコードとエンコードで共有）。さらに速くする候補は
-> `docs/research/gpu-3x-codex.md` の案 2（録画に HEVC の時間階層）と案 3（iGPU の VCN でエンコード）。
+> `docs/research/gpu-3x-codex.md` の案 2（録画に HEVC の時間階層）と案 3（iGPU の VCN でエンコード）。案 3 は 2026-11-28 の encode-only 実測で iGPU 1440p60 H.264 が平均 187.6fps（3 run 180.4–193.2fps）にとどまり、実装継続条件の 200fps 未満だったため cross-adapter encode は見送った。180–200fps は依頼上未規定なので、利用者が許容するなら別判断もあり得る。
 > 撤退中に未完だった細目: 再生プレビューの AV 同期の最大値（scanout 基準で最大 1.2 frame）、命中音の再現率（P0.63/R0.24）。
 > 実験ブランチ: `pity-zxcv/hl-z3`（iGPU）、`pity-zxcv/hl-z1`（scanout 計測）。
 
@@ -280,7 +280,7 @@ eguiは毎フレーム描き直す即時モードで、待機中の軽さで劣�
   同じ 60 秒を Vegas Pro 2026(Smart Resample・H.264)で書き出すと 0.33〜0.41x で、**1440p 同士で約 5.2〜5.9 倍、1080p で約 7 倍速い**。
   **判定(2026-11-28 利用者の決定)**: MF エンコードでは 3 倍に届かず一度撤退。AMF 直結で 1440p60 2.50x / 1080p60 2.88x となり、
   利用者が「1440p60 で 2.5 倍なら十分」として基準を改め、継続。詳細は冒頭の状態欄と highlight-phase0-results.md の「AMF 直結」節。
-  ボトルネックは映像エンジンの共有なので、HW と CPU のエンコード並列化は Phase 1 の性能作業で試す
+  ボトルネックは映像エンジンの共有なので、HW と CPU のエンコード並列化は Phase 1 の性能作業で試す。2026-11-28 の再測では copy engine 0–2%・3D 数%に対し video engine が支配的で、decoder output copy や NV12 変換 surface 確保の削減は end-to-end の高速化に効かないことを確認した
 - **Phase 1**: まず **EditList の JSON スキーマ**を決める(GUIとMCPが同じデータを編集する構造の要)。
   その上でヘッドレスレンダリングエンジン(JSON EditList→動画)。timeMap+フレームブレンディング(blend2 → windowed)含む。
   補間(動き推定)は Phase 1 の後半か Phase 2 と並行。
