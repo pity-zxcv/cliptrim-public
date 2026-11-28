@@ -15,6 +15,7 @@ use crate::amf::{AmfEncoderSettings, AmfH264Encoder, AmfPreset};
 use crate::audio::{AAC_BITRATE, AUDIO_CHANNELS, AUDIO_SAMPLE_RATE, AudioTimeline};
 use crate::blend::{Blender, LutBinding};
 use crate::color::InputColorimetry;
+use crate::crossamf::CrossAmfEncoder;
 use crate::encoder::{AacEncoderSettings, Nv12Converter, Nv12Encoder, Nv12EncoderSettings};
 use crate::framestore::{FrameStore, YuvPixelFormat};
 use crate::gpu::Gpu;
@@ -29,7 +30,8 @@ pub mod synthetic;
 
 pub(crate) use crate::render_types::clip_output_frame_count;
 pub use crate::render_types::{
-    ParallelRenderReport, RenderOptions, RenderProgressCallback, RenderReport, VideoEncoderBackend,
+    EncoderAdapter, ParallelRenderReport, RenderOptions, RenderProgressCallback, RenderReport,
+    VideoEncoderBackend,
 };
 
 pub fn render_editlist(
@@ -390,23 +392,33 @@ fn amf_render_encoder(
     output: &OutputSettings,
     options: &RenderOptions,
     has_audio: bool,
+    warnings: &mut Vec<String>,
 ) -> Result<RenderVideoEncoder> {
     if options.amf_force_init_failure {
         bail!("forced AMF encoder initialization failure");
     }
-    let video = AmfH264Encoder::new(
-        gpu,
-        output_path,
-        AmfEncoderSettings {
-            width: output.width,
-            height: output.height,
-            fps_num: output.fps.num,
-            fps_den: output.fps.den,
-            bitrate: output.bitrate,
-            preset: options.amf_preset,
-            queue_depth: options.amf_queue_depth,
-        },
-    )?;
+    let settings = AmfEncoderSettings {
+        width: output.width,
+        height: output.height,
+        fps_num: output.fps.num,
+        fps_den: output.fps.den,
+        bitrate: output.bitrate,
+        preset: options.amf_preset,
+        queue_depth: options.amf_queue_depth,
+    };
+    let video = if matches!(options.encoder_adapter, EncoderAdapter::Igpu) {
+        match CrossAmfEncoder::new(gpu, output_path, settings.clone()) {
+            Ok(encoder) => AmfVideoEncoder::Cross(encoder),
+            Err(error) => {
+                warnings.push(format!(
+                    "iGPU cross-adapter encoder initialization failed; using dGPU AMF encoding: {error:#}"
+                ));
+                AmfVideoEncoder::Direct(AmfH264Encoder::new(gpu, output_path, settings)?)
+            }
+        }
+    } else {
+        AmfVideoEncoder::Direct(AmfH264Encoder::new(gpu, output_path, settings)?)
+    };
     let audio_path = amf_auxiliary_path(output_path, "amf-audio");
     let audio = if has_audio {
         Some(crate::encoder::AacEncoder::new(
@@ -446,7 +458,7 @@ fn create_render_encoder(
             if let Some(reason) = amf_unsupported_reason(output) {
                 bail!("direct AMF encoder cannot be used: {reason}");
             }
-            amf_render_encoder(gpu, output_path, output, options, has_audio)
+            amf_render_encoder(gpu, output_path, output, options, has_audio, warnings)
         }
         VideoEncoderBackend::Auto => {
             if let Some(reason) = amf_unsupported_reason(output) {
@@ -455,7 +467,7 @@ fn create_render_encoder(
                 ));
                 return mf_render_encoder(gpu, output_path, output, video_settings, has_audio);
             }
-            match amf_render_encoder(gpu, output_path, output, options, has_audio) {
+            match amf_render_encoder(gpu, output_path, output, options, has_audio, warnings) {
                 Ok(encoder) => Ok(encoder),
                 Err(error) => {
                     warnings.push(format!(
@@ -478,8 +490,33 @@ fn amf_auxiliary_path(output_path: &Path, suffix: &str) -> PathBuf {
     output_path.with_file_name(format!("{stem}.{suffix}.mp4"))
 }
 
+enum AmfVideoEncoder {
+    Direct(AmfH264Encoder),
+    Cross(CrossAmfEncoder),
+}
+
+impl AmfVideoEncoder {
+    fn is_cross(&self) -> bool {
+        matches!(self, Self::Cross(_))
+    }
+
+    fn write_frame(&mut self, texture: &ID3D11Texture2D) -> Result<()> {
+        match self {
+            Self::Direct(encoder) => encoder.write_frame(texture),
+            Self::Cross(encoder) => encoder.write_frame(texture),
+        }
+    }
+
+    fn finalize(self) -> Result<(usize, crate::amf::AmfEncoderStats)> {
+        match self {
+            Self::Direct(encoder) => encoder.finalize(),
+            Self::Cross(encoder) => encoder.finalize(),
+        }
+    }
+}
+
 struct AmfRenderEncoder {
-    video: AmfH264Encoder,
+    video: AmfVideoEncoder,
     preset: AmfPreset,
     audio: Option<crate::encoder::AacEncoder>,
     output_path: PathBuf,
@@ -570,7 +607,13 @@ impl RenderVideoEncoder {
     fn encoder_name(&self) -> String {
         match self {
             Self::Mf(encoder) => encoder.encoder_name.clone(),
-            Self::Amf(encoder) => encoder.preset.label().to_string(),
+            Self::Amf(encoder) => {
+                if encoder.video.is_cross() {
+                    format!("{}_igpu_cross", encoder.preset.label())
+                } else {
+                    encoder.preset.label().to_string()
+                }
+            }
         }
     }
 

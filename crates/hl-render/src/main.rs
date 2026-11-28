@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::Parser;
 use hl_render::amf::AmfPreset;
-use hl_render::render::{RenderOptions, VideoEncoderBackend, render_editlist};
+use hl_render::render::{EncoderAdapter, RenderOptions, VideoEncoderBackend, render_editlist};
 
 #[derive(Parser)]
 #[command(about = "Render a highlight-editor JSON EditList headlessly")]
@@ -34,6 +34,9 @@ struct Args {
     /// Smart-render bridge/reencode pieces always use Media Foundation.
     #[arg(long = "encoder", alias = "encoder-backend", default_value = "auto")]
     encoder: String,
+    /// Adapter used for AMF encoding: auto/dgpu (stable) or igpu (experimental cross-adapter).
+    #[arg(long, default_value = "auto")]
+    encoder_adapter: String,
     /// AMF usage/quality combination: transcoding-balanced, transcoding-speed, or lowlatency-speed.
     #[arg(long, default_value = "transcoding-speed")]
     amf_preset: String,
@@ -74,6 +77,12 @@ fn main() -> Result<()> {
             other => anyhow::bail!("unknown AMF preset {other}"),
         };
         options.amf_queue_depth = args.amf_queue_depth;
+        options.encoder_adapter = match args.encoder_adapter.as_str() {
+            "auto" => EncoderAdapter::Auto,
+            "dgpu" => EncoderAdapter::Dgpu,
+            "igpu" => EncoderAdapter::Igpu,
+            other => anyhow::bail!("unknown encoder adapter {other}"),
+        };
     }
     let report = render_editlist(&args.editlist, &args.output, &options)?;
     println!("output: {}", report.output_path);

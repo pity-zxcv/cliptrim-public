@@ -237,3 +237,26 @@ dGPU 側の copy 削減も再確認した。decoder output は MF decoder 所有
 | 1920x1080 60fps | 2.88x | 2.894x / 2.934x / 1.948x | **2.894x** |
 
 したがって今回の高速化差分は **0%（変更なし）** である。安定して速い経路は見つからず、既定の AMF 直結を維持する。raw measurement は `%LOCALAPPDATA%\ClipTrim-dev-artifacts\hl-q4-e2e\before-*run*.result.json` に保存した。
+
+
+## SHARED_CROSS_ADAPTER 実装試行（2026-11-28、hl-q4 継続）
+
+利用者方針に従い、180–200fps 帯でも D3D12 cross-adapter 経路を試作した。`--encoder-adapter igpu` を追加し、dGPU 側 NV12 を NT-handle shared texture にコピーし、D3D12 copy queue で Y/UV 2 plane を `SHARED | SHARED_CROSS_ADAPTER` heap 上の buffer へ copy footprint どおりに転送、iGPU 側で iGPU-local NV12 texture へコピーして AMF に渡す設計を `hl-render` に実装した。CPU は画素を Map/copy せず、初版では D3D11 event query と D3D12 fence event による CPU wait で同期する。初期化に失敗した場合は従来の dGPU AMF へ fail-open する。
+
+試行で分かった driver 要件:
+
+- D3D11 の shared NV12 texture は `D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE` の両方が必要だった。`SHARED_NTHANDLE` だけでは `E_INVALIDARG`。
+- 少なくともこの AMD driver では shared NV12 に `D3D11_BIND_VIDEO_ENCODER` を付けると `E_INVALIDARG` になる。AMF は native DXGI surface として受け取るため、この bind flag なしで初期化自体は進む。
+- cross-adapter heap・fence の作成/共有には `GENERIC_ALL`、fence は `D3D12_FENCE_FLAG_SHARED | D3D12_FENCE_FLAG_SHARED_CROSS_ADAPTER` を使う。
+
+現在も未解決の blocker: production render 内で iGPU AMF component を作ると `AMF create H.264 encoder: CodecNotSupported` になる。一方、同時刻に `hl-phase0 --encode-only amf --adapter integrated` の単独 process では同じ iGPU（LUID low `0x000148d9`）で H.264 encoder を作成でき、60 frame smoke は 123.8fps で完走した。iGPU device より先に dGPU device / decoder / MF smart-render probe が存在する process 内では、AMD AMF が iGPU encoder component を作れない可能性が高い。AMF component を D3D12 device より先に作る順序へ変えても同じ失敗だったため、D3D12 干渉ではなく process 内 multi-adapter initialization 順序が疑わしい。次の候補は iGPU AMF encoder を dGPU `Gpu` 作成より前に初期化して render encoder に引き渡す、または iGPU encode を helper process に分離し NT handle/fence を process 間共有する。
+
+fail-open smoke（cross 初期化失敗後、dGPU AMF に戻ったもの。cross 測定ではない）:
+
+| run | output | realtime | encoder |
+| --- | --- | ---: | --- |
+| igpu2 fallback | 1080p60 | 2.453x | `amf-transcoding-speed` |
+| igpu3 fallback | 1080p60 | 2.490x | `amf-transcoding-speed` |
+| igpu4 fallback | 1080p60 | 2.734x | `amf-transcoding-speed` |
+
+したがって cross-adapter 経路の end-to-end 速度・画質・PSNR/SSIM は未測定で、既定化もしていない。raw artifact は `%LOCALAPPDATA%\ClipTrim-dev-artifacts\hl-q4-cross\smoke\`。

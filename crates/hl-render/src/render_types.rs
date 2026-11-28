@@ -46,6 +46,17 @@ pub enum VideoEncoderBackend {
     Amf,
 }
 
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum EncoderAdapter {
+    /// Use the rendering adapter for encoding. This is the stable production path.
+    #[default]
+    Auto,
+    Dgpu,
+    /// Experimental GPU-only cross-adapter transfer to the integrated GPU encoder.
+    Igpu,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RenderOptions {
     pub frames_png_dir: Option<PathBuf>,
@@ -85,6 +96,10 @@ pub struct RenderOptions {
     #[doc(hidden)]
     #[serde(default)]
     pub amf_force_init_failure: bool,
+    /// Experimental encode adapter selection. `igpu` uses the cross-adapter
+    /// copy path and falls back to the rendering adapter when unavailable.
+    #[serde(default)]
+    pub encoder_adapter: EncoderAdapter,
 }
 
 impl Default for RenderOptions {
@@ -102,6 +117,7 @@ impl Default for RenderOptions {
             amf_queue_depth: default_amf_queue_depth(),
             amf_preset: AmfPreset::TranscodingSpeed,
             amf_force_init_failure: false,
+            encoder_adapter: EncoderAdapter::Auto,
         }
     }
 }
