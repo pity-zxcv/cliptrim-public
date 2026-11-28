@@ -1,6 +1,6 @@
-//! 再生。実ファイルがあれば mpv を子 HWND に埋め込んで映し、無ければ模擬の再生（[`SimPlayer`]）が
-//! 同じ命令に従って位置を進める（画面側が合成のプレースホルダーを描く。FakeBackend の録画は
-//! 実ファイルが無い）。どちらでも Model は報告された位置で確認再生を進める。
+//! 再生。実録画は alhazen（既定）または mpv が映し、合成の映像（[`SimPlayer`]）は
+//! `--no-mpv` のデモ・試験だけに使う。実録画でエンジンを起動できない・開けない・
+//! 位置を取れないときは模擬時計へ退避せず、位置を None として確認再生へ返す。
 //!
 //! mpv の操作は R5 の `MpvPlaybackController`（`mpv.rs` が専用スレッドで呼ぶ）。
 //! ツールの場所は cliptrim-media の `MediaToolLocator`（CLIPTRIM_TOOLS_DIR → アプリの tools →
@@ -10,6 +10,7 @@ pub mod alhazen;
 pub mod mpv;
 pub mod video_host;
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -33,13 +34,17 @@ pub struct Player {
     active: bool,
     volume: (u8, bool),
     pub error: Option<String>,
-    /// 合成の映像を使う（`--no-mpv`）。
+    /// 合成の映像を使う（`--no-mpv`。デモ・試験専用）。
     disabled: bool,
-    /// 実ファイルが無いときの模擬の再生と、最後に進めた時刻。
+    /// デモ・試験の模擬の再生と、最後に進めた時刻。
     sim: SimPlayer,
     sim_at: Instant,
+    /// 実録画として最後に要求されたファイル（再生失敗からの再試行で開き直す）。
+    source: Option<PathBuf>,
     /// 送ったシークの番号（mpv の `seek_done` がここに届くまでの位置は古い）。
     seek_sent: u64,
+    #[cfg(test)]
+    load_attempts: usize,
 }
 
 impl Player {
@@ -57,7 +62,10 @@ impl Player {
             disabled,
             sim: SimPlayer::default(),
             sim_at: Instant::now(),
+            source: None,
             seek_sent: 0,
+            #[cfg(test)]
+            load_attempts: 0,
         }
     }
 
@@ -71,6 +79,9 @@ impl Player {
 
     /// 実ファイルを映している（画面はプレースホルダーを描かない）。
     pub fn is_active(&self) -> bool {
+        if self.disabled {
+            return false;
+        }
         if self.use_alhazen {
             return self.active && self.alhazen.loaded();
         }
@@ -115,48 +126,75 @@ impl Player {
         }
     }
 
-    pub fn handle(&mut self, cmd: PlayerCmd) {
-        self.advance_sim();
-        self.sim.on_cmd(&cmd);
+    fn unload_real(&mut self) {
         if self.use_alhazen {
-            match cmd {
-                PlayerCmd::Load(path) => {
-                    if path.is_file() {
-                        self.alhazen.load(&path);
-                        self.active = self.alhazen.loaded();
-                    } else {
-                        self.active = false;
-                    }
-                }
-                PlayerCmd::Seek(t) => self.alhazen.seek(t),
-                PlayerCmd::Play(p) => self.alhazen.play(p),
-                PlayerCmd::Speed(v) => self.alhazen.set_speed(v),
-                PlayerCmd::Volume { percent, muted } => self.alhazen.set_volume(percent, muted),
-                PlayerCmd::Unload => {
-                    self.alhazen.unload();
-                    self.active = false;
-                }
+            self.alhazen.unload();
+        } else if let Some(m) = &self.mpv {
+            m.send(Cmd::Unload);
+        }
+        self.active = false;
+        if let Some(h) = self.host.as_mut() {
+            h.set_visible(false);
+        }
+    }
+
+    fn load_real(&mut self, path: PathBuf) {
+        #[cfg(test)]
+        {
+            self.load_attempts += 1;
+        }
+        self.source = Some(path.clone());
+        self.error = None;
+        if !path.is_file() {
+            self.unload_real();
+            self.error = Some("録画ファイルが見つかりません".into());
+            return;
+        }
+        if self.use_alhazen {
+            self.alhazen.load(&path);
+            self.active = self.alhazen.loaded();
+            if !self.active {
+                self.error = Some("再生を始められません".into());
             }
             return;
         }
-        match cmd {
-            PlayerCmd::Load(path) => {
-                self.active = path.is_file() && self.ensure();
-                if self.active
-                    && let Some(m) = &self.mpv
-                {
-                    m.send(Cmd::Load(path, 0.0));
-                } else if let Some(m) = &self.mpv {
-                    m.send(Cmd::SetPause(true));
-                }
-                if !self.active
-                    && let Some(h) = self.host.as_mut()
-                {
-                    h.set_visible(false);
-                }
+        self.active = self.ensure();
+        if self.active
+            && let Some(m) = &self.mpv
+        {
+            m.send(Cmd::Load(path, 0.0));
+        } else if let Some(m) = &self.mpv {
+            m.send(Cmd::SetPause(true));
+        }
+        if !self.active {
+            if self.error.is_none() {
+                self.error = Some("再生を始められません".into());
             }
+            if let Some(h) = self.host.as_mut() {
+                h.set_visible(false);
+            }
+        }
+    }
+
+    fn reload_real(&mut self) {
+        if let Some(path) = self.source.clone() {
+            self.load_real(path);
+        }
+    }
+
+    pub fn handle(&mut self, cmd: PlayerCmd) {
+        if self.disabled {
+            self.advance_sim();
+            self.sim.on_cmd(&cmd);
+            return;
+        }
+        match cmd {
+            PlayerCmd::Load(path) => self.load_real(path),
+            PlayerCmd::Reload => self.reload_real(),
             PlayerCmd::Seek(t) => {
-                if self.active
+                if self.use_alhazen {
+                    self.alhazen.seek(t);
+                } else if self.active
                     && let Some(m) = &self.mpv
                 {
                     self.seek_sent += 1;
@@ -164,14 +202,18 @@ impl Player {
                 }
             }
             PlayerCmd::Play(p) => {
-                if self.active
+                if self.use_alhazen {
+                    self.alhazen.play(p);
+                } else if self.active
                     && let Some(m) = &self.mpv
                 {
                     m.send(Cmd::SetPause(!p));
                 }
             }
             PlayerCmd::Speed(v) => {
-                if self.active
+                if self.use_alhazen {
+                    self.alhazen.set_speed(v);
+                } else if self.active
                     && let Some(m) = &self.mpv
                 {
                     m.send(Cmd::Speed(v));
@@ -179,27 +221,27 @@ impl Player {
             }
             PlayerCmd::Volume { percent, muted } => {
                 self.volume = (percent, muted);
-                if let Some(m) = &self.mpv {
+                if self.use_alhazen {
+                    self.alhazen.set_volume(percent, muted);
+                } else if let Some(m) = &self.mpv {
                     m.send(Cmd::Volume(percent));
                     m.send(Cmd::Mute(muted));
                 }
             }
             PlayerCmd::Unload => {
-                if let Some(m) = &self.mpv {
-                    m.send(Cmd::Unload);
-                }
-                self.active = false;
-                if let Some(h) = self.host.as_mut() {
-                    h.set_visible(false);
-                }
+                self.unload_real();
+                self.source = None;
             }
         }
     }
 
-    /// 再生位置。mpv が映していればその報告（`time-pos` の通知）。読み込み中と、送ったシークが
-    /// まだ済んでいない間は None（その間の位置はシークの前のもので、確認再生の判定を誤らせる）。
-    /// 実ファイルが無ければ模擬の再生の位置。
+    /// 再生位置。実録画ではエンジンが報告した位置だけを返し、取れない間は None。
+    /// 模擬時計は `disabled` のデモ・試験に限る。
     pub fn time(&mut self) -> Option<f64> {
+        if self.disabled {
+            self.advance_sim();
+            return Some(self.sim.t);
+        }
         if self.use_alhazen {
             return self.alhazen.time();
         }
@@ -209,8 +251,7 @@ impl Player {
             let s = m.snapshot();
             return (s.loaded && s.seek_done >= self.seek_sent).then_some(s.time_pos);
         }
-        self.advance_sim();
-        Some(self.sim.t)
+        None
     }
 
     /// 最初のフレームが出た時刻（起動の計測用）。
@@ -264,5 +305,79 @@ impl Player {
 
     pub fn host_moves(&self) -> u64 {
         self.host.as_ref().map(|h| h.moves).unwrap_or(0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_invalid_video(name: &str) -> PathBuf {
+        let path =
+            std::env::temp_dir().join(format!("cliptrim-player-{name}-{}.mp4", std::process::id()));
+        std::fs::write(&path, b"not a movie").unwrap();
+        path
+    }
+
+    #[test]
+    fn mpv_start_failure_does_not_fall_back_to_sim_and_reload_retries() {
+        let path = temp_invalid_video("start-failure");
+        let mut p = Player::new(0, false);
+        p.use_alhazen = false;
+        p.handle(PlayerCmd::Load(path.clone()));
+        p.handle(PlayerCmd::Seek(10.0));
+        p.handle(PlayerCmd::Play(true));
+        assert!(!p.is_active());
+        assert_eq!(p.time(), None, "起動できない実録画に模擬時計を使わない");
+        assert_eq!(p.sim.t, 0.0);
+        assert!(!p.sim.playing);
+        assert_eq!(p.load_attempts, 1);
+        p.handle(PlayerCmd::Reload);
+        assert_eq!(p.load_attempts, 2, "再試行は同じ実録画を開き直す");
+        assert_eq!(p.time(), None);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn alhazen_open_failure_does_not_fall_back_to_sim_and_reload_retries() {
+        let path = temp_invalid_video("open-failure");
+        let mut p = Player::new(1, false);
+        p.use_alhazen = true;
+        p.handle(PlayerCmd::Load(path.clone()));
+        p.handle(PlayerCmd::Seek(10.0));
+        p.handle(PlayerCmd::Play(true));
+        assert_eq!(p.time(), None, "open できない実録画に模擬時計を使わない");
+        assert_eq!(p.sim.t, 0.0);
+        assert!(!p.sim.playing);
+        assert_eq!(p.load_attempts, 1);
+        p.handle(PlayerCmd::Reload);
+        assert_eq!(p.load_attempts, 2);
+        assert_eq!(p.time(), None);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn missing_real_file_is_not_simulated() {
+        let mut p = Player::new(0, false);
+        p.use_alhazen = false;
+        p.handle(PlayerCmd::Load(PathBuf::from(
+            r"C:\cliptrim-test\no-such-recording.mp4",
+        )));
+        p.handle(PlayerCmd::Play(true));
+        assert_eq!(p.time(), None);
+        assert!(!p.sim.playing);
+    }
+
+    #[test]
+    fn explicit_demo_mode_uses_sim() {
+        let mut p = Player::new(0, true);
+        p.handle(PlayerCmd::Load(PathBuf::from(
+            r"C:\cliptrim-test\synthetic.mp4",
+        )));
+        p.handle(PlayerCmd::Seek(10.0));
+        p.handle(PlayerCmd::Play(true));
+        let t = p.time().expect("デモ・試験の模擬位置");
+        assert!(t >= 10.0, "{t}");
+        assert!(p.sim.playing);
     }
 }

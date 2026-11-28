@@ -3689,3 +3689,27 @@ Codex 改善レビュー（第 2）の順位 4・9 に対応した。元動画�
 ### 検証
 
 `powershell -File tools/rust-check.ps1` 完走: build / clippy / fmt / deslop / test all passed。差分試験では `export_verify_fixture_report_matches`・`export_verify_real_sample_report_matches`・`learn_eval_同じ学習データでcsと一致`・`learn_train_同じ学習データでcsと一致` が通り、C# 版との一致を確認した
+
+## ClipTrim: 再生できなかった録画を確認済みにしない（2026-11-28）
+
+astra 第 2 レビューの順位 1 に対応した。提案・自動化は必ずプレビュー経由、全件確認が終わるまで保存ボタンは開かない、という不変条件を再生失敗時にも保つ。
+
+### 修正
+
+- 実録画では再生エンジンを起動できない・ファイルを開けない・位置を取れないとき、模擬時計へ退避せず `Player::time()` を None にする。模擬時計は明示的なデモ・試験口（`--no-mpv`）だけにし、FakeBackend の合成録画を使う場面では main がその口を明示する
+- 失敗した録画は `PlayerCmd::Reload` / `Effect::ReloadPlayer` で同じ実ファイルを開き直せる。Enter の再試行では開き直しをシークより先に出し、開き直し後に実位置が届けば通常どおり確認できる
+- alhazen の位置はクロックではなく表示された映像フレームの PTS だけから返す。シーク前の frozen frame を新しい位置にしないよう、表示 PTS が変わったか、同じフレーム内の小さなシークとして目標に近いときだけシーク完了とみなす。1 秒後にクロックへ退避する経路は無くした
+- 確認再生は位置が来ない間を猶予つきで待ち、長引けば `Abort::Unavailable` で未確認のまま中断する。映像 PTS が止まる場合も保存ゲートは開かず、判定行は「再生できません・Enter で再試行」になる
+
+### 回帰試験
+
+- `mpv_start_failure_does_not_fall_back_to_sim_and_reload_retries` / `alhazen_open_failure_does_not_fall_back_to_sim_and_reload_retries` / `missing_real_file_is_not_simulated`: 起動拒否・open 失敗・欠損ファイルで模擬位置を使わず、再試行が同じ録画を開き直す
+- `seek_waits_for_a_new_frame_or_the_correct_same_frame` / `frozen_frame_pts_never_becomes_a_position`: alhazen のシーク待ちが frozen frame の PTS を位置にしない
+- `delayed_first_frame_uses_grace_and_can_confirm`: 初フレームが遅れても猶予内なら中断せず、届いた実位置で確認できる
+- `missing_position_keeps_gate_closed_and_enter_retry_reloads_then_confirms`: 位置を取れないままでは保存ゲートが開かず、Enter 再試行で開き直し→シークの順になり、その後は通常どおり確認できる
+- `frozen_video_positions_do_not_confirm`: 凍った映像位置では確認済みにも保存可にもしない
+- `reload_player_effect_is_player_local`: 再読み込み作用がプレーヤー命令へだけ写る
+
+### 検証
+
+`powershell -File tools/rust-check.ps1` 完走: build / clippy / fmt / deslop / test all passed

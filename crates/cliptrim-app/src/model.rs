@@ -321,6 +321,8 @@ pub enum Effect {
     Play(bool),
     /// プレーヤーの速度（確認再生の中ほどの 4 倍速。止めたら 1 に戻す）。
     Speed(f64),
+    /// 再生に失敗したあとの確認再生で、プレーヤーだけを開き直す。
+    ReloadPlayer,
     /// 片付け画面に入った（強検証・サムネイルを始める）。
     EnterTidy,
     /// 枠の外の盛り上がりを「不要」にした。
@@ -344,6 +346,8 @@ pub struct Model {
     pub playing: bool,
     /// 進行中の確認再生（1 つの範囲。プレーヤーの位置で進む）。
     pub preview: Option<Run>,
+    /// 直前の確認再生が再生失敗で終わった（Enter の再試行でプレーヤーを開き直す）。
+    playback_failed: bool,
     /// 最後まで流して確かめた範囲（いま開いている録画）。いまの範囲がすべてここにあるときだけ
     /// 保存できる。範囲を変えると値が変わるので確認し直しになる（ui-spec v4 §3.3）。
     pub confirmed: Vec<Range>,
@@ -438,6 +442,7 @@ impl Model {
             t: 0.0,
             playing: false,
             preview: None,
+            playback_failed: false,
             confirmed: Vec::new(),
             preview_at: None,
             manual: false,
@@ -673,6 +678,7 @@ impl Model {
         self.ready = false;
         self.sug_pending = false;
         self.blocked = None;
+        self.playback_failed = false;
         self.undo.clear();
         self.redo.clear();
         self.edit_base = None;
@@ -906,8 +912,13 @@ impl Model {
             return;
         }
         let first = run.current();
+        let retry = self.playback_failed;
+        self.playback_failed = false;
         self.t = first.s;
         self.preview = Some(run);
+        if retry {
+            self.emit(Effect::ReloadPlayer);
+        }
         self.emit(Effect::Speed(first.speed));
         self.emit(Effect::Seek(first.s));
         self.emit(Effect::Play(true));
@@ -973,14 +984,37 @@ impl Model {
                     self.start_review(None);
                 }
             }
-            Step::Abort(why) => {
-                self.stop_preview();
-                self.toast(match why {
-                    Abort::Jumped | Abort::WentBack => "再生が飛んだので確認は済んでいません",
-                    Abort::Stalled => "再生が止まったので確認は済んでいません",
-                });
-            }
+            Step::Abort(why) => self.abort_review(why),
         }
+    }
+
+    /// 位置を取れないままの確認再生を進める。猶予を過ぎたら失敗として中断する。
+    fn review_missing_position(&mut self) {
+        let still_there = self.preview.as_ref().is_some_and(|run| {
+            self.rec()
+                .is_some_and(|r| r.ranges.contains(&run.plan.range))
+        });
+        if !still_there {
+            self.stop_preview();
+            return;
+        }
+        let step = self
+            .preview
+            .as_ref()
+            .map(|run| run.on_missing_position(self.now_ms));
+        if let Some(Step::Abort(why)) = step {
+            self.abort_review(why);
+        }
+    }
+
+    fn abort_review(&mut self, why: Abort) {
+        self.stop_preview();
+        self.playback_failed = matches!(why, Abort::Stalled | Abort::Unavailable);
+        self.toast(match why {
+            Abort::Jumped | Abort::WentBack => "再生が飛んだので確認は済んでいません",
+            Abort::Stalled => "再生が止まったので確認は済んでいません",
+            Abort::Unavailable => "再生できません・Enter で再試行",
+        });
     }
 
     /// 時計を進める。確認再生・通常再生・通知の期限を扱う。
@@ -997,8 +1031,9 @@ impl Model {
             self.start_review(None);
         }
         if self.preview.is_some() {
-            if let Some(t) = player_t {
-                self.review_position(t);
+            match player_t {
+                Some(t) => self.review_position(t),
+                None => self.review_missing_position(),
             }
         } else if self.playing {
             let d = self.dur();
@@ -1083,6 +1118,7 @@ impl Model {
                     Phase::Tail => "終わりを再生中",
                 }
             }
+            None if self.playback_failed => "再生できません・Enter で再試行",
             None if self.sel_confirmed() => "確かめました",
             None => "再生して確かめます",
         }
@@ -2089,6 +2125,19 @@ pub(crate) mod tests {
         }
     }
 
+    /// プレーヤーから位置が届かないまま `ms` だけ時計を進める。
+    fn drive_missing_position(m: &mut Model, ms: f64) {
+        let end = m.now_ms + ms;
+        loop {
+            m.take_effects();
+            if m.now_ms >= end {
+                break;
+            }
+            let dt = 16.0f64.min(end - m.now_ms);
+            m.tick(m.now_ms + dt, None);
+        }
+    }
+
     /// 確認再生（予定も含む）が終わるまで模擬の再生で進める。かかった時間（ms）を返す。
     pub(crate) fn review_to_end(m: &mut Model, sim: &mut SimPlayer) -> f64 {
         let t0 = m.now_ms;
@@ -2219,6 +2268,75 @@ pub(crate) mod tests {
         m.tick(m.now_ms + 1000.0, Some(sim.t));
         assert!((m.t - t).abs() < 1e-9);
         assert!(m.preview.is_some());
+    }
+
+    #[test]
+    fn delayed_first_frame_uses_grace_and_can_confirm() {
+        let mut m = opened();
+        // 確認再生の開始から 1.5 秒は位置が届かない（初フレーム待ち）。猶予内なので失敗にしない。
+        drive_missing_position(&mut m, PREVIEW_DELAY_MS + 1500.0);
+        assert!(m.preview.is_some());
+        assert_eq!(m.status_text(), "始まりを再生中");
+        assert!(!m.can_save());
+        let span = m.preview.as_ref().unwrap().current();
+        let mut sim = SimPlayer::default();
+        sim.seek(span.s);
+        sim.speed = span.speed;
+        sim.playing = true;
+        review_to_end(&mut m, &mut sim);
+        assert!(m.can_save(), "遅れて届いた実再生の位置で確認できる");
+    }
+
+    #[test]
+    fn missing_position_keeps_gate_closed_and_enter_retry_reloads_then_confirms() {
+        let mut m = opened();
+        drive_missing_position(
+            &mut m,
+            PREVIEW_DELAY_MS + crate::review::POSITION_MISSING_GRACE_MS + 200.0,
+        );
+        assert!(m.preview.is_none(), "位置を取れない確認は中断する");
+        assert!(!m.can_save(), "再生できなかった録画を承認しない");
+        assert_eq!(m.status_text(), "再生できません・Enter で再試行");
+        assert_eq!(
+            m.toast.as_ref().unwrap().text,
+            "再生できません・Enter で再試行"
+        );
+        m.take_effects();
+
+        m.key(Key::Enter);
+        assert!(m.preview.is_some(), "Enter で確認再生をやり直す");
+        let fx = m.take_effects();
+        let reload = fx
+            .iter()
+            .position(|e| matches!(e, Effect::ReloadPlayer))
+            .expect("再試行ではプレーヤーを開き直す");
+        let seek = fx
+            .iter()
+            .position(|e| matches!(e, Effect::Seek(_)))
+            .expect("確認再生のシーク");
+        assert!(reload < seek, "開き直してからシークする");
+        let mut sim = SimPlayer::default();
+        for e in &fx {
+            sim.on_effect(e);
+        }
+        review_to_end(&mut m, &mut sim);
+        assert!(
+            m.can_save(),
+            "再試行で実際の位置が届けば通常どおり確認できる"
+        );
+    }
+
+    #[test]
+    fn frozen_video_positions_do_not_confirm() {
+        let mut m = opened();
+        let mut sim = SimPlayer::default();
+        drive(&mut m, &mut sim, PREVIEW_DELAY_MS + 20.0);
+        assert!(m.preview.is_some());
+        sim.playing = false;
+        drive(&mut m, &mut sim, crate::review::STALL_MS + 200.0);
+        assert!(m.preview.is_none());
+        assert!(!m.can_save(), "映像 PTS が止まったままでは保存を開かない");
+        assert_eq!(m.status_text(), "再生できません・Enter で再試行");
     }
 
     #[test]

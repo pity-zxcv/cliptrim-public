@@ -5,9 +5,9 @@
 //! 終わりだけ）、[`Run`] はプレーヤーが報告した位置で区間を進め、飛ばした・戻った・止まったら
 //! 中断する（C# 版 `ReviewCoordinator.OnPositionChanged` と同じ考え方）。
 //!
-//! 位置は mpv の `time-pos` の通知（`observe_property`）か、プレーヤーが無いときの
-//! [`SimPlayer`]（同じ命令に従う模擬の時計）から来る。どちらでも [`Run`] は同じ規則で判定するので、
-//! FakeBackend の場面と実再生とで流れは変わらない。
+//! 位置は実再生では mpv の `time-pos` の通知（`observe_property`）または alhazen の映像 PTS、
+//! デモ・試験では [`SimPlayer`]（同じ命令に従う模擬の時計）から来る。どちらでも [`Run`] は
+//! 同じ規則で判定するが、実録画で位置を取れないときは模擬時計へ退避しない。
 //!
 //! 刻みの許容は素材から取る: 1 コマ（映像のフレーム間隔）と 1 tick（映像の time_base）。
 //! 前進の上限は「1 秒 × 速度」（C# と同じ。画面の描画ごとに間引いて読んでも誤検知しない幅）。
@@ -23,6 +23,8 @@ pub const MIDDLE_SPEED: f64 = 4.0;
 pub const FULL_MAX_S: f64 = 20.0;
 /// 位置が動かないまま、これだけ経ったら止まったとみなす（ms）。
 pub const STALL_MS: f64 = 3000.0;
+/// シーク直後などに位置を取れないまま、確認再生を失敗とみなすまでの猶予（ms）。
+pub const POSITION_MISSING_GRACE_MS: f64 = 3000.0;
 /// 区間の終わりの手前でこれだけ止まっていたら、終わりに着いたとみなす（ms）。
 /// mpv は録画の末尾（`--keep-open`）で最後のフレームの位置に止まり、終わりの時刻には届かない。
 pub const END_STALL_MS: f64 = 400.0;
@@ -213,6 +215,8 @@ pub enum Abort {
     WentBack,
     /// 位置が動かなくなった（再生できない）。
     Stalled,
+    /// 再生位置を取れない（エンジンの起動・open・初フレームが来ない）。
+    Unavailable,
 }
 
 /// [`Run::on_position`] の結果。プレーヤーへの命令は呼び出し側が出す。
@@ -276,6 +280,18 @@ impl Run {
             return self.plan.lines(i, t);
         }
         self.plan.lines(self.span, self.t)
+    }
+
+    /// 位置を取れなかった。シーク直後の猶予の間は待ち、長引けば確認失敗にする。
+    pub fn on_missing_position(&self, now_ms: f64) -> Step {
+        if self.frozen.is_some() {
+            return Step::Continue;
+        }
+        if (now_ms - self.moved_ms).max(0.0) >= POSITION_MISSING_GRACE_MS {
+            Step::Abort(Abort::Unavailable)
+        } else {
+            Step::Continue
+        }
     }
 
     /// プレーヤーが報告した位置を取り込む。
@@ -401,6 +417,7 @@ impl SimPlayer {
                 self.speed = 1.0;
                 self.t = 0.0;
             }
+            PlayerCmd::Reload => {}
             PlayerCmd::Seek(t) => self.seek(*t),
             PlayerCmd::Play(p) => self.playing = *p,
             PlayerCmd::Speed(v) => self.speed = *v,
@@ -545,6 +562,21 @@ mod tests {
         assert_eq!(
             run.on_position(50.0, 32.0 + STALL_MS, TOL),
             Step::Abort(Abort::Stalled)
+        );
+    }
+
+    #[test]
+    fn missing_position_has_seek_grace_then_aborts() {
+        let plan = Plan::new(Range::new(50.0, 100.0), false);
+        let run = Run::start(plan, 1_000.0);
+        assert_eq!(
+            run.on_missing_position(1_000.0 + POSITION_MISSING_GRACE_MS - 1.0),
+            Step::Continue,
+            "シーク直後の一時的な未取得では中断しない"
+        );
+        assert_eq!(
+            run.on_missing_position(1_000.0 + POSITION_MISSING_GRACE_MS),
+            Step::Abort(Abort::Unavailable)
         );
     }
 
