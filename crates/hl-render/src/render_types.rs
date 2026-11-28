@@ -152,8 +152,23 @@ pub struct ParallelRenderReport {
     pub video_sample_descriptions: usize,
 }
 
+/// Coarse public render stages for GUI progress display. Compositing and
+/// encode submission are interleaved inside the frame loop; `Encoding` begins
+/// when all frames have been submitted and the encoder is drained/finalized.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RenderStage {
+    Preparation,
+    Synthesis,
+    Encoding,
+    Mux,
+    Validation,
+}
+
 /// Progress callback: `(completed_output_frames, expected_total_output_frames)`.
 pub type RenderProgressCallback = Arc<dyn Fn(usize, usize) + Send + Sync>;
+
+/// Coarse stage callback used by the typed render entry point.
+pub type RenderStageCallback = Arc<dyn Fn(RenderStage) + Send + Sync>;
 
 fn default_amf_queue_depth() -> usize {
     8

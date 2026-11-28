@@ -5,8 +5,8 @@ use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::frame::{h_flex, v_flex};
@@ -14,7 +14,10 @@ use gpui_kit::*;
 use hl_analysis::{AnalysisDocument, AnalyzeOptions};
 use hl_editlist::{AudioPolicy, Ease, EncoderKind, MarkerKind, PunchKind};
 use hl_render::preview_playback::PlaybackPreviewQuality;
-use hl_render::render::{RenderOptions, render_editlist_with_progress, render_preview_frame};
+use hl_render::render::{
+    RenderOptions, RenderReport, RenderStage, render_preview_frame,
+    render_typed_editlist_with_progress,
+};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use crate::analysis::{self, CachedAnalysis};
@@ -31,18 +34,27 @@ use crate::ui::{
 };
 
 mod analysis_ops;
+mod analysis_queue;
 mod av_sync;
+mod export_ops;
+mod export_preflight;
 mod panels;
 mod playback;
 mod playback_ring;
+mod preview_ops;
+mod preview_queue;
+mod scan;
 mod view;
 
 use crate::preview_audio::{AudioClockAnchor, PlaybackSyncControl};
 use crate::startup::StartupPerf;
+use analysis_queue::{AnalysisJob, AnalysisQueue};
 pub use av_sync::measure_preview_av_sync;
 use av_sync::reset_present_sync_log;
+use export_preflight::{ExportPreflight, PreflightSeverity, build_export_preflight};
 use playback::{PlaybackWorkerParams, playback_worker};
 use playback_ring::PlaybackFrameRing;
+use preview_queue::{PreviewKey, PreviewQueue};
 
 #[derive(Clone, Debug, Default)]
 pub struct Options {
@@ -61,8 +73,6 @@ pub struct Options {
     pub startup_report: Option<PathBuf>,
     pub main_ms_since_process: f64,
 }
-
-type PreviewKey = (usize, u64, u64);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PanelTab {
@@ -121,8 +131,15 @@ struct KillCandidateRow {
 }
 
 enum WorkEvent {
-    ScanDone,
+    ScanInventory {
+        generation: u64,
+        remaining: Vec<PathBuf>,
+    },
+    ScanBatchDone {
+        generation: u64,
+    },
     Probe {
+        generation: Option<u64>,
         result: Result<SourceMeta, String>,
     },
     Waveform {
@@ -165,12 +182,13 @@ enum WorkEvent {
         done: usize,
         total: usize,
     },
+    ExportStage {
+        stage: RenderStage,
+    },
     ExportDone {
-        result: Result<String, String>,
+        result: Result<Box<RenderReport>, String>,
     },
 }
-
-static ANALYSIS_JOB_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 #[derive(Clone, Copy)]
 pub(super) struct PresentSyncMeasurement {
@@ -223,6 +241,12 @@ struct ExportState {
     total: usize,
     status: String,
     running: bool,
+    stage: Option<RenderStage>,
+}
+
+struct PendingExport {
+    output: PathBuf,
+    preflight: ExportPreflight,
 }
 
 pub struct HlAppView {
@@ -233,6 +257,8 @@ pub struct HlAppView {
     bin: Vec<SourceMeta>,
     selected_bin: Option<usize>,
     scanning: bool,
+    scan_generation: u64,
+    scan_pending: Vec<PathBuf>,
     notice: String,
     waveforms: HashMap<String, WaveformPeaks>,
     waveform_jobs: HashMap<String, WaveformJobState>,
@@ -240,12 +266,15 @@ pub struct HlAppView {
     audio_bed_pending: HashSet<String>,
     analysis: HashMap<String, AnalysisEntry>,
     analysis_status: HashMap<String, AnalysisStatus>,
+    analysis_queue: AnalysisQueue,
+    analysis_active_key: Option<String>,
     selected_kill: Option<KillCandidateRow>,
     kill_pad_before: f64,
     kill_pad_after: f64,
     preview_img: Option<Arc<RenderImage>>,
     preview_key: Option<PreviewKey>,
-    preview_pending: HashSet<PreviewKey>,
+    preview_queue: PreviewQueue,
+    project_generation: u64,
     preview_error: Option<String>,
     player_img: Option<Arc<RenderImage>>,
     player_img_pts: Option<f64>,
@@ -265,6 +294,7 @@ pub struct HlAppView {
     playback_error: Option<String>,
     playback_audio_error: Option<String>,
     export: Option<ExportState>,
+    pending_export: Option<PendingExport>,
     drag: Option<Drag>,
     speed_focus: bool,
     selected_speed_key: Option<usize>,
@@ -343,6 +373,8 @@ impl HlAppView {
             bin: Vec::new(),
             selected_bin: None,
             scanning: false,
+            scan_generation: 0,
+            scan_pending: Vec::new(),
             notice: "素材を足すとここに表示します".into(),
             waveforms: HashMap::new(),
             waveform_jobs: HashMap::new(),
@@ -350,12 +382,15 @@ impl HlAppView {
             audio_bed_pending: HashSet::new(),
             analysis: HashMap::new(),
             analysis_status: HashMap::new(),
+            analysis_queue: AnalysisQueue::default(),
+            analysis_active_key: None,
             selected_kill: None,
             kill_pad_before: 3.0,
             kill_pad_after: 2.0,
             preview_img: None,
             preview_key: None,
-            preview_pending: HashSet::new(),
+            preview_queue: PreviewQueue::default(),
+            project_generation: 1,
             preview_error: None,
             player_img: None,
             player_img_pts: None,
@@ -375,6 +410,7 @@ impl HlAppView {
             playback_error: None,
             playback_audio_error: None,
             export: None,
+            pending_export: None,
             drag: None,
             speed_focus: false,
             selected_speed_key: None,
@@ -421,6 +457,8 @@ impl HlAppView {
             this.toggle_play();
         }
         if let Some(out) = this.opts.auto_export.clone() {
+            // --auto-export is a non-interactive regression/automation path; the
+            // interactive export dialog remains behind the preflight confirmation.
             this.start_export(out);
         }
         this
@@ -466,16 +504,55 @@ impl HlAppView {
     }
 
     fn scan_folder(&mut self, dir: PathBuf) {
+        self.scan_generation = self.scan_generation.wrapping_add(1);
+        let generation = self.scan_generation;
         self.scanning = true;
+        self.scan_pending.clear();
         self.notice = "素材を読んでいます".into();
         let tx = self.wake_tx.clone();
         std::thread::spawn(move || {
-            for path in media::scan_mp4s(&dir, 12) {
+            let (initial, paths) = scan::split_scan_page(media::scan_mp4s(&dir, usize::MAX), 12);
+            for path in initial {
                 let result = media::probe_source(&path).map_err(|e| format!("{e:#}"));
-                let _ = tx.send_blocking(WorkEvent::Probe { result });
+                let _ = tx.send_blocking(WorkEvent::Probe {
+                    generation: Some(generation),
+                    result,
+                });
             }
-            let _ = tx.send_blocking(WorkEvent::ScanDone);
+            let _ = tx.send_blocking(WorkEvent::ScanInventory {
+                generation,
+                remaining: paths,
+            });
         });
+    }
+
+    fn load_more_scanned_media(&mut self) {
+        if self.scanning || self.scan_pending.is_empty() {
+            return;
+        }
+        let generation = self.scan_generation;
+        let (page, rest) = scan::split_scan_page(std::mem::take(&mut self.scan_pending), 12);
+        self.scan_pending = rest;
+        self.scanning = true;
+        self.notice = "追加の素材を読んでいます".into();
+        let tx = self.wake_tx.clone();
+        std::thread::spawn(move || {
+            for path in page {
+                let result = media::probe_source(&path).map_err(|e| format!("{e:#}"));
+                let _ = tx.send_blocking(WorkEvent::Probe {
+                    generation: Some(generation),
+                    result,
+                });
+            }
+            let _ = tx.send_blocking(WorkEvent::ScanBatchDone { generation });
+        });
+    }
+
+    fn select_bin(&mut self, index: usize) {
+        self.selected_bin = Some(index);
+        if let Some(path) = self.bin.get(index).map(|meta| meta.path.clone()) {
+            self.prioritize_analysis_path(&path);
+        }
     }
 
     fn request_waveform(&mut self, source_path: &str, duration_seconds: f64) {
@@ -639,103 +716,68 @@ impl HlAppView {
         self.analysis.get(&key)
     }
 
-    /// 映像素材または音声床の解析を裏へ投げる。重い解析はプロセス内の mutex で
-    /// 1 件ずつに絞り、GPU/デコードエンジンを同時に占有しない。mutex poison は
-    /// 前の解析失敗で編集を止めないよう無視して継続する。
-    fn enqueue_analysis(&mut self, path: PathBuf, video: bool) {
-        let key = analysis::normalized_path(&path);
-        if self.analysis.contains_key(&key) {
-            return;
-        }
-        let status = self.analysis_status.entry(key.clone()).or_default();
-        if status.queued || status.active {
-            return;
-        }
-        status.queued = true;
-        status.active = false;
-        status.elapsed_seconds = 0.0;
-        status.error = None;
-        let tx = self.wake_tx.clone();
-        std::thread::spawn(move || {
-            let options = AnalyzeOptions {
-                sample_fps: 2.0,
-                max_duration_seconds: None,
-                sample_width: 480,
-                evidence_dir: None,
-                source_type: video.then(|| "replayPov".to_string()),
-            };
-            let cache_dir = analysis::default_cache_dir();
-            let mutex = ANALYSIS_JOB_LOCK.get_or_init(|| Mutex::new(()));
-            let _guard = mutex.lock().unwrap_or_else(|e| e.into_inner());
-            let _ = tx.send_blocking(WorkEvent::AnalysisStarted { key: key.clone() });
-            let ticker_stop = Arc::new(AtomicBool::new(false));
-            let ticker_tx = tx.clone();
-            let ticker_key = key.clone();
-            let ticker_stop_thread = ticker_stop.clone();
-            let started = Instant::now();
-            let ticker = std::thread::spawn(move || {
-                while !ticker_stop_thread.load(Ordering::Relaxed) {
-                    std::thread::sleep(Duration::from_secs(2));
-                    if ticker_stop_thread.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    let _ = ticker_tx.send_blocking(WorkEvent::AnalysisProgress {
-                        key: ticker_key.clone(),
-                        elapsed_seconds: started.elapsed().as_secs_f64(),
-                    });
-                }
-            });
-            let result = analysis::analyze_cached(&path, &options, &cache_dir)
-                .map(|cached: CachedAnalysis| {
-                    Box::new(AnalysisSuccess {
-                        document: cached.document,
-                        cache_path: cached.cache_path,
-                        from_cache: cached.from_cache,
-                    })
-                })
-                .map_err(|e| format!("{e:#}"));
-            ticker_stop.store(true, Ordering::Relaxed);
-            let _ = ticker.join();
-            let _ = tx.send_blocking(WorkEvent::AnalysisDone { key, result });
-        });
-    }
-
-    fn enqueue_video_analysis(&mut self, source_path: &str) {
-        let path = resolve_path(&self.model.base_dir(), source_path);
-        self.enqueue_analysis(path, true);
-    }
-
-    fn enqueue_audio_analysis(&mut self, track_path: &str) {
-        let path = resolve_path(&self.model.base_dir(), track_path);
-        self.enqueue_analysis(path, false);
-    }
-
     fn probe_media_file(&mut self, path: PathBuf) {
         self.notice = "素材を読んでいます".into();
         let tx = self.wake_tx.clone();
         std::thread::spawn(move || {
             let result = media::probe_source(&path).map_err(|e| format!("{e:#}"));
-            let _ = tx.send_blocking(WorkEvent::Probe { result });
+            let _ = tx.send_blocking(WorkEvent::Probe {
+                generation: None,
+                result,
+            });
         });
     }
 
     fn handle_work_event(&mut self, ev: WorkEvent, cx: &mut Context<Self>) {
         match ev {
-            WorkEvent::ScanDone => {
+            WorkEvent::ScanInventory {
+                generation,
+                remaining,
+            } => {
+                if generation != self.scan_generation {
+                    return;
+                }
+                self.scan_pending = remaining;
                 self.scanning = false;
                 self.notice = if self.bin.is_empty() {
                     "mp4 が見つかりません".into()
-                } else {
+                } else if self.scan_pending.is_empty() {
                     "素材を選んでタイムラインへ追加".into()
+                } else {
+                    format!(
+                        "素材を選んでタイムラインへ追加・残り {} 件",
+                        self.scan_pending.len()
+                    )
                 };
             }
-            WorkEvent::Probe { result } => match result {
-                Ok(meta) => {
-                    let i = self.push_bin_unique(meta);
-                    self.selected_bin = Some(i);
+            WorkEvent::ScanBatchDone { generation } => {
+                if generation == self.scan_generation {
+                    self.scanning = false;
+                    self.notice = if self.scan_pending.is_empty() {
+                        "素材を選んでタイムラインへ追加".into()
+                    } else {
+                        format!(
+                            "素材を選んでタイムラインへ追加・残り {} 件",
+                            self.scan_pending.len()
+                        )
+                    };
                 }
-                Err(e) => self.notice = format!("素材を読めません: {e}"),
-            },
+            }
+            WorkEvent::Probe { generation, result } => {
+                if !scan::is_current_scan_event(generation, self.scan_generation) {
+                    return;
+                }
+                match result {
+                    Ok(meta) => {
+                        let i = self.push_bin_unique(meta);
+                        if scan::should_select_probe_result(generation, self.selected_bin.is_some())
+                        {
+                            self.select_bin(i);
+                        }
+                    }
+                    Err(e) => self.notice = format!("素材を読めません: {e}"),
+                }
+            }
             WorkEvent::Waveform { key, chunk, peaks } => {
                 if let Some(peaks) = peaks {
                     if let Some(existing) = self.waveforms.get(&key) {
@@ -796,6 +838,9 @@ impl HlAppView {
                 }
             }
             WorkEvent::AnalysisDone { key, result } => {
+                if self.analysis_active_key.as_deref() == Some(&key) {
+                    self.analysis_active_key = None;
+                }
                 self.analysis_status.remove(&key);
                 match result {
                     Ok(success) => {
@@ -856,24 +901,29 @@ impl HlAppView {
                 generation,
                 result,
             } => {
-                self.preview_pending.remove(&key);
-                if generation != self.preview_generation {
-                    return;
-                }
-                match result {
-                    Ok(frame) => {
-                        if let Some(buf) =
-                            image::RgbaImage::from_raw(frame.width, frame.height, frame.bgra)
-                        {
-                            let img = Arc::new(RenderImage::new(vec![image::Frame::new(buf)]));
-                            if let Some(old) = self.preview_img.replace(img) {
-                                self.retired_images.push(old);
+                let success = result.is_ok();
+                let next = self.preview_queue.finish(key, success);
+                if generation == self.preview_generation
+                    && key.project_generation == self.project_generation
+                {
+                    match result {
+                        Ok(frame) => {
+                            if let Some(buf) =
+                                image::RgbaImage::from_raw(frame.width, frame.height, frame.bgra)
+                            {
+                                let img = Arc::new(RenderImage::new(vec![image::Frame::new(buf)]));
+                                if let Some(old) = self.preview_img.replace(img) {
+                                    self.retired_images.push(old);
+                                }
+                                self.preview_key = Some(key);
+                                self.preview_error = None;
                             }
-                            self.preview_key = Some(key);
-                            self.preview_error = None;
                         }
+                        Err(e) => self.preview_error = Some(e),
                     }
-                    Err(e) => self.preview_error = Some(e),
+                }
+                if let Some(next) = next {
+                    self.start_preview_job(next);
                 }
             }
             WorkEvent::PlaybackRingReady { generation } => {
@@ -917,60 +967,23 @@ impl HlAppView {
                     export.total = total;
                 }
             }
+            WorkEvent::ExportStage { stage } => {
+                if let Some(export) = &mut self.export {
+                    export.stage = Some(stage);
+                }
+            }
             WorkEvent::ExportDone { result } => {
                 if let Some(export) = &mut self.export {
                     export.running = false;
                     export.status = match result {
-                        Ok(s) => format!("書き出し完了・{s}"),
+                        Ok(report) => export_completion_text(&report),
                         Err(e) => format!("書き出し失敗・{e}"),
                     };
                 }
             }
         }
+        self.pump_analysis_queue();
         cx.notify();
-    }
-
-    fn preview_request_key(&self) -> Option<PreviewKey> {
-        let (clip, _, local, _) = self.model.clip_at_time(self.model.playhead())?;
-        let frame = (local * self.model.output_fps()).round().max(0.0) as u64;
-        Some((clip, frame, self.model.revision()))
-    }
-
-    fn request_preview(&mut self) {
-        if self.playing || self.drag.is_some() {
-            return;
-        }
-        let Some(key) = self.preview_request_key() else {
-            return;
-        };
-        if self.preview_key == Some(key) || !self.preview_pending.insert(key) {
-            return;
-        }
-        self.preview_generation += 1;
-        let generation = self.preview_generation;
-        let Ok(edit_json) = self.model.editlist_json() else {
-            return;
-        };
-        let base = self.model.base_dir();
-        let tx = self.wake_tx.clone();
-        std::thread::spawn(move || {
-            let result = serde_json::from_str::<hl_editlist::EditList>(&edit_json)
-                .map_err(|e| format!("EditList を解釈できません: {e}"))
-                .and_then(|edit| {
-                    render_preview_frame(
-                        &edit,
-                        &base,
-                        key.0,
-                        key.1 as f64 / edit.project.output.fps.fps(),
-                    )
-                    .map_err(|e| format!("{e:#}"))
-                });
-            let _ = tx.send_blocking(WorkEvent::Preview {
-                key,
-                generation,
-                result,
-            });
-        });
     }
 
     fn stop_playback(&mut self) {
@@ -1054,70 +1067,6 @@ impl HlAppView {
         }
     }
 
-    fn start_export(&mut self, output: PathBuf) {
-        if self.export.as_ref().is_some_and(|e| e.running) {
-            return;
-        }
-        let total = self
-            .model
-            .video_clips()
-            .iter()
-            .map(|c| {
-                (EditorModel::clip_output_duration(c) * self.model.output_fps())
-                    .round()
-                    .max(1.0) as usize
-            })
-            .sum();
-        self.export = Some(ExportState {
-            done: 0,
-            total,
-            status: "書き出しを準備しています".into(),
-            running: true,
-        });
-        let dir = std::env::temp_dir().join("hl-app-render");
-        let _ = std::fs::create_dir_all(&dir);
-        let input = dir.join(format!("editlist-{}.json", std::process::id()));
-        let json = match self.model.editlist_json() {
-            Ok(j) => j,
-            Err(e) => {
-                if let Some(export) = &mut self.export {
-                    export.running = false;
-                    export.status = format!("EditList を保存できません: {e}");
-                }
-                return;
-            }
-        };
-        if let Err(e) = std::fs::write(&input, json) {
-            if let Some(export) = &mut self.export {
-                export.running = false;
-                export.status = format!("EditList を保存できません: {e}");
-            }
-            return;
-        }
-        let tx = self.wake_tx.clone();
-        let progress_tx = tx.clone();
-        std::thread::spawn(move || {
-            let progress = Arc::new(move |done: usize, total: usize| {
-                let _ = progress_tx.send_blocking(WorkEvent::ExportProgress { done, total });
-            });
-            let result = render_editlist_with_progress(
-                &input,
-                &output,
-                &RenderOptions::default(),
-                Some(progress),
-            )
-            .map(|r| {
-                format!(
-                    "{} フレーム・{:.1} 秒・{:.2}x",
-                    r.frames, r.output_duration_seconds, r.realtime_multiplier
-                )
-            })
-            .map_err(|e| format!("{e:#}"));
-            let _ = std::fs::remove_file(&input);
-            let _ = tx.send_blocking(WorkEvent::ExportDone { result });
-        });
-    }
-
     fn add_selected_clip(&mut self) {
         let Some(bin_index) = self.selected_bin else {
             return;
@@ -1136,6 +1085,12 @@ impl HlAppView {
             }
             Err(e) => self.notice = format!("クリップを追加できません: {e}"),
         }
+    }
+
+    fn reset_project_preview_generation(&mut self) {
+        self.project_generation = self.project_generation.wrapping_add(1);
+        self.preview_queue.reset_for_project();
+        self.preview_key = None;
     }
 
     fn open_editlist(&mut self, path: PathBuf) {
@@ -1164,7 +1119,7 @@ impl HlAppView {
                     self.request_audio_bed(&path);
                     self.enqueue_audio_analysis(&path);
                 }
-                self.preview_key = None;
+                self.reset_project_preview_generation();
                 self.stop_playback();
                 self.notice = "EditList を開きました".into();
                 self.request_preview();
@@ -1242,7 +1197,7 @@ impl HlAppView {
                 path.set_extension("mp4");
             }
             let _ = this.update(cx, |v, cx| {
-                v.start_export(path);
+                v.prepare_export(path);
                 cx.notify();
             });
         })
@@ -1742,11 +1697,13 @@ impl HlAppView {
                 "z" if !k.modifiers.shift => {
                     self.model.undo();
                     self.preview_key = None;
+                    self.preview_queue.invalidate_completed();
                     self.request_preview();
                 }
                 "y" | "z" => {
                     self.model.redo();
                     self.preview_key = None;
+                    self.preview_queue.invalidate_completed();
                     self.request_preview();
                 }
                 "o" => self.open_dialog(cx),
@@ -1805,6 +1762,45 @@ impl HlAppView {
         cx.stop_propagation();
         cx.notify();
     }
+}
+
+fn export_stage_label(stage: Option<RenderStage>) -> &'static str {
+    match stage {
+        Some(RenderStage::Preparation) | None => "準備",
+        Some(RenderStage::Synthesis) => "合成",
+        Some(RenderStage::Encoding) => "エンコード",
+        Some(RenderStage::Mux) => "mux",
+        Some(RenderStage::Validation) => "検査",
+    }
+}
+
+fn export_completion_text(report: &RenderReport) -> String {
+    let fallback = report
+        .warnings
+        .iter()
+        .filter(|warning| {
+            warning.contains("fell back")
+                || warning.contains("fallback")
+                || warning.contains("initialization failed")
+                || warning.contains("skipped")
+        })
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(" / ");
+    let fallback = if fallback.is_empty() {
+        String::new()
+    } else {
+        format!("・fallback: {fallback}")
+    };
+    format!(
+        "書き出し完了・{}・{} フレーム・{:.1} 秒・{:.2}x・経路 {}{}",
+        report.output_path,
+        report.frames,
+        report.output_duration_seconds,
+        report.realtime_multiplier,
+        report.encoder_name,
+        fallback
+    )
 }
 
 fn preview_render_image(frame: hl_render::render::PreviewFrame) -> Option<Arc<RenderImage>> {
@@ -1881,6 +1877,7 @@ impl Render for HlAppView {
                             ),
                     ),
                 )
+                .child(self.render_export_confirm(cx))
                 .child(
                     div()
                         .absolute()

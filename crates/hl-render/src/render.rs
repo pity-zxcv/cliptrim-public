@@ -31,8 +31,15 @@ pub mod synthetic;
 pub(crate) use crate::render_types::clip_output_frame_count;
 pub use crate::render_types::{
     EncoderAdapter, ParallelRenderReport, RenderOptions, RenderProgressCallback, RenderReport,
-    VideoEncoderBackend,
+    RenderStage, RenderStageCallback, VideoEncoderBackend,
 };
+
+/// True when the AMD AMF runtime library can be loaded. GUI preflight uses
+/// this as a cheap availability hint; full encoder initialization can still
+/// fall back to Media Foundation.
+pub fn amf_runtime_available() -> bool {
+    amffi::amf_init().is_ok()
+}
 
 pub fn render_editlist(
     editlist_path: &Path,
@@ -40,6 +47,54 @@ pub fn render_editlist(
     options: &RenderOptions,
 ) -> Result<RenderReport> {
     render_editlist_with_progress(editlist_path, output_path, options, None)
+}
+
+/// Common typed render entry point shared by the GUI and CLI. Relative media
+/// paths are resolved once against `base_dir`; the GUI therefore does not need
+/// to serialize a copy of the EditList into the system temp directory.
+pub fn render_typed_editlist(
+    editlist: &EditList,
+    base_dir: &Path,
+    output_path: &Path,
+    options: &RenderOptions,
+) -> Result<RenderReport> {
+    render_typed_editlist_with_progress(editlist, base_dir, output_path, options, None, None)
+}
+
+pub fn render_typed_editlist_with_progress(
+    editlist: &EditList,
+    base_dir: &Path,
+    output_path: &Path,
+    options: &RenderOptions,
+    progress: Option<RenderProgressCallback>,
+    stage: Option<RenderStageCallback>,
+) -> Result<RenderReport> {
+    if output_path.exists() {
+        bail!(
+            "output already exists; refusing to overwrite it atomically: {}",
+            output_path.display()
+        );
+    }
+    let temp_path = temporary_output_path(output_path);
+    if temp_path.exists() {
+        std::fs::remove_file(&temp_path)
+            .with_context(|| format!("remove stale temporary file {}", temp_path.display()))?;
+    }
+    let result = render_typed_inner(
+        editlist,
+        base_dir,
+        &temp_path,
+        output_path,
+        options,
+        progress,
+        stage,
+    );
+    finish_atomic_render_result(
+        result,
+        &temp_path,
+        output_path,
+        editlist.project.output.transfer,
+    )
 }
 
 pub fn render_editlist_with_progress(
@@ -60,23 +115,34 @@ pub fn render_editlist_with_progress(
             .with_context(|| format!("remove stale temporary file {}", temp_path.display()))?;
     }
     let result = render_inner(editlist_path, &temp_path, output_path, options, progress);
+    finish_atomic_render_result(
+        result,
+        &temp_path,
+        output_path,
+        output_transfer_for_editlist(editlist_path),
+    )
+}
+
+fn finish_atomic_render_result(
+    result: Result<RenderReport>,
+    temp_path: &Path,
+    output_path: &Path,
+    transfer: OutputTransfer,
+) -> Result<RenderReport> {
     match result {
         Ok(report) => {
-            let color_result = crate::input::mp4color::ensure_output_colr(
-                &temp_path,
-                output_transfer_for_editlist(editlist_path),
-            )
-            .with_context(|| {
-                format!(
-                    "write deterministic output color metadata to {}",
-                    temp_path.display()
-                )
-            });
+            let color_result = crate::input::mp4color::ensure_output_colr(temp_path, transfer)
+                .with_context(|| {
+                    format!(
+                        "write deterministic output color metadata to {}",
+                        temp_path.display()
+                    )
+                });
             if let Err(error) = color_result {
-                let _ = std::fs::remove_file(&temp_path);
+                let _ = std::fs::remove_file(temp_path);
                 return Err(error);
             }
-            std::fs::rename(&temp_path, output_path).with_context(|| {
+            std::fs::rename(temp_path, output_path).with_context(|| {
                 format!(
                     "rename completed temporary output {} to {}",
                     temp_path.display(),
@@ -86,9 +152,72 @@ pub fn render_editlist_with_progress(
             Ok(report)
         }
         Err(error) => {
-            let _ = std::fs::remove_file(&temp_path);
+            let _ = std::fs::remove_file(temp_path);
             Err(error)
         }
+    }
+}
+
+fn render_typed_inner(
+    editlist: &EditList,
+    base_dir: &Path,
+    temp_output_path: &Path,
+    final_output_path: &Path,
+    options: &RenderOptions,
+    progress: Option<RenderProgressCallback>,
+    stage: Option<RenderStageCallback>,
+) -> Result<RenderReport> {
+    let mut edit = editlist.clone();
+    hl_editlist::absolutize_editlist_paths(&mut edit, base_dir);
+    if options.parallel_encode
+        && options.parallel_segments >= 2
+        && edit.smart_render != Some(hl_editlist::SmartRender::Auto)
+    {
+        emit_stage(&stage, RenderStage::Preparation);
+        // Process-isolated parallel children fundamentally need JSON files. This
+        // job-scoped copy contains absolute media paths, so its location no longer
+        // changes path resolution. It is internal to parallel rendering; the normal
+        // GUI serial path never serializes the typed EditList.
+        let input_path = typed_parallel_input_path(temp_output_path);
+        std::fs::write(&input_path, serde_json::to_string_pretty(&edit)?)
+            .with_context(|| format!("write parallel render input {}", input_path.display()))?;
+        let result = render_inner(
+            &input_path,
+            temp_output_path,
+            final_output_path,
+            options,
+            progress,
+        );
+        let _ = std::fs::remove_file(&input_path);
+        return result;
+    }
+    render_serial_inner(
+        edit,
+        base_dir,
+        temp_output_path,
+        final_output_path,
+        options,
+        progress,
+        stage,
+    )
+}
+
+fn typed_parallel_input_path(temp_output_path: &Path) -> PathBuf {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let stem = temp_output_path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("render");
+    let serial = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    temp_output_path.with_file_name(format!(
+        ".{stem}.typed-input-{}-{serial}.json",
+        std::process::id()
+    ))
+}
+
+fn emit_stage(stage: &Option<RenderStageCallback>, value: RenderStage) {
+    if let Some(callback) = stage {
+        callback(value);
     }
 }
 
@@ -99,10 +228,9 @@ pub(crate) fn render_inner(
     options: &RenderOptions,
     progress: Option<RenderProgressCallback>,
 ) -> Result<RenderReport> {
-    let wall = Instant::now();
     let edit_text = std::fs::read_to_string(editlist_path)
         .with_context(|| format!("read EditList {}", editlist_path.display()))?;
-    let mut edit: EditList = serde_json::from_str(&edit_text)
+    let edit: EditList = serde_json::from_str(&edit_text)
         .with_context(|| format!("parse EditList {}", editlist_path.display()))?;
     // Packet-copy smart rendering is the higher-value path: it preserves
     // compressed source bytes. An EditList that opts into smartRender therefore
@@ -120,6 +248,32 @@ pub(crate) fn render_inner(
             progress,
         );
     }
+    let base_dir = editlist_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+    render_serial_inner(
+        edit,
+        &base_dir,
+        temp_output_path,
+        final_output_path,
+        options,
+        progress,
+        None,
+    )
+}
+
+fn render_serial_inner(
+    mut edit: EditList,
+    base_dir: &Path,
+    temp_output_path: &Path,
+    final_output_path: &Path,
+    options: &RenderOptions,
+    progress: Option<RenderProgressCallback>,
+    stage: Option<RenderStageCallback>,
+) -> Result<RenderReport> {
+    let wall = Instant::now();
+    emit_stage(&stage, RenderStage::Preparation);
     let validation = validate_editlist(&edit);
     if !validation.errors.is_empty() {
         let details = validation
@@ -166,13 +320,9 @@ pub(crate) fn render_inner(
         None
     };
 
-    let base_dir = editlist_path
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .to_path_buf();
     let mut inputs = HashMap::new();
     for source in &edit.sources {
-        let path = resolve_source_path(&base_dir, source);
+        let path = resolve_source_path(base_dir, source);
         let input = VideoInput::open(&path)?;
         check_source_matches(&edit, source, &input, &mut warnings)?;
         inputs.insert(source.id.clone(), input);
@@ -226,7 +376,7 @@ pub(crate) fn render_inner(
         match crate::smartrender::try_smart_render(crate::smartrender::SmartRenderRequest {
             edit: &edit,
             inputs: &inputs,
-            base_dir: &base_dir,
+            base_dir,
             temp_output_path,
             final_output_path,
             options,
@@ -242,7 +392,7 @@ pub(crate) fn render_inner(
             }
         }
     }
-    let audio_timeline = crate::audio::prepare_audio(&edit, &base_dir, expected_duration)?;
+    let audio_timeline = crate::audio::prepare_audio(&edit, base_dir, expected_duration)?;
     let video_settings = Nv12EncoderSettings {
         codec: match output.codec {
             Codec::H264 => "h264",
@@ -269,11 +419,12 @@ pub(crate) fn render_inner(
     let encoder_name = encoder.encoder_name();
     let mut total_frames = 0usize;
     let project_lut = match &edit.project.lut {
-        Some(lut) => Some(load_lut_binding(&gpu, &base_dir, lut)?),
+        Some(lut) => Some(load_lut_binding(&gpu, base_dir, lut)?),
         None => None,
     };
     let mut audio_feeder = audio_timeline.as_ref().map(AudioFeeder::new);
 
+    emit_stage(&stage, RenderStage::Synthesis);
     for (clip_index, clip) in edit.tracks[0].clips.iter().enumerate() {
         let input = inputs
             .get(&clip.source_id)
@@ -301,7 +452,7 @@ pub(crate) fn render_inner(
                 total_frames: &mut total_frames,
                 progress: &progress,
                 total_expected_frames: expected_frames,
-                base_dir: &base_dir,
+                base_dir,
                 project_lut: project_lut.clone(),
                 input_color,
                 output_transfer: output.transfer,
@@ -319,7 +470,13 @@ pub(crate) fn render_inner(
         bail!("rendered {total_frames} frames, expected {expected_frames}");
     }
 
+    emit_stage(&stage, RenderStage::Encoding);
     let amf_stats = encoder.finalize().context("finalize encoder")?;
+    // MF finalizes its MP4 inside the encoder; AMF/audio uses the packet mux in
+    // finalize. Expose the container boundary even though those implementations
+    // keep their detailed ownership inside the encoder backends.
+    emit_stage(&stage, RenderStage::Mux);
+    emit_stage(&stage, RenderStage::Validation);
     validate_encoded_output(
         temp_output_path,
         total_frames,

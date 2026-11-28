@@ -317,3 +317,15 @@ first paint は同条件でも 150–650 ms に散る run があった。hl-app 
 - 起動時間の差は測定ばらつきが大きく、hl-app については有意な改善としては扱わない。比較するなら reboot 後 cold start と warm start を分け、交互起動で測り直す
 - アイドル Private memory の改善は小さい。GPUI 本体・font/text/layout 系が支配的なので、さらに減らすには GPUI 側の画像/テキスト/アクセシビリティ初期化を調べる必要がある
 - `gpui-component` の Root を外したため、将来 component UI を使う場合は必要な plugin/overlay だけを個別に戻す。現行画面の client border、edge resize、titlebar drag、dark/light palette はローカル frame/palette で維持している
+
+## 2026-11-28: 相対パス共通入口・素材走査/解析順・停止画・書き出し前診断
+
+- GUI/CLI の書き出しを `render_typed_editlist` に寄せた。型付き EditList・基準ディレクトリー・出力先を受け取り、相対の映像・BGM・LUT・解析参照を基準ディレクトリーから一度だけ絶対化する。GUI は `%TEMP%` へ EditList を書かず、別フォルダーへの保存では `hl-editlist::rebase_editlist_paths` が undo/redo 履歴を含めて相対パスを張り替える
+- フォルダー走査は探索世代つきイベントになり、古い走査の probe を破棄する。probe 済み素材の追加で利用者の選択を動かさず、選択素材は解析 FIFO の先頭へ寄せる。初回 12 件の残りは「さらに読む」で 12 件ずつ取得する
+- 停止画プレビューは worker 1 本＋最新待ち 1 件の `PreviewQueue` にし、キーへプロジェクト世代を入れた。成功・失敗・ワーカー異常終了のいずれでも active/waiting を必ず終端処理し、旧プロジェクトの結果は表示しない
+- 書き出し前に素材・BGM・LUT の解決、出力衝突、MF/AMF/ffmpeg の可用性を確認ダイアログへ出す。実行中は準備・合成・エンコード・mux・検査を表示し、完了時は実出力・フレーム数・時間・速度・実エンコーダー・fallback warning を表示する
+- 任意項目のうち、追加済みキル候補の行を開いたときは対応する output クリップへ seek する。確認/保留と一枠試聴は未対応
+
+回帰試験: `hl-editlist` のパス張り替え/絶対化、`hl-app` の Save As・解析優先 queue・preview queue・scan page/世代・preflight、`hl-render/tests/render_typed_paths.rs`（相対の映像・WAV BGM・`.cube` LUT を typed/file の両入口で描画し、フレーム数・時間・encoder・warning が一致し、stage が準備→合成→エンコード→mux→検査の順で届く）。実アプリ screenshot は `%LOCALAPPDATA%\ClipTrim-dev-artifacts\hl-r3\highlight.png`。
+
+検証: `powershell -File tools/rust-check.ps1` が build / clippy / fmt / deslop / test まで完走し、`OK: build / clippy / fmt / deslop / test all passed` で終了した。

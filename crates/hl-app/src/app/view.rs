@@ -36,6 +36,118 @@ impl HlAppView {
         el
     }
 
+    pub(super) fn render_export_confirm(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(pending) = &self.pending_export else {
+            return div().into_any_element();
+        };
+        let p = self.pal;
+        let can_start = pending.preflight.can_start();
+        let rows: Vec<AnyElement> = pending
+            .preflight
+            .items
+            .iter()
+            .map(|item| {
+                let (mark, color) = match item.severity {
+                    PreflightSeverity::Ok => ("確認済み", p.label_3),
+                    PreflightSeverity::Warning => ("注意", p.trim_text),
+                    PreflightSeverity::Error => ("不足", p.red),
+                };
+                h_flex()
+                    .items_start()
+                    .gap(px(8.))
+                    .child(
+                        div().w(px(64.)).flex_shrink_0().child(
+                            div()
+                                .text_size(theme::T12)
+                                .font_weight(theme::W500)
+                                .text_color(color)
+                                .child(mark),
+                        ),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_size(theme::T12)
+                                    .font_weight(theme::W500)
+                                    .text_color(p.label)
+                                    .child(item.label.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(theme::T12)
+                                    .text_color(p.label_2)
+                                    .child(item.detail.clone()),
+                            ),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+        div()
+            .absolute()
+            .top(px(60.))
+            .right(px(324.))
+            .w(px(420.))
+            .p(px(12.))
+            .rounded(theme::R20)
+            .bg(p.glass_2)
+            .border_1()
+            .border_color(p.float_line)
+            .child(
+                v_flex()
+                    .gap(px(12.))
+                    .child(
+                        v_flex()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .text_size(theme::T14)
+                                    .font_weight(theme::W500)
+                                    .text_color(p.label)
+                                    .child("書き出し前の確認"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(theme::T12)
+                                    .text_color(p.label_2)
+                                    .text_ellipsis()
+                                    .child(pending.output.display().to_string()),
+                            ),
+                    )
+                    .child(v_flex().gap(px(8.)).children(rows))
+                    .child(
+                        h_flex()
+                            .justify_end()
+                            .gap(px(8.))
+                            .child(self.button(
+                                "export-cancel",
+                                "やめる",
+                                false,
+                                true,
+                                cx,
+                                |this, _, cx| {
+                                    this.cancel_pending_export();
+                                    cx.notify();
+                                },
+                            ))
+                            .child(self.button(
+                                "export-start",
+                                "書き出す",
+                                true,
+                                can_start,
+                                cx,
+                                |this, _, cx| {
+                                    this.confirm_pending_export();
+                                    cx.notify();
+                                },
+                            )),
+                    ),
+            )
+            .into_any_element()
+    }
+
     pub(super) fn render_toolbar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.pal;
         let file = self
@@ -55,7 +167,7 @@ impl HlAppView {
                 } else {
                     0.0
                 };
-                format!("書き出し中 {:.0}%", pct)
+                format!("{} {:.0}%", export_stage_label(e.stage), pct)
             } else {
                 e.status.clone()
             }
@@ -75,7 +187,7 @@ impl HlAppView {
                 this.model = EditorModel::new();
                 this.stop_playback();
                 this.preview_img = None;
-                this.preview_key = None;
+                this.reset_project_preview_generation();
                 this.notice = "新規 EditList".into();
                 cx.notify();
             }))
@@ -159,7 +271,7 @@ impl HlAppView {
                     .text_color(if selected { p.inv_fg } else { p.label })
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.selected_bin = Some(i);
+                        this.select_bin(i);
                         cx.notify();
                     }))
                     .child(
@@ -231,6 +343,17 @@ impl HlAppView {
                     ),
                 )
                 .child(v_flex().flex_1().min_h_0().children(rows))
+                .child(div().px(px(12.)).pb(px(8.)).child(self.button(
+                    "scan-more",
+                    format!("さらに読む・{} 件", self.scan_pending.len()),
+                    false,
+                    !self.scanning && !self.scan_pending.is_empty(),
+                    cx,
+                    |this, _, cx| {
+                        this.load_more_scanned_media();
+                        cx.notify();
+                    },
+                )))
                 .child(div().p(px(12.)).child(self.button(
                     "add-clip",
                     "タイムラインに追加",
@@ -288,7 +411,7 @@ impl HlAppView {
             format!("再生プレビュー: {e}")
         } else if let Some(e) = &self.preview_error {
             format!("合成プレビュー: {e}")
-        } else if self.preview_pending.is_empty() {
+        } else if !self.preview_queue.has_pending() {
             "停止フレームは hl-render の合成です".to_string()
         } else {
             "合成プレビューを作っています".to_string()
