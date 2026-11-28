@@ -21,6 +21,16 @@ Windows の `VSyncProvider` スレッドを需要駆動にする最小パッチ�
 変更対象は `gpui-pre-windows/src/platform.rs`・`window.rs`・`events.rs` の 3 ファイルだけ。
 同じ差分を `vendor/patches/gpui-pre-windows-idle-vsync.patch` にも残す。
 
+### DXGI scanout 統計
+
+再生プレビューの AV 同期計測用に、DirectComposition swap chain の `Present` 番号・提出 QPC・
+`IDXGISwapChain::GetFrameStatistics` から計算した scanout QPC を読む最小 API を足す。
+`scanout_after(hwnd, after_qpc)` は指定 QPC 以降に提出された frame の scanout が確定するまで
+`Waiting` を返し、確定後に `ScanoutFrameTiming` を返す。描画経路そのものや present 間隔は変えない。
+
+変更対象は `gpui-pre-windows/src/directx_renderer.rs`・`gpui_windows.rs`・追加の `scanout.rs`。
+差分は `vendor/patches/gpui-pre-windows-scanout-stats.patch` に残す。
+
 ### 上流の版を上げるとき
 
 1. 新しい crate を `vendor/gpui-pre-windows` に展開する（`.cargo-ok` は除く）

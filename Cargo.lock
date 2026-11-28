@@ -3259,13 +3259,16 @@ dependencies = [
  "cliptrim-media",
  "cpal",
  "gpui-kit",
+ "gpui-pre-windows",
  "hl-analysis",
  "hl-editlist",
  "hl-render",
  "image",
+ "raw-window-handle",
  "serde",
  "serde_json",
  "uuid",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

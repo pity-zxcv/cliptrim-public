@@ -15,6 +15,7 @@ use hl_analysis::{AnalysisDocument, AnalyzeOptions};
 use hl_editlist::{AudioPolicy, Ease, EncoderKind, MarkerKind, PunchKind};
 use hl_render::preview_playback::PlaybackPreviewQuality;
 use hl_render::render::{RenderOptions, render_editlist_with_progress, render_preview_frame};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use crate::analysis::{self, CachedAnalysis};
 use crate::media::{self, WaveformPeaks};
@@ -35,9 +36,9 @@ mod panels;
 mod playback;
 mod view;
 
-use crate::preview_audio::PlaybackSyncControl;
+use crate::preview_audio::{AudioClockAnchor, PlaybackSyncControl};
 pub use av_sync::measure_preview_av_sync;
-use av_sync::{present_diff_seconds, record_present_sync_measurement, reset_present_sync_log};
+use av_sync::reset_present_sync_log;
 use playback::{PlaybackWorkerParams, playback_worker};
 
 #[derive(Clone, Debug, Default)]
@@ -173,9 +174,8 @@ struct PlaybackFramePayload {
     frame: hl_render::render::PreviewFrame,
     effective_fps: f64,
     skipped_frames: usize,
-    emitted_at: Instant,
-    audio_position: Option<f64>,
-    audio_sampled_at: Option<Instant>,
+    emitted_qpc_ticks: u64,
+    audio_clock: Option<AudioClockAnchor>,
 }
 
 #[derive(Clone, Copy)]
@@ -183,9 +183,8 @@ pub(super) struct PresentSyncMeasurement {
     timeline_frame: usize,
     output_time: f64,
     output_fps: f64,
-    emitted_at: Instant,
-    audio_position: f64,
-    audio_sampled_at: Instant,
+    emitted_qpc_ticks: u64,
+    audio_clock: AudioClockAnchor,
 }
 
 #[derive(Clone, Debug)]
@@ -265,6 +264,8 @@ pub struct HlAppView {
     playback_fps: f64,
     playback_skipped_frames: usize,
     present_measurement_pending: Option<PresentSyncMeasurement>,
+    scanout_sync: av_sync::ScanoutSyncDispatcher,
+    window_hwnd: Option<isize>,
     playback_sync_control: Arc<PlaybackSyncControl>,
     playback_started_at: Option<Instant>,
     playback_error: Option<String>,
@@ -369,6 +370,8 @@ impl HlAppView {
             playback_fps: 0.0,
             playback_skipped_frames: 0,
             present_measurement_pending: None,
+            scanout_sync: av_sync::ScanoutSyncDispatcher::new(),
+            window_hwnd: None,
             playback_sync_control: Arc::new(PlaybackSyncControl::new()),
             playback_started_at: None,
             playback_error: None,
@@ -881,16 +884,13 @@ impl HlAppView {
                 match result {
                     Ok(payload) => {
                         record_playback_stats(&payload);
-                        if let (Some(audio_position), Some(audio_sampled_at)) =
-                            (payload.audio_position, payload.audio_sampled_at)
-                        {
+                        if let Some(audio_clock) = payload.audio_clock {
                             self.present_measurement_pending = Some(PresentSyncMeasurement {
                                 timeline_frame: payload.timeline_frame,
                                 output_time: payload.output_time,
                                 output_fps: self.model.output_fps(),
-                                emitted_at: payload.emitted_at,
-                                audio_position,
-                                audio_sampled_at,
+                                emitted_qpc_ticks: payload.emitted_qpc_ticks,
+                                audio_clock,
                             });
                         }
                         if let Some(img) = preview_render_image(payload.frame) {
@@ -1843,39 +1843,42 @@ fn preview_render_image(frame: hl_render::render::PreviewFrame) -> Option<Arc<Re
     Some(Arc::new(RenderImage::new(vec![image::Frame::new(buf)])))
 }
 
+fn raw_hwnd(window: &Window) -> Option<isize> {
+    let handle = HasWindowHandle::window_handle(window).ok()?;
+    match handle.as_raw() {
+        RawWindowHandle::Win32(handle) => Some(handle.hwnd.get()),
+        _ => None,
+    }
+}
+
 impl Render for HlAppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         for img in self.retired_images.drain(..) {
             let _ = window.drop_image(img);
         }
+        if self.window_hwnd.is_none() {
+            self.window_hwnd = raw_hwnd(window);
+        }
         if let Some(measurement) = self.present_measurement_pending.take() {
-            let sync_control = self.playback_sync_control.clone();
             let playback_elapsed = self
                 .playback_started_at
                 .map(|started| started.elapsed())
                 .unwrap_or_default();
             // The first frame carries decoder/UI pipeline startup latency that
-            // is not part of the steady handoff-to-present delay. Keep the
+            // is not part of the steady emission-to-scanout delay. Keep the
             // correction at zero through it, then estimate the delay with an EMA.
             let observe_sync = playback_elapsed >= Duration::from_secs(1);
             let correct_error = playback_elapsed >= Duration::from_secs(6);
-            window.on_next_frame(move |_, _| {
-                let presented_at = Instant::now();
-                if observe_sync {
-                    sync_control.observe_present_measurement(
-                        presented_at
-                            .duration_since(measurement.emitted_at)
-                            .as_secs_f64(),
-                        present_diff_seconds(&measurement, presented_at),
-                        correct_error,
-                    );
-                }
-                record_present_sync_measurement(
+            if let Some(hwnd) = self.window_hwnd {
+                self.scanout_sync.submit(
+                    hwnd,
+                    crate::qpc::now_ticks(),
                     measurement,
-                    presented_at,
-                    sync_control.lead_seconds(),
+                    self.playback_sync_control.clone(),
+                    observe_sync,
+                    correct_error,
                 );
-            });
+            }
         }
         if !self.preview_pending.is_empty() {
             // 裏仕事の完了通知で再描画する。ここでは毎フレーム回さない。
