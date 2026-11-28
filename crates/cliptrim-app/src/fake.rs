@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -142,6 +143,7 @@ struct Inner {
 pub struct FakeBackend {
     inner: Mutex<Inner>,
     durations: FakeJobDurations,
+    confirmation_playback_probe: Arc<AtomicBool>,
 }
 
 impl Default for FakeBackend {
@@ -179,6 +181,11 @@ impl FakeBackend {
             .insert(path.to_path_buf(), message.to_string());
     }
 
+    #[cfg(test)]
+    pub(crate) fn confirmation_playback_probe(&self) -> Arc<AtomicBool> {
+        self.confirmation_playback_probe.clone()
+    }
+
     pub fn with_durations(durations: FakeJobDurations) -> Self {
         let inner = Inner {
             settings: AppSettings::default(),
@@ -202,6 +209,7 @@ impl FakeBackend {
         Self {
             inner: Mutex::new(inner),
             durations,
+            confirmation_playback_probe: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -1222,6 +1230,17 @@ impl Backend for FakeBackend {
         let mut inner = self.inner.lock().unwrap();
         inner.settings.glass = enabled;
         inner.events.push_back(BackendEvent::SettingsChanged);
+    }
+
+    fn set_highlight_preanalysis_enabled(&self, enabled: bool) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.settings.highlight_preanalysis_enabled = enabled;
+        inner.events.push_back(BackendEvent::SettingsChanged);
+    }
+
+    fn set_confirmation_playback_active(&self, active: bool) {
+        self.confirmation_playback_probe
+            .store(active, Ordering::SeqCst);
     }
 
     fn job_status(&self, job: JobId) -> JobStatus {

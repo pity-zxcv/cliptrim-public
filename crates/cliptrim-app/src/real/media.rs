@@ -1503,6 +1503,7 @@ mod tests {
             shutdown: AtomicBool::new(false),
             wake: (Mutex::new(false), Condvar::new()),
             verify_queue: (Mutex::new(VecDeque::new()), Condvar::new()),
+            preanalysis: crate::real::preanalysis::HighlightPreanalysis::disabled(),
             settings_dirty: AtomicBool::new(false),
         })
     }

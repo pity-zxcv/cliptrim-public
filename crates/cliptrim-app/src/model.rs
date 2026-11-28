@@ -1064,6 +1064,13 @@ impl Model {
     }
 
     /// 時計で動いているものがある（GPUI はこの間だけ毎フレーム描く）。
+    /// 実際に映像を流している確認再生。予約中・静止画場面づくりは含めない。
+    pub fn confirmation_playback_active(&self) -> bool {
+        self.preview
+            .as_ref()
+            .is_some_and(|run| run.frozen.is_none())
+    }
+
     /// 索引待ちの確認再生の予約は含めない（索引ができたら Backend の通知で起きる）。
     pub fn is_animating(&self) -> bool {
         self.preview.is_some() || (self.preview_at.is_some() && self.ready) || self.playing

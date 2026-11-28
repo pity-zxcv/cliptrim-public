@@ -12,9 +12,16 @@ pub struct UiPrefs {
     pub theme_dark: Option<bool>,
     #[serde(default = "default_glass")]
     pub glass: bool,
+    /// 保存したクリップのハイライト解析を空き時間に済ませる。
+    #[serde(default = "default_true")]
+    pub highlight_preanalysis: bool,
 }
 
 fn default_glass() -> bool {
+    true
+}
+
+fn default_true() -> bool {
     true
 }
 
@@ -23,6 +30,7 @@ impl Default for UiPrefs {
         Self {
             theme_dark: None,
             glass: true,
+            highlight_preanalysis: true,
         }
     }
 }
@@ -68,6 +76,12 @@ pub fn set_glass(enabled: bool) {
     save(prefs);
 }
 
+pub fn set_highlight_preanalysis(enabled: bool) {
+    let mut prefs = load();
+    prefs.highlight_preanalysis = enabled;
+    save(prefs);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -77,6 +91,7 @@ mod tests {
         let p = UiPrefs::default();
         assert_eq!(p.theme_dark, None);
         assert!(p.glass);
+        assert!(p.highlight_preanalysis);
     }
 
     #[test]
@@ -84,10 +99,12 @@ mod tests {
         let p = UiPrefs {
             theme_dark: Some(false),
             glass: false,
+            highlight_preanalysis: false,
         };
         let s = serde_json::to_string(&p).unwrap();
         let q: UiPrefs = serde_json::from_str(&s).unwrap();
         assert_eq!(q.theme_dark, Some(false));
         assert!(!q.glass);
+        assert!(!q.highlight_preanalysis);
     }
 }

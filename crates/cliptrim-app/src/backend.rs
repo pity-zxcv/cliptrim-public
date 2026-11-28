@@ -459,6 +459,8 @@ pub struct AppSettings {
     pub theme_dark: Option<bool>,
     /// すりガラスを使う。false では不透明寄りの面に落とす。
     pub glass: bool,
+    /// 保存したクリップのハイライト解析を空き時間に済ませる。
+    pub highlight_preanalysis_enabled: bool,
 }
 
 /// ホバーの吹き出しのサムネイルの刻み（秒）。backend はこの刻みに丸めた時刻（実際には
@@ -474,6 +476,7 @@ impl Default for AppSettings {
             last_output_dir: None,
             theme_dark: None,
             glass: true,
+            highlight_preanalysis_enabled: true,
         }
     }
 }
@@ -615,6 +618,12 @@ pub trait Backend {
 
     /// すりガラスを使うか。
     fn set_glass(&self, enabled: bool);
+
+    /// 保存したクリップのハイライト事前解析を使うか。
+    fn set_highlight_preanalysis_enabled(&self, enabled: bool);
+
+    /// 確認再生が始まった・止まった（裏の重い処理を止める合図）。
+    fn set_confirmation_playback_active(&self, active: bool);
 
     // ---- ジョブ・通知 ----
 
