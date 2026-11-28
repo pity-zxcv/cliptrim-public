@@ -1066,7 +1066,7 @@ impl HlAppView {
             .iter()
             .enumerate()
             .map(|(i, k)| SpeedKeyPaint {
-                t: k.t.seconds(),
+                t: clip.time_map.output_time_for_curve(k.t.seconds()),
                 speed: k.speed,
                 selected: self.selected_speed_key == Some(i),
             })

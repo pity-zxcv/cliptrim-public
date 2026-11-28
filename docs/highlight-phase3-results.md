@@ -448,6 +448,27 @@ killConfirm は precision だけ 0.8 を超えたが recall 0.263 で目標未�
 成果物は `%LOCALAPPDATA%\ClipTrim-dev-artifacts\audio-recall-improvement\`（`loo_guarded_final.txt`、`loo-guarded-final.json`、`killfeed-fftfix2/`、`eval_audio_fftfix2.txt`、`rust-check-fftfix2.log`）にある。
 
 
+
+## Phase 3k: proxy 区間の素材パス基準と timeMap 切り出し（2026-11-28）
+
+### 修正内容
+
+astra 第 2 レビュー 3 位・10 位への対応として、MCP の `render_proxy_segment` と GUI のクリップ分割で使う区間表現を修正した。
+
+- `render_proxy_segment` は区間 EditList を出力ディレクトリへ書く前に `rebase_editlist_paths` で素材・音声・LUT・analysisRef の相対パスを元 EditList の基準から区間 JSON の基準へ張り替える。同名素材が別フォルダーにある場合でも、レンダラーは元プロジェクト側の素材を解決する
+- proxy MP4 と区間 EditList は常に transaction id を含む `<stem>-<transaction>.mp4` / `<stem>-<transaction>.segment.editlist.json` に書く。従来の `proxy.mp4` / `proxy.segment.editlist.json` は上書きせず、ジョブ固有名が衝突した場合はエラーにする。レスポンスと receipt には requested output と実際の `outputPath` / `segmentEditlistPath` を両方記録する
+- `TimeMap` に省略可の `outputOffset` を追加し、キーフレーム時刻を速度カーブ座標として扱う。通常クリップでは 0 で、区間切り出し後はクリップ内出力 0 が元カーブ上の切り出し位置に対応する。`TimeMap::cut` / `split_at` は切り出し範囲を覆う元キーフレームと `outputOffset` を保持するため、Ease 区間の途中で切っても速度と積分済みソース時刻を再近似しない
+- MCP の区間切り出しと GUI の分割はこの共通実装を使う。速度キー表示・編集は `outputOffset` を差し引いたクリップ内出力時刻で行う。`outputOffset` は schemaVersion 1 に後方互換で追加された省略可フィールドで、既存 JSON は変更なく読める
+
+### 回帰試験
+
+- `hl-editlist`: すべての Ease について `cut` 後の各フレームでソース時刻・速度が元写像と一致すること、分割した 2 片の境界で速度と積分値が元と一致すること、非零 `outputOffset` が validation を通り負値が拒否されること、`outputOffset` 省略 JSON の互換性を確認する
+- `hl-app`: すべての Ease について出力 2.0 秒で分割し、前後クリップの各フレームのソース時刻・速度が元クリップの対応位置と一致することを確認する
+- `hl-mcp` 単体試験: すべての Ease について `render_proxy_segment` の区間切り出しが元の速度カーブを保つこと、ジョブ固有 artifact 名を確認する
+- `hl-mcp` stdio 結合試験: `project/media/same.mp4` と `renders/media/same.mp4` の同名異内容素材を用意し、既存 `renders/proxy.mp4` と `renders/proxy.segment.editlist.json` のバイトが変わらないこと、返された artifact 名が transaction id を含むこと、区間 JSON の `../project/media/same.mp4` が decoy ではなく元素材へ解決されることを確認する
+
+2026-11-28 の `powershell -File tools/rust-check.ps1` は build / clippy / fmt / deslop / test まで完走し、最終行は `OK: build / clippy / fmt / deslop / test all passed` だった。
+
 ## Claude Code から使う `.mcp.json` 例
 
 `cargo build -p hl-mcp` 後、workspace（プロジェクト）ディレクトリを指定して起動する:
