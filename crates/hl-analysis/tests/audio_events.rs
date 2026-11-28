@@ -5,11 +5,13 @@ use hl_analysis::{
 use hl_render::audio::PcmAudio;
 
 #[test]
-fn audio_label_fixtures_parse_and_cover_three_recordings() {
+fn audio_label_fixtures_parse_and_cover_five_recordings() {
     let files = [
         "sample-14.audio-labels.json",
         "sample-13.audio-labels.json",
         "sample-12.audio-labels.json",
+        "sample-11.audio-labels.json",
+        "sample-15.audio-labels.json",
     ];
     let mut total = 0usize;
     for file in files {

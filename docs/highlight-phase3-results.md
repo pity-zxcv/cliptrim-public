@@ -315,6 +315,139 @@ hit 内訳は maskedByFire 4/15（recall 0.267）、それ以外 2/6（recall 0.
 
 成果物は `%LOCALAPPDATA%\ClipTrim-dev-artifacts\audio-events\`（目視用 waveform/spectrogram、template scan、評価 JSON、rust-check ログ）にある。
 
+
+## Phase 3h: キルログ逆算の連続テンプレート照合（2026-11-28）
+
+### 変更
+
+- 音ラベルを 2026-11-23 21:35 と 2026-11-27 の 2 本に追加し、fixture は 5 本になった。追加側は連続 reference scan のピークを手がかりに波形/スペクトログラム上の broadband/tail を確認した半自動ラベルで、embedded template には入れていない holdout として扱う
+- 既存 3 本の killConfirm 音響オンセットから 0.25 秒の自己録画テンプレートを 15 個に拡張した。素材・キルストリーク位置・武器/スキン混在の典型波形を辞書化したもので、外部 ML モデルは使っていない
+- `killConfirmSoundCandidate` に、visual own kill を粗いアンカーとして ±0.8 秒を連続 lag で normalized cross-correlation する経路を追加した。従来の broadband onset 上だけの ±25ms 照合と違い、最終銃声に埋もれて独立 onset が立たない位置も探索する。相関は FFT convolution で計算し、視認時刻から 0.35 秒を超えて離れる候補へ弱い temporal penalty を掛ける。近接した複数 visual row が同じ音を指す場合は 120ms 以内を dedupe する
+- `hl_audio_eval` の visual sampling を killfeed 評価と同じ 480px/4fps に合わせ、MCP analyzer cache version を 4 に上げた。FFT correlation が正しい lag を返す regression test と 5 fixture parse test を追加した
+
+### ±50ms 評価（killConfirm sound、visual anchor 条件付き offline scan）
+
+下表は音響検出段を分離するため、正解 visual own kill 行を粗いアンカーにした offline prototype の値である。visual 検出を含む end-to-end 値ではない。前段は Phase 3g の onset-grid detector、後段は連続 scan である。
+
+| set | event | truth | predicted | TP/FP/FN | precision | recall |
+|---|---|---:|---:|---:|---:|---:|
+| Phase 3g・元 3 本 before | killConfirm sound | 15 | 5 | 4/1/11 | 0.800 | 0.267 |
+| 元 3 本 after（template 素材を含む） | killConfirm sound | 15 | 15 | 15/0/0 | **1.000** | **1.000** |
+| 追加 2 本 holdout after | killConfirm sound | 4 | 4 | 2/2/2 | 0.500 | 0.500 |
+| 5 本 aggregate after | killConfirm sound | 19 | 19 | 17/2/2 | **0.895** | **0.895** |
+
+目標の precision ≥0.8・recall ≥0.6 は 5 本 aggregate では killConfirm sound で達した。ただし 15 個の embedded template のうち 11 個は元 3 本の正例から切り出しているため、元 3 本の 1.000/1.000 は一般化性能ではなく dictionary source performance を含む。holdout 2 本では 73.4 秒と 160.6 秒で相関の低い別 killstreak/skin 音を外し、precision/recall とも 0.5 に留まる。したがって「自分の録画辞書を使えば目標値に届く」ことは確認できたが、未知素材への一般化は未完である。
+
+hit 側の致命 hit reverse selection も調べた。高時間分解 broadband transient は ±50ms の正しい最終射撃候補を多く生成するが、tail 中の疑似 transient と最終弾の分離が線形特徴では不足で、実装には到らなかった。fire/hit の単発オンセット性能は Phase 3g と変えていない。
+
+### 残る原因
+
+1. cross-material な raw waveform 相関は 0.13〜0.46 と低く、同じ正解位置でも noise/reverb/final shot mixture が残る。holdout の low-correlation kill では visual-time prior だけでは足りない
+2. visual row 検出時刻は±0.8秒アンカーとして使えるが、end-to-end では detector の行時刻量子化・重複行が残る。今回の offline 表は visual oracle 条件なので、映像側 FN は音響 FN として数えていない
+3. hit/fire 分離は未解決。最終弾候補は存在しても、kill tail 中の変動と attack/presto 特徴が重なる
+
+成果物は `%LOCALAPPDATA%\ClipTrim-dev-artifacts\audio-recall-improvement\`（template scan、holdout scan、追加ラベル生成 script、`guided-scan-measurement.json`、rust-check ログ）にある。
+
+
+## Phase 3i: leave-one-out 評価と multi-template mean scan（2026-11-28）
+
+### 変更と評価方法の修正
+
+Phase 3h の 5 本 aggregate P0.895/R0.895 は、評価対象と同じ録画から切り出した template を辞書に残したままだったため一般化性能としては取り消す。今回は 1 本ずつ評価対象を外し、残り 4 本由来の template だけで scan する leave-one-recording-out を正とした。あわせて `master` を取り込み、amfbench の `AdapterSelection` 不整合は共有 target 経由の artifact ではなく master 側の正式な仕様変更であることを確認した。
+
+実装は、visual own kill ごとに ±0.8 秒を連続 lag で scan する点は変えず、「最も強い 1 template の最大相関」から「15 template の相関を lag ごとに平均した系列の最大」へ変えた。単一 template の偶然一致は銃声でも 0.3–0.5 に達する一方、正しい kill 音では複数 template が同じ lag に弱く揃うことが多いためである。MCP analyzer cache version は 5。
+
+### visual oracle 条件の leave-one-out（±50ms、killConfirm sound）
+
+正解 visual own kill を anchor にした offline scan。before は 7d55584 の single-best-template scan、after は今回の mean aggregation である。
+
+| condition | truth | predicted | TP/FP/FN | precision | recall |
+|---|---:|---:|---:|---:|---:|
+| before: single best template | 19 | 19 | 4/15/15 | 0.211 | 0.211 |
+| after: 15-template mean scan | 19 | 19 | 9/10/10 | **0.474** | **0.474** |
+| exploratory: onset candidate + small linear model | 19 | 19 | 10/9/9 | 0.526 | 0.526 |
+
+small linear model は Python 側の検証で、実装には入れていない。いずれも目標 P0.8/R0.6 に届かない。
+
+### end-to-end（480px/4fps、180秒、±50ms）
+
+`hl_killfeed_eval` が出力した実 `analyze_media` document を再利用し、5 本の audio label window 内だけを評価した。visual oracle ではなく visual detector 込みである。
+
+| event | truth | predicted | TP/FP/FN | precision | recall |
+|---|---:|---:|---:|---:|---:|
+| fire | 56 | 20 | 14/6/42 | 0.700 | 0.250 |
+| hit | 25 | 11 | 5/6/20 | 0.455 | 0.200 |
+| killConfirm sound | 19 | 6 | 5/1/14 | **0.833** | **0.263** |
+
+killConfirm は precision だけ 0.8 を超えたが recall 0.263 で目標未達である。visual oracle の 0.474 より低い主因は、visual row 時刻と手付け音ラベル window のずれ、複数行/重複行、confidence 0.5 未満または window 外の候補を数えない end-to-end 評価側の差である。
+
+### キルログ非劣化（6 本、180秒、±0.5秒、480px/4fps）
+
+| condition | rows TP/FP/FN | rows P / R / F1 | own TP/FP/FN | own P / R / F1 |
+|---|---:|---:|---:|---:|
+| Phase 3f baseline | 101/4/3 | 0.962 / 0.971 / 0.967 | 28/1/2 | 0.966 / 0.933 / 0.949 |
+| Phase 3i after | 101/4/3 | **0.962 / 0.971 / 0.967** | 28/1/2 | **0.966 / 0.933 / 0.949** |
+
+音声変更によるキルログ検出の回帰はない。
+
+### 残る原因（数値）
+
+1. cross-recording の template 相関は正例でも 0.17–0.47、銃声などの負例でも 0.2–0.4 に達し、単一波形照合では重なる。mean aggregation で P/R 0.211→0.474 に改善したが、誤った銃声ピークが正しい kill 音より強い例が残る
+2. 音響オンセットは visual row から -0.607〜+0.303 秒に分布し、±50ms に直接換算できない。temporal prior を強めると誤り側へ寄るため今回は外した
+3. 帯域 envelope、new narrowband ridge、持続 tonal 成分を加えた leave-one-out 線形モデルでも最良 10/9/9（P/R 0.526）どまりで、実装する根拠として不足だった
+4. hit は end-to-end P0.455/R0.200。最終銃声に埋もれる masked hit の分離は未解決である
+
+成果物は `%LOCALAPPDATA%\ClipTrim-dev-artifacts\audio-recall-improvement\`（leave-one-out scan、feature/ML 検証、6 本 killfeed JSON、end-to-end audio 集計、rust-check ログ）にある。
+
+
+## Phase 3j: FFT normalized correlation の修正と最終測定（2026-11-28）
+
+### 修正内容
+
+`guided_correlation_scan_recovers_embedded_lag` が expected lag 173 に対して 2675/3241 などを返した原因を再現調査した。FFT convolution の向きと `start + template_len - 1` の index 換算は正しく、総当たり直接相関とも一致していた。実際の不具合は、完全無音またはほぼ無音 window では normalized correlation の分母がほぼ 0 になり、FFT roundoff だけの微小 numerator が `1e-12` の fallback 分母で増幅され、正しい lag の相関 1.0 を 5 桁上回る巨大値になっていたことだった。
+
+そこで `correlation_scan` は window の centered power が `1e-10` 以下なら相関 0 を返すようにした。合成信号試験は、中央・先頭・末尾への埋め込み、正負 1 sample のずれ、反転波形、完全無音 window を含み、FFT scan が総当たり直接相関と 0.002 未満で一致することを確認する。hl-analysis は 11/11 test pass、workspace 全体では rust-check 内 99 suite・931 passed・0 failed（1 ignored）だった。
+
+### visual oracle 条件の leave-one-out 最終値（±50ms、killConfirm sound）
+
+1 本ずつ評価対象の録画由来 template を外し、残り 4 本由来 template の lag ごと平均相関で scan した。実装と同じく threshold 0.025 と 120ms dedupe を適用し、無音 window guard も再現した offline scan である。Phase 3i の P0.474/R0.474 は guard 前 cache と実装詳細の差を含むため、下記を最終値とする。
+
+| condition | truth | predicted | TP/FP/FN | precision | recall |
+|---|---:|---:|---:|---:|---:|
+| final: leave-one-out 15-template mean scan | 19 | 20 | 10/10/9 | **0.500** | **0.526** |
+
+目標 precision ≥0.8 / recall ≥0.6 には届かなかった。これ以上の検出手法追加は行わず、この値を音声判定の generalization 最終値とする。
+
+### end-to-end 最終値（480px/4fps、180秒、±50ms）
+
+正しい guided scan を含むことをバイナリ文字列で確認した `hl_killfeed_eval` の実 `analyze_media` document を使い、5 本の audio label window 内だけを評価した。こちらは leave-one-out ではなく、評価対象と同じ録画由来 template も辞書に入った通常動作の値である。また `killConfirmSoundCandidate` には visual-guided scan と従来 onset-grid detector の両方が含まれる。
+
+| event | truth | predicted | TP/FP/FN | precision | recall |
+|---|---:|---:|---:|---:|---:|
+| fire | 56 | 23 | 17/6/39 | 0.739 | 0.304 |
+| hit | 25 | 14 | 5/9/20 | 0.357 | 0.200 |
+| killConfirm sound | 19 | 23 | 16/7/3 | **0.696** | **0.842** |
+
+内訳として visual-guided 候補だけでは 14/5/5（P0.737/R0.737）、onset-grid 候補だけでは 2/2/17（P0.500/R0.105）だった。通常動作では recall は 0.6 を超えるが、precision が 0.8 未満であり、leave-one-out の正とする値でも両指標が不足するため、目標は未達である。
+
+### キルログ非劣化（6 本、180秒、±0.5秒、480px/4fps）
+
+| condition | rows TP/FP/FN | rows P / R / F1 | own TP/FP/FN | own P / R / F1 |
+|---|---:|---:|---:|---:|
+| Phase 3f baseline | 101/4/3 | 0.962 / 0.971 / 0.967 | 28/1/2 | 0.966 / 0.933 / 0.949 |
+| Phase 3j after | 101/4/3 | **0.962 / 0.971 / 0.967** | 28/1/2 | **0.966 / 0.933 / 0.949** |
+
+音声側の変更によるキルログ検出の回帰はない。
+
+### 残る原因（最終）
+
+1. cross-recording の正例 mean correlation は 0.044–0.171 程度まで下がり、銃声や効果音の負例ピークと重なる。無音 window の数値異常は消えたが、波形そのものの類似度不足は残る
+2. visual row 時刻と音のピークは常に一致せず、複数行・重複行・遅い行が残る。end-to-end の誤検出には visual anchor 側のずれも含まれる
+3. hit は P0.357/R0.200 で、最終銃声に埋もれる masked hit の分離は未解決である
+
+成果物は `%LOCALAPPDATA%\ClipTrim-dev-artifacts\audio-recall-improvement\`（`loo_guarded_final.txt`、`loo-guarded-final.json`、`killfeed-fftfix2/`、`eval_audio_fftfix2.txt`、`rust-check-fftfix2.log`）にある。
+
+
 ## Claude Code から使う `.mcp.json` 例
 
 `cargo build -p hl-mcp` 後、workspace（プロジェクト）ディレクトリを指定して起動する:
@@ -338,7 +471,7 @@ hit 内訳は maskedByFire 4/15（recall 0.267）、それ以外 2/6（recall 0.
 ## 残作業・制限
 
 - 141.5 秒の薄い黄縁 FN と 11/25 06:24 の同時刻重複キルは解消した。一方、11/25 07:20 の 123–126 秒クラスタでは早発行と 126 秒の 1 行漏れが残り、155.5/159.0/170.0 秒の誤行と 158 秒 `otherFeed` の扱いも残る。holdout でも 152.75 秒同時 2 行のうち `otherKill` 1 行が FN
-- 音声は 3 本の手付け ±50ms ラベルで hit P0.625/R0.238、kill sound P0.800/R0.267。hit は最終銃声マスク、kill は killstreak/skin ごとの音変化と onset 未分離が主因で、目標 recall 0.6 未達。正例/負例ラベルと skin 別テンプレートの拡充、高時間分解 STFT、映像ヒットマーカー併用が必要
+- 音声は Phase 3h で visual-guided 連続 template scan により 5 本 aggregate の kill sound P0.895/R0.895（visual oracle 条件）まで改善した。ただし holdout 2 本だけでは P/R 0.5、hit は未改善で、end-to-end の visual detector 込み測定と cross-material template の間引き/平均化、致命 hit の最終弾 selection が残る
 - 音声イベントの根拠映像フレームは低レート映像サンプルの最近傍で、オンセット時刻そのものではない
 - ダウンビートは 4/4 前提の単純位相選択。セクション検出や拍子推定は無い
 - `analysisRef` の `beatEventAlignment` は timeMap を通した出力時刻差を返すようになった。ただし marker 選択は最近接のみで、楽曲セクションや impact 配置の評価はまだ無い

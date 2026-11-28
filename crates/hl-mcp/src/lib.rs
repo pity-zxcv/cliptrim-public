@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-const ANALYZER_CACHE_VERSION: u32 = 3;
+const ANALYZER_CACHE_VERSION: u32 = 5;
 
 #[derive(Clone)]
 pub struct HlMcpServer {

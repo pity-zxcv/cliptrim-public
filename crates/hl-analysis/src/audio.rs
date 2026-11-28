@@ -426,15 +426,202 @@ fn own_templates() -> &'static OwnTemplates {
     TEMPLATES.get_or_init(|| OwnTemplates {
         hit: decode_template(include_bytes!("audio_templates/hit_r27_57_245.s16le")),
         kill: [
+            include_bytes!("audio_templates/kill_r0624_142_386.s16le").as_slice(),
+            include_bytes!("audio_templates/kill_r0624_149_567.s16le").as_slice(),
+            include_bytes!("audio_templates/kill_r0624_157_658.s16le").as_slice(),
+            include_bytes!("audio_templates/kill_r0624_159_682.s16le").as_slice(),
+            include_bytes!("audio_templates/kill_r25_10_869.s16le").as_slice(),
+            include_bytes!("audio_templates/kill_r25_16_977.s16le").as_slice(),
             include_bytes!("audio_templates/kill_r25_120_301.s16le").as_slice(),
             include_bytes!("audio_templates/kill_r25_125_602.s16le").as_slice(),
-            include_bytes!("audio_templates/kill_r0624_157_658.s16le").as_slice(),
+            include_bytes!("audio_templates/kill_r25_130_337.s16le").as_slice(),
+            include_bytes!("audio_templates/kill_r25_162_435.s16le").as_slice(),
+            include_bytes!("audio_templates/kill_r26_53_921.s16le").as_slice(),
+            include_bytes!("audio_templates/kill_r26_64_104.s16le").as_slice(),
             include_bytes!("audio_templates/kill_r26_156_575.s16le").as_slice(),
+            include_bytes!("audio_templates/kill_r26_164_150.s16le").as_slice(),
+            include_bytes!("audio_templates/kill_r26_169_377.s16le").as_slice(),
         ]
         .iter()
         .map(|bytes| decode_template(bytes))
         .collect(),
     })
+}
+
+#[derive(Clone, Debug)]
+pub struct GuidedKillSound {
+    pub time: f64,
+    pub visual_time: f64,
+    pub correlation: f64,
+    pub template_index: usize,
+}
+
+/// Scan for the kill-confirmation waveform in a narrow neighborhood of a
+/// visually confirmed own kill. Unlike the unguided onset path this evaluates
+/// every waveform lag instead of relying on a broadband onset grid, so a kill
+/// sound embedded in the final shot can still be found.
+pub fn detect_guided_kill_sounds(pcm: &PcmAudio, visual_times: &[f64]) -> Vec<GuidedKillSound> {
+    if visual_times.is_empty() || pcm.samples.is_empty() || pcm.channels == 0 {
+        return Vec::new();
+    }
+    let mono = mono_samples(pcm);
+    let sample_rate = pcm.sample_rate as usize;
+    if sample_rate == 0 || mono.len() < sample_rate / 2 {
+        return Vec::new();
+    }
+    let mut visual_times = visual_times.to_vec();
+    visual_times.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    visual_times.dedup_by(|a, b| (*a - *b).abs() < 0.05);
+    let mut result = Vec::new();
+    for visual_time in visual_times {
+        let start_seconds = (visual_time - 0.80).max(0.0);
+        let end_seconds = (visual_time + 0.80).min(mono.len() as f64 / sample_rate as f64);
+        if end_seconds - start_seconds < 0.35 {
+            continue;
+        }
+        let start = (start_seconds * sample_rate as f64).floor() as usize;
+        let end = ((end_seconds * sample_rate as f64).ceil() as usize).min(mono.len());
+        let segment = &mono[start..end];
+        let mut scans = Vec::new();
+        let mut aggregate = Vec::<f64>::new();
+        for template in &own_templates().kill {
+            if template.len() + 16 >= segment.len() {
+                continue;
+            }
+            let correlation = correlation_scan(segment, template);
+            if correlation.is_empty() {
+                continue;
+            }
+            if aggregate.len() < correlation.len() {
+                aggregate.resize(correlation.len(), 0.0);
+            }
+            for (sum, value) in aggregate.iter_mut().zip(correlation.iter()) {
+                *sum += f64::from(*value);
+            }
+            scans.push(correlation);
+        }
+        let best = if scans.is_empty() || aggregate.is_empty() {
+            None
+        } else {
+            let template_count = scans.len() as f64;
+            let (best_index, score) = aggregate
+                .iter()
+                .enumerate()
+                .map(|(index, sum)| (index, *sum / template_count))
+                .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+                .unwrap_or((0, 0.0));
+            let template_index = scans
+                .iter()
+                .enumerate()
+                .max_by(|(_, a), (_, b)| {
+                    a[best_index]
+                        .partial_cmp(&b[best_index])
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .map(|(index, _)| index)
+                .unwrap_or(0);
+            Some(GuidedKillSound {
+                time: start_seconds + best_index as f64 / sample_rate as f64,
+                visual_time,
+                correlation: score,
+                template_index,
+            })
+        };
+        // The aggregate of fifteen templates is much smaller than a single best
+        // correlation even for a true kill sound (typically 0.05–0.17 in the
+        // leave-one-recording-out scan). This threshold only rejects numerical
+        // noise; whether a visual row is a real own kill remains the visual
+        // detector's decision.
+        if let Some(candidate) = best
+            && candidate.correlation >= 0.025
+        {
+            result.retain(|existing: &GuidedKillSound| {
+                (existing.time - candidate.time).abs() > 0.12
+                    || existing.correlation >= candidate.correlation
+            });
+            if !result
+                .iter()
+                .any(|existing: &GuidedKillSound| (existing.time - candidate.time).abs() <= 0.12)
+            {
+                result.push(candidate);
+            }
+        }
+    }
+    result.sort_by(|a, b| {
+        a.time
+            .partial_cmp(&b.time)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    result
+}
+
+/// Valid normalized cross-correlation of `segment` with a centered template at
+/// every possible template start. FFT convolution keeps the visual-guided scan
+/// cheap even though the search is continuous rather than onset-quantized.
+fn correlation_scan(segment: &[f32], template: &[f32]) -> Vec<f32> {
+    if segment.len() < template.len() || template.len() < 8 {
+        return Vec::new();
+    }
+    let template_len = template.len();
+    let valid_len = segment.len() - template_len + 1;
+    let template_mean = template.iter().sum::<f32>() / template_len as f32;
+    let centered_template = template
+        .iter()
+        .map(|value| value - template_mean)
+        .collect::<Vec<_>>();
+    let template_norm = centered_template
+        .iter()
+        .map(|value| f64::from(value * value))
+        .sum::<f64>()
+        .sqrt();
+    if template_norm <= 1e-9 {
+        return vec![0.0; valid_len];
+    }
+
+    let fft_len = (segment.len() + template_len).next_power_of_two();
+    let mut planner = rustfft::FftPlanner::<f32>::new();
+    let forward = planner.plan_fft_forward(fft_len);
+    let inverse = planner.plan_fft_inverse(fft_len);
+    let mut signal = vec![Complex32::ZERO; fft_len];
+    for (index, value) in segment.iter().enumerate() {
+        signal[index] = Complex32::new(*value, 0.0);
+    }
+    let mut reversed = vec![Complex32::ZERO; fft_len];
+    for (index, value) in centered_template.iter().enumerate() {
+        reversed[template_len - 1 - index] = Complex32::new(*value, 0.0);
+    }
+    forward.process(&mut signal);
+    forward.process(&mut reversed);
+    for (signal_bin, template_bin) in signal.iter_mut().zip(reversed.iter()) {
+        *signal_bin *= template_bin;
+    }
+    inverse.process(&mut signal);
+    let scale = 1.0 / fft_len as f32;
+
+    let mut sums = vec![0.0f64; segment.len() + 1];
+    let mut square_sums = vec![0.0f64; segment.len() + 1];
+    for (index, value) in segment.iter().enumerate() {
+        sums[index + 1] = sums[index] + f64::from(*value);
+        square_sums[index + 1] = square_sums[index] + f64::from(*value * *value);
+    }
+    let mut output = vec![0.0f32; valid_len];
+    for start in 0..valid_len {
+        let convolution_index = start + template_len - 1;
+        let numerator = f64::from(signal[convolution_index].re * scale);
+        let sum = sums[start + template_len] - sums[start];
+        let square_sum = square_sums[start + template_len] - square_sums[start];
+        let centered_power = (square_sum - sum * sum / template_len as f64).max(0.0);
+        // Exact or near-exact digital silence has no meaningful normalized
+        // correlation. Without this guard, tiny FFT roundoff in the numerator is
+        // amplified by the nearly zero denominator and can beat the true lag by
+        // five orders of magnitude in synthetic silence.
+        output[start] = if centered_power <= 1e-10 {
+            0.0
+        } else {
+            (numerator / (centered_power.sqrt() * template_norm + 1e-12)) as f32
+        };
+    }
+    output
 }
 
 fn decode_template(bytes: &[u8]) -> Vec<f32> {
@@ -765,5 +952,112 @@ mod tests {
             "beat max error {max_error} beats {:?}",
             analysis.beats.iter().take(8).collect::<Vec<_>>()
         );
+    }
+}
+
+#[cfg(test)]
+mod guided_scan_tests {
+    use super::correlation_scan;
+
+    fn noise_template(len: usize) -> Vec<f32> {
+        (0..len)
+            .map(|index| {
+                let bits = (index as u32)
+                    .wrapping_mul(1_664_525)
+                    .wrapping_add(1_013_904_223);
+                bits as f32 / u32::MAX as f32 - 0.5
+            })
+            .collect()
+    }
+
+    fn direct_correlation(segment: &[f32], template: &[f32], start: usize) -> f32 {
+        let len = template.len();
+        let template_mean = template.iter().sum::<f32>() / len as f32;
+        let signal_mean = segment[start..start + len].iter().sum::<f32>() / len as f32;
+        let mut numerator = 0.0f64;
+        let mut signal_power = 0.0f64;
+        let mut template_power = 0.0f64;
+        for index in 0..len {
+            let signal = f64::from(segment[start + index] - signal_mean);
+            let template_value = f64::from(template[index] - template_mean);
+            numerator += signal * template_value;
+            signal_power += signal * signal;
+            template_power += template_value * template_value;
+        }
+        (numerator / (signal_power.sqrt() * template_power.sqrt() + 1e-12)) as f32
+    }
+
+    fn embedded_scan(template_start: usize, invert: bool) -> (Vec<f32>, Vec<f32>) {
+        let template = noise_template(512);
+        let mut segment = vec![0.0f32; 4096];
+        for (index, value) in template.iter().enumerate() {
+            segment[template_start + index] = if invert { -*value } else { *value } * 0.8;
+        }
+        (correlation_scan(&segment, &template), segment)
+    }
+
+    fn assert_matches_direct(template_start: usize) {
+        let template = noise_template(512);
+        let (scan, segment) = embedded_scan(template_start, false);
+        let valid_end = 4096 - 512;
+        for start in [
+            0,
+            template_start.saturating_sub(1),
+            template_start,
+            template_start + 1,
+            template_start + 500,
+            2675,
+            valid_end,
+        ]
+        .into_iter()
+        .filter(|start| *start <= valid_end)
+        {
+            let direct = direct_correlation(&segment, &template, start);
+            assert!(
+                (scan[start] - direct).abs() < 0.002,
+                "lag {start}: scan {} direct {}",
+                scan[start],
+                direct
+            );
+        }
+    }
+
+    #[test]
+    fn guided_correlation_scan_recovers_embedded_lag() {
+        let lag = 173usize;
+        let (scan, _) = embedded_scan(lag, false);
+        let (best, value) = scan
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+            .unwrap();
+        assert_eq!(best, lag);
+        assert!(*value > 0.99, "lag {best} correlation {value}");
+        assert_matches_direct(lag);
+    }
+
+    #[test]
+    fn guided_correlation_scan_handles_edges_and_inverted_polarity() {
+        for lag in [0usize, 4096 - 512] {
+            let (scan, _) = embedded_scan(lag, false);
+            let (best, value) = scan
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+                .unwrap();
+            assert_eq!(best, lag);
+            assert!(*value > 0.99, "lag {best} correlation {value}");
+            assert_matches_direct(lag);
+        }
+
+        let lag = 173usize;
+        let (scan, _) = embedded_scan(lag, true);
+        let (most_negative, value) = scan
+            .iter()
+            .enumerate()
+            .min_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+            .unwrap();
+        assert_eq!(most_negative, lag);
+        assert!(*value < -0.99, "lag {most_negative} correlation {value}");
     }
 }

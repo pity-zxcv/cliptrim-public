@@ -85,9 +85,59 @@ pub fn analyze_media(path: &Path, options: &AnalyzeOptions) -> Result<AnalysisDo
         video_frames = frames;
     }
 
-    if let Some(audio) = &audio_analysis {
+    if let (Some(audio), Some(pcm_audio)) = (&audio_analysis, pcm.as_ref()) {
+        let guided_visual_times = events
+            .iter()
+            .filter(|event| event.kind == "ownKillCandidate")
+            .map(|event| event.time)
+            .collect::<Vec<_>>();
+        let guided_kill_sounds = audio::detect_guided_kill_sounds(pcm_audio, &guided_visual_times);
+        // The onset-grid detector and the continuous visual-guided scan describe
+        // the same acoustic event. Keep the latter when both are present because
+        // it is not quantized to the broadband onset time.
+        events.retain(|event| {
+            event.kind != "killConfirmSoundCandidate"
+                || !guided_kill_sounds
+                    .iter()
+                    .any(|guided| (guided.time - event.time).abs() <= 0.08)
+        });
+        for guided in &guided_kill_sounds {
+            let mut details = serde_json::Map::new();
+            details.insert("stage".into(), "killConfirm".into());
+            details.insert(
+                "classifier".into(),
+                "visual-guided continuous multi-template mean scan".into(),
+            );
+            details.insert("linkedVisualOwnKillTime".into(), guided.visual_time.into());
+            details.insert(
+                "visualToSoundSeconds".into(),
+                (guided.time - guided.visual_time).into(),
+            );
+            details.insert(
+                "killTemplateMeanCorrelation".into(),
+                guided.correlation.into(),
+            );
+            details.insert("killTemplateCorrelation".into(), guided.correlation.into());
+            details.insert("killTemplateIndex".into(), guided.template_index.into());
+            details.insert("templateDictionarySize".into(), 15usize.into());
+            let confidence = (0.50 + guided.correlation.clamp(0.0, 1.0) * 0.42).min(0.94);
+            events.push(AnalysisEvent {
+                time: guided.time,
+                kind: "killConfirmSoundCandidate".into(),
+                confidence,
+                evidence_frame_path: None,
+                details,
+            });
+        }
         for onset in &audio.onsets {
             for classification in classify_audio_onset(onset) {
+                if classification.kind == "killConfirmSoundCandidate"
+                    && guided_kill_sounds
+                        .iter()
+                        .any(|guided| (guided.time - onset.time).abs() <= 0.08)
+                {
+                    continue;
+                }
                 let mut details = serde_json::Map::new();
                 details.insert("onsetStrength".into(), onset.strength.into());
                 details.insert(
