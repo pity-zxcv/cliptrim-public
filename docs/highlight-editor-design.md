@@ -244,10 +244,12 @@ AIの仕事は一発生成ではなく、**解析 → 構造化イベント → 
 - 「この区間だけプロキシレンダリング→フレームを返す」。AIが時刻・解像度・fpsを指定できる
 - AIが編集結果を自分で見て直すループ。人間の編集者の「プレビュー確認→調整」そのもの
 
-**道具は少なく、変更は必ず読み戻す。** 数百の道具を並べた既存の Premiere/Resolve 向け MCP は実機で動かない例が多い。第一弾は 7 個前後:
-`inspect_editlist` `analyze_media` `get_frames` `set_editlist` `validate_editlist` `render_proxy_segment` `get_rendered_frames`。
+**道具は少なく、変更は必ず読み戻す。** 数百の道具を並べた既存の Premiere/Resolve 向け MCP は実機で動かない例が多い。現在の道具は 15 個:
+`inspect_editlist` `analyze_media` `analyze_media_batch` `get_analysis_batch_status` `scaffold_editlist` `create_clip_from_kill_event` `import_beat_markers` `align_clip_to_beat` `get_frames` `set_editlist` `validate_editlist` `render_proxy_segment` `get_rendered_frames` `list_styles` `apply_style`。
 すべての変更は取引 ID を返し、入力・EditList のハッシュ・書き出し設定・検証結果を記録する。読み戻しで確認できない変更は失敗扱い。
 生の ffmpeg コマンドを AI に自由に実行させる形は取らない。
+
+AI 向けの使い方は、まず `analyze_media_batch` で複数素材を投げ、`get_analysis_batch_status` で進捗と item ごとの構造化 error を読む。解析は hl-analysis の共有 cache を使い、同じ path+size+mtime+options は 2 回目以降すぐ返る。`analyze_media` / batch response の event には `id` と `eventIndex` を付ける。`scaffold_editlist` が media metadata から width/height/fps/duration/colorSpace/sourceType を埋めた EditList を作り、`create_clip_from_kill_event` が event id から sourceId/sourceTime を内部解決してクリップを作る。音合わせは `import_beat_markers` → `align_clip_to_beat` で、変換と timeMap 調整は GUI と同じ `hl-analysis` / `hl-editlist` の共有算法を使う。`render_proxy_segment` は start/end を省略するとタイムライン全体を 640x360/30fps 相当の低品質 proxy で出す。tool error の `data` には `code`・`field`・`message`・`next`・`retryable` を入れ、AI が次の入力修正を機械的に選べるようにする。
 
 ## GUI設計
 

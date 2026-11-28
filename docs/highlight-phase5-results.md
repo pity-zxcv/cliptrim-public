@@ -41,6 +41,25 @@
 - `hl-mcp`: 9 道具の列挙、`list_styles`、kill への `apply_style`、transaction/readback/density。
 - 最終検証: `powershell -File tools/rust-check.ps1` が build / clippy / fmt / deslop / test まで完走し、末尾は `OK: build / clippy / fmt / deslop / test all passed`。最終 binary で EditList の `encoderQuality=quality` が report encoder `amf-transcoding-quality` と AMF readback `quality_preset=2` を出すことを確認した。
 
+
+## 2026-11-30: MCP の AI 操作性（hl-u9）
+
+### MCP batch / scaffold / kill / beat
+
+- `analyze_media_batch` を追加し、1 回の呼び出しで最大 32 件を解析する。並行数は CPU 数から決めた既定値と利用者指定の小さい方を使い、GPU/CPU 保護のため hard limit は 4。`get_analysis_batch_status` が `jobId` ごとの total/completed/failed/running/pending/ratio と item ごとの cache/error/analysis を返す。解析本体は `hl-analysis::analyze_cached` の共有 cache（path+size+mtime+options）を使い、workspace copy は従来どおり残る。
+- `analyze_media` と batch response の events には安定な `id`/`eventIndex` を付ける。`scaffold_editlist` は analysis JSON から width/height/fps/duration/colorSpace/sourceType を埋めた EditList を作り、任意で workspace に transaction 付きで書く。`create_clip_from_kill_event` は kill event id と前後秒数だけを受け、analysis media path と EditList source の対応・clamp・既存クリップ再利用・analysisRef を MCP 側で処理する。AI は sourceId/sourceTime を組み立てない。
+- `import_beat_markers` / `align_clip_to_beat` を追加した。拍の output timeline 変換は `hl-analysis::audio_track_marker_beats`、marker dedup と clip 作成・beat alignment は `hl-editlist::operations` に置き、MCP は GUI と同じ算法を呼ぶ。`render_proxy_segment` の start/end は optional になり、両方を省略するとタイムライン全体を低品質 proxy で確認できる。end が timeline を超えた場合は timeline 末尾へ clamp して response に記録する。
+- MCP error は JSON-RPC error の `data` に `code` / `field` / `message` / `next` / `retryable` を入れる方向に統一した。未知 event id では valid kill event id の例、validation 失敗では validation errors を返す。
+
+### 試験
+
+- stdio integration test で 15 道具の列挙、batch 完了と進捗照会、shared cache の再利用、metadata scaffold、kill event id からの clip 作成/再利用、beat import/align、whole-timeline proxy、artifact の非上書きと相対パス rebase、構造化 error を確認する。
+- 最終検証は `powershell -File tools/rust-check.ps1` の完走結果を報告に添える。
+
+### 残課題
+
+- 現時点では `hl-app` 側に GUI 用の `create_clip_from_event` / beat import / beat align / audio beat mapping の実装が残っている。`hl-editlist::operations` と `hl-analysis::beatmap` は GUI と同じ手順を写した共有実装だが、hl-app は u7 で分割中のため今回は触らず、hl-app 本体を共有実装へ寄せる重複解消は u7 完了後に行う。
+
 ## Dogfood follow-up（2026-11-29）
 
 GUI/MCP で実素材 4 本から highlight Edit を通し作りした記録を `docs/highlight-dogfood.md` に追加した。dogfood で見つかった小さい問題として、解析対象 source の focus 順、古い clip index での style 適用失敗、style 適用後の output time が clip-local だった問題、MCP write verification の過剰な厳密等値を修正した。大きい課題（アクセシビリティ、kill 候補の整理、batch beat alignment、MCP batch/scaffold API）は同文書に提案として残した。

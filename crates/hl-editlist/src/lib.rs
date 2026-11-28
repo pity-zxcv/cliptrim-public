@@ -1,6 +1,7 @@
 mod density;
 mod effects;
 mod model;
+mod operations;
 mod paths;
 mod rational;
 mod smart;
@@ -17,7 +18,15 @@ pub use model::{
     MarkerKind, OutputSettings, OutputTransfer, Project, PunchKind, SCHEMA_VERSION, ShakeParams,
     SmartRender, Source, SourceType, TimeRange, Track, TrackKind,
 };
-pub use paths::{absolutize_editlist_paths, rebase_editlist_paths, resolve_editlist_path};
+pub use operations::{
+    BeatImportResult, EditOperationError, EventAlignmentResult, EventClipPlacement, MAX_SPEED,
+    MIN_SPEED, TIME_RATE, align_clip_event_to_output_time, clip_output_duration, clip_start_times,
+    create_clip_for_event, import_beat_markers, nearest_marker_time, output_clip_durations,
+    rational_time, source_time_to_output, timeline_duration,
+};
+pub use paths::{
+    absolutize_editlist_paths, rebase_editlist_paths, relative_editlist_path, resolve_editlist_path,
+};
 pub use rational::{RationalRate, RationalTime};
 pub use smart::{
     SmartRenderBlock, SmartRenderBlockReason, SmartRenderClipDecision, SmartRenderEvaluation,

@@ -108,6 +108,12 @@ fn component_key(component: Component<'_>) -> String {
     component.as_os_str().to_string_lossy().to_ascii_lowercase()
 }
 
+/// `from_dir` から `target` への相対パスを EditList JSON 用の `/` 区切りで返す。
+/// ドライブやルートが違うときは None。
+pub fn relative_editlist_path(from_dir: &Path, target: &Path) -> Option<String> {
+    relative_path(from_dir, target).map(|path| slash_path(&path))
+}
+
 /// `from_dir` から `target` への相対パス。ドライブやルートが違うときは None。
 fn relative_path(from_dir: &Path, target: &Path) -> Option<PathBuf> {
     let from = normalize_lexical(&absolute_lexical(from_dir));
