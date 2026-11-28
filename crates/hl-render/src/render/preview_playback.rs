@@ -24,7 +24,7 @@ use crate::gpu::Gpu;
 use crate::input::VideoInput;
 use crate::render::{
     PreviewFrame, clip_output_frame_count, effective_color_space, load_lut_binding,
-    resolve_source_path, tap_indices, tap_transforms,
+    playback_cache_plan, resolve_source_path, tap_indices, tap_transforms,
 };
 
 const BGRA_SHADER: &str = r#"
@@ -299,6 +299,7 @@ struct ClipPlayback {
     input_fps: f64,
     start_frame: usize,
     end_frame: usize,
+    decode_ahead_input_frames: usize,
 }
 
 impl ClipPlayback {
@@ -355,7 +356,7 @@ impl ClipPlayback {
         // time to absorb decoder spikes instead of starting each compressed
         // frame exactly when the compositor needs it.
         if let Some(max_index) = indices.iter().copied().max() {
-            let predecode = (max_index + PREDECODE_COMPRESSED_AHEAD).min(self.end_frame);
+            let predecode = (max_index + self.decode_ahead_input_frames).min(self.end_frame);
             self.stream.ensure(gpu, &mut self.store, predecode)?;
         }
         self.next_local_frame += 1;
@@ -383,6 +384,7 @@ struct PrefetchInput {
     output_fps: f64,
     output_size: (u32, u32),
     next_index: usize,
+    decode_lookahead_output_frames: usize,
 }
 unsafe impl Send for PrefetchInput {}
 
@@ -399,7 +401,7 @@ struct PendingClipPrefetch {
 
 const CLIP_PREFETCH_LEAD_SECONDS: f64 = 1.0;
 const CLIP_PREFETCH_WARM_INPUT_FRAMES: usize = 12;
-const PREDECODE_COMPRESSED_AHEAD: usize = 20;
+const DEFAULT_DECODE_LOOKAHEAD_OUTPUT_FRAMES: usize = 2;
 
 /// Forward-only renderer for a concatenated output timeline. It is stateful so
 /// playback does not pay the one-frame preview's device/decoder setup cost for
@@ -416,11 +418,27 @@ pub struct TimelinePreviewRenderer {
     next_frame: usize,
     clip: Option<ClipPlayback>,
     prefetch: Option<PendingClipPrefetch>,
+    decode_lookahead_output_frames: usize,
 }
 
 impl TimelinePreviewRenderer {
     #[allow(clippy::arc_with_non_send_sync)]
     pub fn new(edit: &EditList, base_dir: &Path, quality: PlaybackPreviewQuality) -> Result<Self> {
+        Self::new_with_decode_lookahead(
+            edit,
+            base_dir,
+            quality,
+            DEFAULT_DECODE_LOOKAHEAD_OUTPUT_FRAMES,
+        )
+    }
+
+    #[allow(clippy::arc_with_non_send_sync)]
+    pub fn new_with_decode_lookahead(
+        edit: &EditList,
+        base_dir: &Path,
+        quality: PlaybackPreviewQuality,
+        decode_lookahead_output_frames: usize,
+    ) -> Result<Self> {
         let validation = validate_editlist(edit);
         if !validation.errors.is_empty() {
             let details = validation
@@ -454,6 +472,7 @@ impl TimelinePreviewRenderer {
             next_frame: 0,
             clip: None,
             prefetch: None,
+            decode_lookahead_output_frames,
         })
     }
 
@@ -582,6 +601,7 @@ impl TimelinePreviewRenderer {
             self.output_size(),
             clip_index,
             local_frame,
+            self.decode_lookahead_output_frames,
         )?);
         Ok(())
     }
@@ -633,6 +653,7 @@ impl TimelinePreviewRenderer {
             output_fps: self.output_fps,
             output_size: self.output_size(),
             next_index,
+            decode_lookahead_output_frames: self.decode_lookahead_output_frames,
         };
         let (sender, receiver) = mpsc::channel();
         std::thread::spawn(move || {
@@ -647,14 +668,16 @@ impl TimelinePreviewRenderer {
                     input.output_size,
                     input.next_index,
                     0,
+                    input.decode_lookahead_output_frames,
                 )
                 .map_err(|error| format!("{error:#}"))?;
                 // Advance compressed decode through the first frames of the
                 // next clip. The small frame set stays in the slot cache; the
                 // expensive keyframe walk and decoder state must not start at
                 // the boundary.
-                let warm_target =
-                    (state.start_frame + CLIP_PREFETCH_WARM_INPUT_FRAMES).min(state.end_frame);
+                let warm_target = (state.start_frame + CLIP_PREFETCH_WARM_INPUT_FRAMES)
+                    .min(state.end_frame)
+                    .min(state.start_frame + state.store.slot_count.saturating_sub(1) as usize);
                 let _ = state
                     .stream
                     .slots_releasing(
@@ -686,6 +709,7 @@ fn build_clip_playback(
     output_size: (u32, u32),
     clip_index: usize,
     local_frame: usize,
+    decode_lookahead_output_frames: usize,
 ) -> Result<ClipPlayback> {
     let clip = edit.tracks[0]
         .clips
@@ -734,8 +758,18 @@ fn build_clip_playback(
         .min()
         .unwrap_or(start_frame);
     let source_color_space = effective_color_space(source, &input, None);
+    let (planned_slots, decode_ahead_input_frames) = playback_cache_plan(
+        &clip,
+        clip_frames,
+        input_fps,
+        output_fps,
+        start_frame,
+        end_frame,
+        decode_lookahead_output_frames,
+        input.max_reorder_ahead(),
+    )?;
+    let cache_slots = planned_slots as u32;
     let stream = ClipFrameStream::new_owned(gpu, input, decode_start)?;
-    let cache_slots = (quality.max_taps + 28).clamp(32, MAX_TAPS) as u32;
     let store = FrameStore::new(gpu, input_width, input_height, cache_slots)?;
     let clip_lut = match &clip.lut {
         Some(lut) => Some(load_lut_binding(gpu, base_dir, lut)?),
@@ -765,6 +799,7 @@ fn build_clip_playback(
         input_fps,
         start_frame,
         end_frame,
+        decode_ahead_input_frames,
     })
 }
 

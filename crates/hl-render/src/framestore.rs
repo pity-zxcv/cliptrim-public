@@ -68,6 +68,38 @@ pub struct FrameStore {
     pub format: YuvPixelFormat,
 }
 
+fn atlas_shape(capacity: u32, max_columns: u32, max_rows: u32) -> (u32, u32) {
+    let capacity = capacity.max(1);
+    let mut best: Option<(u32, u32, u32)> = None;
+    for columns in 1..=max_columns.min(capacity).max(1) {
+        let rows = capacity.div_ceil(columns);
+        if rows > max_rows {
+            continue;
+        }
+        let texels = columns.saturating_mul(rows);
+        if best.is_none_or(|(best_texels, best_columns, _)| {
+            texels < best_texels || (texels == best_texels && columns > best_columns)
+        }) {
+            best = Some((texels, columns, rows));
+        }
+    }
+    if let Some((_, columns, rows)) = best {
+        (columns, rows)
+    } else {
+        (
+            max_columns.max(1),
+            capacity.div_ceil(max_columns.max(1)).max(1),
+        )
+    }
+}
+
+fn format_bytes_per_pixel(format: YuvPixelFormat) -> u64 {
+    match format {
+        YuvPixelFormat::Nv12 => 3,
+        YuvPixelFormat::P010 => 6,
+    }
+}
+
 impl FrameStore {
     pub fn new(gpu: &Gpu, width: u32, height: u32, requested_slots: u32) -> Result<Self> {
         Self::new_with_format(gpu, width, height, requested_slots, YuvPixelFormat::Nv12)
@@ -81,16 +113,16 @@ impl FrameStore {
         format: YuvPixelFormat,
     ) -> Result<Self> {
         const MAX_TEXTURE_DIMENSION: u32 = 16_384;
-        let columns = (MAX_TEXTURE_DIMENSION / width).max(1);
+        let max_columns = (MAX_TEXTURE_DIMENSION / width).max(1);
         let max_rows = (MAX_TEXTURE_DIMENSION / height).max(1);
-        let per_atlas_capacity = columns.saturating_mul(max_rows).max(1);
+        let per_atlas_capacity = max_columns.saturating_mul(max_rows).max(1);
         let slot_count = requested_slots.max(1);
         let atlas_count = slot_count.div_ceil(per_atlas_capacity) as usize;
         let mut atlases = Vec::with_capacity(atlas_count);
         let mut first_slot = 0u32;
         while first_slot < slot_count {
             let capacity = per_atlas_capacity.min(slot_count - first_slot);
-            let rows = capacity.div_ceil(columns).min(max_rows);
+            let (columns, rows) = atlas_shape(capacity, max_columns, max_rows);
             let atlas_width = columns * width;
             let atlas_height = rows * height;
             unsafe {
@@ -167,6 +199,18 @@ impl FrameStore {
         }
     }
 
+    pub fn allocated_bytes(&self) -> u64 {
+        self.atlases
+            .iter()
+            .map(|atlas| {
+                u64::from(atlas.atlas_width)
+                    * u64::from(atlas.atlas_height)
+                    * format_bytes_per_pixel(self.format)
+                    / 2
+            })
+            .sum()
+    }
+
     pub fn slot_view(&self, slot: u32) -> Result<SlotView> {
         let (atlas_index, x, y) = self.slot_position(slot)?;
         let atlas = &self.atlases[atlas_index];
@@ -230,5 +274,24 @@ fn create_plane_views(
             y.ok_or_else(|| anyhow!("no Y atlas SRV"))?,
             uv.ok_or_else(|| anyhow!("no UV atlas SRV"))?,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn atlas_shape_uses_the_smallest_rectangle_that_fits() {
+        assert_eq!(atlas_shape(32, 6, 11), (4, 8));
+        assert_eq!(atlas_shape(13, 6, 11), (2, 7));
+        assert_eq!(atlas_shape(12, 6, 11), (6, 2));
+        assert_eq!(atlas_shape(5, 6, 11), (5, 1));
+    }
+
+    #[test]
+    fn atlas_shape_respects_the_row_limit() {
+        assert_eq!(atlas_shape(66, 6, 11), (6, 11));
+        assert_eq!(atlas_shape(61, 6, 11), (6, 11));
     }
 }

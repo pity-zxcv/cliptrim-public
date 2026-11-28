@@ -966,7 +966,15 @@ fn render_clip(
         Some(lut) => Some(load_lut_binding(gpu, context.base_dir, lut)?),
         None => None,
     };
-    let cache_slots = required_cache_slots(clip, clip_frames, input_fps, output_fps);
+    let cache_slots = required_cache_slots(
+        clip,
+        clip_frames,
+        input_fps,
+        output_fps,
+        start_frame,
+        end_frame,
+        input.max_reorder_ahead(),
+    )?;
     let mut store = FrameStore::new_with_format(
         gpu,
         input.width,
@@ -1235,25 +1243,107 @@ fn output_transfer_for_editlist(editlist_path: &Path) -> OutputTransfer {
         .unwrap_or(OutputTransfer::Sdr)
 }
 
-const DECODER_PIPELINE_MARGIN: usize = 32;
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TapSpan {
+    pub(crate) min: usize,
+    pub(crate) max: usize,
+}
 
-fn required_cache_slots(clip: &Clip, clip_frames: usize, input_fps: f64, output_fps: f64) -> usize {
-    match &clip.frame_synthesis {
-        FrameSynthesis::Nearest => 1 + DECODER_PIPELINE_MARGIN,
-        FrameSynthesis::Blend2 => 2 + DECODER_PIPELINE_MARGIN,
-        FrameSynthesis::Windowed { blur_amount, .. } => {
-            let mut max_count = 1usize;
-            let mut max_source_step = 1.0f64;
-            for frame in 0..clip_frames.max(1) {
-                let speed = clip.time_map.speed_at(frame as f64 / output_fps);
-                let count =
-                    window_frame_count(input_fps * speed.max(0.0), output_fps, *blur_amount);
-                max_count = max_count.max(count);
-                max_source_step = max_source_step.max(input_fps * speed.max(0.0) / output_fps);
-            }
-            max_count + max_source_step.ceil() as usize + DECODER_PIPELINE_MARGIN
-        }
+pub(crate) fn tap_spans_for_clip(
+    clip: &Clip,
+    clip_frames: usize,
+    input_fps: f64,
+    output_fps: f64,
+    start_frame: usize,
+    end_frame: usize,
+) -> Result<Vec<TapSpan>> {
+    let mut spans = Vec::with_capacity(clip_frames.max(1));
+    for frame in 0..clip_frames.max(1) {
+        let output_time = frame as f64 / output_fps;
+        let mapped_seconds = clip.time_map.map_output_time(output_time);
+        let source_time = clip.source_range.start.seconds() + mapped_seconds;
+        let source_position = source_time * input_fps;
+        let speed = clip.time_map.speed_at(output_time);
+        let wanted = tap_indices(
+            &clip.frame_synthesis,
+            source_position,
+            speed,
+            input_fps,
+            output_fps,
+            start_frame,
+            end_frame,
+        )?;
+        let min = wanted
+            .iter()
+            .map(|(index, _)| *index)
+            .min()
+            .unwrap_or(start_frame);
+        let max = wanted.iter().map(|(index, _)| *index).max().unwrap_or(min);
+        spans.push(TapSpan { min, max });
     }
+    Ok(spans)
+}
+
+fn required_cache_slots(
+    clip: &Clip,
+    clip_frames: usize,
+    input_fps: f64,
+    output_fps: f64,
+    start_frame: usize,
+    end_frame: usize,
+    reorder_margin: usize,
+) -> Result<usize> {
+    let spans = tap_spans_for_clip(
+        clip,
+        clip_frames,
+        input_fps,
+        output_fps,
+        start_frame,
+        end_frame,
+    )?;
+    let Some(first) = spans.first() else {
+        return Ok(1 + reorder_margin);
+    };
+    let mut required = 1usize;
+    let mut previous_min = first.min;
+    for span in spans {
+        required = required.max(span.max.saturating_sub(previous_min) + 1);
+        previous_min = span.min;
+    }
+    Ok(required + reorder_margin)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn playback_cache_plan(
+    clip: &Clip,
+    clip_frames: usize,
+    input_fps: f64,
+    output_fps: f64,
+    start_frame: usize,
+    end_frame: usize,
+    lookahead_output_frames: usize,
+    reorder_margin: usize,
+) -> Result<(usize, usize)> {
+    let spans = tap_spans_for_clip(
+        clip,
+        clip_frames,
+        input_fps,
+        output_fps,
+        start_frame,
+        end_frame,
+    )?;
+    let window_slots = spans
+        .iter()
+        .map(|span| span.max.saturating_sub(span.min) + 1)
+        .max()
+        .unwrap_or(1);
+    let mut max_source_step = 0.0f64;
+    for frame in 0..clip_frames.max(1) {
+        let speed = clip.time_map.speed_at(frame as f64 / output_fps);
+        max_source_step = max_source_step.max(input_fps * speed.max(0.0) / output_fps);
+    }
+    let decode_ahead = (lookahead_output_frames as f64 * max_source_step).ceil() as usize;
+    Ok((window_slots + decode_ahead + reorder_margin, decode_ahead))
 }
 
 fn check_source_matches(
@@ -1462,7 +1552,10 @@ pub fn render_preview_frame(
         &gpu,
         input.width,
         input.height,
-        (wanted.len() + 32) as u32,
+        (indices.iter().copied().max().unwrap_or(start_frame)
+            - indices.iter().copied().min().unwrap_or(start_frame)
+            + 1
+            + input.max_reorder_ahead()) as u32,
         YuvPixelFormat::for_bit_depth(input.codec().bit_depth()),
     )?;
     let input_color = effective_colorimetry(source, &input, None);
@@ -1753,5 +1846,54 @@ mod tests {
         let slow = tap_indices(&synthesis, 100.0, 0.25, 240.0, 60.0, 0, 200).unwrap();
         assert_eq!(fast.len(), 5);
         assert_eq!(slow.len(), 1);
+    }
+
+    fn cache_plan_clip(synthesis: FrameSynthesis) -> Clip {
+        Clip {
+            id: "clip".into(),
+            source_id: "src".into(),
+            source_range: hl_editlist::TimeRange {
+                start: hl_editlist::RationalTime::ZERO,
+                duration: hl_editlist::RationalTime::new(10, 1),
+            },
+            time_map: hl_editlist::TimeMap::constant(1.0),
+            frame_synthesis: synthesis,
+            effects: Vec::new(),
+            interpolate: None,
+            lut: None,
+            analysis_ref: None,
+        }
+    }
+
+    #[test]
+    fn export_cache_slots_are_the_live_window_plus_one_output_step() {
+        let clip = cache_plan_clip(FrameSynthesis::Windowed {
+            blur_amount: 1.0,
+            weighting: Weighting::Equal,
+        });
+        assert_eq!(
+            required_cache_slots(&clip, 600, 240.0, 60.0, 0, 2400, 0).unwrap(),
+            9
+        );
+        assert_eq!(
+            required_cache_slots(&clip, 600, 240.0, 60.0, 0, 2400, 2).unwrap(),
+            11
+        );
+    }
+
+    #[test]
+    fn playback_cache_plan_adds_only_the_output_ring_lookahead() {
+        let clip = cache_plan_clip(FrameSynthesis::Windowed {
+            blur_amount: 1.0,
+            weighting: Weighting::Equal,
+        });
+        assert_eq!(
+            playback_cache_plan(&clip, 600, 240.0, 60.0, 0, 2400, 2, 0).unwrap(),
+            (13, 8)
+        );
+        assert_eq!(
+            playback_cache_plan(&clip, 600, 240.0, 60.0, 0, 2400, 0, 0).unwrap(),
+            (5, 0)
+        );
     }
 }
