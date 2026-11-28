@@ -121,7 +121,13 @@ fps は A/D が入力 frame/sec、B/C が出力 frame/sec。実時間倍率も A
 
 ## AMF 直結（実験）
 
-`crates/hl-render` に実験用の直接 AMF H.264 encoder を追加し、MF SinkWriter を既定のまま `--encoder-backend amf` で差し替えられるようにした。AMF 初期化には crates.io の `amffi 0.1.0`（MIT）を使い、同じ D3D11 device 上の NV12 texture を `AMFSurface` として投入する。CPU で画素に触れず読み戻さない。出力は Annex B の圧縮データとして受け取り、ffmpeg は elementary stream を donor MP4 に変換する用途だけに使い、最終 MP4 は既存 packet mux が packet copy で書く。音声なしの測定条件に限る実験で、AAC 経路は未実装。
+当初は `crates/hl-render` に実験用の直接 AMF H.264 encoder を追加し、MF SinkWriter を既定のまま `--encoder-backend amf` で差し替えられるようにした。AMF 初期化には crates.io の `amffi 0.1.0`（MIT）を使い、同じ D3D11 device 上の NV12 texture を `AMFSurface` として投入する。CPU で画素に触れず読み戻さない。出力は Annex B の圧縮データとして受け取り、ffmpeg は elementary stream を donor MP4 に変換する用途だけに使い、最終 MP4 は既存 packet mux が packet copy で書く。測定時点は音声なし条件で、AAC 経路は未実装だった。
+
+### 既定化（2026-11-28）
+
+利用者の判断で 1440p60 2.496x を十分として撤退を取り消し、AMF 直結を採用した。`hl-render` の映像 encoder 既定は `auto` で、8-bit SDR H.264 の hardware encoder 出力では AMF `TRANSCODING+SPEED`・queue depth 8 を使う。`amfrt64.dll` が無い、AMF 初期化に失敗する、HEVC・10bit/HDR・software encoder など AMF 非対応の出力では、従来の Media Foundation encoder へ fail-open で切り替わり、`RenderReport.warnings` に理由を残す。CLI は `--encoder mf|amf|auto`（既定 `auto`、旧 `--encoder-backend` も別名として受理）を持つ。
+
+音声つき H.264 では、映像を AMF、AAC を既存の Media Foundation AAC encoder で別ファイルに書き、両方の圧縮 packet を既存 packet mux で結合する。smart render の bridge/reencode と parallel encode の子プロセスは同じ `RenderOptions` を引き継ぐので同じ選択に揃う。parallel encode が意図的に作る software encoder segment は AMF 非対応として MF software を使う。AMF の elementary stream はメモリにためず temporary `.h264` へ逐次書き、finalize 後に donor MP4 経由で packet copy する。
 
 AMF 側の実効設定は readback で確認した。`usage=Transcoding`、`quality=Speed`、CBR、target/peak bitrate 36.0 Mbps、VBV 36.0 Mbit、PreAnalysis false、preencode 0、B picture/pattern 0、参照 1、profile Baseline、level 4.2/5.2、IDR period 1,000,000。MF 出力も 60 秒中の keyframe が先頭だけなので、実効 GOP は同じである。出力は両者とも 3,600 frame・60 秒・BT.709 limited・音声なし・実 bitrate 36.02〜36.08 Mbps だった。
 

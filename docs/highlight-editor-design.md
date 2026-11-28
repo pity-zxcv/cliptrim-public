@@ -89,13 +89,15 @@ ClipTrimは2026-11-25時点でffmpeg/ffprobeを配布物から外し、すべて
 素材(OBS録画: Phase 0 で確認済み = HEVC Main 8bit NV12・2560×1440・240fps・BT.709・GOP 250・約 80〜90Mbps・AAC 48kHz)
   → HWデコード(Media Foundation / D3D11 テクスチャ)
   → GPU合成・エフェクト(D3D11 コンピュートシェーダー)
-  → HWエンコード(Media Foundation のHWエンコーダーMFT。AMDではAMFが裏で動く)
+  → HWエンコード(既定は AMF 直接呼び出し。非対応形式や初期化失敗では Media Foundation へ自動 fallback)
 ```
 
-**GPUはD3D11にそろえる。** MFのHWデコード出力とMFのHWエンコーダーはD3D11テクスチャのまま流す。
+**GPUはD3D11にそろえる。** MFのHWデコード出力とAMF/MFのHWエンコーダーはD3D11テクスチャのまま流す。
 wgpu(DX12)を挟まないことで、D3D11↔DX12の相互運用という難所そのものが消える。
 2026-11-27のプレビュー実装では、GPUI の公開 `RenderImage` が CPU 画像入力で、アプリ側から DirectX 共有テクスチャや内部 atlas を差し込めないことを確認した。そのため再生プレビューだけは合成済み FP16 を GPU 上で小さい BGRA へ変換し、staging 経由で読み戻す。書き出しパイプラインは従来どおりテクスチャのまま HW エンコードへ渡す。
-ffmpegのAMFも使わない(ClipTrimと同じくプロセス内で完結させる)。
+ffmpegのAMF encoderは使わない。AMF 直結経路では ffmpeg を elementary stream の donor MP4 化だけに使い、最終 MP4 は自前 packet mux が書く。
+
+**既定エンコーダー(2026-11-28)**: 8-bit SDR H.264 の hardware encoder 出力は `auto` 既定で AMF `TRANSCODING+SPEED`・queue depth 8 を直接使う。`amfrt64.dll` が無い・初期化に失敗する・HEVC/10bit/HDR/software encoder など非対応の組み合わせでは MF へ fail-open で切り替わり、警告をレポートに残す。CLI は `--encoder mf|amf|auto`（既定 `auto`）。音声つき H.264 では映像 AMF・音声 MF AAC companion を packet mux で結合し、smart render の bridge/reencode と parallel encode も同じ `RenderOptions` の選択を引き継ぐ。
 
 **Phase 0 で分かったボトルネック**: GPU の映像エンジン(AMD はデコードとエンコードが同じエンジン)。
 240fps 素材は等速区間でも毎秒 240 枚のデコードが要り、デコードだけでエンジンが 94% に達する。

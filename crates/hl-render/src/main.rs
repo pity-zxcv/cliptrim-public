@@ -30,11 +30,11 @@ struct Args {
     /// Number of timeline segments used with --parallel-encode.
     #[arg(long, default_value_t = 2)]
     parallel_segments: usize,
-    /// Experimental encoder backend: mf (default) or amf.
-    #[arg(long, default_value = "mf")]
-    encoder_backend: String,
+    /// Video encoder implementation: auto (default), amf, or mf.
+    #[arg(long = "encoder", alias = "encoder-backend", default_value = "auto")]
+    encoder: String,
     /// AMF usage/quality combination: transcoding-balanced, transcoding-speed, or lowlatency-speed.
-    #[arg(long, default_value = "transcoding-balanced")]
+    #[arg(long, default_value = "transcoding-speed")]
     amf_preset: String,
     /// Experimental AMF application-side input queue depth.
     #[arg(long, default_value_t = 8)]
@@ -60,10 +60,11 @@ fn main() -> Result<()> {
     };
     let mut options = options;
     if args.render_options_json.is_none() {
-        options.video_encoder_backend = match args.encoder_backend.as_str() {
+        options.video_encoder_backend = match args.encoder.as_str() {
             "mf" => VideoEncoderBackend::Mf,
             "amf" => VideoEncoderBackend::Amf,
-            other => anyhow::bail!("unknown encoder backend {other}"),
+            "auto" => VideoEncoderBackend::Auto,
+            other => anyhow::bail!("unknown encoder {other}"),
         };
         options.amf_preset = match args.amf_preset.as_str() {
             "transcoding-balanced" => AmfPreset::TranscodingBalanced,

@@ -1182,6 +1182,18 @@ fn movie_duration_from_track_ticks(ticks: i64, timescale: u32) -> u64 {
         / i128::from(timescale)) as u64
 }
 
+/// no-op の編集情報（1 件・media_time=0）はトラック全体を覆う必要がある。
+/// 最寄りに丸めると端数分だけ末尾が提示範囲から外れ、自分が書いた MP4 を
+/// 再入力したとき `has_no_op_edit_list` に non-trivial と判定されてしまうため、
+/// ここだけ切り上げで変換する。
+fn covering_movie_duration_from_track_ticks(ticks: i64, timescale: u32) -> u64 {
+    if ticks <= 0 {
+        return 0;
+    }
+    ((ticks as i128 * i128::from(MOVIE_TIMESCALE) + i128::from(timescale) - 1)
+        / i128::from(timescale)) as u64
+}
+
 fn build_trak(
     source_trak: &TrakBox,
     track: &TrackOut,
@@ -1209,7 +1221,10 @@ fn build_trak(
     };
     let edit_entries = if track.edit_entries.is_empty() {
         vec![ElstEntry {
-            edit_duration: presented,
+            edit_duration: covering_movie_duration_from_track_ticks(
+                track.presented_ticks(),
+                track.timescale,
+            ),
             media_time: 0,
             media_rate: FixedPointNumber::new(1i16, 0i16),
         }]

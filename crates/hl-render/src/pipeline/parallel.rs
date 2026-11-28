@@ -266,7 +266,15 @@ pub(crate) fn render_parallel_inner(
         fps: output_fps,
         encoder_name: "parallel(hw+sw)".to_string(),
         amf_stats: None,
-        warnings: Vec::new(),
+        warnings: {
+            let mut warnings: Vec<String> = child_reports
+                .iter()
+                .flat_map(|report| report.warnings.iter().cloned())
+                .collect();
+            warnings.sort();
+            warnings.dedup();
+            warnings
+        },
         smart_render: None,
         parallel: Some(ParallelRenderReport {
             segments: segment_count,

@@ -8,8 +8,8 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Default, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub enum AmfPreset {
-    #[default]
     TranscodingBalanced,
+    #[default]
     TranscodingSpeed,
     LowLatencySpeed,
 }
@@ -38,7 +38,10 @@ pub struct AmfEncoderStats {
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum VideoEncoderBackend {
+    /// Prefer the direct AMF hardware encoder for supported H.264 output and
+    /// fall back to Media Foundation when AMF is unavailable or unsupported.
     #[default]
+    Auto,
     Mf,
     Amf,
 }
@@ -67,13 +70,18 @@ pub struct RenderOptions {
     /// resolve the hl-render binary automatically.
     #[doc(hidden)]
     pub parallel_child_exe: Option<PathBuf>,
-    /// Experimental direct AMF H.264 encoder. MF remains the default.
+    /// Video encoder implementation. `auto` prefers direct AMF for supported
+    /// hardware H.264 output and falls back to Media Foundation.
     #[serde(default)]
     pub video_encoder_backend: VideoEncoderBackend,
     #[serde(default = "default_amf_queue_depth")]
     pub amf_queue_depth: usize,
     #[serde(default)]
     pub amf_preset: AmfPreset,
+    /// Test-only fault injection for auto fallback verification.
+    #[doc(hidden)]
+    #[serde(default)]
+    pub amf_force_init_failure: bool,
 }
 
 impl Default for RenderOptions {
@@ -87,9 +95,10 @@ impl Default for RenderOptions {
             parallel_segments: 2,
             parallel_tap_source_ranges: HashMap::new(),
             parallel_child_exe: None,
-            video_encoder_backend: VideoEncoderBackend::Mf,
+            video_encoder_backend: VideoEncoderBackend::Auto,
             amf_queue_depth: default_amf_queue_depth(),
-            amf_preset: AmfPreset::TranscodingBalanced,
+            amf_preset: AmfPreset::TranscodingSpeed,
+            amf_force_init_failure: false,
         }
     }
 }

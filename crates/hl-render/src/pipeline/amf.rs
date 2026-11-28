@@ -1,10 +1,12 @@
-//! Experimental direct AMD AMF H.264 encoder.
+//! Direct AMD AMF H.264 encoder.
 //!
-//! This is an experiment next to the production Media Foundation encoder. It
-//! keeps compressed Annex-B output in memory, writes it as `.h264`, and uses
-//! ffmpeg only to containerize the finished elementary stream for measurement.
+//! Compressed Annex-B output is streamed to a temporary `.h264` file as it
+//! arrives. ffmpeg is used only to parse that elementary stream into a donor
+//! MP4; the final output is written by the repository's packet mux.
 
 use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -52,7 +54,6 @@ struct PendingInput {
 unsafe impl Send for PendingInput {}
 
 struct SharedState {
-    elementary_stream: Vec<u8>,
     output_frames: usize,
     pending_inputs: BTreeMap<i64, PendingInput>,
     output_error: Option<String>,
@@ -67,6 +68,7 @@ pub struct AmfH264Encoder {
     in_flight: Arc<AtomicUsize>,
     draining: Arc<AtomicBool>,
     path: PathBuf,
+    elementary_path: PathBuf,
     settings: AmfEncoderSettings,
     frame_index: i64,
     frame_duration_100ns: i64,
@@ -135,8 +137,11 @@ impl AmfH264Encoder {
             }
         }
 
+        let elementary_path = path.with_extension("h264");
+        let elementary_file = File::create(&elementary_path).with_context(|| {
+            format!("create AMF elementary stream {}", elementary_path.display())
+        })?;
         let shared = Arc::new(Mutex::new(SharedState {
-            elementary_stream: Vec::new(),
             output_frames: 0,
             pending_inputs: BTreeMap::new(),
             output_error: None,
@@ -149,7 +154,9 @@ impl AmfH264Encoder {
             let shared = Arc::clone(&shared);
             let in_flight = Arc::clone(&in_flight);
             let draining = Arc::clone(&draining);
-            std::thread::spawn(move || output_loop(component, shared, in_flight, draining))
+            std::thread::spawn(move || {
+                output_loop(component, shared, in_flight, draining, elementary_file)
+            })
         };
         Ok(Self {
             context,
@@ -159,6 +166,7 @@ impl AmfH264Encoder {
             in_flight,
             draining,
             path: path.to_path_buf(),
+            elementary_path,
             frame_duration_100ns: ((10_000_000u128 * settings.fps_den as u128
                 + settings.fps_num as u128 / 2)
                 / settings.fps_num as u128) as i64,
@@ -246,7 +254,7 @@ impl AmfH264Encoder {
                 .map_err(|_| anyhow!("AMF output thread panicked"))??;
         }
         self.check_output_error()?;
-        let mut shared = self.shared.lock().expect("poisoned AMF state");
+        let shared = self.shared.lock().expect("poisoned AMF state");
         if !shared.pending_inputs.is_empty() {
             bail!(
                 "AMF finished with {} pending inputs",
@@ -261,10 +269,9 @@ impl AmfH264Encoder {
             );
         }
         self.stats.output_empty_polls = shared.output_empty_polls;
-        let elementary = std::mem::take(&mut shared.elementary_stream);
         drop(shared);
         mux_annexb_with_ffmpeg(
-            &elementary,
+            &self.elementary_path,
             &self.path,
             self.settings.fps_num,
             self.settings.fps_den,
@@ -299,6 +306,9 @@ impl Drop for AmfH264Encoder {
         }
         let _ = self.component.terminate();
         let _ = self.context.terminate();
+        if !self.finished {
+            let _ = std::fs::remove_file(&self.elementary_path);
+        }
     }
 }
 
@@ -460,6 +470,7 @@ fn output_loop(
     shared: Arc<Mutex<SharedState>>,
     in_flight: Arc<AtomicUsize>,
     draining: Arc<AtomicBool>,
+    mut elementary_file: File,
 ) -> Result<()> {
     loop {
         match component.query_output() {
@@ -474,8 +485,12 @@ fn output_loop(
                     bail!("AMF output buffer is not host-visible");
                 }
                 let bytes = unsafe { std::slice::from_raw_parts(native.cast::<u8>(), size) };
+                if let Err(error) = elementary_file.write_all(bytes) {
+                    let message = format!("write AMF elementary stream: {error}");
+                    shared.lock().expect("poisoned AMF state").output_error = Some(message.clone());
+                    return Err(anyhow!(message));
+                }
                 let mut shared = shared.lock().expect("poisoned AMF state");
-                shared.elementary_stream.extend_from_slice(bytes);
                 shared.output_frames += 1;
                 shared.pending_inputs.remove(&pts);
                 in_flight.fetch_sub(1, Ordering::AcqRel);
@@ -510,15 +525,22 @@ fn output_loop(
     Ok(())
 }
 
-fn mux_annexb_with_ffmpeg(data: &[u8], mp4_path: &Path, fps_num: u32, fps_den: u32) -> Result<()> {
-    if data.is_empty() {
+fn mux_annexb_with_ffmpeg(
+    es_path: &Path,
+    mp4_path: &Path,
+    fps_num: u32,
+    fps_den: u32,
+) -> Result<()> {
+    if std::fs::metadata(es_path)
+        .with_context(|| format!("stat AMF elementary stream {}", es_path.display()))?
+        .len()
+        == 0
+    {
         bail!("AMF produced an empty elementary stream");
     }
     if let Some(parent) = mp4_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let es_path = mp4_path.with_extension("h264");
-    std::fs::write(&es_path, data).with_context(|| format!("write {}", es_path.display()))?;
     let fps = if fps_den == 1 {
         fps_num.to_string()
     } else {
@@ -541,7 +563,7 @@ fn mux_annexb_with_ffmpeg(data: &[u8], mp4_path: &Path, fps_num: u32, fps_den: u
             &fps,
             "-i",
         ])
-        .arg(&es_path)
+        .arg(es_path)
         .args(["-c", "copy"])
         .arg(&donor_path)
         .output()
@@ -557,6 +579,7 @@ fn mux_annexb_with_ffmpeg(data: &[u8], mp4_path: &Path, fps_num: u32, fps_den: u
     crate::pipeline::packetmux::mux_whole_files(std::slice::from_ref(&donor), mp4_path, true)
         .context("packet-mux AMF H.264 output")?;
     let _ = std::fs::remove_file(&donor_path);
+    let _ = std::fs::remove_file(es_path);
     Ok(())
 }
 
