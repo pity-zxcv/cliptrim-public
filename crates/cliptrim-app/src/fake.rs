@@ -129,6 +129,10 @@ struct Inner {
     thumbs_ready: Vec<PathBuf>,
     suggestion_ready: Vec<PathBuf>,
     export: HashMap<PathBuf, ExportState>,
+    /// 保存を完了時に失敗させる試験用の理由。
+    export_failures: HashMap<PathBuf, String>,
+    /// 保存の起動を拒否する試験用の理由。
+    export_rejections: HashMap<PathBuf, String>,
     verification: HashMap<PathBuf, VerificationState>,
     settings: AppSettings,
     learning: Option<LearningInfo>,
@@ -155,6 +159,24 @@ impl FakeBackend {
     /// 全ジョブが即座に完了する偽物（試験用）。
     pub fn instant() -> Self {
         Self::with_durations(FakeJobDurations::instant())
+    }
+
+    /// その録画の保存を完了時に失敗させる（試験用）。
+    pub fn fail_export(&self, path: &Path, message: &str) {
+        self.inner
+            .lock()
+            .unwrap()
+            .export_failures
+            .insert(path.to_path_buf(), message.to_string());
+    }
+
+    /// その録画の保存の起動を拒否する（試験用）。
+    pub fn reject_export(&self, path: &Path, message: &str) {
+        self.inner
+            .lock()
+            .unwrap()
+            .export_rejections
+            .insert(path.to_path_buf(), message.to_string());
     }
 
     pub fn with_durations(durations: FakeJobDurations) -> Self {
@@ -221,14 +243,15 @@ impl FakeBackend {
                         .push_back(BackendEvent::SuggestionChanged { path: path.clone() });
                 }
                 JobKind::Export => {
-                    Self::finish_export(inner, &path);
+                    let failure = inner.export_failures.remove(&path);
+                    Self::finish_export(inner, &path, failure.as_deref());
                     inner
                         .events
                         .push_back(BackendEvent::ExportChanged { path: path.clone() });
                     inner.events.push_back(BackendEvent::ExportFinished {
                         path: path.clone(),
-                        succeeded: true,
-                        message: None,
+                        succeeded: failure.is_none(),
+                        message: failure,
                     });
                 }
                 JobKind::Verification => {
@@ -265,20 +288,32 @@ impl FakeBackend {
         }
     }
 
-    /// 保存ジョブの完了: 録画を Saved に戻し、強検証を未実施へ戻す。
+    /// 保存ジョブの完了: 成功なら録画を Saved に戻し、強検証を未実施へ戻す。
     /// saved_ranges は `start_export` の時点で控えてある。
-    fn finish_export(inner: &mut Inner, path: &Path) {
+    fn finish_export(inner: &mut Inner, path: &Path, failure: Option<&str>) {
         if let Some(state) = inner.export.get_mut(path) {
             state.running = false;
+            if let (Some(message), Some(result)) = (failure, state.result.as_mut())
+                && let Some(first) = result.clips.first_mut()
+            {
+                first.succeeded = false;
+                first.error_message = Some(message.to_string());
+            }
         }
         if let Some(rec) = inner.recordings.iter_mut().find(|r| r.path == path) {
-            rec.state = RecordingState::Saved;
-            rec.verified = false;
-            rec.generation += 1;
+            if failure.is_some() {
+                rec.state = RecordingState::Failed;
+            } else {
+                rec.state = RecordingState::Saved;
+                rec.verified = false;
+                rec.generation += 1;
+            }
         }
-        inner
-            .verification
-            .insert(path.to_path_buf(), VerificationState::None);
+        if failure.is_none() {
+            inner
+                .verification
+                .insert(path.to_path_buf(), VerificationState::None);
+        }
     }
 
     fn start_job(
@@ -897,6 +932,9 @@ impl Backend for FakeBackend {
                 request.source.display().to_string(),
             ));
         }
+        if let Some(message) = inner.export_rejections.get(&request.source) {
+            return Err(BackendError::ExportRejected(message.clone()));
+        }
         // 未確認の範囲は拒否（提案も手で作った範囲も。I2・ui-spec v4 §13.1-11、fail-closed）。
         if request
             .clips
@@ -910,6 +948,34 @@ impl Backend for FakeBackend {
         if request.clips.iter().all(|c| !c.is_complete()) {
             return Err(BackendError::ExportRejected(
                 "保存対象の範囲がありません".to_string(),
+            ));
+        }
+        if request.approval.path != request.source
+            || request.approval.size != rec.size
+            || request.approval.last_write_time != rec.last_write
+        {
+            return Err(BackendError::ExportRejected(
+                "録画が変わりました・開き直して確かめてください".to_string(),
+            ));
+        }
+        if request.approval.ranges.len() != request.clips.len()
+            || request
+                .approval
+                .ranges
+                .iter()
+                .zip(&request.clips)
+                .any(|(approved, clip)| {
+                    let Ok(start) = approved.start.convert(clip.video_time_base) else {
+                        return true;
+                    };
+                    let Ok(end) = approved.end.convert(clip.video_time_base) else {
+                        return true;
+                    };
+                    Some(start.ticks()) != clip.start_pts || Some(end.ticks()) != clip.end_pts
+                })
+        {
+            return Err(BackendError::ExportRejected(
+                "確認した範囲と保存する範囲が違います".to_string(),
             ));
         }
         let clips: Vec<ExportedClip> = request
@@ -1301,9 +1367,11 @@ mod tests {
         clip.start_pts = Some(1_000_000);
         clip.end_pts = Some(2_000_000);
         clip.review = ReviewState::Approved;
+        let clips = vec![clip];
         let req = ExportRequest {
             source: path.clone(),
-            clips: vec![clip],
+            approval: approval_for(&b, &path, &clips),
+            clips,
             output_dir: PathBuf::from(r"D:\obs\Clips"),
             use_for_learning: true,
         };
@@ -1325,10 +1393,12 @@ mod tests {
         let mut manual = CutRange::new_empty(video_base());
         manual.start_pts = Some(1);
         manual.end_pts = Some(2);
+        let clips = vec![manual];
         assert!(matches!(
             b.start_export(&ExportRequest {
+                approval: approval_for(&b, &path3, &clips),
                 source: path3,
-                clips: vec![manual],
+                clips,
                 output_dir: PathBuf::from(r"D:\obs\Clips"),
                 use_for_learning: true,
             }),
@@ -1341,15 +1411,38 @@ mod tests {
         pending.review = ReviewState::Pending;
         pending.start_pts = Some(1);
         pending.end_pts = Some(2);
+        let clips = vec![pending];
         assert!(matches!(
             b.start_export(&ExportRequest {
+                approval: approval_for(&b, &path2, &clips),
                 source: path2,
-                clips: vec![pending],
+                clips,
                 output_dir: PathBuf::from(r"D:\obs\Clips"),
                 use_for_learning: true,
             }),
             Err(BackendError::ExportRejected(_))
         ));
+    }
+
+    fn approval_for(b: &FakeBackend, path: &Path, clips: &[CutRange]) -> ExportApproval {
+        let item = b
+            .list_recordings()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.path == path)
+            .expect("録画");
+        ExportApproval {
+            path: path.to_path_buf(),
+            size: item.size,
+            last_write_time: item.last_write_time,
+            ranges: clips
+                .iter()
+                .map(|c| TimeRange {
+                    start: MediaTime::new(c.start_pts.unwrap(), c.video_time_base),
+                    end: MediaTime::new(c.end_pts.unwrap(), c.video_time_base),
+                })
+                .collect(),
+        }
     }
 
     fn confirm(b: &FakeBackend, path: &Path) -> RemovalConfirmation {

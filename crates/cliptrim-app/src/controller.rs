@@ -464,29 +464,45 @@ impl Controller {
             .get(path)
             .and_then(|s| s.ranges.first())
             .map(|r| r.suggestion_id);
-        let clips = ranges
-            .iter()
-            .map(|r| {
-                let mut c = CutRange::new_empty(tb);
-                let s = tb.from_seconds(r.s);
-                let e = match dur_ticks {
-                    Some(d) if (r.e - dur).abs() < 1e-6 => d,
-                    _ => tb.from_seconds(r.e),
-                };
-                c.requested_in_pts = Some(s);
-                c.requested_out_pts = Some(e);
-                c.start_pts = Some(s);
-                c.end_pts = Some(e);
-                // Model の保存ゲート（全範囲の確認再生）を通った = 範囲ごとに確認済み。
-                c.review = ReviewState::Approved;
-                if from_suggestion && suggestion_id.is_some() {
-                    // 提案をそのまま最後まで確かめた。
-                    c.origin = ClipOrigin::Suggested;
-                    c.suggestion_id = suggestion_id;
-                }
-                c
-            })
-            .collect();
+        let Some(summary) = self
+            .assets
+            .summary
+            .as_ref()
+            .filter(|s| Path::new(&s.identity.canonical_path) == path)
+        else {
+            if let Some(r) = model.recs.iter_mut().find(|r| r.path == path) {
+                r.status = RecStatus::Failed;
+            }
+            model.toast("録画を開き直して確かめてください");
+            return;
+        };
+        let approval_identity = summary.identity.clone();
+        let mut clips = Vec::with_capacity(ranges.len());
+        let mut approved_ranges = Vec::with_capacity(ranges.len());
+        for r in ranges {
+            let mut c = CutRange::new_empty(tb);
+            let s = tb.from_seconds(r.s);
+            let e = match dur_ticks {
+                Some(d) if (r.e - dur).abs() < 1e-6 => d,
+                _ => tb.from_seconds(r.e),
+            };
+            approved_ranges.push(TimeRange {
+                start: MediaTime::new(s, tb),
+                end: MediaTime::new(e, tb),
+            });
+            c.requested_in_pts = Some(s);
+            c.requested_out_pts = Some(e);
+            c.start_pts = Some(s);
+            c.end_pts = Some(e);
+            // Model の保存ゲート（全範囲の確認再生）を通った = 範囲ごとに確認済み。
+            c.review = ReviewState::Approved;
+            if from_suggestion && suggestion_id.is_some() {
+                // 提案をそのまま最後まで確かめた。
+                c.origin = ClipOrigin::Suggested;
+                c.suggestion_id = suggestion_id;
+            }
+            clips.push(c);
+        }
         let output_dir = self.backend.output_dir().map(|o| o.dir).unwrap_or_else(|| {
             path.parent()
                 .map(|p| p.join("Clips"))
@@ -497,6 +513,14 @@ impl Controller {
             clips,
             output_dir,
             use_for_learning: ranges.len() == 1,
+            approval: ExportApproval {
+                path: PathBuf::from(&approval_identity.canonical_path),
+                size: approval_identity.size,
+                last_write_time: cliptrim_core::Timestamp::from_utc_ticks(
+                    approval_identity.last_write_utc_ticks,
+                ),
+                ranges: approved_ranges,
+            },
         };
         if let Err(err) = self.backend.start_export(&req) {
             // 保存できなかった: これからに戻し、行に「保存できませんでした」。
@@ -552,6 +576,19 @@ impl Controller {
                 } => {
                     refresh = true;
                     if succeeded {
+                        let outcome = self.backend.export_state(&path).result;
+                        let done: Vec<_> = outcome
+                            .map(|o| o.clips.into_iter().filter(|c| c.succeeded).collect())
+                            .unwrap_or_default();
+                        let bytes: i64 = done.iter().map(|c| c.size).sum();
+                        let text = if done.len() > 1 {
+                            format!("{} か所を保存しました・学習には使いません", done.len())
+                        } else if bytes > 0 {
+                            format!("保存しました・{}", fmt_bytes(bytes as f64))
+                        } else {
+                            "保存しました".to_string()
+                        };
+                        model.toast_done(&text);
                         // 強検証は保存のすぐあとに裏で（Backend が重ねて始めないようにしている）。
                         self.verifying.insert(path.clone());
                         self.backend.start_verification(&path);
@@ -644,9 +681,7 @@ mod tests {
     use crate::model::Screen;
     use crate::review::SimPlayer;
 
-    fn setup() -> (Controller, Model) {
-        let b = FakeBackend::instant();
-        b.set_recordings_dir(PathBuf::from(r"D:\obs")).unwrap();
+    fn setup_with(b: FakeBackend) -> (Controller, Model) {
         let mut c = Controller::new(b);
         let mut m = Model::new();
         let cmds = c.init(&mut m);
@@ -655,6 +690,29 @@ mod tests {
         let fx = m.take_effects();
         c.apply(&mut m, fx);
         (c, m)
+    }
+
+    fn setup() -> (Controller, Model) {
+        let b = FakeBackend::instant();
+        b.set_recordings_dir(PathBuf::from(r"D:\obs")).unwrap();
+        setup_with(b)
+    }
+
+    fn setup_export_injected(
+        inject: impl FnOnce(&FakeBackend, &Path),
+    ) -> (Controller, Model, PathBuf) {
+        let b = FakeBackend::instant();
+        b.set_recordings_dir(PathBuf::from(r"D:\obs")).unwrap();
+        let path = b
+            .list_recordings()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.file_name.contains("15-19-02"))
+            .unwrap()
+            .path;
+        inject(&b, &path);
+        let (c, m) = setup_with(b);
+        (c, m, path)
     }
 
     /// 画面と同じ道筋（Model の作用 → Controller → プレーヤーへの命令）で、模擬の再生に
@@ -716,7 +774,25 @@ mod tests {
         let path = m.rec().unwrap().path.clone();
         confirm(&mut c, &mut m);
         assert!(m.save_next());
+        assert_eq!(
+            m.recs.iter().find(|r| r.path == path).unwrap().status,
+            RecStatus::Exporting,
+            "保存の開始は完了と分ける"
+        );
+        assert!(
+            m.toast
+                .as_ref()
+                .is_none_or(|t| !t.text.starts_with("保存しました")),
+            "開始時には成功を通知しない"
+        );
         settle(&mut c, &mut m);
+        assert!(
+            m.toast
+                .as_ref()
+                .is_some_and(|t| t.text.starts_with("保存しました") && t.done),
+            "完了イベントで成功を通知: {:?}",
+            m.toast.as_ref().map(|t| &t.text)
+        );
         // 保存の完了 → 強検証 → 検証済み。
         c.pump(&mut m);
         let r = m.recs.iter().find(|r| r.path == path).unwrap();
@@ -724,6 +800,44 @@ mod tests {
         assert!(r.verified);
         assert_eq!(r.ranges.len(), 1);
         assert!(m.ready, "次の録画も索引を取り込む");
+    }
+
+    #[test]
+    fn export_failure_returns_row_to_selectable_failed_state() {
+        let (mut c, mut m, path) =
+            setup_export_injected(|b, path| b.fail_export(path, "出力を書けませんでした"));
+        confirm(&mut c, &mut m);
+        assert!(m.save_next());
+        settle(&mut c, &mut m);
+        let row = m.recs.iter().find(|r| r.path == path).unwrap();
+        assert_eq!(row.status, RecStatus::Failed);
+        assert!(
+            m.toast
+                .as_ref()
+                .is_some_and(|t| t.text.contains("保存できませんでした"))
+        );
+        // 失敗した行は「これから」から選び直せる。
+        let i = m.recs.iter().position(|r| r.path == path).unwrap();
+        m.open(i);
+        assert_eq!(m.cur, Some(i));
+    }
+
+    #[test]
+    fn export_start_rejection_is_terminal_and_not_stuck_saving() {
+        let (mut c, mut m, path) =
+            setup_export_injected(|b, path| b.reject_export(path, "保存を始められませんでした"));
+        confirm(&mut c, &mut m);
+        assert!(m.save_next());
+        let fx = m.take_effects();
+        c.apply(&mut m, fx);
+        let row = m.recs.iter().find(|r| r.path == path).unwrap();
+        assert_eq!(row.status, RecStatus::Failed);
+        assert_ne!(row.status, RecStatus::Exporting);
+        assert!(
+            m.toast
+                .as_ref()
+                .is_some_and(|t| t.text.contains("保存を始められませんでした"))
+        );
     }
 
     #[test]

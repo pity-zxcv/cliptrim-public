@@ -1676,18 +1676,11 @@ impl Model {
         r.verified = false;
         r.reopened = false;
         let (path, ranges) = (r.path.clone(), r.ranges.clone());
-        let n = ranges.len();
-        let msg = if n > 1 {
-            format!("{n} か所を保存しました・学習には使いません")
-        } else {
-            format!("保存しました・{}", fmt_bytes(r.keep_bytes()))
-        };
         self.emit(Effect::Export {
             path,
             ranges,
             from_suggestion,
         });
-        self.toast_done(&msg);
         self.go_next();
         true
     }
@@ -2399,7 +2392,12 @@ pub(crate) mod tests {
         assert!(from_sug, "提案をそのまま確かめた");
         assert_eq!(m.recs[3].status, RecStatus::Exporting);
         assert_eq!(m.cur, Some(4), "次のこれからへ");
-        assert!(m.toast.as_ref().unwrap().text.starts_with("保存しました・"));
+        assert!(
+            m.toast
+                .as_ref()
+                .is_none_or(|t| !t.text.starts_with("保存しました")),
+            "完了前に成功の通知を出さない"
+        );
     }
 
     #[test]
@@ -2602,9 +2600,8 @@ pub(crate) mod tests {
         assert!(
             m.toast
                 .as_ref()
-                .unwrap()
-                .text
-                .contains("学習には使いません")
+                .is_none_or(|t| !t.text.contains("学習には使いません")),
+            "完了前は学習の通知を出さない"
         );
     }
 
@@ -2951,7 +2948,12 @@ pub(crate) mod tests {
         let mut m = opened();
         finish_preview(&mut m);
         m.save_next();
-        assert!(m.toast.as_ref().unwrap().done, "保存は完了の通知");
+        assert!(
+            m.toast.as_ref().is_none_or(|t| !t.done),
+            "保存の開始は完了の通知にしない"
+        );
+        m.toast_done("保存しました");
+        assert!(m.toast.as_ref().unwrap().done, "完了の通知にはチェック");
         m.key(Key::N);
         assert!(!m.toast.as_ref().unwrap().done, "スキップは案内");
     }

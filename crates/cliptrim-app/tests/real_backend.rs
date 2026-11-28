@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use cliptrim_app::RealBackend;
 use cliptrim_app::backend::*;
-use cliptrim_core::{ClipOrigin, CutRange, ReviewState, TimeBase};
+use cliptrim_core::{ClipOrigin, CutRange, MediaTime, ReviewState, TimeBase, Timestamp};
 use cliptrim_media::CancelToken;
 use cliptrim_media::tools::{MediaToolKind, MediaToolLocator};
 use cliptrim_storage::paths::ClipTrimPaths;
@@ -80,6 +80,22 @@ fn clip(tb: TimeBase, s: f64, e: f64, review: ReviewState) -> CutRange {
     c
 }
 
+fn approval(path: &Path, clips: &[CutRange]) -> ExportApproval {
+    let meta = std::fs::metadata(path).unwrap();
+    ExportApproval {
+        path: path.to_path_buf(),
+        size: meta.len() as i64,
+        last_write_time: Timestamp::from_system_time(meta.modified().unwrap()),
+        ranges: clips
+            .iter()
+            .map(|c| TimeRange {
+                start: MediaTime::new(c.start_pts.unwrap(), c.video_time_base),
+                end: MediaTime::new(c.end_pts.unwrap(), c.video_time_base),
+            })
+            .collect(),
+    }
+}
+
 #[test]
 fn rejects_unconfirmed_export_and_unrecorded_delete() {
     let ws = Workspace::new("reject");
@@ -105,9 +121,11 @@ fn rejects_unconfirmed_export_and_unrecorded_delete() {
 
     let tb = TimeBase::new(1, 15360).unwrap();
     // 手で作った範囲でも確認していなければ拒否（§13.1-11）。
+    let unconfirmed_clips = vec![clip(tb, 1.0, 2.0, ReviewState::NotRequired)];
     let unconfirmed = ExportRequest {
         source: rec.clone(),
-        clips: vec![clip(tb, 1.0, 2.0, ReviewState::NotRequired)],
+        approval: approval(&rec, &unconfirmed_clips),
+        clips: unconfirmed_clips,
         output_dir: out.dir.clone(),
         use_for_learning: true,
     };
@@ -164,6 +182,44 @@ fn rejects_unconfirmed_export_and_unrecorded_delete() {
     assert_eq!((s.preview_volume_percent, s.preview_muted), (55, true));
     assert_eq!(b2.output_dir().unwrap().dir, ws.root.join("out"));
     assert!(!b2.output_dir().unwrap().is_default);
+}
+
+/// 確認が終わったあとに同じパスへ別の録画を置いたら、保存計画を作る前に拒否する。
+#[test]
+fn export_rejects_recording_replaced_after_confirmation() {
+    let ws = Workspace::new("swap");
+    let rec = ws.replays().join("Replay 2026-11-07 15-19-02.mp4");
+    std::fs::write(&rec, vec![1u8; 128]).unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&rec)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - Duration::from_secs(60))
+        .unwrap();
+    let b = RealBackend::open(ws.paths());
+    b.set_recordings_dir(ws.replays()).unwrap();
+    let out = b.output_dir().expect("保存先");
+    let tb = TimeBase::new(1, 15360).unwrap();
+    let clips = vec![clip(tb, 1.0, 2.0, ReviewState::Approved)];
+    let approved = approval(&rec, &clips);
+
+    // 利用者が確かめたあとに、同じパスへ別内容の録画を置く。
+    std::fs::write(&rec, vec![2u8; 256]).unwrap();
+    let err = b
+        .start_export(&ExportRequest {
+            source: rec.clone(),
+            clips,
+            output_dir: out.dir,
+            use_for_learning: true,
+            approval: approved,
+        })
+        .expect_err("差し替えた録画は保存できない");
+    assert!(
+        matches!(err, BackendError::ExportRejected(_)),
+        "期待外の拒否: {err:?}"
+    );
+    assert!(err.to_string().contains("録画が変わりました"));
+    assert_eq!(std::fs::read(&rec).unwrap(), vec![2u8; 256]);
 }
 
 /// 画面は待機中に見回らない: 通知を積んだら起こし口が呼ばれる（裏のスレッドからでも）。
@@ -337,11 +393,18 @@ fn full_flow_on_synthetic_recordings() {
     // 保存（確認済みの 1 範囲）→ 完了の通知 → 保存済み。
     let out_dir = ws.root.join("clips");
     b.set_last_output_dir(Some(out_dir.clone()));
+    let export_clips = vec![clip(tb, 7.0, 12.0, ReviewState::Approved)];
+    let mut export_approval = approval(&a, &export_clips);
+    export_approval.path = PathBuf::from(&summary.identity.canonical_path);
+    export_approval.size = summary.identity.size;
+    export_approval.last_write_time =
+        Timestamp::from_utc_ticks(summary.identity.last_write_utc_ticks);
     let request = ExportRequest {
         source: a.clone(),
-        clips: vec![clip(tb, 7.0, 12.0, ReviewState::Approved)],
+        clips: export_clips,
         output_dir: out_dir.clone(),
         use_for_learning: true,
+        approval: export_approval,
     };
     b.start_export(&request).unwrap();
     let mut finished = None;
