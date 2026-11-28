@@ -40,6 +40,7 @@ if (-not $env:CARGO_TARGET_DIR) {
 # Serialize all entry points that share the target dir (see toolsshared-target-lock.ps1).
 . (Join-Path $PSScriptRoot "shared-target-lock.ps1")
 Enter-SharedTargetLock -Purpose "rust-check"
+Sync-SharedTargetCheckout -RepoRoot (Split-Path $PSScriptRoot -Parent) -TargetDir $env:CARGO_TARGET_DIR
 
 
 function Resolve-WindowsResourceCompiler {
