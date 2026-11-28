@@ -38,6 +38,10 @@ if (-not $env:CARGO_TARGET_DIR) {
     $env:CARGO_TARGET_DIR = Join-Path $env:LOCALAPPDATA 'cliptrim-target\shared'
     Write-Host "CARGO_TARGET_DIR is unset; using $env:CARGO_TARGET_DIR"
 }
+
+# Serialize all entry points that share the target dir (see toolsshared-target-lock.ps1).
+. (Join-Path $PSScriptRoot "shared-target-lock.ps1")
+Enter-SharedTargetLock -Purpose "publish-highlight"
 $releaseDir = Join-Path $env:CARGO_TARGET_DIR 'release'
 
 # Locate redistributable Visual C++ runtime DLLs. Static CRT is intentionally

@@ -37,6 +37,10 @@ if (-not $env:CARGO_TARGET_DIR) {
     Write-Host "CARGO_TARGET_DIR is unset; using $env:CARGO_TARGET_DIR"
 }
 
+# Serialize all entry points that share the target dir (see toolsshared-target-lock.ps1).
+. (Join-Path $PSScriptRoot "shared-target-lock.ps1")
+Enter-SharedTargetLock -Purpose "rust-check"
+
 
 function Resolve-WindowsResourceCompiler {
     # embed-resource's SDK lookup can crash on this machine; prefer the newest
