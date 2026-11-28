@@ -14,6 +14,7 @@
 > `docs/research/gpu-3x-codex.md` の案 2（録画に HEVC の時間階層）と案 3（iGPU の VCN でエンコード）。案 3 は 2026-11-28 の encode-only 実測で iGPU 1440p60 H.264 が平均 187.6fps（3 run 180.4–193.2fps）だった。利用者方針で cross-adapter encode を試作し、単体 probe では D3D12 `SHARED_CROSS_ADAPTER` buffer/fence の round trip が成立したが、production render では最初の copy で `DXGI_ERROR_DEVICE_REMOVED` になり end-to-end 出力を得られなかった。したがって案 3 は 2026-11-28 に打ち切り、`--encoder-adapter igpu` は experimental opt-in のまま既定化しない。詳細は highlight-phase0-results.md の SHARED_CROSS_ADAPTER probe と打ち切り判定節。
 > 撤退中に未完だった細目: 再生プレビューの AV 同期の最大値（scanout 基準で最大 1.2 frame）、命中音の再現率（P0.63/R0.24）。
 > 実験ブランチ: `pity-zxcv/hl-z3`（iGPU）、`pity-zxcv/hl-z1`（scanout 計測）。
+> 2026-11-29: 演出の型（style JSON）・MCP の型適用・AMF 品質優先を追加。測定と制約は `docs/highlight-phase5-results.md`。
 
 ## 背景・目的
 

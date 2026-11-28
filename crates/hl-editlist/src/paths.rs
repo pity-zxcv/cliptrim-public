@@ -165,6 +165,7 @@ mod tests {
                     codec: Codec::H264,
                     bitrate: 1_000_000,
                     encoder: crate::EncoderKind::Hardware,
+                    encoder_quality: crate::EncoderQuality::Speed,
                     bit_depth: 8,
                     transfer: crate::OutputTransfer::Sdr,
                 },

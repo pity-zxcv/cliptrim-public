@@ -158,10 +158,12 @@ async fn stdio_server_runs_required_tool_flow() -> Result<()> {
         "validate_editlist",
         "render_proxy_segment",
         "get_rendered_frames",
+        "list_styles",
+        "apply_style",
     ] {
         assert!(names.contains(&expected), "missing {expected} in {names:?}");
     }
-    assert_eq!(names.len(), 7, "unexpected tools: {names:?}");
+    assert_eq!(names.len(), 9, "unexpected tools: {names:?}");
 
     let analysis = mcp.call_tool("analyze_media", json!({
         "path": video.to_string_lossy(), "maxDurationSeconds": 1.0, "sampleFps": 2.0, "sampleWidth": 160
@@ -218,6 +220,40 @@ async fn stdio_server_runs_required_tool_flow() -> Result<()> {
         .call_tool("validate_editlist", json!({"path": "editlist.json"}))
         .await?;
     assert_eq!(validated["validation"]["valid"], true);
+
+    let styles = mcp.call_tool("list_styles", json!({})).await?;
+    assert_eq!(styles["styles"].as_array().unwrap().len(), 4);
+    let applied = mcp
+        .call_tool(
+            "apply_style",
+            json!({
+                "editlistPath": "editlist.json",
+                "styleId": "frost-velocity",
+                "sourceId": "src",
+                "sourceTime": 1.0,
+                "grade": "multi"
+            }),
+        )
+        .await?;
+    assert_eq!(applied["written"], true, "{applied}");
+    assert!(applied["transactionId"].as_str().is_some());
+    assert_eq!(applied["application"]["createdClip"], false);
+    assert!(
+        applied["application"]["density"]["effectsPer10Seconds"]
+            .as_f64()
+            .unwrap()
+            > 0.0
+    );
+    let inspected_after_style = mcp
+        .call_tool("inspect_editlist", json!({"path": "editlist.json"}))
+        .await?;
+    assert_eq!(
+        inspected_after_style["editlist"]["tracks"][0]["clips"][0]["effects"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
 
     let rendered = mcp
         .call_tool(

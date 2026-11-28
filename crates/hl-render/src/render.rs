@@ -5,8 +5,9 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow, bail};
 use hl_editlist::{
-    Clip, Codec, ColorSpace, EditList, EncoderKind, FrameSynthesis, OutputSettings, OutputTransfer,
-    Source, evaluate_effects, validate_editlist, window_frame_count, window_weights,
+    Clip, Codec, ColorSpace, EditList, EncoderKind, EncoderQuality, FrameSynthesis, OutputSettings,
+    OutputTransfer, Source, evaluate_effects, validate_editlist, window_frame_count,
+    window_weights,
 };
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -556,7 +557,13 @@ fn amf_encoder_settings(output: &OutputSettings, options: &RenderOptions) -> Amf
         fps_num: output.fps.num,
         fps_den: output.fps.den,
         bitrate: output.bitrate,
-        preset: options.amf_preset,
+        preset: if output.encoder_quality == EncoderQuality::Quality
+            && matches!(options.amf_preset, AmfPreset::TranscodingSpeed)
+        {
+            AmfPreset::TranscodingQuality
+        } else {
+            options.amf_preset
+        },
         queue_depth: options.amf_queue_depth,
     }
 }
@@ -574,6 +581,7 @@ fn amf_render_encoder(
         bail!("forced AMF encoder initialization failure");
     }
     let settings = amf_encoder_settings(output, options);
+    let preset = settings.preset;
     let video = if matches!(options.encoder_adapter, EncoderAdapter::Igpu) {
         let cross = match early_cross_encoder {
             Some(Ok(init)) => match init.attach_dgpu(gpu) {
@@ -615,7 +623,7 @@ fn amf_render_encoder(
     };
     Ok(RenderVideoEncoder::Amf(Box::new(AmfRenderEncoder {
         video,
-        preset: options.amf_preset,
+        preset,
         audio,
         output_path: output_path.to_path_buf(),
         audio_path,
@@ -1619,6 +1627,32 @@ pub fn save_nv12_png(gpu: &Gpu, texture: &ID3D11Texture2D, path: &Path) -> Resul
 mod tests {
     use super::*;
     use hl_editlist::{FrameSynthesis, Weighting};
+
+    #[test]
+    fn output_quality_selects_transcoding_quality_unless_cli_overrides() {
+        let mut output = OutputSettings {
+            encoder_quality: EncoderQuality::Quality,
+            ..Default::default()
+        };
+        let options = RenderOptions::default();
+        assert_eq!(
+            amf_encoder_settings(&output, &options).preset,
+            AmfPreset::TranscodingQuality
+        );
+        let explicit = RenderOptions {
+            amf_preset: AmfPreset::TranscodingBalanced,
+            ..Default::default()
+        };
+        assert_eq!(
+            amf_encoder_settings(&output, &explicit).preset,
+            AmfPreset::TranscodingBalanced
+        );
+        output.encoder_quality = EncoderQuality::Speed;
+        assert_eq!(
+            amf_encoder_settings(&output, &options).preset,
+            AmfPreset::TranscodingSpeed
+        );
+    }
 
     #[test]
     fn nearest_selects_rounded_source_frame() {

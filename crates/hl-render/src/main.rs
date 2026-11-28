@@ -39,7 +39,7 @@ struct Args {
     /// Adapter used for AMF encoding: auto/dgpu (stable) or igpu (experimental cross-adapter).
     #[arg(long, default_value = "auto")]
     encoder_adapter: String,
-    /// AMF usage/quality combination: transcoding-balanced, transcoding-speed, or lowlatency-speed.
+    /// AMF usage/quality combination: transcoding-balanced, transcoding-speed, transcoding-quality, or lowlatency-speed.
     #[arg(long, default_value = "transcoding-speed")]
     amf_preset: String,
     /// Experimental AMF application-side input queue depth.
@@ -75,6 +75,7 @@ fn main() -> Result<()> {
         options.amf_preset = match args.amf_preset.as_str() {
             "transcoding-balanced" => AmfPreset::TranscodingBalanced,
             "transcoding-speed" => AmfPreset::TranscodingSpeed,
+            "transcoding-quality" => AmfPreset::TranscodingQuality,
             "lowlatency-speed" => AmfPreset::LowLatencySpeed,
             other => anyhow::bail!("unknown AMF preset {other}"),
         };

@@ -51,6 +51,10 @@ pub struct OutputSettings {
     pub bitrate: u32,
     #[serde(default)]
     pub encoder: EncoderKind,
+    /// Hardware H.264 finishing mode. `speed` keeps the Phase 0 AMF
+    /// transcoding/speed path; `quality` selects AMF quality/VBR settings.
+    #[serde(default)]
+    pub encoder_quality: EncoderQuality,
     /// Encoded luma/chroma bit depth. Version-1 documents that predate this
     /// field are 8-bit SDR BT.709 output.
     #[serde(default = "default_output_bit_depth")]
@@ -73,6 +77,7 @@ impl Default for OutputSettings {
             codec: Codec::H264,
             bitrate: 24_000_000,
             encoder: EncoderKind::Hardware,
+            encoder_quality: EncoderQuality::Speed,
             bit_depth: default_output_bit_depth(),
             transfer: OutputTransfer::Sdr,
         }
@@ -94,6 +99,14 @@ pub enum EncoderKind {
     #[default]
     Hardware,
     Software,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum EncoderQuality {
+    #[default]
+    Speed,
+    Quality,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

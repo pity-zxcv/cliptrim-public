@@ -67,6 +67,7 @@ fn editlist(
                 codec,
                 bitrate: 4_000_000,
                 encoder: EncoderKind::Hardware,
+                encoder_quality: hl_editlist::EncoderQuality::Speed,
                 bit_depth,
                 transfer,
             },

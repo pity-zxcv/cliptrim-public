@@ -187,4 +187,64 @@ impl HlAppView {
         })
         .detach();
     }
+    pub(super) fn open_style_dialog(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("スタイル JSON を開く".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let _ = this.update(cx, |v, cx| {
+                match load_style_library(&path) {
+                    Ok(mut library) => {
+                        let base = path.parent().map(Path::to_path_buf);
+                        for style in &mut library.styles {
+                            *style = hl_editlist::resolve_style_paths(style, base.as_deref());
+                        }
+                        v.notice = format!("スタイルを読みました・{} 件", library.styles.len());
+                        v.style_library = library;
+                        v.style_path = Some(path);
+                    }
+                    Err(e) => v.notice = format!("スタイルを読めません: {e}"),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn save_style_dialog(&mut self, cx: &mut Context<Self>) {
+        let dir = self
+            .style_path
+            .as_ref()
+            .and_then(|path| path.parent().map(Path::to_path_buf))
+            .unwrap_or_else(|| self.suggested_save_dir());
+        let rx = cx.prompt_for_new_path(&dir, Some("highlight-styles.json"));
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(mut path))) = rx.await else {
+                return;
+            };
+            if path.extension().is_none() {
+                path.set_extension("json");
+            }
+            let _ = this.update(cx, |v, cx| {
+                match save_style_library(&path, &v.style_library) {
+                    Ok(()) => {
+                        v.style_path = Some(path);
+                        v.notice = "スタイルを保存しました".into();
+                    }
+                    Err(e) => v.notice = format!("スタイルを保存できません: {e:#}"),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
 }

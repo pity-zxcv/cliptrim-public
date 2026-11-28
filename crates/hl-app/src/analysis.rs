@@ -254,6 +254,58 @@ pub fn cache_path_text(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MarkerDeviationLevel {
+    Green,
+    Yellow,
+    Red,
+}
+
+pub fn marker_deviation_ms(time: f64, references: &[f64]) -> Option<f64> {
+    references
+        .iter()
+        .map(|reference| (time - reference) * 1000.0)
+        .min_by(|a, b| a.abs().total_cmp(&b.abs()))
+}
+
+pub fn marker_deviation_level(deviation_ms: f64, output_fps: f64) -> MarkerDeviationLevel {
+    let frame_ms = 1000.0 / output_fps.max(1.0);
+    let abs = deviation_ms.abs();
+    if abs <= frame_ms * 2.0 + 1e-6 {
+        MarkerDeviationLevel::Green
+    } else if abs <= frame_ms * 4.0 + 1e-6 {
+        MarkerDeviationLevel::Yellow
+    } else {
+        MarkerDeviationLevel::Red
+    }
+}
+
+pub fn onset_candidates(peaks: &[f32], duration_seconds: f64) -> Vec<f64> {
+    if peaks.len() < 3 || duration_seconds <= 0.0 {
+        return Vec::new();
+    }
+    let mean = peaks.iter().copied().sum::<f32>() / peaks.len() as f32;
+    let threshold = (mean * 1.35).max(0.16);
+    let bucket_seconds = duration_seconds / peaks.len() as f64;
+    let minimum_separation = 0.08_f64;
+    let mut out: Vec<f64> = Vec::new();
+    for i in 1..peaks.len() - 1 {
+        let peak = peaks[i];
+        if peak < threshold || peak <= peaks[i - 1] || peak < peaks[i + 1] {
+            continue;
+        }
+        let time = (i as f64 + 0.5) * bucket_seconds;
+        if out
+            .last()
+            .is_some_and(|last| time - *last < minimum_separation)
+        {
+            continue;
+        }
+        out.push(time);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

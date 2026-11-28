@@ -765,4 +765,67 @@ impl HlAppView {
             Err(e) => self.notice = format!("拍に合わせられません: {e:#}"),
         }
     }
+    pub(super) fn apply_highlight_style(&mut self, style_index: usize) {
+        let Some(style) = self.style_library.styles.get(style_index).cloned() else {
+            return;
+        };
+        let result = if let Some(row) = self
+            .selected_kill
+            .clone()
+            .or_else(|| self.kill_for_selected_clip())
+        {
+            if let Some(clip_index) = row.clip_index {
+                self.model.apply_style_to_clip(
+                    &style,
+                    clip_index,
+                    row.source_time,
+                    self.style_grade,
+                )
+            } else if let Some((source_id, _, _, _, _)) = self.model.source_info(row.source_index) {
+                self.model.apply_style(
+                    &style,
+                    hl_editlist::StyleTarget::Kill {
+                        source_id,
+                        source_time: row.source_time,
+                        pre_seconds: self.kill_pad_before,
+                        post_seconds: self.kill_pad_after,
+                        grade: self.style_grade,
+                        create_if_missing: true,
+                    },
+                )
+            } else {
+                Err(anyhow::anyhow!("キル候補の素材を特定できません"))
+            }
+        } else if let Some(clip_index) = self.model.selected_clip() {
+            let Some(clip) = self.model.video_clips().get(clip_index) else {
+                return;
+            };
+            let anchor =
+                clip.source_range.start.seconds() + clip.source_range.duration.seconds() * 0.5;
+            self.model
+                .apply_style_to_clip(&style, clip_index, anchor, self.style_grade)
+        } else {
+            self.notice = "先にクリップかキル候補を選んでください".into();
+            return;
+        };
+        match result {
+            Ok(application) => {
+                self.model.seek(application.event_output_time);
+                self.selected_impact = Some((application.clip_index, application.effect_index));
+                if let Some(row) = self.selected_kill.clone() {
+                    self.selected_kill = Some(KillCandidateRow {
+                        clip_index: Some(application.clip_index),
+                        output_time: Some(application.event_output_time),
+                        ..row
+                    });
+                }
+                self.request_preview();
+                self.notice = format!(
+                    "型を当てました・{}・密度 {:.1}/10秒",
+                    style.name, application.density.effects_per_10_seconds
+                );
+            }
+            Err(e) => self.notice = format!("型を当てられません: {e:#}"),
+        }
+    }
 }

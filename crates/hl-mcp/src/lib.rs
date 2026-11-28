@@ -9,7 +9,9 @@ use hl_analysis::{
     write_rgb_png,
 };
 use hl_editlist::{
-    EditList, Effect, RationalRate, RationalTime, rebase_editlist_paths, validate_editlist,
+    EditList, Effect, KillGrade, RationalRate, RationalTime, StyleTarget, apply_style_to_editlist,
+    builtin_style_library, effect_density, load_style_library, rebase_editlist_paths,
+    resolve_style_paths, validate_editlist, validate_style_library,
 };
 use hl_render::input::VideoInput;
 use hl_render::render::{RenderOptions, render_editlist};
@@ -304,12 +306,8 @@ fn segment_editlist(edit: &EditList, start: f64, end: f64) -> Result<EditList> {
 fn validation_details(edit: &EditList, base_dir: &Path) -> Value {
     let report = validate_editlist(edit);
     let durations = output_clip_durations(edit);
-    let total_duration: f64 = durations.iter().sum();
-    let effect_count: usize = edit
-        .tracks
-        .first()
-        .map(|t| t.clips.iter().map(|c| c.effects.len()).sum())
-        .unwrap_or(0);
+    let _total_duration: f64 = durations.iter().sum();
+    let density = effect_density(edit);
     let mut alignment = Vec::new();
     let mut beat_event_alignment = Vec::new();
     if let Some(track) = edit.tracks.first() {
@@ -405,11 +403,7 @@ fn validation_details(edit: &EditList, base_dir: &Path) -> Value {
     }
     json!({
         "validation": validation_json(&report),
-        "effectDensity": {
-            "impactCount": effect_count,
-            "durationSeconds": total_duration,
-            "impactsPer10Seconds": if total_duration > 0.0 { effect_count as f64 / total_duration * 10.0 } else { 0.0 },
-        },
+        "effectDensity": density,
         "audioAlignment": alignment,
         "beatEventAlignment": beat_event_alignment,
         "beatEventAlignmentUnits": {
@@ -482,6 +476,28 @@ pub struct GetRenderedFramesInput {
     pub output_dir: Option<String>,
     pub width: Option<u32>,
     pub contact_sheet: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ListStylesInput {
+    pub style_path: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ApplyStyleInput {
+    pub editlist_path: String,
+    pub style_id: String,
+    pub style_path: Option<String>,
+    pub clip_id: Option<String>,
+    pub anchor_source_time: Option<f64>,
+    pub source_id: Option<String>,
+    pub source_time: Option<f64>,
+    pub grade: Option<KillGrade>,
+    pub pre_seconds: Option<f64>,
+    pub post_seconds: Option<f64>,
+    pub create_clip_if_missing: Option<bool>,
 }
 
 #[tool_router(server_handler)]
@@ -707,6 +723,144 @@ impl HlMcpServer {
                 .unwrap_or(Value::Null),
         );
         Ok(Json(result))
+    }
+
+    #[tool(
+        name = "list_styles",
+        description = "List built-in or file-backed highlight edit styles, including speed curve, impact, LUT, and effect budget"
+    )]
+    fn list_styles(
+        &self,
+        Parameters(input): Parameters<ListStylesInput>,
+    ) -> Result<Json<Value>, McpError> {
+        let (library, source, base_dir) = if let Some(path) = input.style_path {
+            let path = self.read_path(&path).map_err(err)?;
+            let base = path.parent().map(Path::to_path_buf);
+            (
+                load_style_library(&path).map_err(|e| err(anyhow::Error::from(e)))?,
+                path.to_string_lossy().to_string(),
+                base,
+            )
+        } else {
+            (builtin_style_library(), "builtin".to_string(), None)
+        };
+        let validation = validate_style_library(&library);
+        let styles = library.styles.iter().map(|style| {
+            let resolved = resolve_style_paths(style, base_dir.as_deref());
+            json!({"id": resolved.id, "name": resolved.name, "description": resolved.description, "speedCurve": resolved.speed_curve, "frameSynthesis": resolved.frame_synthesis, "impact": resolved.impact, "lut": resolved.lut, "effectBudget": resolved.effect_budget})
+        }).collect::<Vec<_>>();
+        Ok(Json(json!({
+            "source": source,
+            "styles": styles,
+            "validation": {
+                "valid": validation.errors.is_empty(),
+                "errors": validation.errors.iter().map(|e| json!({"path": e.path, "message": e.message})).collect::<Vec<_>>(),
+                "warnings": validation.warnings.iter().map(|e| json!({"path": e.path, "message": e.message})).collect::<Vec<_>>(),
+            }
+        })))
+    }
+
+    #[tool(
+        name = "apply_style",
+        description = "Apply a highlight style to a clip or kill event, atomically update the EditList, and return a transaction receipt"
+    )]
+    fn apply_style(
+        &self,
+        Parameters(input): Parameters<ApplyStyleInput>,
+    ) -> Result<Json<Value>, McpError> {
+        let editlist_path = self.read_path(&input.editlist_path).map_err(err)?;
+        if !editlist_path.starts_with(&self.workspace) {
+            return Err(McpError::invalid_params(
+                "editlistPath must be inside the workspace",
+                None,
+            ));
+        }
+        let mut edit = read_editlist(&editlist_path).map_err(err)?;
+        let (library, style_base) = if let Some(path) = &input.style_path {
+            let path = self.read_path(path).map_err(err)?;
+            let base = path.parent().map(Path::to_path_buf);
+            (
+                load_style_library(&path).map_err(|e| err(anyhow::Error::from(e)))?,
+                base,
+            )
+        } else {
+            (builtin_style_library(), None)
+        };
+        let style = library.style(&input.style_id).ok_or_else(|| {
+            McpError::invalid_params(format!("unknown styleId '{}'", input.style_id), None)
+        })?;
+        let style = resolve_style_paths(style, style_base.as_deref());
+        let grade = input.grade.unwrap_or_default();
+        let target = if let Some(clip_id) = input.clip_id.clone() {
+            let clip = edit
+                .tracks
+                .first()
+                .and_then(|track| track.clips.iter().find(|clip| clip.id == clip_id))
+                .ok_or_else(|| {
+                    McpError::invalid_params(format!("unknown clipId '{clip_id}'"), None)
+                })?;
+            let anchor = input.anchor_source_time.unwrap_or_else(|| {
+                clip.source_range.start.seconds() + clip.source_range.duration.seconds() * 0.5
+            });
+            StyleTarget::Clip {
+                clip_id,
+                anchor_source_time: anchor,
+                grade,
+            }
+        } else {
+            let source_id = input.source_id.clone().ok_or_else(|| {
+                McpError::invalid_params("clipId or sourceId/sourceTime is required", None)
+            })?;
+            let source_time = input.source_time.ok_or_else(|| {
+                McpError::invalid_params("clipId or sourceId/sourceTime is required", None)
+            })?;
+            StyleTarget::Kill {
+                source_id,
+                source_time,
+                pre_seconds: input.pre_seconds.unwrap_or(3.0),
+                post_seconds: input.post_seconds.unwrap_or(2.0),
+                grade,
+                create_if_missing: input.create_clip_if_missing.unwrap_or(true),
+            }
+        };
+        let application = apply_style_to_editlist(&mut edit, &style, target)
+            .map_err(|e| err(anyhow::Error::from(e)))?;
+        let validation = validate_editlist(&edit);
+        if !validation.errors.is_empty() {
+            return Ok(Json(
+                json!({"transactionId": Value::Null, "written": false, "validation": validation_json(&validation)}),
+            ));
+        }
+        let hash = hash_json(&edit).map_err(err)?;
+        atomic_json::write(&editlist_path, &edit).map_err(|e| err(e.into()))?;
+        let readback: EditList = atomic_json::read(&editlist_path)
+            .map_err(|e| err(e.into()))?
+            .ok_or_else(|| McpError::internal_error("EditList readback missing", None))?;
+        if readback != edit {
+            return Err(McpError::internal_error(
+                "EditList readback mismatch; write is failed",
+                None,
+            ));
+        }
+        let transaction_id = Uuid::new_v4().to_string();
+        let receipt = Self::write_receipt(
+            &editlist_path,
+            &transaction_id,
+            "apply_style",
+            json!({"editlistPath": input.editlist_path, "styleId": input.style_id, "clipId": input.clip_id, "sourceId": input.source_id, "sourceTime": input.source_time, "grade": grade}),
+            &hash,
+            json!({"stylePath": input.style_path, "preSeconds": input.pre_seconds, "postSeconds": input.post_seconds}),
+            validation_json(&validation),
+        ).map_err(err)?;
+        Ok(Json(json!({
+            "transactionId": transaction_id,
+            "written": true,
+            "path": editlist_path.to_string_lossy(),
+            "editlistHash": hash,
+            "application": application,
+            "validation": validation_json(&validation),
+            "receiptPath": receipt.to_string_lossy(),
+        })))
     }
 
     #[tool(
