@@ -106,12 +106,16 @@ pub fn analyze_media(path: &Path, options: &AnalyzeOptions) -> Result<AnalysisDo
             details.insert("stage".into(), "killConfirm".into());
             details.insert(
                 "classifier".into(),
-                "visual-guided continuous self-template scan".into(),
+                "visual-guided continuous multi-template mean scan".into(),
             );
             details.insert("linkedVisualOwnKillTime".into(), guided.visual_time.into());
             details.insert(
                 "visualToSoundSeconds".into(),
                 (guided.time - guided.visual_time).into(),
+            );
+            details.insert(
+                "killTemplateMeanCorrelation".into(),
+                guided.correlation.into(),
             );
             details.insert("killTemplateCorrelation".into(), guided.correlation.into());
             details.insert("killTemplateIndex".into(), guided.template_index.into());

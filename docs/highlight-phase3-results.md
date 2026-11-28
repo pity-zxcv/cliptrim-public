@@ -348,6 +348,58 @@ hit 側の致命 hit reverse selection も調べた。高時間分解 broadband 
 
 成果物は `%LOCALAPPDATA%\ClipTrim-dev-artifactsudio-recall-improvement\`（template scan、holdout scan、追加ラベル生成 script、`guided-scan-measurement.json`、rust-check ログ）にある。
 
+
+## Phase 3i: leave-one-out 評価と multi-template mean scan（2026-11-28）
+
+### 変更と評価方法の修正
+
+Phase 3h の 5 本 aggregate P0.895/R0.895 は、評価対象と同じ録画から切り出した template を辞書に残したままだったため一般化性能としては取り消す。今回は 1 本ずつ評価対象を外し、残り 4 本由来の template だけで scan する leave-one-recording-out を正とした。あわせて `master` を取り込み、amfbench の `AdapterSelection` 不整合は共有 target 経由の artifact ではなく master 側の正式な仕様変更であることを確認した。
+
+実装は、visual own kill ごとに ±0.8 秒を連続 lag で scan する点は変えず、「最も強い 1 template の最大相関」から「15 template の相関を lag ごとに平均した系列の最大」へ変えた。単一 template の偶然一致は銃声でも 0.3–0.5 に達する一方、正しい kill 音では複数 template が同じ lag に弱く揃うことが多いためである。MCP analyzer cache version は 5。
+
+### visual oracle 条件の leave-one-out（±50ms、killConfirm sound）
+
+正解 visual own kill を anchor にした offline scan。before は 7d55584 の single-best-template scan、after は今回の mean aggregation である。
+
+| condition | truth | predicted | TP/FP/FN | precision | recall |
+|---|---:|---:|---:|---:|---:|
+| before: single best template | 19 | 19 | 4/15/15 | 0.211 | 0.211 |
+| after: 15-template mean scan | 19 | 19 | 9/10/10 | **0.474** | **0.474** |
+| exploratory: onset candidate + small linear model | 19 | 19 | 10/9/9 | 0.526 | 0.526 |
+
+small linear model は Python 側の検証で、実装には入れていない。いずれも目標 P0.8/R0.6 に届かない。
+
+### end-to-end（480px/4fps、180秒、±50ms）
+
+`hl_killfeed_eval` が出力した実 `analyze_media` document を再利用し、5 本の audio label window 内だけを評価した。visual oracle ではなく visual detector 込みである。
+
+| event | truth | predicted | TP/FP/FN | precision | recall |
+|---|---:|---:|---:|---:|---:|
+| fire | 56 | 20 | 14/6/42 | 0.700 | 0.250 |
+| hit | 25 | 11 | 5/6/20 | 0.455 | 0.200 |
+| killConfirm sound | 19 | 6 | 5/1/14 | **0.833** | **0.263** |
+
+killConfirm は precision だけ 0.8 を超えたが recall 0.263 で目標未達である。visual oracle の 0.474 より低い主因は、visual row 時刻と手付け音ラベル window のずれ、複数行/重複行、confidence 0.5 未満または window 外の候補を数えない end-to-end 評価側の差である。
+
+### キルログ非劣化（6 本、180秒、±0.5秒、480px/4fps）
+
+| condition | rows TP/FP/FN | rows P / R / F1 | own TP/FP/FN | own P / R / F1 |
+|---|---:|---:|---:|---:|
+| Phase 3f baseline | 101/4/3 | 0.962 / 0.971 / 0.967 | 28/1/2 | 0.966 / 0.933 / 0.949 |
+| Phase 3i after | 101/4/3 | **0.962 / 0.971 / 0.967** | 28/1/2 | **0.966 / 0.933 / 0.949** |
+
+音声変更によるキルログ検出の回帰はない。
+
+### 残る原因（数値）
+
+1. cross-recording の template 相関は正例でも 0.17–0.47、銃声などの負例でも 0.2–0.4 に達し、単一波形照合では重なる。mean aggregation で P/R 0.211→0.474 に改善したが、誤った銃声ピークが正しい kill 音より強い例が残る
+2. 音響オンセットは visual row から -0.607〜+0.303 秒に分布し、±50ms に直接換算できない。temporal prior を強めると誤り側へ寄るため今回は外した
+3. 帯域 envelope、new narrowband ridge、持続 tonal 成分を加えた leave-one-out 線形モデルでも最良 10/9/9（P/R 0.526）どまりで、実装する根拠として不足だった
+4. hit は end-to-end P0.455/R0.200。最終銃声に埋もれる masked hit の分離は未解決である
+
+成果物は `%LOCALAPPDATA%\ClipTrim-dev-artifacts\audio-recall-improvement\`（leave-one-out scan、feature/ML 検証、6 本 killfeed JSON、end-to-end audio 集計、rust-check ログ）にある。
+
+
 ## Claude Code から使う `.mcp.json` 例
 
 `cargo build -p hl-mcp` 後、workspace（プロジェクト）ディレクトリを指定して起動する:

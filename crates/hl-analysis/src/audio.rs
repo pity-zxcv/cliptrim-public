@@ -453,7 +453,6 @@ pub struct GuidedKillSound {
     pub time: f64,
     pub visual_time: f64,
     pub correlation: f64,
-    pub selection_score: f64,
     pub template_index: usize,
 }
 
@@ -483,8 +482,9 @@ pub fn detect_guided_kill_sounds(pcm: &PcmAudio, visual_times: &[f64]) -> Vec<Gu
         let start = (start_seconds * sample_rate as f64).floor() as usize;
         let end = ((end_seconds * sample_rate as f64).ceil() as usize).min(mono.len());
         let segment = &mono[start..end];
-        let mut best: Option<GuidedKillSound> = None;
-        for (template_index, template) in own_templates().kill.iter().enumerate() {
+        let mut scans = Vec::new();
+        let mut aggregate = Vec::<f64>::new();
+        for template in &own_templates().kill {
             if template.len() + 16 >= segment.len() {
                 continue;
             }
@@ -492,39 +492,48 @@ pub fn detect_guided_kill_sounds(pcm: &PcmAudio, visual_times: &[f64]) -> Vec<Gu
             if correlation.is_empty() {
                 continue;
             }
-            let (best_index, value, adjusted_value) = correlation
+            if aggregate.len() < correlation.len() {
+                aggregate.resize(correlation.len(), 0.0);
+            }
+            for (sum, value) in aggregate.iter_mut().zip(correlation.iter()) {
+                *sum += f64::from(*value);
+            }
+            scans.push(correlation);
+        }
+        let best = if scans.is_empty() || aggregate.is_empty() {
+            None
+        } else {
+            let template_count = scans.len() as f64;
+            let (best_index, score) = aggregate
                 .iter()
                 .enumerate()
-                .map(|(index, value)| {
-                    let offset = start_seconds + index as f64 / sample_rate as f64 - visual_time;
-                    // The visual row is only a coarse anchor (roughly ±0.7 s), but
-                    // correlations near the edge of the search window are much more
-                    // likely to be unrelated gunfire. Apply a soft temporal prior
-                    // rather than a hard cutoff so late/early kill sounds can win
-                    // when their waveform match is strong.
-                    let penalty = 0.35 * (offset.abs() - 0.35).max(0.0);
-                    (index, f64::from(*value) - penalty, f64::from(*value))
-                })
+                .map(|(index, sum)| (index, *sum / template_count))
                 .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
-                .map(|(index, adjusted, raw)| (index, raw, adjusted))
-                .unwrap_or((0, 0.0, 0.0));
-            let time = start_seconds + best_index as f64 / sample_rate as f64;
-            let candidate = GuidedKillSound {
-                time,
+                .unwrap_or((0, 0.0));
+            let template_index = scans
+                .iter()
+                .enumerate()
+                .max_by(|(_, a), (_, b)| {
+                    a[best_index]
+                        .partial_cmp(&b[best_index])
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .map(|(index, _)| index)
+                .unwrap_or(0);
+            Some(GuidedKillSound {
+                time: start_seconds + best_index as f64 / sample_rate as f64,
                 visual_time,
-                correlation: f64::from(value),
-                selection_score: adjusted_value,
+                correlation: score,
                 template_index,
-            };
-            if best
-                .as_ref()
-                .is_none_or(|current| candidate.selection_score > current.selection_score)
-            {
-                best = Some(candidate);
-            }
-        }
+            })
+        };
+        // The aggregate of fifteen templates is much smaller than a single best
+        // correlation even for a true kill sound (typically 0.05–0.17 in the
+        // leave-one-recording-out scan). This threshold only rejects numerical
+        // noise; whether a visual row is a real own kill remains the visual
+        // detector's decision.
         if let Some(candidate) = best
-            && candidate.correlation >= 0.16
+            && candidate.correlation >= 0.025
         {
             result.retain(|existing: &GuidedKillSound| {
                 (existing.time - candidate.time).abs() > 0.12
