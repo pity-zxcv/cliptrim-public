@@ -187,6 +187,10 @@ impl AmfH264Encoder {
         })
     }
 
+    pub fn in_flight(&self) -> usize {
+        self.in_flight.load(Ordering::Acquire)
+    }
+
     pub fn write_frame(&mut self, texture: &ID3D11Texture2D) -> Result<()> {
         while self.in_flight.load(Ordering::Acquire) >= self.settings.queue_depth {
             let wait = Instant::now();

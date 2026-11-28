@@ -85,7 +85,7 @@ fn adapter_objects() -> Result<Vec<(IDXGIAdapter1, AdapterInfo)>> {
     }
 }
 
-fn select_adapter(selection: AdapterSelection) -> Result<Option<IDXGIAdapter1>> {
+pub(crate) fn select_adapter(selection: AdapterSelection) -> Result<Option<IDXGIAdapter1>> {
     let adapters = adapter_objects()?;
     match selection {
         AdapterSelection::Auto => Ok(None),

@@ -11,6 +11,6 @@ pub mod pipeline;
 pub mod render;
 pub(crate) mod render_types;
 
-pub use pipeline::{amf, amfbench, packetmux, parallel, smartrender};
+pub use pipeline::{amf, amfbench, crossamf, packetmux, parallel, smartrender};
 pub use render::preview_playback;
 pub use render::synthetic;

@@ -11,7 +11,7 @@
 > （エンコード単体は MF の約 2.1 倍速、画質差は PSNR 約 39dB・SSIM 0.98 前後）。利用者が「1440p60 で 2.5 倍なら十分」と判断し、
 > **基準を「1440p60 で実時間 2.5 倍以上（AMF 直結）」に改めて再開**した。参考: Vegas Pro 2026 は同条件で 0.33〜0.41x。
 > 頭打ちは RX 9070 XT の映像エンジン（VCN 5.0 が 1 基、デコードとエンコードで共有）。さらに速くする候補は
-> `docs/research/gpu-3x-codex.md` の案 2（録画に HEVC の時間階層）と案 3（iGPU の VCN でエンコード）。案 3 は 2026-11-28 の encode-only 実測で iGPU 1440p60 H.264 が平均 187.6fps（3 run 180.4–193.2fps）にとどまり、実装継続条件の 200fps 未満だったため cross-adapter encode は見送った。180–200fps は依頼上未規定なので、利用者が許容するなら別判断もあり得る。
+> `docs/research/gpu-3x-codex.md` の案 2（録画に HEVC の時間階層）と案 3（iGPU の VCN でエンコード）。案 3 は 2026-11-28 の encode-only 実測で iGPU 1440p60 H.264 が平均 187.6fps（3 run 180.4–193.2fps）だった。利用者方針で cross-adapter encode を試作し、単体 probe では D3D12 `SHARED_CROSS_ADAPTER` buffer/fence の round trip が成立したが、production render では最初の copy で `DXGI_ERROR_DEVICE_REMOVED` になり end-to-end 出力を得られなかった。したがって案 3 は 2026-11-28 に打ち切り、`--encoder-adapter igpu` は experimental opt-in のまま既定化しない。詳細は highlight-phase0-results.md の SHARED_CROSS_ADAPTER probe と打ち切り判定節。
 > 撤退中に未完だった細目: 再生プレビューの AV 同期の最大値（scanout 基準で最大 1.2 frame）、命中音の再現率（P0.63/R0.24）。
 > 実験ブランチ: `pity-zxcv/hl-z3`（iGPU）、`pity-zxcv/hl-z1`（scanout 計測）。
 
