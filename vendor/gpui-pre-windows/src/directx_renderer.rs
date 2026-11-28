@@ -78,6 +78,7 @@ pub(crate) struct DirectXRendererDevices {
 struct DirectXResources {
     // Direct3D rendering objects
     swap_chain: IDXGISwapChain1,
+    scanout_tracker: crate::scanout::ScanoutTracker,
     render_target: Option<ID3D11Texture2D>,
     render_target_view: Option<ID3D11RenderTargetView>,
 
@@ -255,13 +256,16 @@ impl DirectXRenderer {
 
     #[inline]
     fn present(&mut self) -> Result<()> {
-        let result = unsafe {
-            self.resources
-                .as_ref()
-                .expect("resources missing")
-                .swap_chain
-                .Present(0, DXGI_PRESENT(0))
-        };
+        let resources = self.resources.as_ref().expect("resources missing");
+        let result = unsafe { resources.swap_chain.Present(0, DXGI_PRESENT(0)) };
+        if result.is_ok() {
+            let submitted_qpc = crate::scanout::query_performance_counter_ticks();
+            if let Ok(present_count) = unsafe { resources.swap_chain.GetLastPresentCount() } {
+                resources
+                    .scanout_tracker
+                    .record_submission(present_count, submitted_qpc);
+            }
+        }
         result.ok().context("Presenting swap chain failed")
     }
 
@@ -976,8 +980,11 @@ impl DirectXResources {
         ) = create_resources(devices, &swap_chain, width, height)?;
         set_rasterizer_state(&devices.device, &devices.device_context)?;
 
+        let scanout_tracker = crate::scanout::ScanoutTracker::new(hwnd, swap_chain.clone());
+
         Ok(Self {
             swap_chain,
+            scanout_tracker,
             render_target: Some(render_target),
             render_target_view,
             path_intermediate_texture,

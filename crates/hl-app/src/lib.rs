@@ -9,6 +9,7 @@ pub mod frame;
 pub mod media;
 pub mod model;
 pub mod preview_audio;
+pub(crate) mod qpc;
 pub mod startup;
 pub mod theme;
 pub mod ui;

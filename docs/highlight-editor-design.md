@@ -11,7 +11,7 @@
 > （エンコード単体は MF の約 2.1 倍速、画質差は PSNR 約 39dB・SSIM 0.98 前後）。利用者が「1440p60 で 2.5 倍なら十分」と判断し、
 > **基準を「1440p60 で実時間 2.5 倍以上（AMF 直結）」に改めて再開**した。参考: Vegas Pro 2026 は同条件で 0.33〜0.41x。
 > 頭打ちは RX 9070 XT の映像エンジン（VCN 5.0 が 1 基、デコードとエンコードで共有）。さらに速くする候補は
-> `docs/research/gpu-3x-codex.md` の案 2（録画に HEVC の時間階層）と案 3（iGPU の VCN でエンコード）。
+> `docs/research/gpu-3x-codex.md` の案 2（録画に HEVC の時間階層）と案 3（iGPU の VCN でエンコード）。案 3 は 2026-11-28 の encode-only 実測で iGPU 1440p60 H.264 が平均 187.6fps（3 run 180.4–193.2fps）にとどまり、実装継続条件の 200fps 未満だったため cross-adapter encode は見送った。180–200fps は依頼上未規定なので、利用者が許容するなら別判断もあり得る。
 > 撤退中に未完だった細目: 再生プレビューの AV 同期の最大値（scanout 基準で最大 1.2 frame）、命中音の再現率（P0.63/R0.24）。
 > 実験ブランチ: `pity-zxcv/hl-z3`（iGPU）、`pity-zxcv/hl-z1`（scanout 計測）。
 
@@ -280,13 +280,13 @@ eguiは毎フレーム描き直す即時モードで、待機中の軽さで劣�
   同じ 60 秒を Vegas Pro 2026(Smart Resample・H.264)で書き出すと 0.33〜0.41x で、**1440p 同士で約 5.2〜5.9 倍、1080p で約 7 倍速い**。
   **判定(2026-11-28 利用者の決定)**: MF エンコードでは 3 倍に届かず一度撤退。AMF 直結で 1440p60 2.50x / 1080p60 2.88x となり、
   利用者が「1440p60 で 2.5 倍なら十分」として基準を改め、継続。詳細は冒頭の状態欄と highlight-phase0-results.md の「AMF 直結」節。
-  ボトルネックは映像エンジンの共有なので、HW と CPU のエンコード並列化は Phase 1 の性能作業で試す
+  ボトルネックは映像エンジンの共有なので、HW と CPU のエンコード並列化は Phase 1 の性能作業で試す。2026-11-28 の再測では copy engine 0–2%・3D 数%に対し video engine が支配的で、decoder output copy や NV12 変換 surface 確保の削減は end-to-end の高速化に効かないことを確認した
 - **Phase 1**: まず **EditList の JSON スキーマ**を決める(GUIとMCPが同じデータを編集する構造の要)。
   その上でヘッドレスレンダリングエンジン(JSON EditList→動画)。timeMap+フレームブレンディング(blend2 → windowed)含む。
   補間(動き推定)は Phase 1 の後半か Phase 2 と並行。
   実測結果: [highlight-phase1-results.md](highlight-phase1-results.md)。現状: スキーマとヘッドレス書き出し・合成素材試験・実素材デモは完了。Phase 1b で `audioPolicy=keep`、BGM/ducking、impact（punch/shake/flash）、clip/project LUT も完了。音声 range decode は 2026-11-30 に完了。BT.2020/full range SDR の入力変換と HEVC 出力、BT.2020 HDR transfer/10bit、64 tap 超過の書き出しも 2026-11-27 追記で完了
 - **Phase 2**: GUI(タイムライン・波形・プレビュー・音楽)
-  実測結果: [highlight-phase2-results.md](highlight-phase2-results.md)。現状: GPUI/Frost の `hl-app`、タイムライン・波形・速度グラフ・停止時合成プレビュー・非同期書き出しは完了。Phase 2b で音声トラック・BGM 波形・マーカー(±1 フレーム・ずれの色分け)・impact/LUT・出力設定・個別ファイル追加の編集 UI も完了。Phase 2c で hl-analysis との接続（キル/シーン/オンセット層、キルからのクリップ作成、ビートマーカー/拍合わせ）も完了。音声 range decode、波形の progressive decode、clip 境界プリロール、再生中 A/V sync 計測は 2026-11-30 に完了。playback worker/CPAL 基準では最大 0.576 frame。GPUI present proxy の約 3 frame 遅延には EMA 推定した adaptive audio delay を入れ、代表 run で平均 +0.090 frame・中央値 +0.068 frame まで寄せたが、present phase jitter により最大 1.245 frame が残る。残作業は scanout phase/timestamp に基づく補正と正確な scanout 計測など(結果文書の一覧)
+  実測結果: [highlight-phase2-results.md](highlight-phase2-results.md)。現状: GPUI/Frost の `hl-app`、タイムライン・波形・速度グラフ・停止時合成プレビュー・非同期書き出しは完了。Phase 2b で音声トラック・BGM 波形・マーカー(±1 フレーム・ずれの色分け)・impact/LUT・出力設定・個別ファイル追加の編集 UI も完了。Phase 2c で hl-analysis との接続（キル/シーン/オンセット層、キルからのクリップ作成、ビートマーカー/拍合わせ）も完了。音声 range decode、波形の progressive decode、clip 境界プリロール、再生中 A/V sync 計測は 2026-11-30 に完了。playback worker/CPAL 基準では最大 0.576 frame。2026-11-30 に DXGI frame statistics から実 scanout QPC を取り、WASAPI playback timestamp と同じ QPC 時間軸で比べる計測へ置き換えた。scanout 基準の代表 run は 6 秒以降 平均 +0.165 frame・中央値 +0.239・最大 1.196 frame で、全 sample ±1 frame には未達。scanout 位相選択・3 frame ring・20 compressed frame decode-ahead を入れ、負荷なし 6 秒以降は最大 0.787 frame・87/87 sample が ±1 frame 内。残作業は UI present を 60fps へ近づけて 110 sample 条件を満たすこと、startup prime 中の外れ値、並行負荷時に残る 1.123 frame の外れ値など(結果文書の一覧)
 - **Phase 3**: MCPサーバー+解析ツール群
   実測結果: [highlight-phase3-results.md](highlight-phase3-results.md)。現状: `hl-analysis`（メディア情報・音声オンセット/ビート・シーンチェンジ・動き量・Valorant イベント候補）と `hl-mcp`（stdio、7 ツール、validation、取引 receipt、proxy render）が動く。`analysisRef` は実装済み。Phase 3d で手付けラベル 5 本・4fps 解析・実音オンセット特徴・timeMap 出力時刻の音合わせ差分を作り、全行 F1 0.963、自分のキル precision 0.905 / recall 0.864。Phase 3f で 6 本集計 own kill precision 0.966 / recall 0.933、既存 5 本 rows F1 0.964 / own F1 0.955。残作業は 11/25 07:20 の 123–126 秒クラスタと 155–170 秒誤行、158 秒 `otherFeed`、holdout 152.75 秒の同時 `otherKill` 1 行、hit/kill 音の recall 不足（Phase 3g で hit R0.238・kill sound R0.267）、skin/killstreak 別音声テンプレートと正例ラベル拡充など(結果文書の一覧)
 - **Phase 4**: スマートレンダリングと書き出し並列化。

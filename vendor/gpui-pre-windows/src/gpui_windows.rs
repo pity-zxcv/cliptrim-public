@@ -13,6 +13,7 @@ mod display;
 mod events;
 mod keyboard;
 mod platform;
+mod scanout;
 mod system_notifications;
 mod system_settings;
 mod util;
@@ -39,5 +40,10 @@ pub(crate) use window::*;
 pub(crate) use wrapper::*;
 
 pub use platform::WindowsPlatform;
+pub use scanout::{
+    ScanoutAfter, ScanoutFrameTiming, query_performance_counter_ticks,
+    query_performance_frequency, scanout_after, scanout_latency_seconds,
+    scanout_refresh_period_seconds,
+};
 
 pub(crate) use windows::Win32::Foundation::HWND;

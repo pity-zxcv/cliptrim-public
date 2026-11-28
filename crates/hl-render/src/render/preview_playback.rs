@@ -350,6 +350,14 @@ impl ClipPlayback {
             self.blender.blend(gpu, &self.store, &taps, &transforms)?;
         }
         self.stream.release_below(&mut self.store, minimum);
+        // Decode input frames beyond the current temporal window while the
+        // playback ring still has lookahead. This uses otherwise idle producer
+        // time to absorb decoder spikes instead of starting each compressed
+        // frame exactly when the compositor needs it.
+        if let Some(max_index) = indices.iter().copied().max() {
+            let predecode = (max_index + PREDECODE_COMPRESSED_AHEAD).min(self.end_frame);
+            self.stream.ensure(gpu, &mut self.store, predecode)?;
+        }
         self.next_local_frame += 1;
         Ok(())
     }
@@ -391,6 +399,7 @@ struct PendingClipPrefetch {
 
 const CLIP_PREFETCH_LEAD_SECONDS: f64 = 1.0;
 const CLIP_PREFETCH_WARM_INPUT_FRAMES: usize = 12;
+const PREDECODE_COMPRESSED_AHEAD: usize = 20;
 
 /// Forward-only renderer for a concatenated output timeline. It is stateful so
 /// playback does not pay the one-frame preview's device/decoder setup cost for
@@ -726,7 +735,7 @@ fn build_clip_playback(
         .unwrap_or(start_frame);
     let source_color_space = effective_color_space(source, &input, None);
     let stream = ClipFrameStream::new_owned(gpu, input, decode_start)?;
-    let cache_slots = (quality.max_taps + 12).clamp(16, MAX_TAPS) as u32;
+    let cache_slots = (quality.max_taps + 28).clamp(32, MAX_TAPS) as u32;
     let store = FrameStore::new(gpu, input_width, input_height, cache_slots)?;
     let clip_lut = match &clip.lut {
         Some(lut) => Some(load_lut_binding(gpu, base_dir, lut)?),
