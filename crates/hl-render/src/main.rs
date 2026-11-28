@@ -3,7 +3,9 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::Parser;
 use hl_render::amf::AmfPreset;
-use hl_render::render::{EncoderAdapter, RenderOptions, VideoEncoderBackend, render_editlist};
+use hl_render::render::{
+    EncoderAdapter, RenderOptions, VideoEncoderBackend, render_typed_editlist,
+};
 
 #[derive(Parser)]
 #[command(about = "Render a highlight-editor JSON EditList headlessly")]
@@ -84,7 +86,14 @@ fn main() -> Result<()> {
             other => anyhow::bail!("unknown encoder adapter {other}"),
         };
     }
-    let report = render_editlist(&args.editlist, &args.output, &options)?;
+    let edit_text = std::fs::read_to_string(&args.editlist)?;
+    let editlist: hl_editlist::EditList = serde_json::from_str(&edit_text)?;
+    let base_dir = args
+        .editlist
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .to_path_buf();
+    let report = render_typed_editlist(&editlist, &base_dir, &args.output, &options)?;
     println!("output: {}", report.output_path);
     println!(
         "frames: {} ({:.3}s at {:.3}fps)",

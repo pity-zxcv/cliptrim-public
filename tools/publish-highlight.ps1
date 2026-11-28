@@ -42,6 +42,7 @@ if (-not $env:CARGO_TARGET_DIR) {
 # Serialize all entry points that share the target dir (see toolsshared-target-lock.ps1).
 . (Join-Path $PSScriptRoot "shared-target-lock.ps1")
 Enter-SharedTargetLock -Purpose "publish-highlight"
+Sync-SharedTargetCheckout -RepoRoot (Split-Path $PSScriptRoot -Parent) -TargetDir $env:CARGO_TARGET_DIR
 $releaseDir = Join-Path $env:CARGO_TARGET_DIR 'release'
 
 # Locate redistributable Visual C++ runtime DLLs. Static CRT is intentionally

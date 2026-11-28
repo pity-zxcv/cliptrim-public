@@ -1,6 +1,120 @@
 use super::*;
 
 impl HlAppView {
+    /// 映像素材または音声床の解析を 1 本の worker に直列化して投げる。
+    /// 実際の順序は OS の mutex 取得ではなくアプリ側の FIFO で決めるので、
+    /// 選択した素材を確実に先頭へ寄せられる。
+    pub(super) fn enqueue_analysis(&mut self, path: PathBuf, video: bool) {
+        let key = analysis::normalized_path(&path);
+        if self.analysis.contains_key(&key) {
+            return;
+        }
+        {
+            let status = self.analysis_status.entry(key.clone()).or_default();
+            if status.queued || status.active {
+                return;
+            }
+            status.queued = true;
+            status.active = false;
+            status.elapsed_seconds = 0.0;
+            status.error = None;
+        }
+        self.analysis_queue
+            .enqueue(AnalysisJob { key, path, video });
+        self.pump_analysis_queue();
+    }
+
+    pub(super) fn prioritize_analysis_path(&mut self, path: &Path) {
+        let key = analysis::normalized_path(path);
+        if self.analysis.contains_key(&key) || self.analysis_active_key.as_deref() == Some(&key) {
+            return;
+        }
+        if !self.analysis_queue.contains(&key) {
+            self.enqueue_analysis(path.to_path_buf(), true);
+        }
+        self.analysis_queue.prioritize(&key);
+        self.pump_analysis_queue();
+    }
+
+    pub(super) fn pump_analysis_queue(&mut self) {
+        if self.analysis_active_key.is_some() {
+            return;
+        }
+        while let Some(job) = self.analysis_queue.pop_front() {
+            if self.analysis.contains_key(&job.key) {
+                continue;
+            }
+            {
+                let status = self.analysis_status.entry(job.key.clone()).or_default();
+                status.queued = false;
+                status.active = true;
+                status.elapsed_seconds = 0.0;
+                status.error = None;
+            }
+            self.analysis_active_key = Some(job.key.clone());
+            self.spawn_analysis_worker(job);
+            return;
+        }
+    }
+
+    pub(super) fn spawn_analysis_worker(&self, job: AnalysisJob) {
+        let tx = self.wake_tx.clone();
+        std::thread::spawn(move || {
+            let AnalysisJob { key, path, video } = job;
+            let options = AnalyzeOptions {
+                sample_fps: 2.0,
+                max_duration_seconds: None,
+                sample_width: 480,
+                evidence_dir: None,
+                source_type: video.then(|| "replayPov".to_string()),
+            };
+            let cache_dir = analysis::default_cache_dir();
+            let _ = tx.send_blocking(WorkEvent::AnalysisStarted { key: key.clone() });
+            let ticker_stop = Arc::new(AtomicBool::new(false));
+            let ticker_tx = tx.clone();
+            let ticker_key = key.clone();
+            let ticker_stop_thread = ticker_stop.clone();
+            let started = Instant::now();
+            let ticker = std::thread::spawn(move || {
+                while !ticker_stop_thread.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_secs(2));
+                    if ticker_stop_thread.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let _ = ticker_tx.send_blocking(WorkEvent::AnalysisProgress {
+                        key: ticker_key.clone(),
+                        elapsed_seconds: started.elapsed().as_secs_f64(),
+                    });
+                }
+            });
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                analysis::analyze_cached(&path, &options, &cache_dir)
+                    .map(|cached: CachedAnalysis| {
+                        Box::new(AnalysisSuccess {
+                            document: cached.document,
+                            cache_path: cached.cache_path,
+                            from_cache: cached.from_cache,
+                        })
+                    })
+                    .map_err(|e| format!("{e:#}"))
+            }))
+            .unwrap_or_else(|_| Err("解析 worker が途中で終了しました".to_string()));
+            ticker_stop.store(true, Ordering::Relaxed);
+            let _ = ticker.join();
+            let _ = tx.send_blocking(WorkEvent::AnalysisDone { key, result });
+        });
+    }
+
+    pub(super) fn enqueue_video_analysis(&mut self, source_path: &str) {
+        let path = resolve_path(&self.model.base_dir(), source_path);
+        self.enqueue_analysis(path, true);
+    }
+
+    pub(super) fn enqueue_audio_analysis(&mut self, track_path: &str) {
+        let path = resolve_path(&self.model.base_dir(), track_path);
+        self.enqueue_analysis(path, false);
+    }
+
     pub(super) fn media_paths_equal(&self, a: &str, b: &str) -> bool {
         let base = self.model.base_dir();
         same_path(&resolve_path(&base, a), &resolve_path(&base, b))

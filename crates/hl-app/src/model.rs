@@ -9,7 +9,7 @@ use hl_editlist::{
     AnalysisRef, AudioPolicy, AudioTrack, Clip, Codec, ColorSpace, DuckingRegion, Ease, EditList,
     Effect, EncoderKind, FrameSynthesis, Lut, Marker, MarkerKind, OutputSettings, Project,
     PunchKind, RationalTime, SCHEMA_VERSION, ShakeParams, Source, SourceType, SpeedKeyframe,
-    TimeMap, TimeRange, Track, TrackKind, validate_editlist,
+    TimeMap, TimeRange, Track, TrackKind, rebase_editlist_paths, validate_editlist,
 };
 
 /// JSON に書く時刻の分解能（マイクロ秒）。240fps のフレーム境界を十分に正確に表せる。
@@ -92,6 +92,12 @@ impl EditorModel {
     /// 編集はこのモデルの操作だけが行う。
     pub fn editlist_json(&self) -> Result<String> {
         Ok(serde_json::to_string_pretty(&self.edit)?)
+    }
+
+    /// レンダラーへ渡す型付きスナップショット。編集中モデルとは独立して
+    /// worker へ移せるように複製する。
+    pub fn editlist(&self) -> EditList {
+        self.edit.clone()
     }
 
     pub fn source_count(&self) -> usize {
@@ -265,7 +271,17 @@ impl EditorModel {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("保存先を作れません: {}", parent.display()))?;
         }
-        let json = serde_json::to_string_pretty(&self.edit)?;
+        // 相対パスの基準は EditList のあるディレクトリ。別フォルダーへ保存するときは
+        // 映像・BGM・LUT・解析参照が同じ実体を指すよう、書き込む複製だけを先に張り替える。
+        // 書き込みや rename に失敗した場合、編集中モデルは元の基準のまま残す。
+        let old_base = self.base_dir();
+        let new_base = path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let mut write_edit = self.edit.clone();
+        rebase_editlist_paths(&mut write_edit, &old_base, &new_base);
+        let json = serde_json::to_string_pretty(&write_edit)?;
         let tmp = temp_path_for(path);
         std::fs::write(&tmp, json)
             .with_context(|| format!("一時ファイルを書けません: {}", tmp.display()))?;
@@ -276,6 +292,10 @@ impl EditorModel {
                 path.display()
             )
         })?;
+        for snapshot in self.undo.iter_mut().chain(self.redo.iter_mut()) {
+            rebase_editlist_paths(snapshot, &old_base, &new_base);
+        }
+        self.edit = write_edit;
         self.file_path = Some(path.to_path_buf());
         self.dirty = false;
         Ok(())

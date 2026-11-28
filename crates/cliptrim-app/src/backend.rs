@@ -280,12 +280,25 @@ pub struct SuggestedRangeView {
     pub label: String,
 }
 
+/// 確認画面で確かめた録画と範囲（保存の承認）。
+///
+/// 録画の実体キーは確認を開いた時点のパス・大きさ・更新時刻。範囲は映像の
+/// timebase に直した正規化済みの値で、保存する範囲と 1 つずつ一致しなければならない。
+#[derive(Debug, Clone)]
+pub struct ExportApproval {
+    pub path: PathBuf,
+    pub size: i64,
+    pub last_write_time: Timestamp,
+    pub ranges: Vec<TimeRange>,
+}
+
 /// 保存の要求。計画（`ExportPlan`）への組み立ては backend が行う。
 ///
 /// `clips` の `review` は範囲ごとの「確認済み」フラグ。**すべてが `Approved`** でなければ
 /// backend は `ExportRejected` で拒否する（提案由来も手で作った範囲も同じ。不変条件 I2、
 /// ui-spec v4 §13.1-11、fail-closed）。提案をそのまま確かめた範囲は `origin = Suggested` と
 /// `suggestion_id` を持つ（学習の「提案をそのまま保存した」記録に使う）。
+/// `approval` は確認画面で確かめた実体と範囲で、実体か範囲が変わっていれば拒否する。
 #[derive(Debug, Clone)]
 pub struct ExportRequest {
     pub source: PathBuf,
@@ -295,6 +308,8 @@ pub struct ExportRequest {
     /// 学習の記録に使ってよいか。範囲が 2 つ以上の録画は切り方がふだんと違うので false
     /// （docs/rust-rewrite-plan.md §1。U1 で追加）。
     pub use_for_learning: bool,
+    /// 確認画面で確かめた録画の実体と正規化済み範囲。
+    pub approval: ExportApproval,
 }
 
 /// 保存実行の状態（`export_state` の戻り値）。
@@ -538,8 +553,9 @@ pub trait Backend {
     /// フォルダー未選択なら None。
     fn output_dir(&self) -> Option<OutputDirInfo>;
 
-    /// 保存を始める。未確認の範囲が含まれる・保存先の空きが足りない等、前提を満たさなければ
-    /// `ExportRejected` で即拒否する（fail-closed）。終わったら `ExportFinished` を出す。
+    /// 保存を始める。未確認の範囲が含まれる・確認した実体や範囲と違う・保存先の空きが
+    /// 足りない等、前提を満たさなければ `ExportRejected` で即拒否する（fail-closed）。
+    /// 終わったら `ExportFinished` を出す。
     fn start_export(&self, request: &ExportRequest) -> BackendResult<JobId>;
 
     /// スキップ（今は保存しない）。学習には記録しない（ui-spec v4 §13.1-12）。

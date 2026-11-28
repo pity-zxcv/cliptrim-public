@@ -84,23 +84,12 @@ pub(crate) fn render_parallel_inner(
         );
     }
 
-    let work_dir = temp_output_path
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join(format!(
-            ".{}-parallel-{}",
-            temp_output_path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("render"),
-            std::process::id()
-        ));
-    if work_dir.exists() {
-        std::fs::remove_dir_all(&work_dir)
-            .with_context(|| format!("remove stale parallel work dir {}", work_dir.display()))?;
-    }
-    std::fs::create_dir_all(&work_dir)
-        .with_context(|| format!("create parallel work dir {}", work_dir.display()))?;
+    let work_dir_owner = crate::pipeline::jobtemp::ExclusiveTempDir::create(
+        temp_output_path.parent().unwrap_or_else(|| Path::new(".")),
+        "parallel",
+    )
+    .context("create exclusive parallel work dir")?;
+    let work_dir = work_dir_owner.path();
 
     let mut segment_jobs = Vec::new();
     for segment in 0..segment_count {
@@ -241,7 +230,7 @@ pub(crate) fn render_parallel_inner(
         let _ = std::fs::remove_file(work_dir.join(format!("segment-{segment}.stdout.txt")));
         let _ = std::fs::remove_file(work_dir.join(format!("segment-{segment}.stderr.txt")));
     }
-    let _ = std::fs::remove_dir(&work_dir);
+    let _ = std::fs::remove_dir(work_dir);
 
     let elapsed = wall.elapsed().as_secs_f64();
     let output_duration = total_frames as f64 / output_fps;

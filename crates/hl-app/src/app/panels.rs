@@ -185,6 +185,10 @@ impl HlAppView {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(clip) = click_row.clip_index {
                             this.model.set_selected_clip(Some(clip));
+                            if let Some(output) = click_row.output_time {
+                                this.model.seek(output);
+                                this.request_preview();
+                            }
                         }
                         this.selected_kill = Some(click_row.clone());
                         cx.notify();

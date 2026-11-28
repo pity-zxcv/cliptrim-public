@@ -382,3 +382,86 @@ fn analysis_event_clip_impact_beat_import_alignment_and_analysis_ref() {
         "C:/cache/analysis.json"
     );
 }
+
+fn normalized_absolute(path: &std::path::Path) -> PathBuf {
+    use std::path::Component;
+    let absolute = std::path::absolute(path).unwrap();
+    let mut out = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+#[test]
+fn save_as_rebases_relative_media_paths_to_the_new_folder() {
+    use hl_editlist::resolve_editlist_path;
+
+    let unique = format!(
+        "hl-app-save-as-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let root = std::env::temp_dir().join(unique);
+    let old_dir = root.join("old/project");
+    let new_dir = root.join("shared/elsewhere");
+    std::fs::create_dir_all(&old_dir).unwrap();
+    std::fs::create_dir_all(&new_dir).unwrap();
+    let old_path = old_dir.join("edit.json");
+    let new_path = new_dir.join("edit.json");
+
+    let mut model = EditorModel::new();
+    let source = model.add_source(SourceMeta {
+        path: PathBuf::from("media/input.mp4"),
+        fps: 60.0,
+        width: 320,
+        height: 192,
+        duration_seconds: 4.0,
+    });
+    model.add_clip_from_source(source, 0.0, Some(2.0)).unwrap();
+    // 最初の保存を開き直すことで、相対パスは old/project 基準として確定させる。
+    model.save_to(&old_path).unwrap();
+    let mut model = EditorModel::open(&old_path).unwrap();
+    let original_target = resolve_editlist_path(&old_dir, model.source_path(0).unwrap());
+
+    model.save_to(&new_path).unwrap();
+    let moved = model.source_path(0).unwrap().to_string();
+    assert!(!PathBuf::from(&moved).is_absolute(), "moved={moved}");
+    assert_eq!(
+        normalized_absolute(&resolve_editlist_path(&new_dir, &moved)),
+        normalized_absolute(&original_target),
+        "Save As must preserve the media target across base directories"
+    );
+    let reopened = EditorModel::open(&new_path).unwrap();
+    assert_eq!(
+        normalized_absolute(&resolve_editlist_path(
+            &new_dir,
+            reopened.source_path(0).unwrap()
+        )),
+        normalized_absolute(&original_target)
+    );
+
+    // Save As は undo 履歴のスナップショットも同じ基準へ移す。履歴側が旧基準の
+    // 相対パスのままだと、undo した瞬間に新フォルダーから解決して素材を見失う。
+    let mut model = EditorModel::open(&old_path).unwrap();
+    model.add_marker(1.0, hl_editlist::MarkerKind::Downbeat);
+    model.save_to(&new_path).unwrap();
+    assert!(model.undo());
+    assert_eq!(
+        normalized_absolute(&resolve_editlist_path(
+            &new_dir,
+            model.source_path(0).unwrap()
+        )),
+        normalized_absolute(&original_target)
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}

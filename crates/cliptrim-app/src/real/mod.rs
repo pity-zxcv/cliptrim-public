@@ -120,10 +120,13 @@ pub(crate) struct JobEntry {
     pub cancel: Option<CancelToken>,
 }
 
-/// 強検証の状態（録画ごと）。
+/// 強検証の状態（録画ごと）。`Ready` の根拠となった計画と照合世代を控え、
+/// 削除 worker が同じ対象だけを消せるようにする。
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct VerifyEntry {
     pub state: VerificationState,
+    pub plan_id: Option<String>,
+    pub generation: Option<u64>,
 }
 
 #[derive(Default)]

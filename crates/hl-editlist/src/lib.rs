@@ -1,5 +1,6 @@
 mod effects;
 mod model;
+mod paths;
 mod rational;
 mod smart;
 mod timemap;
@@ -13,6 +14,7 @@ pub use model::{
     OutputSettings, OutputTransfer, Project, PunchKind, SCHEMA_VERSION, ShakeParams, SmartRender,
     Source, SourceType, TimeRange, Track, TrackKind,
 };
+pub use paths::{absolutize_editlist_paths, rebase_editlist_paths, resolve_editlist_path};
 pub use rational::{RationalRate, RationalTime};
 pub use smart::{
     SmartRenderBlock, SmartRenderBlockReason, SmartRenderClipDecision, SmartRenderEvaluation,

@@ -336,3 +336,46 @@ first paint は同条件でも 150–650 ms に散る run があった。hl-app 
 | peak private memory | 317.742 MiB | 5.219 MiB | **-98.4%** |
 | peak working set | 320.535 MiB | 8.641 MiB | **-97.3%** |
 | checksum | 900.0 | 900.0 | 同一 |
+## 2026-11-28 書き出し安全性（レビュー上位 1・6・8）
+
+### 一時ファイルと出力確定
+
+- レンダージョブごとに出力先ディレクトリへ `.hl-render-job-<pid>-<counter>-<time>` 形の排他ディレクトリを `create_dir` で作り、完成前 MP4、smart-render probe、parallel workdir、AMF 音声 companion / donor をその配下へ閉じ込めた。`create_dir` が成功した時点で既存ディレクトリではないことが保証されるため、終了時の recursive cleanup はジョブ所有物だけを対象にできる。smart render の PID 固定 probe ディレクトリと parallel の PID 固定 workdir は廃止した
+- 完成・検査・色タグ付け後の commit は Windows `MoveFileExW`（replace フラグなし）に変え、宛先が既存なら失敗する。失敗しても一時ファイルはジョブディレクトリ内に残り、Drop で回収される
+- 回帰試験: `render.rs` unit test で commit 成功、既存宛先の保持、宛先が使えない場合の失敗、32 回の並行 commit で常に winner が 1 件だけであることを確認。`render_amf` では従来の予測可能な `out-amf.tmp.mp4` に sentinel bytes を置き、レンダー後もバイト一致で残ることを確認
+
+### AMF の ffmpeg 依存除去
+
+- AMF Annex-B access unit を `pipeline/avcmux.rs` で直接 MP4 sample へ変換する。SPS/PPS から avcC / `avc1` sample entry を作り、VCL NAL を 4-byte length prefix に変換し、PTS=DTS・固定 frame duration・keyframe 表を `shiguredo_mp4` の muxer へ登録する。B frame は現行 AMF 設定で無効（readback `b_pic_pattern=0`, `max_consecutive_b_pictures=0`）なので composition offset は 0 とする
+- AMF 経路から elementary stream、ffmpeg donor MP4、ffmpeg 子プロセスを除去した。音声ありでも companion AAC は Media Foundation で作り、最後に既存 packetmux で結合する
+- 回帰試験: `avcmux` unit test で Annex-B→length-prefix、sample table、timescale/duration/keyframe、SPS/PPS 不在時の fail-closed を確認。`render_amf` では音声付き Auto/AMF output の codec・frame count・単調 PTS/DTS・音声 span・BT.709 limited を確認し、PATH に ffmpeg/ffprobe が無い子プロセスで Auto と明示 AMF の両方が完了することを確認
+
+### AMF 入力待ちと終了順序
+
+- `Arc<Mutex<SharedState>>` に `Condvar` を足し、output worker が access unit を 1 つ確定するたびに input credit 解放を通知する。入力側は出力エラー、worker の早期終了、10 秒間の進捗停止を待機中に確認する。cross-adapter 経路も同じ credit wait を使う
+- 終了順序を `DrainRequested -> WorkerJoined -> OutputFinalized` に分けた。drain 要求は shared state へ記録して通知し、worker join は 10 秒を超えたら component terminate を要求する。それでも終わらない異常系では join せずエラーにして呼び出し側を固めない。MP4 mux finalize は output worker 内で drain 完了後に行い、入力側は pending input / frame count / output error を検査してから色タグを確定する
+- 速度比較（2560x1440, 60 fps, 3600 frames, 36 Mbps, queue depth 8, transcoding-speed, RX 9070 XT）: 変更前 9.8167 s / 366.72 fps / 6.112x、変更後 9.1669 s / 392.72 fps / 6.545x。direct mux 化と通知化で低下はなく、この run では約 7.1% 高速だった
+
+### 残る制限
+
+- drain / InputFull / 書込エラーの fault injection は、amffi の concrete component を差し替える encoder trait が無いため今回は実機異常系と状態検査の実装に留まった。模擬 worker による網羅試験には component abstraction の切り出しが必要
+- 直接 MP4 化は現在の SDR 8-bit H.264・B frame なし AMF 設定を前提にしている。将来 B frame を有効化する場合は DTS/CTS offset を access unit 単位で構成する必要がある
+
+## 2026-11-28: 相対パス共通入口・素材走査/解析順・停止画・書き出し前診断
+
+- GUI/CLI の書き出しを `render_typed_editlist` に寄せた。型付き EditList・基準ディレクトリー・出力先を受け取り、相対の映像・BGM・LUT・解析参照を基準ディレクトリーから一度だけ絶対化する。GUI は `%TEMP%` へ EditList を書かず、別フォルダーへの保存では `hl-editlist::rebase_editlist_paths` が undo/redo 履歴を含めて相対パスを張り替える
+- フォルダー走査は探索世代つきイベントになり、古い走査の probe を破棄する。probe 済み素材の追加で利用者の選択を動かさず、選択素材は解析 FIFO の先頭へ寄せる。初回 12 件の残りは「さらに読む」で 12 件ずつ取得する
+- 停止画プレビューは worker 1 本＋最新待ち 1 件の `PreviewQueue` にし、キーへプロジェクト世代を入れた。成功・失敗・ワーカー異常終了のいずれでも active/waiting を必ず終端処理し、旧プロジェクトの結果は表示しない
+- 書き出し前に素材・BGM・LUT の解決、出力衝突、MF/AMF の可用性を確認ダイアログへ出す。AMF は r2 の直接 MP4 mux なので ffmpeg は前提にしない。実行中は準備・合成・エンコード・mux・検査を表示し、完了時は実出力・フレーム数・時間・速度・実エンコーダー・fallback warning を表示する
+- 任意項目のうち、追加済みキル候補の行を開いたときは対応する output クリップへ seek する。確認/保留と一枠試聴は未対応
+
+回帰試験: `hl-editlist` のパス張り替え/絶対化、`hl-app` の Save As・解析優先 queue・preview queue・scan page/世代・preflight、`hl-render/tests/render_typed_paths.rs`（相対の映像・WAV BGM・`.cube` LUT を typed/file の両入口で描画し、フレーム数・時間・encoder・warning が一致し、stage が準備→合成→エンコード→mux→検査の順で届く）。実アプリ screenshot は `%LOCALAPPDATA%\ClipTrim-dev-artifacts\hl-r3\highlight.png`。
+
+検証: `powershell -File tools/rust-check.ps1` が build / clippy / fmt / deslop / test まで完走し、`OK: build / clippy / fmt / deslop / test all passed` で終了した。
+
+## 2026-11-28: hl-r2 安全性と hl-r3 共通入口の統合
+
+- typed/file どちらの render entry も同じ `finish_atomic_render_result` で色タグ付けと no-overwrite commit を行い、完成前 MP4 は出力先にある job 固有の排他ディレクトリへ置く。typed 共通入口からも r2 の一時領域・上書き禁止が効く
+- preflight の出力衝突は引き続き開始不可の Error で、表示は「既存ファイルがあります・上書きはできません」にそろえた。事前に既存ファイルがある場合は書き出しを始めず、開始後に別プロセスが先に確定した競合だけ no-overwrite commit が失敗として検出する
+
+統合後の検証: 最新 `tools/rust-check.ps1`（mutex と `Sync-SharedTargetCheckout` 入り）を完走し、末尾は `OK: build / clippy / fmt / deslop / test all passed`。`render_typed_paths` は typed/file 出力一致に加えて、旧来の予測可能な temp path が触られず job 固有ディレクトリが残らないことを確認した。

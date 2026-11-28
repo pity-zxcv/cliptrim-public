@@ -3635,9 +3635,9 @@ N1 では「tkhd/elst の尺は四捨五入」としたが、根拠だった 156
 
 | 指標 | 変更前（旧スクリプト） | 変更後 | 増減 |
 |---|---:|---:|---:|
-| first paint | 167.58 ms | 149.88 ms | 149.88 ms_DELTA |
-| Working Set | 71.05 MiB | 68.89 MiB | 68.89 MiB_DELTA |
-| Private | 92.07 MiB | 91.89 MiB | 91.89 MiB_DELTA |
+| first paint | 167.58 ms | 149.88 ms | **-10.6%** |
+| Working Set | 71.05 MiB | 68.89 MiB | -3.0% |
+| Private | 92.07 MiB | 91.89 MiB | -0.2% |
 | GPU dedicated/shared | 未測定 | 76.39/2.72 MiB | — |
 | peak WS/private | 未測定 | 70.53/131.01 MiB | — |
 | idle CPU | 0.00% | 0.38% | — |
@@ -3646,3 +3646,23 @@ N1 では「tkhd/elst の尺は四捨五入」としたが、根拠だった 156
 
 - private memory は allocator/OS に残る high-water 的な値を含むため、live bytes の内訳だけでは説明し切れない。プレーヤー/D3D/MF のフレーム保持を調べるには `crates/cliptrim-app/src/player` 側の変更が必要で、今回の担当範囲外
 - `ReadDirectoryChangesW` 自体の結合試験は実フォルダー測定で確認したが、OS 通知を直接起こす自動試験はまだない。署名変化の単体試験で詳細一覧スキップの前提を固定している
+## ClipTrim: 確認済み実体の保存照合・削除世代固定・保存完了通知（2026-11-28）
+
+Codex 改善レビューの順位 2・3・5 に対応した。元動画を勝手に消さない、強検証と利用者確認、プレビュー経由、学習 fail-open の不変条件は変えていない。
+
+### 修正
+
+- 保存要求に `ExportApproval` を加え、確認画面を開いた録画のパス・サイズ・更新時刻と正規化済み範囲を controller が束ねる。`start_export`・保存 worker 開始時・exporter がソースを開く直前で同じ実体と範囲を照合し、差し替え・範囲ずれは保存せず開き直しと再確認を求める。範囲は安全境界へ吸着した後の tick でも照合する
+- 強検証の `Ready` に plan ID と照合世代を載せ、片付けの確認時に `RemovalTicket` へ固定する。削除 worker は共有違反で再試行するたびに台帳・実体キー・plan ID・検証世代・レシートを読み直し、再保存・元ファイル交換・レシート差し替えがあれば削除しない
+- `save_next` は保存開始で完了通知を出さない。元の行は `保存中…`、完了イベントでだけ「保存しました」を出し、失敗した行は「これから」で選び直せる。`start_export` のスレッド起動失敗は失敗状態・失敗ジョブ・完了イベントで終端化し、強検証 worker が終端状態を返さず止まった場合も確認失敗で終端化する。ui-spec v4 §3.4・§7 の文言をこの流れに合わせた
+
+### 回帰試験
+
+- `export_rejects_recording_replaced_after_confirmation`: 確認完了後に同じパスを別内容へ差し替えて保存拒否
+- `deletion_retry_refuses_resave_of_same_source` / `deletion_retry_refuses_source_file_swap` / `deletion_retry_refuses_receipt_swap`: 削除待ちの再保存・ファイル交換・レシート差し替えで削除拒否
+- `save_exports_suggested_clip_and_verifies` / `export_failure_returns_row_to_selectable_failed_state` / `export_start_rejection_is_terminal_and_not_stuck_saving`: 成功・失敗・起動拒否での通知と行の遷移
+- `export_spawn_failure_is_terminal`: spawn 拒否で保存中のまま残らないこと
+
+### 検証
+
+`powershell -File tools/rust-check.ps1` 完走: build / clippy / fmt / deslop / test all passed
