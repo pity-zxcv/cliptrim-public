@@ -72,7 +72,14 @@ fn main() {
         let opts = opts.clone();
         cx.open_window(options, move |window, cx| {
             window.set_window_title("Highlight");
-            cx.new(|cx| HlAppView::new(opts, window, cx))
+            let view = cx.new(|cx| HlAppView::new(opts, window, cx));
+            let close_view = view.downgrade();
+            window.on_window_should_close(cx, move |window, cx| {
+                close_view
+                    .update(cx, |view, cx| view.should_close_window(window, cx))
+                    .unwrap_or(true)
+            });
+            view
         })
         .expect("ウィンドウを開けません");
         if !background {

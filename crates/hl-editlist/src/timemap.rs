@@ -122,6 +122,18 @@ impl TimeMap {
         if source_seconds <= 0.0 {
             return 0.0;
         }
+        // The common clip is a single constant-speed key. Its inverse is exact
+        // division; the generic path otherwise pays 90 binary-search iterations,
+        // each cloning and sorting the keys through map_output_time.
+        if self.keyframes.is_empty() {
+            return source_seconds;
+        }
+        if self.keyframes.len() == 1 {
+            let speed = self.keyframes[0].speed;
+            if speed.is_finite() && speed > 0.0 {
+                return source_seconds / speed;
+            }
+        }
         let min_speed = self
             .keyframes
             .iter()
@@ -218,8 +230,19 @@ mod tests {
     fn constant_speed_integrates_and_inverts() {
         let map = TimeMap::constant(0.5);
         assert!((map.map_output_time(4.0) - 2.0).abs() < 1e-12);
-        assert!((map.invert(2.0) - 4.0).abs() < 1e-9);
-        assert!((map.output_duration_for_source_duration(3.0) - 6.0).abs() < 1e-9);
+        assert_eq!(map.invert(2.0).to_bits(), 4.0f64.to_bits());
+        assert_eq!(
+            map.output_duration_for_source_duration(3.0).to_bits(),
+            6.0f64.to_bits()
+        );
+    }
+
+    #[test]
+    fn single_constant_key_uses_exact_division_even_off_zero() {
+        let map = TimeMap {
+            keyframes: vec![key(3, 2.0, Ease::Linear)],
+        };
+        assert_eq!(map.invert(5.0).to_bits(), 2.5f64.to_bits());
     }
 
     #[test]

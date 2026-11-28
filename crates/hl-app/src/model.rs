@@ -2,6 +2,8 @@
 //! undo/redo だけを持つ。画面はこのモデルを描き、操作をここへ送る。
 
 use std::collections::HashSet;
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -20,6 +22,38 @@ const MAX_SPEED: f64 = 10.0;
 
 pub fn rational(seconds: f64) -> RationalTime {
     RationalTime::new((seconds * TIME_RATE as f64).round() as i64, TIME_RATE)
+}
+
+/// ドラッグ 1 回を 1 個の Undo 単位にする小さな状態。
+/// 押下や選択だけでは履歴へ触れず、最初の実変更の直前にだけ記録する。
+#[derive(Clone, Debug, Default)]
+pub struct DragUndoRecorder {
+    recorded: bool,
+}
+
+impl DragUndoRecorder {
+    pub fn begin_drag(&mut self) {
+        self.recorded = false;
+    }
+
+    pub fn finish_drag(&mut self) {
+        self.recorded = false;
+    }
+
+    pub fn mark_already_recorded(&mut self) {
+        self.recorded = true;
+    }
+
+    pub fn record_once(&mut self, model: &mut EditorModel) {
+        if !self.recorded {
+            model.record_undo();
+            self.recorded = true;
+        }
+    }
+
+    pub fn recorded(&self) -> bool {
+        self.recorded
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,6 +97,8 @@ pub struct SourceMeta {
 /// EditList と、編集に必要な最小限の UI 状態。undo/redo は EditList 全体のスナップショット。
 pub struct EditorModel {
     edit: EditList,
+    /// 最後に開いた/保存した EditList。undo がここへ戻ったときは dirty を立てない。
+    clean_edit: EditList,
     file_path: Option<PathBuf>,
     dirty: bool,
     selected_clip: Option<usize>,
@@ -208,8 +244,10 @@ impl EditorModel {
             delivery: None,
             smart_render: None,
         };
+        let clean_edit = edit.clone();
         Self {
             edit,
+            clean_edit,
             file_path: None,
             dirty: false,
             selected_clip: None,
@@ -250,6 +288,7 @@ impl EditorModel {
         model.next_audio = next_number(edit.audio_tracks.iter().map(|t| t.id.as_str()), "audio-");
         model.next_marker = next_number(edit.markers.iter().map(|m| m.id.as_str()), "marker-");
         model.edit = edit;
+        model.clean_edit = model.edit.clone();
         model.file_path = Some(path.to_path_buf());
         model.selected_clip = (!model.edit.tracks[0].clips.is_empty()).then_some(0);
         model.view_len = model.timeline_duration().max(1.0);
@@ -282,19 +321,12 @@ impl EditorModel {
         let mut write_edit = self.edit.clone();
         rebase_editlist_paths(&mut write_edit, &old_base, &new_base);
         let json = serde_json::to_string_pretty(&write_edit)?;
-        let tmp = temp_path_for(path);
-        std::fs::write(&tmp, json)
-            .with_context(|| format!("一時ファイルを書けません: {}", tmp.display()))?;
-        std::fs::rename(&tmp, path).with_context(|| {
-            format!(
-                "保存済みファイルを置けません: {} -> {}",
-                tmp.display(),
-                path.display()
-            )
-        })?;
+        write_json_atomically(path, json.as_bytes())
+            .with_context(|| format!("保存済みファイルを置けません: {}", path.display()))?;
         for snapshot in self.undo.iter_mut().chain(self.redo.iter_mut()) {
             rebase_editlist_paths(snapshot, &old_base, &new_base);
         }
+        self.clean_edit = write_edit.clone();
         self.edit = write_edit;
         self.file_path = Some(path.to_path_buf());
         self.dirty = false;
@@ -340,6 +372,21 @@ impl EditorModel {
         Some((start, Self::clip_output_duration(clip)))
     }
 
+    /// 全クリップの開始時刻と尺を 1 回の前方累積で返す。
+    /// 描画や可視範囲の計算がクリップごとに先頭から再集計するのを避ける。
+    pub fn clip_spans(&self) -> Vec<(f64, f64)> {
+        let mut start = 0.0;
+        self.video_clips()
+            .iter()
+            .map(|clip| {
+                let duration = Self::clip_output_duration(clip);
+                let span = (start, duration);
+                start += duration;
+                span
+            })
+            .collect()
+    }
+
     pub fn timeline_duration(&self) -> f64 {
         self.video_clips()
             .iter()
@@ -382,7 +429,7 @@ impl EditorModel {
     }
 
     fn mark_dirty(&mut self) {
-        self.dirty = true;
+        self.dirty = self.edit != self.clean_edit;
         self.revision = self.revision.wrapping_add(1);
     }
 
@@ -414,6 +461,14 @@ impl EditorModel {
         self.edit = next;
         self.after_edit_restore();
         true
+    }
+
+    pub fn undo_depth(&self) -> usize {
+        self.undo.len()
+    }
+
+    pub fn redo_depth(&self) -> usize {
+        self.redo.len()
     }
 
     fn after_edit_restore(&mut self) {
@@ -1852,12 +1907,80 @@ fn next_number<'a>(ids: impl Iterator<Item = &'a str>, prefix: &str) -> u32 {
         + 1
 }
 
-fn temp_path_for(path: &Path) -> PathBuf {
+fn write_json_atomically(path: &Path, json: &[u8]) -> std::io::Result<()> {
+    let (tmp, mut file) = create_exclusive_temp(path)?;
+    let write_result = (|| {
+        file.write_all(json)?;
+        file.sync_all()
+    })();
+    drop(file);
+    if let Err(error) = write_result {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(error);
+    }
+    if let Err(error) = replace_file_overwrite(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn create_exclusive_temp(path: &Path) -> std::io::Result<(PathBuf, std::fs::File)> {
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "editlist.json".into());
-    path.with_file_name(format!("{name}.tmp"))
+    for _ in 0..100 {
+        let tmp = path.with_file_name(format!(
+            "{name}.{}.{}.tmp",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        match OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(file) => return Ok((tmp, file)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "排他的な一時ファイル名を作れません",
+    ))
+}
+
+#[cfg(windows)]
+fn wide_path(path: &Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+
+    path.as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+#[cfg(windows)]
+fn replace_file_overwrite(source: &Path, destination: &Path) -> std::io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x0000_0001;
+    let source = wide_path(source);
+    let destination = wide_path(destination);
+    let ok = unsafe {
+        MoveFileExW(
+            source.as_ptr(),
+            destination.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING,
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn replace_file_overwrite(source: &Path, destination: &Path) -> std::io::Result<()> {
+    std::fs::rename(source, destination)
 }
 
 pub fn format_time(seconds: f64, millis: bool) -> String {
