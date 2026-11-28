@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use hl_app::kill_review::{KillReviewStatus, KillReviewStore, contiguous_cluster};
-use hl_app::model::{ClipEdge, EditorModel, SourceMeta};
+use hl_app::model::{ClipEdge, DragUndoRecorder, EditorModel, SourceMeta};
 use hl_editlist::{Ease, validate_editlist};
 
 fn meta() -> SourceMeta {
@@ -632,4 +632,153 @@ fn kill_review_sidecar_round_trips_and_corrupt_data_fails_open() {
         KillReviewStore::default()
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn test_root(name: &str) -> PathBuf {
+    let root = std::env::temp_dir().join(format!(
+        "hl-app-{name}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    root
+}
+
+#[test]
+fn save_uses_exclusive_temp_and_complete_json_even_when_legacy_tmp_exists() {
+    let root = test_root("exclusive-save");
+    let path = root.join("editlist.json");
+    let legacy_tmp = root.join("editlist.json.tmp");
+    std::fs::write(&legacy_tmp, b"not json").unwrap();
+    let mut model = model_with_clip();
+    model.save_to(&path).unwrap();
+    model.add_marker(1.0, hl_editlist::MarkerKind::Manual);
+    model.save_to(&path).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    let parsed: hl_editlist::EditList = serde_json::from_str(&text).expect("complete json");
+    assert!(validate_editlist(&parsed).errors.is_empty());
+    let temp_names = std::fs::read_dir(&root)
+        .unwrap()
+        .filter_map(|entry| entry.ok().map(|entry| entry.file_name()))
+        .filter(|name| name.to_string_lossy().ends_with(".tmp"))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        temp_names.len(),
+        1,
+        "only the pre-existing legacy file remains"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn concurrent_saves_leave_one_complete_json_document() {
+    let root = test_root("concurrent-save");
+    let path = root.join("editlist.json");
+    let mut base = model_with_clip();
+    base.save_to(&path).unwrap();
+    let mut a = EditorModel::open(&path).unwrap();
+    let mut b = EditorModel::open(&path).unwrap();
+    a.add_marker(1.0, hl_editlist::MarkerKind::Manual);
+    b.add_marker(2.0, hl_editlist::MarkerKind::Manual);
+    let path_a = path.clone();
+    let path_b = path.clone();
+    let ta = std::thread::spawn(move || a.save_to(&path_a));
+    let tb = std::thread::spawn(move || b.save_to(&path_b));
+    ta.join().unwrap().unwrap();
+    tb.join().unwrap().unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    let parsed: hl_editlist::EditList = serde_json::from_str(&text).expect("one complete json");
+    assert!(validate_editlist(&parsed).errors.is_empty());
+    assert_eq!(parsed.markers.len(), 1);
+    let unexpected_tmp = std::fs::read_dir(&root)
+        .unwrap()
+        .filter_map(|entry| entry.ok().map(|entry| entry.file_name()))
+        .any(|name| name.to_string_lossy().ends_with(".tmp"));
+    assert!(!unexpected_tmp, "temporary files must be cleaned or moved");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn failed_save_keeps_current_project_dirty_and_existing_path() {
+    let root = test_root("failed-save");
+    let good = root.join("project-a.json");
+    let blocker = root.join("not-a-directory");
+    std::fs::write(&blocker, b"file").unwrap();
+    let bad = blocker.join("project-b.json");
+    let mut model = model_with_clip();
+    model.save_to(&good).unwrap();
+    model.add_marker(1.0, hl_editlist::MarkerKind::Manual);
+    assert!(model.save_to(&bad).is_err());
+    assert!(model.dirty());
+    assert_eq!(model.file_path(), Some(good.as_path()));
+    assert!(model.editlist_json().unwrap().contains("marker-"));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn undo_back_to_saved_revision_clears_dirty_and_redo_marks_it_again() {
+    let root = test_root("clean-undo");
+    let path = root.join("project.json");
+    let mut model = model_with_clip();
+    model.save_to(&path).unwrap();
+    assert!(!model.dirty());
+    model.add_marker(1.0, hl_editlist::MarkerKind::Manual);
+    assert!(model.dirty());
+    assert!(model.undo());
+    assert!(!model.dirty(), "undo returned to the saved EditList");
+    assert!(model.redo());
+    assert!(model.dirty());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn drag_undo_waits_for_first_change_and_groups_one_hundred_moves() {
+    let mut model = model_with_clip();
+    model.add_marker(1.0, hl_editlist::MarkerKind::Manual);
+    assert!(model.undo());
+    assert_eq!(model.redo_depth(), 1);
+
+    let mut drag = DragUndoRecorder::default();
+    drag.begin_drag();
+    drag.finish_drag();
+    assert_eq!(
+        model.redo_depth(),
+        1,
+        "selection-only click must not clear redo"
+    );
+    assert!(model.redo());
+    assert!(model.editlist_json().unwrap().contains("marker-"));
+
+    let before_undo = model.undo_depth();
+    let before_drag = model.editlist_json().unwrap();
+    drag.begin_drag();
+    for _ in 0..100 {
+        drag.record_once(&mut model);
+        assert!(model.move_markers_no_record(&[0], 0.001));
+    }
+    drag.finish_drag();
+    assert!(!drag.recorded());
+    assert_eq!(model.undo_depth(), before_undo + 1);
+    assert!(model.undo());
+    assert_eq!(model.editlist_json().unwrap(), before_drag);
+}
+
+#[test]
+fn cumulative_clip_spans_match_legacy_per_clip_spans_for_mixed_timemaps() {
+    let mut model = model_with_clip();
+    let source = model.selected_source().unwrap();
+    model.add_clip_from_source(source, 8.0, Some(4.0)).unwrap();
+    model.add_clip_from_source(source, 14.0, Some(4.0)).unwrap();
+    model.add_speed_key(1, 1.0, 0.5).unwrap();
+    model.add_speed_key(1, 2.0, 2.0).unwrap();
+    let spans = model.clip_spans();
+    assert_eq!(spans.len(), 3);
+    for (index, span) in spans.iter().copied().enumerate() {
+        let legacy = model.clip_span(index).unwrap();
+        assert!((span.0 - legacy.0).abs() < 1e-9);
+        assert!((span.1 - legacy.1).abs() < 1e-9);
+    }
 }

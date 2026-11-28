@@ -5,7 +5,7 @@ impl HlAppView {
     /// 実際の順序は OS の mutex 取得ではなくアプリ側の FIFO で決めるので、
     /// 選択した素材を確実に先頭へ寄せられる。
     pub(super) fn enqueue_analysis(&mut self, path: PathBuf, video: bool) {
-        let key = analysis::normalized_path(&path);
+        let key = media_key_for_path(&path);
         if self.analysis.contains_key(&key) {
             return;
         }
@@ -25,7 +25,7 @@ impl HlAppView {
     }
 
     pub(super) fn prioritize_analysis_path(&mut self, path: &Path) {
-        let key = analysis::normalized_path(path);
+        let key = media_key_for_path(path);
         if self.analysis.contains_key(&key) || self.analysis_active_key.as_deref() == Some(&key) {
             return;
         }

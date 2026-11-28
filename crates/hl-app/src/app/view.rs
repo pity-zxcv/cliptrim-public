@@ -183,17 +183,17 @@ impl HlAppView {
                     .font_weight(theme::W500)
                     .child("Highlight"),
             )
-            .child(self.button("new", "新規", false, true, cx, |this, _, cx| {
-                this.model = EditorModel::new();
-                this.stop_playback();
-                this.preview_img = None;
-                this.reset_project_preview_generation();
-                this.notice = "新規 EditList".into();
-                cx.notify();
-            }))
-            .child(self.button("open", "開く", false, true, cx, |this, _, cx| {
-                this.open_dialog(cx)
-            }))
+            .child(
+                self.button("new", "新規", false, true, cx, |this, window, cx| {
+                    this.confirm_unsaved_then(super::PendingProjectAction::New, window, cx);
+                    cx.notify();
+                }),
+            )
+            .child(
+                self.button("open", "開く", false, true, cx, |this, window, cx| {
+                    this.confirm_unsaved_then(super::PendingProjectAction::Open, window, cx)
+                }),
+            )
             .child(self.button("save", "保存", false, true, cx, |this, _, cx| {
                 this.save_current(cx)
             }))
@@ -640,7 +640,7 @@ impl HlAppView {
                 );
                 continue;
             }
-            let Some(info) = self.audio_beds.get(&source_key(&track.path)) else {
+            let Some(info) = self.audio_beds.get(&self.project_media_key(&track.path)) else {
                 continue;
             };
             out.extend(
@@ -730,16 +730,19 @@ impl HlAppView {
         points
     }
 
-    pub(super) fn timeline_paint_data(&self) -> TimelinePaint {
+    pub(super) fn timeline_paint_data(&self, spans: &[(f64, f64)]) -> TimelinePaint {
         let mut clips = Vec::new();
         for (index, clip) in self.model.video_clips().iter().enumerate() {
-            let Some((start, duration)) = self.model.clip_span(index) else {
+            let Some((start, duration)) = spans.get(index).copied() else {
                 continue;
             };
             let Some(source) = self.model.source_of(index) else {
                 continue;
             };
-            let peaks = self.waveforms.get(&source_key(&source.path)).cloned();
+            let peaks = self
+                .waveforms
+                .get(&self.project_media_key(&source.path))
+                .cloned();
             let impacts = clip
                 .effects
                 .iter()
@@ -773,7 +776,7 @@ impl HlAppView {
             .iter()
             .enumerate()
             .map(|(index, track)| {
-                let key = source_key(&track.path);
+                let key = self.project_media_key(&track.path);
                 let info = self.audio_beds.get(&key);
                 AudioTrackPaint {
                     index,
@@ -827,8 +830,9 @@ impl HlAppView {
 
     pub(super) fn render_timeline(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.pal;
-        self.ensure_visible_waveform_chunks();
-        let data = self.timeline_paint_data();
+        let spans = self.model.clip_spans();
+        self.ensure_visible_waveform_chunks(&spans);
+        let data = self.timeline_paint_data(&spans);
         let label_data = data.clips.clone();
         let view_start = self.model.view_start();
         let view_len = self.model.view_len();
