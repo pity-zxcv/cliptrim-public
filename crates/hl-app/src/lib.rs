@@ -6,6 +6,7 @@
 pub mod analysis;
 pub mod app;
 pub mod frame;
+pub mod kill_review;
 pub mod media;
 pub mod model;
 pub mod preview_audio;

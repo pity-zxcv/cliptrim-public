@@ -8,6 +8,8 @@ use anyhow::{Context, Result, bail};
 use hl_analysis::{AnalysisDocument, AnalyzeOptions, analyze_media};
 use serde::{Deserialize, Serialize};
 
+use crate::kill_review::KillReviewStore;
+
 const CACHE_VERSION: u32 = 1;
 
 #[derive(Clone, Debug)]
@@ -15,6 +17,7 @@ pub struct CachedAnalysis {
     pub document: AnalysisDocument,
     pub cache_path: PathBuf,
     pub from_cache: bool,
+    pub review_store: KillReviewStore,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -86,6 +89,89 @@ fn read_cache(path: &Path, key: &str) -> Option<AnalysisDocument> {
     (envelope.cache_version == CACHE_VERSION && envelope.key == key).then_some(envelope.document)
 }
 
+/// 候補の確認状態だけを持つ小さな利用者メタ。解析本文を書き換えず、
+/// キャッシュ実体キーごとの sidecar として置く。
+pub fn review_meta_path(cache_path: &Path) -> PathBuf {
+    let stem = cache_path
+        .file_stem()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "analysis".to_string());
+    cache_path.with_file_name(format!("{stem}.user.json"))
+}
+
+pub fn load_kill_review(cache_path: &Path) -> KillReviewStore {
+    if cache_path.as_os_str().is_empty() {
+        return KillReviewStore::default();
+    }
+    let path = review_meta_path(cache_path);
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+#[cfg(windows)]
+fn wide_path(path: &Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+
+    path.as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+#[cfg(windows)]
+fn replace_file_overwrite(source: &Path, destination: &Path) -> std::io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x0000_0001;
+    const MOVEFILE_COPY_ALLOWED: u32 = 0x0000_0002;
+    let source = wide_path(source);
+    let destination = wide_path(destination);
+    let ok = unsafe {
+        MoveFileExW(
+            source.as_ptr(),
+            destination.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED,
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn replace_file_overwrite(source: &Path, destination: &Path) -> std::io::Result<()> {
+    let _ = std::fs::remove_file(destination);
+    std::fs::rename(source, destination)
+}
+
+pub fn save_kill_review(cache_path: &Path, store: &KillReviewStore) -> Result<()> {
+    let path = review_meta_path(cache_path);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("候補メタを作れません: {}", parent.display()))?;
+    }
+    let json = serde_json::to_string_pretty(store)?;
+    let tmp = path.with_file_name(format!(
+        "{}.{}.tmp",
+        path.file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "analysis.user.json".into()),
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::write(&tmp, json)
+        .with_context(|| format!("候補メタを書けません: {}", tmp.display()))?;
+    replace_file_overwrite(&tmp, &path).with_context(|| {
+        format!(
+            "候補メタを置けません: {} -> {}",
+            tmp.display(),
+            path.display()
+        )
+    })
+}
+
 fn write_cache(path: &Path, key: &str, document: &AnalysisDocument) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
@@ -140,18 +226,23 @@ pub fn analyze_cached(
     let key = cache_key(path, options)?;
     let cache_path = cache_file_path(cache_dir, &key);
     if let Some(document) = read_cache(&cache_path, &key) {
+        let review_store = load_kill_review(&cache_path);
         return Ok(CachedAnalysis {
             document,
             cache_path,
             from_cache: true,
+            review_store,
         });
     }
     let document = analyze_media(path, options)?;
     let write_ok = write_cache(&cache_path, &key, &document).is_ok();
+    let cache_path = if write_ok { cache_path } else { PathBuf::new() };
+    let review_store = load_kill_review(&cache_path);
     Ok(CachedAnalysis {
         document,
-        cache_path: if write_ok { cache_path } else { PathBuf::new() },
+        cache_path,
         from_cache: false,
+        review_store,
     })
 }
 

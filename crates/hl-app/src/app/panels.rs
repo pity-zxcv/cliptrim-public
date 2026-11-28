@@ -154,7 +154,14 @@ impl HlAppView {
                 .total_cmp(&a.confidence)
                 .then(a.source_time.total_cmp(&b.source_time))
         });
-        let row_count = rows.len();
+        let total_count = rows.len();
+        let hidden_count = rows
+            .iter()
+            .filter(|row| row.status == KillReviewStatus::Rejected)
+            .count();
+        if !self.show_rejected_kills {
+            rows.retain(|row| row.status != KillReviewStatus::Rejected);
+        }
         let mut row_elements: Vec<AnyElement> = Vec::new();
         for (row_index, row) in rows.iter().take(8).cloned().enumerate() {
             let click_row = row.clone();
@@ -166,7 +173,9 @@ impl HlAppView {
                 .output_time
                 .map(|time| format!("出力 {time:.2}s"))
                 .unwrap_or_else(|| "未配置".to_string());
-            let label = if row.kind == "ownKillCandidate" {
+            let label = if row.manual {
+                "手動"
+            } else if row.kind == "ownKillCandidate" {
                 "自分"
             } else {
                 "キル"
@@ -183,14 +192,7 @@ impl HlAppView {
                     .cursor_pointer()
                     .bg(if active { p.fill_3 } else { p.bg })
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(clip) = click_row.clip_index {
-                            this.model.set_selected_clip(Some(clip));
-                            if let Some(output) = click_row.output_time {
-                                this.model.seek(output);
-                                this.request_preview();
-                            }
-                        }
-                        this.selected_kill = Some(click_row.clone());
+                        this.select_kill_candidate(click_row.clone());
                         cx.notify();
                     }))
                     .child(
@@ -206,7 +208,7 @@ impl HlAppView {
                         div()
                             .text_size(theme::T12)
                             .text_color(p.label_3)
-                            .child(output),
+                            .child(format!("{}・{output}", row.status.label())),
                     )
                     .into_any_element(),
             );
@@ -235,6 +237,8 @@ impl HlAppView {
             .map(|(kill, marker, ms)| format!("キル {kill:.3}s・拍 {marker:.3}s・ずれ {ms:+.1}ms"))
             .unwrap_or_else(|| "キルと拍マーカーを選ぶとずれを表示します".to_string());
         let has_kill = self.selected_kill.is_some();
+        let auditioning = self.playing && self.playback_audition.is_some();
+        let cluster_count = self.selected_kill_cluster().len();
         let can_import = !self.audio_output_beats().is_empty();
         let can_align = self.kill_for_selected_clip().is_some() && !self.model.markers().is_empty();
 
@@ -285,6 +289,104 @@ impl HlAppView {
                     this.kill_pad_after = (this.kill_pad_after + delta).clamp(0.0, 10.0);
                 },
             ))
+            .child(
+                h_flex()
+                    .gap(px(4.))
+                    .child(self.button(
+                        "kill-audition",
+                        if auditioning { "停止" } else { "試聴" },
+                        false,
+                        has_kill,
+                        cx,
+                        |this, _, cx| {
+                            this.toggle_kill_audition();
+                            cx.notify();
+                        },
+                    ))
+                    .child(self.button(
+                        "kill-manual-add",
+                        "再生位置をキルに",
+                        false,
+                        true,
+                        cx,
+                        |this, _, cx| {
+                            this.add_manual_kill_at_playhead();
+                            cx.notify();
+                        },
+                    )),
+            )
+            .child(
+                h_flex()
+                    .gap(px(4.))
+                    .child(self.mini_button(
+                        "kill-unreviewed",
+                        "未確認",
+                        has_kill,
+                        cx,
+                        |this, _, cx| {
+                            this.set_selected_kill_status(KillReviewStatus::Unreviewed);
+                            cx.notify();
+                        },
+                    ))
+                    .child(self.mini_button(
+                        "kill-confirm",
+                        "確認済み",
+                        has_kill,
+                        cx,
+                        |this, _, cx| {
+                            this.set_selected_kill_status(KillReviewStatus::Confirmed);
+                            cx.notify();
+                        },
+                    ))
+                    .child(
+                        self.mini_button("kill-hold", "保留", has_kill, cx, |this, _, cx| {
+                            this.set_selected_kill_status(KillReviewStatus::Hold);
+                            cx.notify();
+                        }),
+                    )
+                    .child(self.mini_button(
+                        "kill-reject",
+                        "却下",
+                        has_kill,
+                        cx,
+                        |this, _, cx| {
+                            this.set_selected_kill_status(KillReviewStatus::Rejected);
+                            cx.notify();
+                        },
+                    )),
+            )
+            .child(
+                h_flex()
+                    .gap(px(4.))
+                    .child(self.mini_button(
+                        "kill-group",
+                        if cluster_count >= 2 {
+                            format!("近い {cluster_count} 件を 1 区間に")
+                        } else {
+                            "近いキルを 1 区間に".to_string()
+                        },
+                        cluster_count >= 2,
+                        cx,
+                        |this, _, cx| {
+                            this.create_clip_from_selected_kill_group();
+                            cx.notify();
+                        },
+                    ))
+                    .child(self.mini_button(
+                        "kill-show-rejected",
+                        if self.show_rejected_kills {
+                            "却下を隠す"
+                        } else {
+                            "却下も表示"
+                        },
+                        true,
+                        cx,
+                        |this, _, cx| {
+                            this.show_rejected_kills = !this.show_rejected_kills;
+                            cx.notify();
+                        },
+                    )),
+            )
             .child(
                 h_flex()
                     .gap(px(4.))
@@ -348,7 +450,9 @@ impl HlAppView {
                 div()
                     .text_size(theme::T12)
                     .text_color(p.label_3)
-                    .child(format!("キル候補 {row_count} 件・confidence 上位 8 件")),
+                    .child(format!(
+                        "キル候補 {total_count} 件・confidence 上位 8 件・非表示 {hidden_count} 件"
+                    )),
             )
             .child(v_flex().gap(px(4.)).children(row_elements))
             .into_any_element()

@@ -94,6 +94,7 @@ impl HlAppView {
                             document: cached.document,
                             cache_path: cached.cache_path,
                             from_cache: cached.from_cache,
+                            review_store: cached.review_store,
                         })
                     })
                     .map_err(|e| format!("{e:#}"))
@@ -176,39 +177,42 @@ impl HlAppView {
                     confidence: event.confidence,
                     clip_index: occurrence.map(|(clip, _)| clip),
                     output_time: occurrence.map(|(_, output)| output),
+                    status: entry.review_store.status_for(event.time, &event.kind),
+                    manual: false,
                 }
             })
             .collect::<Vec<_>>();
+        for manual in entry.review_store.manual_candidates() {
+            if rows.iter().any(|row| {
+                (row.source_time - manual.time).abs() <= KILL_REVIEW_TIME_TOLERANCE_SECONDS
+            }) {
+                continue;
+            }
+            let occurrence = self.clip_output_for_source_event(source_index, manual.time);
+            rows.push(KillCandidateRow {
+                source_index,
+                source_key: key.clone(),
+                source_time: manual.time,
+                kind: manual.kind.clone(),
+                confidence: 1.0,
+                clip_index: occurrence.map(|(clip, _)| clip),
+                output_time: occurrence.map(|(_, output)| output),
+                status: manual.status,
+                manual: true,
+            });
+        }
         rows.sort_by(|a, b| a.source_time.total_cmp(&b.source_time));
         rows
     }
 
     pub(super) fn kill_occurrences(&self) -> Vec<KillCandidateRow> {
         let mut out = Vec::new();
-        for clip_index in 0..self.model.video_clips().len() {
-            let Some(source_index) = self.source_index_for_clip(clip_index) else {
-                continue;
-            };
-            let Some((entry, key)) = self.analysis_entry_for_source(source_index) else {
-                continue;
-            };
-            for event in &entry.document.events {
-                if !analysis::is_kill_event(&event.kind) {
-                    continue;
-                }
-                let Some(output) = self.model.source_time_to_output(clip_index, event.time) else {
-                    continue;
-                };
-                out.push(KillCandidateRow {
-                    source_index,
-                    source_key: key.clone(),
-                    source_time: event.time,
-                    kind: event.kind.clone(),
-                    confidence: event.confidence,
-                    clip_index: Some(clip_index),
-                    output_time: Some(output),
-                });
-            }
+        for source_index in 0..self.model.source_count() {
+            out.extend(
+                self.kill_rows_for_source(source_index)
+                    .into_iter()
+                    .filter(|row| row.clip_index.is_some() && row.output_time.is_some()),
+            );
         }
         out.sort_by(|a, b| {
             a.output_time
@@ -278,6 +282,281 @@ impl HlAppView {
         self.clip_output_for_source_event(row.source_index, row.source_time)
     }
 
+    fn persist_kill_review_key(&self, source_key: &str) -> Result<(), String> {
+        let entry = self
+            .analysis
+            .get(source_key)
+            .ok_or_else(|| "解析結果がありません".to_string())?;
+        if entry.cache_path.as_os_str().is_empty() {
+            return Ok(());
+        }
+        analysis::save_kill_review(&entry.cache_path, &entry.review_store)
+            .map_err(|error| format!("{error:#}"))
+    }
+
+    fn set_kill_status_for_row(
+        &mut self,
+        row: &KillCandidateRow,
+        status: KillReviewStatus,
+    ) -> Result<(), String> {
+        {
+            let Some(entry) = self.analysis.get_mut(&row.source_key) else {
+                return Err("解析結果がありません".to_string());
+            };
+            entry
+                .review_store
+                .set_status(row.source_time, &row.kind, row.manual, status);
+        }
+        self.persist_kill_review_key(&row.source_key)?;
+        if let Some(selected) = &mut self.selected_kill
+            && selected.source_index == row.source_index
+            && selected.kind == row.kind
+            && (selected.source_time - row.source_time).abs() <= KILL_REVIEW_TIME_TOLERANCE_SECONDS
+        {
+            selected.status = status;
+        }
+        Ok(())
+    }
+
+    pub(super) fn set_selected_kill_status(&mut self, status: KillReviewStatus) {
+        let Some(row) = self.selected_kill.clone() else {
+            self.notice = "キル候補を選んでください".into();
+            return;
+        };
+        match self.set_kill_status_for_row(&row, status) {
+            Ok(()) => {
+                self.notice = format!("キル候補を{}にしました", status.label());
+            }
+            Err(error) => {
+                self.notice = format!("候補の状態を保存できません・{error}");
+            }
+        }
+    }
+
+    fn mark_kill_confirmed(&mut self, row: &KillCandidateRow) {
+        if let Err(error) = self.set_kill_status_for_row(row, KillReviewStatus::Confirmed) {
+            self.notice = format!("候補の状態を保存できません・{error}");
+        }
+    }
+
+    pub(super) fn select_kill_candidate(&mut self, row: KillCandidateRow) {
+        if let Some(clip) = row.clip_index {
+            self.model.set_selected_clip(Some(clip));
+            if let Some(output) = row.output_time {
+                self.model.seek(output);
+            }
+        }
+        self.selected_kill = Some(row);
+        self.start_kill_audition();
+    }
+
+    pub(super) fn start_kill_audition(&mut self) {
+        let Some(row) = self.selected_kill.clone() else {
+            self.notice = "キル候補を選んでください".into();
+            return;
+        };
+        let cache_path = self
+            .analysis
+            .get(&row.source_key)
+            .map(|entry| analysis::cache_path_text(&entry.cache_path))
+            .filter(|path| !path.is_empty());
+        let prepared = if let Some(clip_index) = row.clip_index {
+            self.model
+                .audition_editlist_for_placed_event(
+                    clip_index,
+                    row.source_time,
+                    self.kill_pad_before,
+                    self.kill_pad_after,
+                )
+                .ok_or_else(|| "候補を含むクリップがありません".to_string())
+        } else {
+            self.model
+                .audition_editlist_for_event(
+                    row.source_index,
+                    row.source_time,
+                    self.kill_pad_before,
+                    self.kill_pad_after,
+                    cache_path.as_deref(),
+                )
+                .map_err(|error| format!("{error:#}"))
+        };
+        let (edit, start, end) = match prepared {
+            Ok(value) => value,
+            Err(error) => {
+                self.notice = format!("試聴を準備できません・{error}");
+                return;
+            }
+        };
+        let edit_json = match serde_json::to_string_pretty(&edit) {
+            Ok(json) => json,
+            Err(error) => {
+                self.notice = format!("試聴を準備できません・{error}");
+                return;
+            }
+        };
+        self.stop_playback();
+        self.start_playback_session(
+            edit_json,
+            start,
+            Some((start, end)),
+            Some((row.source_key.clone(), row.source_time)),
+        );
+        self.notice = format!(
+            "候補をループ試聴しています・前 {:.1}s・後 {:.1}s",
+            self.kill_pad_before, self.kill_pad_after
+        );
+    }
+
+    pub(super) fn toggle_kill_audition(&mut self) {
+        if self.playing && self.playback_audition.is_some() {
+            self.stop_playback();
+            self.request_preview();
+            return;
+        }
+        self.start_kill_audition();
+    }
+
+    pub(super) fn add_manual_kill_at_playhead(&mut self) {
+        let Some((clip_index, source_index, source_time)) =
+            self.model.output_time_to_source(self.model.playhead())
+        else {
+            self.notice = "再生位置がクリップにありません".into();
+            return;
+        };
+        let Some((_, key)) = self.analysis_entry_for_source(source_index) else {
+            self.notice = "先に素材を解析してください".into();
+            return;
+        };
+        if let Some(row) = self
+            .kill_rows_for_source(source_index)
+            .into_iter()
+            .filter(|row| {
+                (row.source_time - source_time).abs() <= KILL_REVIEW_TIME_TOLERANCE_SECONDS
+            })
+            .min_by(|a, b| {
+                (a.source_time - source_time)
+                    .abs()
+                    .total_cmp(&(b.source_time - source_time).abs())
+            })
+        {
+            self.select_kill_candidate(row);
+            self.notice = "近いキル候補を選びました".into();
+            return;
+        }
+        let added = {
+            let Some(entry) = self.analysis.get_mut(&key) else {
+                self.notice = "解析結果がありません".into();
+                return;
+            };
+            entry.review_store.upsert_manual(source_time)
+        };
+        if !added {
+            self.notice = "同じ手動候補は既にあります".into();
+            return;
+        }
+        if let Err(error) = self.persist_kill_review_key(&key) {
+            self.notice = format!("候補の状態を保存できません・{error}");
+        }
+        let output = self.model.source_time_to_output(clip_index, source_time);
+        let row = KillCandidateRow {
+            source_index,
+            source_key: key,
+            source_time,
+            kind: MANUAL_KILL_KIND.into(),
+            confidence: 1.0,
+            clip_index: Some(clip_index),
+            output_time: output,
+            status: KillReviewStatus::Unreviewed,
+            manual: true,
+        };
+        self.select_kill_candidate(row);
+        self.notice = "手動のキル候補を足しました".into();
+    }
+
+    pub(super) fn selected_kill_cluster(&self) -> Vec<KillCandidateRow> {
+        let Some(selected) = &self.selected_kill else {
+            return Vec::new();
+        };
+        if selected.status == KillReviewStatus::Rejected {
+            return Vec::new();
+        }
+        let mut rows = self
+            .kill_rows_for_source(selected.source_index)
+            .into_iter()
+            .filter(|row| row.status != KillReviewStatus::Rejected)
+            .collect::<Vec<_>>();
+        rows.sort_by(|a, b| a.source_time.total_cmp(&b.source_time));
+        let times = rows.iter().map(|row| row.source_time).collect::<Vec<_>>();
+        let Some((first, last)) =
+            contiguous_cluster(&times, selected.source_time, KILL_CLUSTER_GAP_SECONDS)
+        else {
+            return Vec::new();
+        };
+        rows[first..=last].to_vec()
+    }
+
+    pub(super) fn create_clip_from_selected_kill_group(&mut self) {
+        let Some(selected) = self.selected_kill.clone() else {
+            self.notice = "キル候補を選んでください".into();
+            return;
+        };
+        let rows = self.selected_kill_cluster();
+        if rows.len() < 2 {
+            self.notice = "近いキル候補がありません".into();
+            return;
+        }
+        let first = rows.first().expect("cluster first").source_time;
+        let last = rows.last().expect("cluster last").source_time;
+        let cache_path = self
+            .analysis
+            .get(&selected.source_key)
+            .map(|entry| analysis::cache_path_text(&entry.cache_path))
+            .filter(|path| !path.is_empty());
+        match self.model.create_clip_from_event_span(
+            selected.source_index,
+            first,
+            last,
+            self.kill_pad_before,
+            self.kill_pad_after,
+            cache_path.as_deref(),
+        ) {
+            Ok(clip_index) => {
+                self.stop_playback();
+                {
+                    if let Some(entry) = self.analysis.get_mut(&selected.source_key) {
+                        for row in &rows {
+                            entry.review_store.set_status(
+                                row.source_time,
+                                &row.kind,
+                                row.manual,
+                                KillReviewStatus::Confirmed,
+                            );
+                        }
+                    }
+                }
+                if let Err(error) = self.persist_kill_review_key(&selected.source_key) {
+                    self.notice = format!("候補の状態を保存できません・{error}");
+                }
+                let output = self
+                    .model
+                    .source_time_to_output(clip_index, selected.source_time);
+                self.selected_kill = Some(KillCandidateRow {
+                    clip_index: Some(clip_index),
+                    output_time: output,
+                    status: KillReviewStatus::Confirmed,
+                    ..selected
+                });
+                if let Some(output) = output {
+                    self.model.seek(output);
+                }
+                self.model.set_selected_clip(Some(clip_index));
+                self.request_preview();
+                self.notice = format!("近いキル {} 件を 1 区間にしました", rows.len());
+            }
+            Err(error) => self.notice = format!("クリップを作れません: {error:#}"),
+        }
+    }
+
     pub(super) fn create_clip_from_selected_kill(&mut self) {
         let Some(row) = self.selected_kill.clone() else {
             self.notice = "キル候補を選んでください".into();
@@ -296,6 +575,8 @@ impl HlAppView {
             cache_path.as_deref(),
         ) {
             Ok(clip_index) => {
+                self.stop_playback();
+                self.mark_kill_confirmed(&row);
                 let output = self
                     .model
                     .source_time_to_output(clip_index, row.source_time);
@@ -337,6 +618,8 @@ impl HlAppView {
             .model
             .add_impact_for_source_event(clip_index, row.source_time)
         {
+            self.stop_playback();
+            self.mark_kill_confirmed(&row);
             self.model.set_selected_clip(Some(clip_index));
             self.selected_impact = Some((clip_index, effect_index));
             self.model.seek(output);

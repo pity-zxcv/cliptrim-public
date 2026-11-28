@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 
+use hl_app::kill_review::{KillReviewStatus, KillReviewStore, contiguous_cluster};
 use hl_app::model::{ClipEdge, EditorModel, SourceMeta};
 use hl_editlist::{Ease, validate_editlist};
 
@@ -464,4 +465,108 @@ fn save_as_rebases_relative_media_paths_to_the_new_folder() {
         normalized_absolute(&original_target)
     );
     let _ = std::fs::remove_dir_all(&root);
+}
+#[test]
+fn output_time_to_source_maps_playhead_back_to_source_time() {
+    let model = model_with_clip();
+    let (clip, source, source_time) = model
+        .output_time_to_source(1.0)
+        .expect("output position is inside clip");
+    assert_eq!(clip, 0);
+    assert_eq!(source, 0);
+    assert!((source_time - 5.0).abs() < 1e-6);
+    assert!(EditorModel::new().output_time_to_source(0.0).is_none());
+}
+
+#[test]
+fn create_clip_from_event_span_covers_first_pre_pad_to_last_post_pad() {
+    let mut model = EditorModel::new();
+    let source = model.add_source(meta());
+    let clip = model
+        .create_clip_from_event_span(source, 10.0, 14.0, 3.0, 2.0, Some("cache/analysis.json"))
+        .expect("span clip");
+    let created = &model.video_clips()[clip];
+    assert!((created.source_range.start.seconds() - 7.0).abs() < 1e-6);
+    assert!((created.source_range.end_seconds() - 16.0).abs() < 1e-6);
+    assert_eq!(
+        created.analysis_ref.as_ref().expect("analysis ref").path,
+        "cache/analysis.json"
+    );
+    assert_valid(&model);
+}
+
+#[test]
+fn audition_editlist_for_unplaced_event_uses_appended_single_clip_and_keeps_audio() {
+    let model = model_with_clip();
+    let source = model.selected_source().expect("source");
+    let (edit, start, end) = model
+        .audition_editlist_for_event(source, 12.0, 3.0, 2.0, None)
+        .expect("audition edit");
+    assert!(validate_editlist(&edit).errors.is_empty());
+    assert_eq!(edit.project.audio_policy, hl_editlist::AudioPolicy::Keep);
+    assert_eq!(edit.tracks[0].clips.len(), 2);
+    let audition = edit.tracks[0].clips.last().expect("audition clip");
+    assert!((audition.source_range.start.seconds() - 9.0).abs() < 1e-6);
+    assert!((audition.source_range.end_seconds() - 14.0).abs() < 1e-6);
+    assert!((start - 4.0).abs() < 1e-6);
+    assert!((end - 9.0).abs() < 1e-6);
+}
+
+#[test]
+fn audition_editlist_for_placed_event_clamps_loop_to_owning_clip() {
+    let model = model_with_clip();
+    let (edit, start, end) = model
+        .audition_editlist_for_placed_event(0, 5.0, 3.0, 2.0)
+        .expect("placed audition");
+    assert!(validate_editlist(&edit).errors.is_empty());
+    assert_eq!(edit.project.audio_policy, hl_editlist::AudioPolicy::Keep);
+    assert!((start - 0.0).abs() < 1e-6);
+    assert!((end - 3.0).abs() < 1e-6);
+}
+
+#[test]
+fn kill_review_store_and_contiguous_cluster_follow_candidate_rules() {
+    let mut store = KillReviewStore::default();
+    assert_eq!(
+        store.status_for(10.0, "ownKillCandidate"),
+        KillReviewStatus::Unreviewed
+    );
+    store.set_status(10.0, "ownKillCandidate", false, KillReviewStatus::Hold);
+    assert_eq!(
+        store.status_for(10.01, "ownKillCandidate"),
+        KillReviewStatus::Hold
+    );
+    store.set_status(10.0, "ownKillCandidate", false, KillReviewStatus::Rejected);
+    assert_eq!(store.candidates.len(), 1);
+    assert_eq!(
+        store.status_for(10.0, "ownKillCandidate"),
+        KillReviewStatus::Rejected
+    );
+    assert!(store.upsert_manual(12.0));
+    assert!(!store.upsert_manual(12.01));
+    assert_eq!(store.manual_candidates().count(), 1);
+
+    let times = [10.0, 14.5, 15.0, 22.0, 30.0];
+    assert_eq!(contiguous_cluster(&times, 15.0, 5.0), Some((0, 2)));
+    assert_eq!(contiguous_cluster(&times, 22.0, 5.0), Some((3, 3)));
+    assert_eq!(contiguous_cluster(&times, 30.0, 5.0), Some((4, 4)));
+}
+#[test]
+fn kill_review_sidecar_round_trips_and_corrupt_data_fails_open() {
+    let dir = std::env::temp_dir().join(format!("hl-review-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cache_path = dir.join("analysis-test.json");
+    let mut store = KillReviewStore::default();
+    store.set_status(10.0, "ownKillCandidate", false, KillReviewStatus::Hold);
+    assert!(store.upsert_manual(12.0));
+    hl_app::analysis::save_kill_review(&cache_path, &store).expect("save review");
+    let loaded = hl_app::analysis::load_kill_review(&cache_path);
+    assert_eq!(loaded, store);
+
+    std::fs::write(hl_app::analysis::review_meta_path(&cache_path), "not json").unwrap();
+    assert_eq!(
+        hl_app::analysis::load_kill_review(&cache_path),
+        KillReviewStore::default()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }
