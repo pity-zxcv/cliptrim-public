@@ -1,3 +1,5 @@
+mod ci_skip;
+
 use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
@@ -66,6 +68,9 @@ fn ffprobe_max_video_timestamp_gap(path: &std::path::Path) -> i64 {
 
 #[test]
 fn whole_file_packet_copy_preserves_every_video_and_audio_packet_byte_for_byte() {
+    if ci_skip::should_skip_gpu() {
+        return;
+    }
     let _guard = gpu_test_lock().lock().unwrap();
     let dir = test_dir("packetmux-copy");
     let input_path = dir.join("input.mp4");
@@ -108,6 +113,9 @@ fn whole_file_packet_copy_preserves_every_video_and_audio_packet_byte_for_byte()
 
 #[test]
 fn concatenating_two_whole_files_preserves_per_segment_payloads() {
+    if ci_skip::should_skip_gpu() {
+        return;
+    }
     let _guard = gpu_test_lock().lock().unwrap();
     let dir = test_dir("packetmux-concat");
     let first_path = dir.join("first.mp4");
@@ -145,6 +153,9 @@ fn concatenating_two_whole_files_preserves_per_segment_payloads() {
 
 #[test]
 fn non_keyframe_segment_start_is_rejected() {
+    if ci_skip::should_skip_gpu() {
+        return;
+    }
     let _guard = gpu_test_lock().lock().unwrap();
     let dir = test_dir("packetmux-keyframe");
     let input_path = dir.join("input.mp4");

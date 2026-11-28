@@ -6,6 +6,12 @@ use cliptrim_media::cancel::CancelToken;
 use cliptrim_media::imaging::mf_thumbnail;
 
 fn enabled() -> bool {
+    if std::env::var("CLIPTRIM_CI").ok().as_deref() == Some("1") {
+        eprintln!(
+            "SKIP: CLIPTRIM_CI=1 では GPU/Media Foundation または実素材を使う試験を実行しません"
+        );
+        return false;
+    }
     std::env::var("CLIPTRIM_MEDIA_TESTS").is_ok()
 }
 

@@ -10,6 +10,8 @@
 # dependency artifacts by content fingerprint and serializes concurrent builds
 # with its own lock. (Per-clone hashing cost 150-200 GB/day when parallel
 # orchestration agents each built in their own ephemeral copies.)
+# In CI mode (CLIPTRIM_CI=1), leaves CARGO_TARGET_DIR unset so Cargo uses the
+# workspace target dir, and skips the shared-target lock and checkout sync.
 # Exits non-zero on failure.
 #
 # NOTE: keep this file ASCII-only (or save as UTF-8 with BOM); Windows
@@ -26,21 +28,27 @@ if ($env:CLIPTRIM_USE_SCCACHE -ne "1") {
     $env:CARGO_BUILD_RUSTC_WRAPPER = ""
 }
 
-if (-not $env:CARGO_TARGET_DIR) {
-    # ONE shared target dir for every clone, worktree and ephemeral session copy of
-    # this repository. Cargo fingerprints artifacts by compiler version, flags and
-    # dependency graph, so sharing across clones is safe; its own file lock keeps
-    # concurrent builds correct. (The previous git-common-dir hash scheme spawned a
-    # separate ~15 GB target for every ephemeral orchestration session copy and cost
-    # 150-200 GB per day; do not reintroduce per-path hashing.)
-    $env:CARGO_TARGET_DIR = Join-Path $env:LOCALAPPDATA "cliptrim-target\shared"
-    Write-Host "CARGO_TARGET_DIR is unset; using $env:CARGO_TARGET_DIR"
-}
+$ciMode = $env:CLIPTRIM_CI -eq "1"
 
-# Serialize all entry points that share the target dir (see toolsshared-target-lock.ps1).
-. (Join-Path $PSScriptRoot "shared-target-lock.ps1")
-Enter-SharedTargetLock -Purpose "rust-check"
-Sync-SharedTargetCheckout -RepoRoot (Split-Path $PSScriptRoot -Parent) -TargetDir $env:CARGO_TARGET_DIR
+if (-not $ciMode) {
+    if (-not $env:CARGO_TARGET_DIR) {
+        # ONE shared target dir for every clone, worktree and ephemeral session copy of
+        # this repository. Cargo fingerprints artifacts by compiler version, flags and
+        # dependency graph, so sharing across clones is safe; its own file lock keeps
+        # concurrent builds correct. (The previous git-common-dir hash scheme spawned a
+        # separate ~15 GB target for every ephemeral orchestration session copy and cost
+        # 150-200 GB per day; do not reintroduce per-path hashing.)
+        $env:CARGO_TARGET_DIR = Join-Path $env:LOCALAPPDATA "cliptrim-target\shared"
+        Write-Host "CARGO_TARGET_DIR is unset; using $env:CARGO_TARGET_DIR"
+    }
+
+    # Serialize all entry points that share the target dir (see tools\shared-target-lock.ps1).
+    . (Join-Path $PSScriptRoot "shared-target-lock.ps1")
+    Enter-SharedTargetLock -Purpose "rust-check"
+    Sync-SharedTargetCheckout -RepoRoot (Split-Path $PSScriptRoot -Parent) -TargetDir $env:CARGO_TARGET_DIR
+} else {
+    Write-Host "CLIPTRIM_CI=1; using Cargo's default workspace target dir and skipping shared-target lock/sync"
+}
 
 
 function Resolve-WindowsResourceCompiler {
@@ -102,7 +110,14 @@ if (Get-Command deslop-please -ErrorAction SilentlyContinue) {
 }
 
 Invoke-Step "cargo test --workspace" {
-    & cargo test --workspace
+    if ($ciMode) {
+        # Rust has no runtime skip status; passing tests hide captured output by
+        # default. In CI, show the SKIP lines that explain environment-dependent
+        # tests which returned early.
+        & cargo test --workspace -- --nocapture
+    } else {
+        & cargo test --workspace
+    }
 }
 
 Write-Host ""

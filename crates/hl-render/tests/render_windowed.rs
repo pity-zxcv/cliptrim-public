@@ -1,3 +1,5 @@
+mod ci_skip;
+
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
@@ -109,6 +111,9 @@ fn write_and_render(
 
 #[test]
 fn windowed_equal_average_matches_transformed_source_mean() {
+    if ci_skip::should_skip_gpu() {
+        return;
+    }
     let _guard = gpu_test_lock().lock().unwrap_or_else(|e| e.into_inner());
     let dir = test_dir("windowed");
     let input = dir.join("input240.mp4");
@@ -211,6 +216,9 @@ fn interpolate_calibration(calibration: &[(f64, f64)], x: f64) -> f64 {
 
 #[test]
 fn windowed_65_taps_render_and_match_source_mean() {
+    if ci_skip::should_skip_gpu() {
+        return;
+    }
     let _guard = gpu_test_lock().lock().unwrap_or_else(|e| e.into_inner());
     let dir = test_dir("windowed65");
     let input = dir.join("input240x4.mp4");

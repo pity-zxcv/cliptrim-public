@@ -9,6 +9,10 @@ use crate::export::sample_table;
 /// `CLIPTRIM_MEDIA_TESTS=1` と実素材があるときだけ走る。
 #[test]
 fn measure_keyframe_decode_cost() {
+    if std::env::var("CLIPTRIM_CI").ok().as_deref() == Some("1") {
+        eprintln!("SKIP: CLIPTRIM_CI=1 では実素材を使う試験を実行しません");
+        return;
+    }
     if std::env::var("CLIPTRIM_MEDIA_TESTS").is_err() {
         return;
     }

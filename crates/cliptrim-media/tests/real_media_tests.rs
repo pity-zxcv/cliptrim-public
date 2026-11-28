@@ -237,6 +237,9 @@ fn ツールが見つからないときのエラーメッセージ() {
 
 #[test]
 fn ffmpegを解決できる() {
+    if common::skip_ci("ffmpeg/ffprobe") {
+        return;
+    }
     let locator = MediaToolLocator::create_default();
     if locator.find_executable(MediaToolKind::Ffmpeg).is_none() {
         eprintln!("SKIP: ffmpeg が見つかりません");

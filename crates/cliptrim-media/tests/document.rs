@@ -111,6 +111,9 @@ fn map_stream_映像と音声をcoreの型へ移す() {
 
 #[test]
 fn probe_実素材でdocumentが読める() {
+    if common::skip_ci("ffmpeg/ffprobe") {
+        return;
+    }
     if common::can_run_sample().is_err() && common::media_fixture().is_none() {
         return; // 素材が無い環境ではスキップ
     }

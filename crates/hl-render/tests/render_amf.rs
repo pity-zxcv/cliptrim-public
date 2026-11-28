@@ -1,3 +1,5 @@
+mod ci_skip;
+
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
@@ -117,6 +119,9 @@ fn ffprobe_video_color(path: &Path) -> serde_json::Value {
 
 #[test]
 fn auto_amf_h264_output_has_valid_timing_color_and_audio() {
+    if ci_skip::should_skip_amf() {
+        return;
+    }
     let _guard = gpu_test_lock()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -200,6 +205,9 @@ fn auto_amf_h264_output_has_valid_timing_color_and_audio() {
 
 #[test]
 fn auto_and_explicit_amf_complete_without_ffmpeg_on_path() {
+    if ci_skip::should_skip_amf() {
+        return;
+    }
     if std::env::var_os("HL_RENDER_NO_FFMPEG_INNER").is_none() {
         let dir = test_dir("amf-no-ffmpeg");
         let input = dir.join("input.mp4");
@@ -254,6 +262,9 @@ stderr:
 
 #[test]
 fn auto_encoder_falls_back_to_mf_when_amf_initialization_fails() {
+    if ci_skip::should_skip_amf() {
+        return;
+    }
     let _guard = gpu_test_lock()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());

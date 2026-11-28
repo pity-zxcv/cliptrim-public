@@ -1927,17 +1927,54 @@ fn wide_path(path: &Path) -> Vec<u16> {
 
 #[cfg(windows)]
 fn replace_file_overwrite(source: &Path, destination: &Path) -> std::io::Result<()> {
-    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+    const MOVE_RETRY_ATTEMPTS: u32 = 5;
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+
+    for attempt in 1..=MOVE_RETRY_ATTEMPTS {
+        match replace_file_overwrite_once(source, destination) {
+            Ok(()) => return Ok(()),
+            Err(error)
+                if matches!(
+                    error.raw_os_error(),
+                    Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)
+                ) && attempt < MOVE_RETRY_ATTEMPTS =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(10 * attempt as u64));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    unreachable!()
+}
+
+#[cfg(windows)]
+fn replace_file_overwrite_once(source: &Path, destination: &Path) -> std::io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, ReplaceFileW};
 
     const MOVEFILE_REPLACE_EXISTING: u32 = 0x0000_0001;
-    let source = wide_path(source);
-    let destination = wide_path(destination);
-    let ok = unsafe {
-        MoveFileExW(
-            source.as_ptr(),
-            destination.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING,
-        )
+    const REPLACEFILE_IGNORE_MERGE_ERRORS: u32 = 0x0000_0002;
+    let source_wide = wide_path(source);
+    let destination_wide = wide_path(destination);
+    let ok = if destination.exists() {
+        unsafe {
+            ReplaceFileW(
+                destination_wide.as_ptr(),
+                source_wide.as_ptr(),
+                std::ptr::null(),
+                REPLACEFILE_IGNORE_MERGE_ERRORS,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        }
+    } else {
+        unsafe {
+            MoveFileExW(
+                source_wide.as_ptr(),
+                destination_wide.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING,
+            )
+        }
     };
     if ok == 0 {
         return Err(std::io::Error::last_os_error());

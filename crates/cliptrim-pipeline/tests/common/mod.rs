@@ -40,7 +40,25 @@ use cliptrim_storage::transaction::ExportTransactionFactory as StorageTransactio
 
 /// メディア環境（ffmpeg・実素材）を使う試験のスイッチ（C# `ExportContractTests.Enabled`）。
 pub fn media_tests_enabled() -> bool {
-    std::env::var("CLIPTRIM_MEDIA_TESTS").ok().as_deref() == Some("1")
+    let enabled = std::env::var("CLIPTRIM_MEDIA_TESTS").ok().as_deref() == Some("1");
+    if ci_mode() {
+        eprintln!("SKIP: CLIPTRIM_CI=1 では ffmpeg/ffprobe または実素材を使う試験を実行しません");
+        return false;
+    }
+    enabled
+}
+
+pub fn ci_mode() -> bool {
+    std::env::var("CLIPTRIM_CI").ok().as_deref() == Some("1")
+}
+
+/// CI では実行しない試験の前置。true を返したら早期 return する。
+pub fn skip_ci(reason: &str) -> bool {
+    if ci_mode() {
+        eprintln!("SKIP: CLIPTRIM_CI=1 では{reason}を使う試験を実行しません");
+        return true;
+    }
+    false
 }
 
 /// 実素材のパス（C# `RealSourcePath`）。CLIPTRIM_REAL_SOURCE で差し替えられる。

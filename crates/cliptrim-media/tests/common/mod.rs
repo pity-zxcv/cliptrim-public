@@ -22,7 +22,25 @@ pub const SAMPLE_PATH_VARIABLE: &str = "CLIPTRIM_MEDIA_SAMPLE";
 pub const DEFAULT_SAMPLE_PATH: &str = r"D:\obs\Replay 2026-11-07 15-13-25.mp4";
 
 pub fn media_tests_enabled() -> bool {
-    std::env::var(ENABLE_VARIABLE).as_deref() == Ok("1")
+    let enabled = std::env::var(ENABLE_VARIABLE).as_deref() == Ok("1");
+    if ci_mode() {
+        eprintln!("SKIP: CLIPTRIM_CI=1 では ffmpeg/ffprobe または実素材を使う試験を実行しません");
+        return false;
+    }
+    enabled
+}
+
+pub fn ci_mode() -> bool {
+    std::env::var("CLIPTRIM_CI").ok().as_deref() == Some("1")
+}
+
+/// CI では実行しない試験の前置。true を返したら早期 return する。
+pub fn skip_ci(reason: &str) -> bool {
+    if ci_mode() {
+        eprintln!("SKIP: CLIPTRIM_CI=1 では{reason}を使う試験を実行しません");
+        return true;
+    }
+    false
 }
 
 /// `enabled()` の別名（C# `MediaTestEnvironment.Enabled`）。
@@ -39,6 +57,11 @@ pub fn sample_path() -> String {
 
 /// `CanRunSample` 相当。実素材試験の実行可否と理由。
 pub fn can_run_sample() -> Result<(), String> {
+    if ci_mode() {
+        return Err(
+            "CLIPTRIM_CI=1 では ffmpeg/ffprobe または実素材を使う試験を実行しません".to_string(),
+        );
+    }
     if !media_tests_enabled() {
         return Err(format!(
             "環境変数 {ENABLE_VARIABLE}=1 が設定されていないためスキップしました。"

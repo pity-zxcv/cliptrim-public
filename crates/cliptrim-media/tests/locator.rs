@@ -34,6 +34,9 @@ fn parse_version_改行以降は見ない() {
 
 #[test]
 fn find_executable_この環境のffmpegとffprobeとmpvを見つける() {
+    if common::skip_ci("ffmpeg/ffprobe/mpv") {
+        return;
+    }
     let locator = MediaToolLocator::create_default();
 
     let ffmpeg = locator.find_executable(MediaToolKind::Ffmpeg);
@@ -52,6 +55,9 @@ fn find_executable_この環境のffmpegとffprobeとmpvを見つける() {
 
 #[test]
 fn resolve_バージョン文字列まで取得する() {
+    if common::skip_ci("ffmpeg/ffprobe/mpv") {
+        return;
+    }
     let locator = MediaToolLocator::create_default();
     let tool = locator
         .resolve(MediaToolKind::Ffprobe, CancelToken::none())

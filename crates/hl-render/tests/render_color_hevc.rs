@@ -1,3 +1,5 @@
+mod ci_skip;
+
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
@@ -100,6 +102,9 @@ fn render(edit: &EditList, dir: &Path, name: &str) -> (PathBuf, RenderReport) {
 
 #[test]
 fn hevc_hardware_output_is_main_8bit_bt709_limited_and_rate_controlled() {
+    if ci_skip::should_skip_gpu() {
+        return;
+    }
     let _guard = gpu_test_lock()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -133,6 +138,9 @@ fn hevc_hardware_output_is_main_8bit_bt709_limited_and_rate_controlled() {
 
 #[test]
 fn h264_output_carries_the_same_bt709_limited_color_tag() {
+    if ci_skip::should_skip_gpu() {
+        return;
+    }
     let _guard = gpu_test_lock()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());

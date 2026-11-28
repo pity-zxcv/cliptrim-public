@@ -1,3 +1,5 @@
+mod ci_skip;
+
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
@@ -168,6 +170,9 @@ fn ffprobe_max_audio_timestamp_gap(path: &Path) -> i64 {
 
 #[test]
 fn parallel_encode_concatenates_all_frames_in_order_and_keeps_audio_continuous() {
+    if ci_skip::should_skip_gpu() {
+        return;
+    }
     let _guard = gpu_test_lock().lock().unwrap();
     let dir = test_dir("parallel");
     let input = dir.join("input.mp4");

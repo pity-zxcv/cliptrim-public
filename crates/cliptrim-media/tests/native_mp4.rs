@@ -14,6 +14,9 @@ use shiguredo_mp4::boxes::SampleEntry;
 
 #[test]
 fn codec_configのhandler種別が伝わる() {
+    if common::skip_ci("ffmpeg/ffprobe") {
+        return;
+    }
     let Some(fixture) = common::media_fixture() else {
         eprintln!("SKIP: 合成素材を作れません");
         return;
@@ -51,6 +54,9 @@ fn codec_configのhandler種別が伝わる() {
 
 #[test]
 fn sample_tableの壊れたサンプル数はfail_closed() {
+    if common::skip_ci("ffmpeg/ffprobe") {
+        return;
+    }
     let Some(fixture) = common::media_fixture() else {
         eprintln!("SKIP: 合成素材を作れません");
         return;
@@ -78,6 +84,9 @@ fn sample_tableの壊れたサンプル数はfail_closed() {
 
 #[test]
 fn sample_tableの正常なファイルは読める() {
+    if common::skip_ci("ffmpeg/ffprobe") {
+        return;
+    }
     let Some(fixture) = common::media_fixture() else {
         eprintln!("SKIP: 合成素材を作れません");
         return;
@@ -132,6 +141,9 @@ fn scopeguard(path: &std::path::Path) -> impl Drop {
 
 #[test]
 fn native_probeはffprobeと同じ構造の結果を返す() {
+    if common::skip_ci("ffmpeg/ffprobe") {
+        return;
+    }
     let Some(fixture) = common::media_fixture() else {
         eprintln!("SKIP: 合成素材を作れません");
         return;
@@ -193,6 +205,9 @@ fn native_probeはffprobeと同じ構造の結果を返す() {
 
 #[test]
 fn native_indexerはffprobeと同じ索引を作る() {
+    if common::skip_ci("ffmpeg/ffprobe") {
+        return;
+    }
     let Some(fixture) = common::media_fixture() else {
         eprintln!("SKIP: 合成素材を作れません");
         return;
@@ -242,6 +257,9 @@ fn native_indexerはffprobeと同じ索引を作る() {
 
 #[test]
 fn native_probeは実素材でもffprobeと同じ適格性になる() {
+    if common::skip_ci("ffmpeg/ffprobe") {
+        return;
+    }
     if let Err(reason) = common::can_run_sample() {
         eprintln!("SKIP: {reason}");
         return;
@@ -290,6 +308,9 @@ fn native_probeは実素材でもffprobeと同じ適格性になる() {
 /// ffprobe の先頭パケット pts=-1024 と同じ扱いになる。それ以外の形は fail-closed。
 #[test]
 fn elstは受理できる形だけシフトとして返す() {
+    if common::skip_ci("ffmpeg/ffprobe") {
+        return;
+    }
     let Some(fixture) = common::media_fixture() else {
         eprintln!("SKIP: 合成素材を作れません");
         return;

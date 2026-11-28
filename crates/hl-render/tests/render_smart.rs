@@ -1,3 +1,5 @@
+mod ci_skip;
+
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -170,6 +172,9 @@ fn assert_single_description_sample_table_input(path: &Path) {
 
 #[test]
 fn smart_render_copies_keyframe_aligned_unprocessed_clips_byte_for_byte() {
+    if ci_skip::should_skip_gpu() {
+        return;
+    }
     let _guard = gpu_test_lock().lock().unwrap();
     let dir = test_dir("smart-copy");
     let input = dir.join("input.mp4");
@@ -220,6 +225,9 @@ fn smart_render_copies_keyframe_aligned_unprocessed_clips_byte_for_byte() {
 
 #[test]
 fn smart_render_full_range_copy_preserves_audio_packets_byte_for_byte() {
+    if ci_skip::should_skip_gpu() {
+        return;
+    }
     let _guard = gpu_test_lock().lock().unwrap();
     let dir = test_dir("smart-copy-audio");
     let input = dir.join("input-av.mp4");
@@ -267,6 +275,9 @@ fn smart_render_full_range_copy_preserves_audio_packets_byte_for_byte() {
 
 #[test]
 fn smart_render_mixes_compatible_copy_and_reencoded_segments() {
+    if ci_skip::should_skip_gpu() {
+        return;
+    }
     let _guard = gpu_test_lock().lock().unwrap();
     let dir = test_dir("smart-mixed");
     let input = dir.join("input.mp4");
@@ -310,6 +321,9 @@ fn smart_render_mixes_compatible_copy_and_reencoded_segments() {
 
 #[test]
 fn explicit_amf_encoder_keeps_smart_reencode_pieces_on_mf() {
+    if ci_skip::should_skip_gpu() {
+        return;
+    }
     let _guard = gpu_test_lock().lock().unwrap();
     let dir = test_dir("smart-explicit-amf");
     let input = dir.join("input.mp4");
@@ -351,6 +365,9 @@ fn explicit_amf_encoder_keeps_smart_reencode_pieces_on_mf() {
 
 #[test]
 fn fps_mismatched_240fps_material_is_correctly_not_copied() {
+    if ci_skip::should_skip_gpu() {
+        return;
+    }
     let _guard = gpu_test_lock().lock().unwrap();
     let dir = test_dir("smart-240");
     let input = dir.join("input240.mp4");
@@ -388,6 +405,9 @@ fn fps_mismatched_240fps_material_is_correctly_not_copied() {
 
 #[test]
 fn mixed_render_uses_multiple_sample_descriptions_when_reencoded_sps_pps_differ() {
+    if ci_skip::should_skip_gpu() {
+        return;
+    }
     let _guard = gpu_test_lock().lock().unwrap();
     let dir = test_dir("smart-mismatch");
     let input = dir.join("input-x264.mp4");
@@ -862,16 +882,25 @@ fn assert_open_gop_bframe_bridge(dir_name: &str, hevc: bool) {
 
 #[test]
 fn smart_render_gop_bridge_copies_open_gop_bframe_h264_packets() {
+    if ci_skip::should_skip_gpu() {
+        return;
+    }
     assert_open_gop_bframe_bridge("smart-bframe-h264", false);
 }
 
 #[test]
 fn smart_render_gop_bridge_copies_open_gop_bframe_hevc_packets() {
+    if ci_skip::should_skip_gpu() {
+        return;
+    }
     assert_open_gop_bframe_bridge("smart-bframe-hevc", true);
 }
 
 #[test]
 fn smart_render_gop_bridge_reencodes_only_partial_edge_gops() {
+    if ci_skip::should_skip_gpu() {
+        return;
+    }
     let _guard = gpu_test_lock().lock().unwrap();
     let dir = test_dir("smart-gop-bridge");
     let input = dir.join("input.mp4");
@@ -987,6 +1016,9 @@ fn ffprobe_stream_duration(path: &Path, selector: &str) -> f64 {
 
 #[test]
 fn smart_render_gop_bridge_keeps_continuous_aac_audio() {
+    if ci_skip::should_skip_gpu() {
+        return;
+    }
     let _guard = gpu_test_lock().lock().unwrap();
     let dir = test_dir("smart-gop-bridge-audio");
     let input = dir.join("input-av.mp4");
@@ -1076,6 +1108,9 @@ fn write_keyframed_hevc_input(
 
 #[test]
 fn smart_render_gop_bridge_supports_hevc_packets() {
+    if ci_skip::should_skip_gpu() {
+        return;
+    }
     let _guard = gpu_test_lock().lock().unwrap();
     let dir = test_dir("smart-gop-bridge-hevc");
     let input = dir.join("input-hevc.mp4");
@@ -1131,6 +1166,9 @@ fn smart_render_gop_bridge_supports_hevc_packets() {
 
 #[test]
 fn smart_render_gop_bridge_supports_mf_software_h264() {
+    if ci_skip::should_skip_gpu() {
+        return;
+    }
     let _guard = gpu_test_lock().lock().unwrap();
     let dir = test_dir("smart-gop-bridge-sw");
     let input = dir.join("input.mp4");

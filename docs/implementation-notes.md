@@ -3731,3 +3731,22 @@ astra 第 2 レビューの順位 1 に対応した。提案・自動化は必�
 ### 検証
 
 `powershell -File tools/rust-check.ps1` 完走: build / clippy / fmt / deslop / test all passed
+
+## ClipTrim: GitHub Actions の rust-check と CI 試験分類（2026-11-28）
+
+GitHub 非公開リポジトリで、手元の共有 target や GPU・実素材・ffmpeg の有無に左右されない確認を回せるようにした。あわせて、既存の並行保存試験が捉えた本番側の原子的保存競合を直した。元動画を勝手に消さない・提案はプレビュー経由・学習 fail-open・実体キーの不変条件は変えていない。
+
+### 修正
+
+- `.github/workflows/rust-check.yml` を追加した。push / pull_request / workflow_dispatch で windows-latest を使い、`rust-toolchain.toml` の Rust 1.98.1、rustfmt、clippy を入れ、SHA 固定した actions/checkout と Swatinem/rust-cache を使って `powershell -File tools/rust-check.ps1` を実行する。ffmpeg・mpv・.NET は導入しない
+- `tools/rust-check.ps1` に CI モードを追加した。`CLIPTRIM_CI=1` では共有 target の lock・checkout 同期をせず、Cargo の workspace target を使う。CI では `cargo test --workspace -- --nocapture` として skip 理由をログへ残す。手元の通常実行では従来どおり共有 target を使い、試験も環境が許すものを実行する
+- GPU/D3D11/Media Foundation/AMF、実素材（`D:\obs`）、ffmpeg/ffprobe/mpv、C# 版との .NET 差分に依存する試験へ実行時判定を入れた。`CLIPTRIM_CI=1` では `SKIP: ...` を出して早期 return する。`#[ignore]` は使わず、手元では従来どおり走る。分類の正本は `docs/ci-test-classification.md`
+- C# 差分試験は CI では .NET を導入せず skip する。ffmpeg 依存の多くはいずれにせよ実行できず、この workflow は Rust 版独立の確認に限定するため。windows-latest の Visual Studio / Windows SDK を使い、`rc.exe` は rust-check が Windows Kits から解決する
+- `hl-app/src/model.rs` の原子的保存では、既存ファイルを `ReplaceFileW` で置換し、`ERROR_ACCESS_DENIED` / `ERROR_SHARING_VIOLATION` を 10・20・30・40 ms 待って最大 5 回やり直す。同時保存では最後に勝った 1 つの完全な JSON だけが残り、一時ファイルは残らない
+
+### 回帰試験
+
+- `CLIPTRIM_CI=1` かつ PATH から ffmpeg を外した状態で `powershell -File tools/rust-check.ps1` を完走: build / clippy / fmt / deslop / test all passed
+- 1023 件 passed / 0 failed。GPU・AMF・実素材・ffmpeg/ffprobe/mpv・.NET 差分の実行時 skip 理由が 127 行ログに出た
+- `concurrent_saves_leave_one_complete_json_document` が通り、同時保存で完全な JSON だけが残ることを確認した
+- actionlint 1.7.12（SHA-256 確認済み）で `.github/workflows/rust-check.yml` を検査し、違反 0

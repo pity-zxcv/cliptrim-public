@@ -36,6 +36,9 @@ use common::*;
 /// 完全に一致することを確認する（高速経路の正しさの根拠）。
 #[test]
 fn mp4_sample_table_matches_ffprobe_packet_list() {
+    if common::skip_ci("ffmpeg/ffprobe または実素材") {
+        return;
+    }
     let workspace = TestWorkspace::new();
     let fixture = fixture(FixtureKind::WithAudio);
     // ffmpeg が作る MP4 は AAC priming の編集情報を持つ。物理サンプル列の参照は
@@ -104,6 +107,9 @@ fn assert_matches_ffprobe(source: &str, expect_no_op_edit_list: bool) {
 /// 実素材が無い環境では何もしない。
 #[test]
 fn mp4_sample_table_matches_real_material() {
+    if common::skip_ci("ffmpeg/ffprobe または実素材") {
+        return;
+    }
     if !media_tests_enabled() {
         return;
     }
@@ -130,6 +136,9 @@ fn mp4_sample_table_matches_real_material() {
 /// 実素材（編集情報が no-op）が無い環境では何もしない。
 #[test]
 fn standard_verification_uses_sample_table_fast_path() {
+    if common::skip_ci("ffmpeg/ffprobe または実素材") {
+        return;
+    }
     if !media_tests_enabled() {
         return;
     }
@@ -260,6 +269,9 @@ fn remux_without_edit_list(workspace: &TestWorkspace, source: &str) -> String {
 /// 強検証は復号した実フレーム数で判定する（パケット数ではない）。詳細に復号フレーム数が出る。
 #[test]
 fn strong_verification_counts_decoded_frames() {
+    if common::skip_ci("ffmpeg/ffprobe または実素材") {
+        return;
+    }
     let workspace = TestWorkspace::new();
     let source = fixture(FixtureKind::WithAudio);
     let plan = build_plan(&source, &workspace.output_directory, &[(1.0, 4.0)]);
@@ -308,6 +320,9 @@ fn strong_verification_counts_decoded_frames() {
 /// 誤り検出を弱める最適化をしていないことの確認。
 #[test]
 fn strong_verification_detects_corrupted_output() {
+    if common::skip_ci("ffmpeg/ffprobe または実素材") {
+        return;
+    }
     let workspace = TestWorkspace::new();
     let source = fixture(FixtureKind::WithAudio);
     let plan = build_plan(&source, &workspace.output_directory, &[(1.0, 4.0)]);
@@ -423,6 +438,9 @@ fn mark_strong(setup: &RemovalSetup, clip: &ExportClipResult) -> domain::OutputR
 /// 元動画削除の通し: 保存 → Standard receipt → 強検証 → Strong receipt → 元動画（コピー）を削除。
 #[test]
 fn source_removal_deletes_source_after_strong_verification() {
+    if common::skip_ci("ffmpeg/ffprobe または実素材") {
+        return;
+    }
     let workspace = TestWorkspace::new();
     let setup = prepare(&workspace);
     assert!(setup.run.all_succeeded(), "{}", failure_text(&setup.run));
@@ -484,6 +502,9 @@ fn source_removal_deletes_source_after_strong_verification() {
 
 #[test]
 fn source_removal_refuses_when_source_fingerprint_changed() {
+    if common::skip_ci("ffmpeg/ffprobe または実素材") {
+        return;
+    }
     let workspace = TestWorkspace::new();
     let setup = prepare(&workspace);
     let clip = setup.run.clips.first().unwrap();
@@ -518,6 +539,9 @@ fn source_removal_refuses_when_source_fingerprint_changed() {
 /// 強検証の receipt が無い（Standard のまま）なら削除しない。
 #[test]
 fn source_removal_refuses_without_strong_receipt() {
+    if common::skip_ci("ffmpeg/ffprobe または実素材") {
+        return;
+    }
     let workspace = TestWorkspace::new();
     let setup = prepare(&workspace);
     assert!(setup.run.all_succeeded(), "{}", failure_text(&setup.run));
@@ -543,6 +567,9 @@ fn source_removal_refuses_without_strong_receipt() {
 /// 出力が改変されていたら削除しない。
 #[test]
 fn source_removal_refuses_when_output_changed() {
+    if common::skip_ci("ffmpeg/ffprobe または実素材") {
+        return;
+    }
     let workspace = TestWorkspace::new();
     let setup = prepare(&workspace);
     assert!(setup.run.all_succeeded(), "{}", failure_text(&setup.run));
@@ -579,6 +606,9 @@ fn source_removal_refuses_when_output_changed() {
 
 #[test]
 fn source_removal_refuses_output_that_can_still_be_changed() {
+    if common::skip_ci("ffmpeg/ffprobe または実素材") {
+        return;
+    }
     let workspace = TestWorkspace::new();
     let setup = prepare(&workspace);
     let clip = setup.run.clips.first().unwrap();
@@ -604,6 +634,9 @@ fn source_removal_refuses_output_that_can_still_be_changed() {
 /// 出力が消えていたら削除しない。
 #[test]
 fn source_removal_refuses_when_output_missing() {
+    if common::skip_ci("ffmpeg/ffprobe または実素材") {
+        return;
+    }
     let workspace = TestWorkspace::new();
     let setup = prepare(&workspace);
     assert!(setup.run.all_succeeded(), "{}", failure_text(&setup.run));
@@ -625,6 +658,9 @@ fn source_removal_refuses_when_output_missing() {
 /// 出力が元動画と同じ実体（ハードリンク）なら削除しない。
 #[test]
 fn source_removal_refuses_when_source_and_output_are_same_file() {
+    if common::skip_ci("ffmpeg/ffprobe または実素材") {
+        return;
+    }
     let workspace = TestWorkspace::new();
     let setup = prepare(&workspace);
     assert!(setup.run.all_succeeded(), "{}", failure_text(&setup.run));
@@ -695,6 +731,9 @@ fn assert_no_priming_temp_files(workspace: &TestWorkspace) {
 /// 実素材が無い環境では何もしない。
 #[test]
 fn audio_priming_real_material_retains_previous_access_unit() {
+    if common::skip_ci("ffmpeg/ffprobe または実素材") {
+        return;
+    }
     if !media_tests_enabled() {
         return;
     }
@@ -780,6 +819,9 @@ fn audio_priming_real_material_retains_previous_access_unit() {
 /// 先行パケットを要求しない音声なし素材では、priming 経路に入らず通常どおり合格すること。
 #[test]
 fn audio_priming_no_audio_source_uses_normal_path() {
+    if common::skip_ci("ffmpeg/ffprobe または実素材") {
+        return;
+    }
     let workspace = TestWorkspace::new();
     let source = fixture(FixtureKind::NoAudio);
     let plan = build_plan_with_options(&source, &workspace.output_directory, &[(1.0, 4.0)], true);
@@ -798,6 +840,9 @@ fn audio_priming_no_audio_source_uses_normal_path() {
 /// 使えなければ単一入力へ安全に戻して保存が成立すること（保存を失敗させない）。
 #[test]
 fn audio_priming_synthetic_source_succeeds_or_falls_back() {
+    if common::skip_ci("ffmpeg/ffprobe または実素材") {
+        return;
+    }
     let workspace = TestWorkspace::new();
     let source = fixture(FixtureKind::WithAudio);
     let plan = build_plan_with_options(&source, &workspace.output_directory, &[(1.0, 4.0)], true);
@@ -830,6 +875,9 @@ fn audio_priming_synthetic_source_succeeds_or_falls_back() {
 /// plan が priming を期待しているのに出力に先行パケットが無い場合は不合格にすること。
 #[test]
 fn audio_priming_plan_expects_priming_but_output_lacks_it_fails_verification() {
+    if common::skip_ci("ffmpeg/ffprobe または実素材") {
+        return;
+    }
     if !media_tests_enabled() {
         return;
     }
@@ -884,6 +932,9 @@ fn audio_priming_plan_expects_priming_but_output_lacks_it_fails_verification() {
 /// サンプル表の高速経路を使わず ffprobe 経路へ戻ること（fail-closed）。
 #[test]
 fn sample_table_fast_path_is_not_used_when_edit_list_changes_presentation() {
+    if common::skip_ci("ffmpeg/ffprobe または実素材") {
+        return;
+    }
     let workspace = TestWorkspace::new();
     let source = fixture(FixtureKind::WithAudio);
     let table = sample_table::try_read(&source).expect("サンプル表を読めません");
