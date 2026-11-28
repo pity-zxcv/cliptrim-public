@@ -199,7 +199,13 @@ pub(crate) fn run_playback_worker(params: &PlaybackWorkerParams) -> anyhow::Resu
             build_preview_audio_timeline(&audio_edit, &audio_base).map_err(|e| format!("{e:#}"));
         let _ = audio_tx.send(result);
     });
-    let mut renderer = TimelinePreviewRenderer::new(&edit, base, quality)?;
+    let lookahead = if prefetch {
+        PLAYBACK_RING_AHEAD_FRAMES
+    } else {
+        0
+    };
+    let mut renderer =
+        TimelinePreviewRenderer::new_with_decode_lookahead(&edit, base, quality, lookahead)?;
     let fps = renderer.output_fps();
     let total_frames = renderer.total_frames();
     if total_frames == 0 {
@@ -223,11 +229,6 @@ pub(crate) fn run_playback_worker(params: &PlaybackWorkerParams) -> anyhow::Resu
     // cover the scanout prediction without letting producer throughput turn
     // into a queue of stale images; the oldest slot is replaced as soon as
     // a newer lookahead frame is ready.
-    let lookahead = if prefetch {
-        PLAYBACK_RING_AHEAD_FRAMES
-    } else {
-        0
-    };
     // Decoder creation, shader compilation, and the first compressed-frame
     // walk are pipeline startup costs rather than playback latency. Prime the
     // first frame and the small lookahead before starting the output clock so

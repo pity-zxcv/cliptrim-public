@@ -453,3 +453,40 @@ decoder 側は temporal window より 20 compressed frame 先まで producer の
 ## 2026-11-28 再生終了後の画像保持削減
 
 再生が自然終了した時点で、3-slot playback ring・選択済み frame 追跡・retired image を、停止画面フォールバックの最新 1 枚だけ残して破棄するようにした。静止画プレビューが届いた後はそのフォールバックも破棄する。fast preview（960x540 BGRA 約 2.1MiB/枚）では retired 上限 16 枚と ring 3 枚分、論理上 35MiB 程度の CPU 画像を終了直後に手放せる。process 計測では allocator/OS の high-water と hl-render の NV12 FrameStore が支配的なため、48 秒測定の Private/WS/GPU dedicated には有意差が出なかった。2560x1440 ソースでは FrameStore 32 slot の atlas が約 200MiB で、cache_slots と compressed predecode 深さを外から調整可能にするのが次の削減候補である。AV sync は既存の軽量 boundary 例で max_abs_diff_output_frames: 0.578232、within_one_output_frame: true を維持した。再構成した 4 秒 sample では before/after とも最大約 2.47 frame で、従来からの未達が残るが変更差はなかった。
+
+## 2026-11-29 FrameStore 枠数の用途別最小化
+
+### 実装
+
+`hl-render` の `FrameStore` 確保を固定 slot 数から用途別の必要数へ変えた。書き出しは全 output frame の tap index を走査し、forward-only decode で解放される前の最小 index から現 output window の最大 index までが同時に残ることを使って live span の最大値を取る。B-frame/open-GOP で presentation が decode 順より前に出る可能性がある入力だけ、その最大前倒し幅を margin として足す。固定 32 frame margin は廃止した。240fps 入力を 60fps・等速・windowed blur 1.0 で書き出す典型では 41 slot ではなく 9 slot になる。
+
+再生は temporal window 幅に、playback ring が実際に要求する先読み output frame 数を入力 frame 数へ換算した分だけを足す。`hl-app` は prefetch ありなら ring lookahead 2 frame、なしなら 0 を renderer へ渡す。固定 20 compressed frame の先読みは廃止した。clip 境界 warm は store の容量内にクランプする。上記典型では window 5 + lookahead 8 で 13 slot、prefetch off では 5 slot になる。one-frame preview も `wanted.len() + 32` ではなく tap span + reorder margin にした。
+
+atlas も slot 1 枚ごとの固定列ではなく、16384px 制限内で余り texel が最小になる列/行を選ぶ。2560 幅では従来 6 列固定で 32 slot が 6x6=36 枠分だったが、13 slot なら 2x7=14 枠分、9 slot なら 3x3=9 枠分になる。
+
+alhazen 側はアプリの依存 revision を変えず、fork 向けの変更案だけ `docs/alhazen-frame-buffer-sizing.md` にまとめた。`PlayerConfig` から frame pool 保持数と MF conversion/staging ring 数を optional で渡し、既定は現行 8/6 のままにする案である。processor staging 数と video pending ring は同じ値から作る必要がある。
+
+### 測定
+
+同一素材 `D:/obs/sample-15.mp4`（2560x1440, 240fps）、同一 60 秒・60fps・windowed blur 1.0・音声 mute の EditList を使った。書き出しは AMF hardware、再生は `hl-app --background --play`、fast preview/prefetch ありの既定値で 12 秒サンプルした。証拠は `%LOCALAPPDATA%/ClipTrim-dev-artifacts/framestore-memory/`。
+
+| 対象 | Private peak | WS peak | GPU dedicated peak | GPU shared peak | 速度/備考 |
+|---|---:|---:|---:|---:|---|
+| export before | 430.3 MiB | 117.4 MiB | 390.4 MiB | 49.8 MiB | 23.041 s / 2.604x |
+| export after | **252.3 MiB** | 117.0 MiB | **213.4 MiB** | 49.8 MiB | **22.470 s / 2.670x** |
+| playback before | 485.3 MiB | 218.1 MiB | 336.8 MiB | 19.3 MiB | 12.1 s 観測 |
+| playback after | **421.7 MiB** | **180.6 MiB** | **221.5 MiB** | 19.3 MiB | 12.2 s 観測 |
+
+export の GPU dedicated は **-177.0MiB**、playback は **-115.3MiB** 減った。書き出し速度は 2.604x → **2.670x** で悪化していない。Private は export で -178.0MiB、playback で -63.6MiB 減った。GPU shared はどちらも変わらなかった。
+
+AV sync は既存の軽量 `measure_preview_av_sync`（320x192/60fps/4 秒、fast、prefetch off）で同じ手法を前後比較した。before は max abs **0.397450 output frame** / within ±1 true、after は max abs **0.462338 output frame** / within ±1 true で、±1 frame 条件を維持した。60fps scanout 計測ではなく、同じ軽量測定系同士の比較である。
+
+### 試験
+
+`render.rs` に 240→60fps・blur 1.0 で export 9 slot（reorder margin 2 のとき 11）、playback 13 slot / decode-ahead 8 input frame、prefetch off 5 slot / decode-ahead 0 を固定する単体試験を追加した。`framestore.rs` には atlas 形状が最小 texel 矩形と row 制限を守る試験を追加した。
+
+### 残作業
+
+- alhazen patch 案は未適用。fork に適用したうえで ring 1/2/6、frame pool 4/8 の速度・seek・EOF drain・resize を別途測る必要がある
+- playback の clip 境界では現行 clip と prefetch 中の次 clip の FrameStore が短期間共存する。今回の計算は各 store の必要数を減らしたが、2 系統分の同時存在自体は残る
+- scanout 基準の full-size AV sync については、従来の 60fps present 数不足と startup sample の課題は今回の変更とは独立に残る

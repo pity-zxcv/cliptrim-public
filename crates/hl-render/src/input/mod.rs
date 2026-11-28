@@ -251,6 +251,17 @@ impl VideoInput {
             .unwrap_or(usize::MAX)
     }
 
+    /// Furthest a presentation frame can appear before its decode-order position.
+    pub fn max_reorder_ahead(&self) -> usize {
+        self.decode_to_presentation
+            .iter()
+            .copied()
+            .enumerate()
+            .map(|(decode, presentation)| presentation.saturating_sub(decode))
+            .max()
+            .unwrap_or(0)
+    }
+
     /// Greatest keyframe at or before `decode_ordinal` in decode order.
     pub fn keyframe_decode_before(&self, decode_ordinal: usize) -> usize {
         let end = decode_ordinal.min(self.frame_count.saturating_sub(1));
