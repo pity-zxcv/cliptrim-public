@@ -9,9 +9,9 @@
 //! 受け取る（待機中は見回らない）。
 //!
 //! - 開いた録画: 索引（ネイティブ → だめなら ffprobe）・帯のサムネイル（キーフレームだけを
-//!   1 回の ffmpeg で）・吹き出しのサムネイル（安全境界すべて）・波形（symphonia）・提案（学習）
-//! - 裏の作業（1 本のスレッド）: フォルダーの見張り（2 秒ごと）・一覧の長さ（probe）・行の
-//!   サムネイル・次の録画の提案の先回り（`PrefetchCoordinator` の考え方。上限 3 本）
+//!   1 回の ffmpeg で）・吹き出しのサムネイル（ホバー位置の近傍だけ）・波形（symphonia）・提案（学習）
+//! - 裏の作業: フォルダーの変更通知（書き込み中だけ短い再確認。保険の再走査は低頻度）・
+//!   一覧の長さ（probe）・行のサムネイル・次の録画の提案の先回り（`PrefetchCoordinator` の考え方。上限 3 本）
 //! - 保存: 1 本ずつ（SHA-256 → 計画 → ffmpeg `-c copy` → 標準検証 → receipt）。成功したら
 //!   学習に記録（範囲 1 つのときだけ。fail-open）し、強検証の列に積む
 //! - 強検証: 1 本ずつ（`ReceiptVerificationService`。receipt を Strong に引き上げてから Ready）
@@ -100,6 +100,11 @@ pub(crate) struct MediaEntry {
     pub strip_running: bool,
     /// 吹き出しのサムネイル（安全境界の映像 tick → 画像）。
     pub hover: BTreeMap<i64, ThumbnailImage>,
+    /// 近傍の吹き出しを裏で作っているときの中心（安全境界の映像 tick）。
+    pub hover_center: Option<i64>,
+    /// いまホバーしている・最後に要求された位置（安全境界の映像 tick）。
+    pub hover_focus: Option<i64>,
+    pub hover_running: bool,
     pub row_thumb: Option<ThumbnailImage>,
     pub row_thumb_tried: bool,
     pub wave: Option<WaveformData>,
@@ -143,6 +148,10 @@ pub(crate) struct State {
     pub runs: HashMap<PathBuf, cliptrim_core::ExportRunResult>,
     /// 提案の先回りを済ませた・試みた録画。
     pub prefetched: HashSet<PathBuf>,
+    /// 画像キャッシュを最後に使った順（古い → 新しい）。現行と直近以外はバイト上限で退避する。
+    pub image_recent: VecDeque<PathBuf>,
+    /// パケット索引を最後に使った順（古い → 新しい）。現行と直近以外は推定バイト上限で退避する。
+    pub index_recent: VecDeque<PathBuf>,
 }
 
 /// 学習（無ければ提案なし・記録なしで動く。fail-open）。
@@ -181,6 +190,10 @@ pub(crate) struct Shared {
     pub thumbs: FfmpegThumbnailService,
     pub learning: std::sync::OnceLock<Learning>,
     pub ledger: Ledger,
+    /// 索引の実装作り。試験では待たせて回数と世代を見る。
+    pub index_builder: media::IndexBuilder,
+    /// フォルダー監視スレッドを止めたり張り替えたりする合図。
+    pub watch_control: Arc<media::WatchControl>,
     pub st: Mutex<State>,
     events: Mutex<VecDeque<BackendEvent>>,
     /// 通知を積んだら呼ぶ画面の起こし口。
@@ -251,9 +264,11 @@ impl Shared {
     }
 
     /// その録画のキャッシュ（大きさ・更新時刻が変わっていたら作り直す）を触る。
+    /// 実体キーの取得とキャッシュ世代の判定は同じロックの中で行う。読み込み系の
+    /// ジョブ登録がこの瞬間の世代にだけ結び付くようにするため。
     pub fn with_media<R>(&self, path: &Path, f: impl FnOnce(&mut MediaEntry) -> R) -> R {
-        let key = file_key(path);
         let mut st = self.st.lock().unwrap();
+        let key = file_key(path);
         let entry = st.media.entry(path.to_path_buf()).or_default();
         if entry.key != key {
             *entry = MediaEntry {
@@ -262,6 +277,25 @@ impl Shared {
             };
         }
         f(entry)
+    }
+
+    /// 指定した実体キーの世代がまだ生きているときだけキャッシュを触る。
+    /// 走り終わった古いジョブが、差し替え後の世代へ結果を書かないための口。
+    pub fn with_media_if_key<R>(
+        &self,
+        path: &Path,
+        key: (i64, i64),
+        f: impl FnOnce(&mut MediaEntry) -> R,
+    ) -> Option<R> {
+        let mut st = self.st.lock().unwrap();
+        if file_key(path) != key {
+            return None;
+        }
+        let entry = st.media.get_mut(path)?;
+        if entry.key != key {
+            return None;
+        }
+        Some(f(entry))
     }
 
     pub fn index_of(&self, path: &Path) -> Option<Arc<PacketIndex>> {
@@ -342,6 +376,8 @@ impl RealBackend {
             services,
             thumbs,
             ledger,
+            index_builder: media::default_index_builder(),
+            watch_control: Arc::new(media::WatchControl::new()),
             st: Mutex::new(State::default()),
             events: Mutex::new(VecDeque::new()),
             waker: Mutex::new(None),
@@ -405,6 +441,7 @@ impl RealBackend {
     pub fn shutdown(&self) {
         self.s.shutdown.store(true, Ordering::SeqCst);
         self.s.wake_worker();
+        self.s.watch_control.signal();
         self.s.verify_queue.1.notify_all();
         if let Some(l) = self.s.learning.get() {
             l.trainer.shutdown_now();
@@ -506,6 +543,7 @@ impl Backend for RealBackend {
             .set_last_recordings_directory(Some(&dir.to_string_lossy()));
         self.s.settings.save();
         media::refresh_listing(&self.s);
+        self.s.watch_control.signal();
         self.s.wake_worker();
         self.s.emit(BackendEvent::RecordingsChanged);
         self.s.emit(BackendEvent::SettingsChanged);

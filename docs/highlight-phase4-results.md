@@ -318,6 +318,24 @@ first paint は同条件でも 150–650 ms に散る run があった。hl-app 
 - アイドル Private memory の改善は小さい。GPUI 本体・font/text/layout 系が支配的なので、さらに減らすには GPUI 側の画像/テキスト/アクセシビリティ初期化を調べる必要がある
 - `gpui-component` の Root を外したため、将来 component UI を使う場合は必要な plugin/overlay だけを個別に戻す。現行画面の client border、edge resize、titlebar drag、dark/light palette はローカル frame/palette で維持している
 
+## 波形ピークの chunk 共有（2026-11-28）
+
+`WaveformPeaks::with_chunk` は従来、2 秒 chunk 1 件を足すたびに全尺分の `peaks` / `loaded` を複製していた。1 時間なら 720k bucket・約 3.6MB を chunk ごとに複製し、UI が途中世代を保持するとメモリも線形に残った。`WaveformPeaks` は chunk ごとの `Arc` 配列に変え、変更した chunk だけを新しく作り、未変更 chunk は共有するようにした。
+
+回帰試験は、未変更 chunk の `Arc` が共有されること、chunk 境界をまたぐ `peak_range`、疎な chunk だけを使う従来の onset fallback を確認する。
+
+### 時間・メモリ比較
+
+条件: 3600 秒・1800 chunk・20 chunk ごとの 90 世代を保持・5 回の中央値。測定は `%LOCALAPPDATA%\ClipTrim-dev-artifacts\hl-r4-perf\wave_copy_bench.rs` を変更前後の `hl-app` rlibへリンクしたもの。生 JSON は同じ場所の `baseline-wave-copy.json` / `after-wave-copy.json`。
+
+| 指標 | 変更前 | 変更後 | 増減 |
+|---|---:|---:|---:|
+| 1800 chunk の充填時間 | 317.912 ms | 14.106 ms | **-95.6%（22.5 倍速）** |
+| 新規作成時間 | 0.017 ms | 0.005 ms | -70.6% |
+| chunk クエリ時間 | 1.144 ms | 1.178 ms | +3.0%（誤差程度） |
+| peak private memory | 317.742 MiB | 5.219 MiB | **-98.4%** |
+| peak working set | 320.535 MiB | 8.641 MiB | **-97.3%** |
+| checksum | 900.0 | 900.0 | 同一 |
 ## 2026-11-28 書き出し安全性（レビュー上位 1・6・8）
 
 ### 一時ファイルと出力確定

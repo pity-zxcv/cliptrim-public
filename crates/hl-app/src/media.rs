@@ -13,16 +13,24 @@ use crate::model::SourceMeta;
 pub const WAVEFORM_BUCKET_SECONDS: f64 = 0.005;
 pub const WAVEFORM_CHUNK_SECONDS: f64 = 2.0;
 
+// 2.0 / 0.005。浮動小数の丸めを持ち込まず、chunk 先頭の bucket 番号だけは整数で置く。
+const WAVEFORM_CHUNK_BUCKETS: usize = 400;
+
+#[derive(Debug)]
+struct WaveformChunk {
+    peaks: Vec<f32>,
+}
+
 #[derive(Clone, Debug)]
 struct WaveformPeaksInner {
     duration_seconds: f64,
-    peaks: Vec<f32>,
-    loaded: Vec<bool>,
+    chunks: Vec<Option<Arc<WaveformChunk>>>,
 }
 
 /// Fixed-resolution, sparse waveform peak cache. Peaks are filled in
 /// source-time chunks; unlike the former 1200-bucket whole-file waveform,
 /// both the decode cost and the stored resolution are independent of file length.
+/// `with_chunk` shares unchanged chunks instead of copying the whole peak series.
 #[derive(Clone, Debug)]
 pub struct WaveformPeaks {
     inner: Arc<WaveformPeaksInner>,
@@ -30,12 +38,11 @@ pub struct WaveformPeaks {
 
 impl WaveformPeaks {
     pub fn new(duration_seconds: f64) -> Self {
-        let buckets = (duration_seconds / WAVEFORM_BUCKET_SECONDS).ceil().max(1.0) as usize;
+        let chunks = (duration_seconds / WAVEFORM_CHUNK_SECONDS).ceil().max(1.0) as usize;
         Self {
             inner: Arc::new(WaveformPeaksInner {
                 duration_seconds,
-                peaks: vec![0.0; buckets],
-                loaded: vec![false; buckets],
+                chunks: vec![None; chunks],
             }),
         }
     }
@@ -45,9 +52,7 @@ impl WaveformPeaks {
     }
 
     pub fn chunk_count(&self) -> usize {
-        (self.inner.duration_seconds / WAVEFORM_CHUNK_SECONDS)
-            .ceil()
-            .max(1.0) as usize
+        self.inner.chunks.len()
     }
 
     pub fn chunk_time_range(&self, chunk: usize) -> (f64, f64) {
@@ -63,26 +68,20 @@ impl WaveformPeaks {
     }
 
     pub fn chunk_loaded(&self, chunk: usize) -> bool {
-        let (start, end) = self.chunk_time_range(chunk);
-        if end <= start {
-            return false;
-        }
-        let first = self.bucket_at(start);
-        let last = self.bucket_at(end - 1e-9);
-        (first..=last).all(|bucket| self.inner.loaded[bucket])
+        self.inner
+            .chunks
+            .get(chunk)
+            .and_then(|chunk| chunk.as_ref())
+            .is_some_and(|data| data.peaks.len() >= self.chunk_bucket_count(chunk))
     }
 
     pub fn with_chunk(&self, chunk: usize, peaks: &[f32]) -> Self {
         let mut next = (*self.inner).clone();
-        let (start, _) = self.chunk_time_range(chunk);
-        let first = self.bucket_at(start);
-        for (offset, peak) in peaks.iter().copied().enumerate() {
-            let bucket = first + offset;
-            if bucket >= next.peaks.len() {
-                break;
-            }
-            next.peaks[bucket] = peak;
-            next.loaded[bucket] = true;
+        if let Some(slot) = next.chunks.get_mut(chunk) {
+            let expected = self.chunk_bucket_count(chunk);
+            let mut owned = Vec::with_capacity(expected.min(peaks.len()));
+            owned.extend(peaks.iter().copied().take(expected));
+            *slot = Some(Arc::new(WaveformChunk { peaks: owned }));
         }
         Self {
             inner: Arc::new(next),
@@ -93,14 +92,30 @@ impl WaveformPeaks {
         if end_seconds <= start_seconds {
             return None;
         }
-        let first = self.bucket_at(start_seconds.max(0.0));
-        let last = self.bucket_at((end_seconds - 1e-9).max(0.0));
+        let start = start_seconds.max(0.0).min(self.inner.duration_seconds);
+        let end = end_seconds.min(self.inner.duration_seconds);
+        if end <= start {
+            return None;
+        }
+        let first_chunk = self.chunk_at_time(start).min(self.chunk_count() - 1);
+        let last_chunk = self
+            .chunk_at_time((end - 1e-9).max(0.0))
+            .min(self.chunk_count() - 1);
         let mut any = false;
         let mut peak = 0.0f32;
-        for bucket in first..=last.min(self.inner.peaks.len().saturating_sub(1)) {
-            if self.inner.loaded[bucket] {
+        for chunk_index in first_chunk..=last_chunk {
+            let Some(chunk) = self.inner.chunks[chunk_index].as_ref() else {
+                continue;
+            };
+            let (chunk_start, chunk_end) = self.chunk_time_range(chunk_index);
+            let local_start =
+                ((start - chunk_start).max(0.0) / WAVEFORM_BUCKET_SECONDS).floor() as usize;
+            let local_end = (((end - 1e-9).min(chunk_end) - chunk_start).max(0.0)
+                / WAVEFORM_BUCKET_SECONDS)
+                .floor() as usize;
+            for value in chunk.peaks.iter().take(local_end + 1).skip(local_start) {
                 any = true;
-                peak = peak.max(self.inner.peaks[bucket]);
+                peak = peak.max(*value);
             }
         }
         any.then_some(peak)
@@ -110,23 +125,24 @@ impl WaveformPeaks {
     /// results remain the primary source; this keeps the old fallback working
     /// with progressively loaded chunks.
     pub fn loaded_series(&self) -> Vec<(f64, f32)> {
-        self.inner
-            .loaded
-            .iter()
-            .enumerate()
-            .filter(|(_, loaded)| **loaded)
-            .map(|(index, _)| {
-                (
-                    (index as f64 + 0.5) * WAVEFORM_BUCKET_SECONDS,
-                    self.inner.peaks[index],
-                )
-            })
-            .collect()
+        let mut series = Vec::new();
+        for (chunk_index, chunk) in self.inner.chunks.iter().enumerate() {
+            let Some(chunk) = chunk else {
+                continue;
+            };
+            for (offset, peak) in chunk.peaks.iter().enumerate() {
+                let bucket = chunk_index * WAVEFORM_CHUNK_BUCKETS + offset;
+                series.push(((bucket as f64 + 0.5) * WAVEFORM_BUCKET_SECONDS, *peak));
+            }
+        }
+        series
     }
 
-    fn bucket_at(&self, seconds: f64) -> usize {
-        ((seconds / WAVEFORM_BUCKET_SECONDS).floor() as isize)
-            .clamp(0, self.inner.peaks.len().saturating_sub(1) as isize) as usize
+    fn chunk_bucket_count(&self, chunk: usize) -> usize {
+        let (start, end) = self.chunk_time_range(chunk);
+        // 1 bucket = 5ms なので 1 秒 200 個。2s chunk が浮動小数の丸めで
+        // 401 個扱いにならないよう整数へ丸める。
+        ((end - start).max(0.0) * 200.0).round() as usize
     }
 }
 
@@ -266,5 +282,29 @@ mod tests {
         let filled = empty.with_chunk(0, &values);
         let onsets = waveform_onset_candidates(&filled);
         assert!(onsets.iter().any(|time| (*time - 0.5025).abs() < 0.006));
+    }
+
+    #[test]
+    fn waveform_chunks_share_unchanged_storage() {
+        let values = vec![0.25f32; WAVEFORM_CHUNK_BUCKETS];
+        let first = WaveformPeaks::new(6.0).with_chunk(0, &values);
+        let second = first.with_chunk(1, &values);
+        assert!(Arc::ptr_eq(
+            first.inner.chunks[0].as_ref().unwrap(),
+            second.inner.chunks[0].as_ref().unwrap()
+        ));
+        assert!(first.inner.chunks[1].is_none());
+        assert!(second.inner.chunks[1].is_some());
+    }
+
+    #[test]
+    fn waveform_peak_range_crosses_chunk_boundary() {
+        let low = vec![0.2f32; WAVEFORM_CHUNK_BUCKETS];
+        let high = vec![0.7f32; WAVEFORM_CHUNK_BUCKETS];
+        let peaks = WaveformPeaks::new(4.0)
+            .with_chunk(0, &low)
+            .with_chunk(1, &high);
+        assert_eq!(peaks.peak_range(1.999, 2.001), Some(0.7));
+        assert_eq!(peaks.peak_range(1.0, 1.5), Some(0.2));
     }
 }
