@@ -20,9 +20,8 @@ use std::rc::Rc;
 
 use cliptrim_app::backend::Backend;
 use cliptrim_app::model::Pop;
-use cliptrim_app::ui::{AppView, Options, Perf, Scene, ms_since_process_start};
+use cliptrim_app::ui::{AppView, Options, Perf, Scene, ms_since_process_start, set_startup_report};
 use cliptrim_app::{FakeBackend, RealBackend};
-use gpui_kit::component::TitleBar;
 use gpui_kit::*;
 
 /// 画面の外の起動オプション。
@@ -79,6 +78,7 @@ fn parse_args() -> (Options, Launch) {
             "--maximized" => o.maximized = true,
             "--bench" => o.bench = args.next().map(PathBuf::from),
             "--exit-after-bench" => o.exit_after_bench = true,
+            "--startup-report" => o.startup_report = args.next().map(PathBuf::from),
             "--size" => {
                 if let Some((w, h)) = args.next().and_then(|s| {
                     let (w, h) = s.split_once('x')?;
@@ -102,6 +102,9 @@ fn parse_args() -> (Options, Launch) {
 fn main() {
     let perf = Rc::new(RefCell::new(Perf::new(ms_since_process_start())));
     let (opts, launch) = parse_args();
+    if let Some(path) = opts.startup_report.clone() {
+        set_startup_report(path);
+    }
     // 場面づくり（確認済み・複数範囲・空）は合成データで。片付けは本物でも開ける。
     let fake = launch.fake || matches!(opts.scene, Scene::Ready | Scene::Multi | Scene::Empty);
     let backend: Box<dyn Backend> = if fake {
@@ -128,36 +131,39 @@ fn main() {
         Box::new(backend)
     };
 
-    gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
-        .run(move |cx: &mut App| {
-            gpui_kit::init(cx);
-            let size = size(px(opts.size.0), px(opts.size.1));
-            let bounds = match opts.pos {
-                Some((x, y)) => Bounds::new(point(px(x), px(y)), size),
-                None => Bounds::centered(None, size, cx),
-            };
-            let initial_bounds = if opts.maximized {
-                WindowBounds::Maximized(bounds)
-            } else {
-                WindowBounds::Windowed(bounds)
-            };
-            let options = WindowOptions {
-                window_bounds: Some(initial_bounds),
-                window_min_size: Some(gpui_kit::size(px(960.), px(640.))),
-                focus: !opts.background,
-                ..TitleBar::window_options()
-            };
-            let background = opts.background;
-            let opts = opts.clone();
-            let perf = perf.clone();
-            gpui_kit::open_window(options, cx, move |window, cx| {
-                window.set_window_title("ClipTrim");
-                cx.new(|cx| AppView::new(backend, opts, perf, window, cx))
-            })
-            .expect("ウィンドウを開けません");
-            if !background {
-                cx.activate(true);
-            }
-        });
+    gpui_kit::application().run(move |cx: &mut App| {
+        let size = size(px(opts.size.0), px(opts.size.1));
+        let bounds = match opts.pos {
+            Some((x, y)) => Bounds::new(point(px(x), px(y)), size),
+            None => Bounds::centered(None, size, cx),
+        };
+        let initial_bounds = if opts.maximized {
+            WindowBounds::Maximized(bounds)
+        } else {
+            WindowBounds::Windowed(bounds)
+        };
+        let options = WindowOptions {
+            window_bounds: Some(initial_bounds),
+            window_min_size: Some(gpui_kit::size(px(960.), px(640.))),
+            focus: !opts.background,
+            titlebar: Some(TitlebarOptions {
+                title: None,
+                appears_transparent: true,
+                traffic_light_position: Some(point(px(9.), px(9.))),
+            }),
+            app_owns_titlebar_drag: true,
+            ..Default::default()
+        };
+        let background = opts.background;
+        let opts = opts.clone();
+        let perf = perf.clone();
+        cx.open_window(options, move |window, cx| {
+            window.set_window_title("ClipTrim");
+            cx.new(|cx| AppView::new(backend, opts, perf, window, cx))
+        })
+        .expect("ウィンドウを開けません");
+        if !background {
+            cx.activate(true);
+        }
+    });
 }

@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use gpui_kit::component::{h_flex, v_flex};
+use crate::frame::{h_flex, v_flex};
 use gpui_kit::*;
 use hl_analysis::{AnalysisDocument, AnalyzeOptions};
 use hl_editlist::{AudioPolicy, Ease, EncoderKind, MarkerKind, PunchKind};
@@ -36,6 +36,7 @@ mod playback;
 mod view;
 
 use crate::preview_audio::PlaybackSyncControl;
+use crate::startup::StartupPerf;
 pub use av_sync::measure_preview_av_sync;
 use av_sync::{present_diff_seconds, record_present_sync_measurement, reset_present_sync_log};
 use playback::{PlaybackWorkerParams, playback_worker};
@@ -54,6 +55,8 @@ pub struct Options {
     pub select_clip: Option<usize>,
     pub panel: Option<String>,
     pub auto_export: Option<PathBuf>,
+    pub startup_report: Option<PathBuf>,
+    pub main_ms_since_process: f64,
 }
 
 type PreviewKey = (usize, u64, u64);
@@ -283,6 +286,7 @@ pub struct HlAppView {
     speed_bounds: Rc<Cell<Bounds<Pixels>>>,
     preview_generation: u64,
     wake_tx: async_channel::Sender<WorkEvent>,
+    startup: Rc<std::cell::RefCell<StartupPerf>>,
     _tasks: Vec<Task<()>>,
 }
 
@@ -293,7 +297,6 @@ impl HlAppView {
             Some(false) => Palette::light(),
             None => Palette::for_appearance(window.appearance()),
         };
-        theme::apply(&pal, cx);
         let mut model = if let Some(path) = &opts.editlist {
             EditorModel::open(path).unwrap_or_else(|e| {
                 eprintln!("hl-app: EditList を開けません: {e:#}");
@@ -336,6 +339,10 @@ impl HlAppView {
             _ => PanelTab::Audio,
         };
         let (wake_tx, wake_rx) = async_channel::unbounded();
+        let startup = Rc::new(std::cell::RefCell::new(StartupPerf::new(
+            opts.main_ms_since_process,
+            opts.startup_report.clone(),
+        )));
         let mut this = Self {
             model,
             pal,
@@ -387,6 +394,7 @@ impl HlAppView {
             speed_bounds: Rc::new(Cell::new(Bounds::default())),
             preview_generation: 0,
             wake_tx,
+            startup,
             _tasks: Vec::new(),
         };
         this.populate_bin_from_model();
@@ -1881,57 +1889,68 @@ impl Render for HlAppView {
             // 裏仕事の完了通知で再描画する。ここでは毎フレーム回さない。
         }
         let p = self.pal;
-        div()
-            .id("root")
-            .relative()
-            .size_full()
-            .bg(p.bg)
-            .text_color(p.label)
-            .font_family(theme::FONT)
-            .text_size(theme::T13)
-            .line_height(px(20.))
-            .track_focus(&self.focus)
-            .on_key_down(cx.listener(Self::on_key))
-            .child(
-                v_flex().size_full().child(self.render_toolbar(cx)).child(
-                    h_flex()
-                        .flex_1()
-                        .min_h_0()
-                        .gap(px(12.))
-                        .px(px(12.))
-                        .pb(px(12.))
-                        .child(
-                            div()
-                                .w(px(288.))
-                                .h_full()
-                                .flex_shrink_0()
-                                .child(self.render_bin(cx)),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .h_full()
-                                .child(self.render_center(cx)),
-                        )
-                        .child(
-                            div()
-                                .w(px(300.))
-                                .h_full()
-                                .flex_shrink_0()
-                                .child(self.render_side_panel(cx)),
-                        ),
-                ),
-            )
-            .child(
-                div()
+        let startup = self.startup.clone();
+        crate::frame::client_frame(p.dark).child(
+            div()
+                .id("root")
+                .relative()
+                .size_full()
+                .bg(p.bg)
+                .text_color(p.label)
+                .font_family(theme::FONT)
+                .text_size(theme::T13)
+                .line_height(px(20.))
+                .track_focus(&self.focus)
+                .on_key_down(cx.listener(Self::on_key))
+                .child(
+                    v_flex().size_full().child(self.render_toolbar(cx)).child(
+                        h_flex()
+                            .flex_1()
+                            .min_h_0()
+                            .gap(px(12.))
+                            .px(px(12.))
+                            .pb(px(12.))
+                            .child(
+                                div()
+                                    .w(px(288.))
+                                    .h_full()
+                                    .flex_shrink_0()
+                                    .child(self.render_bin(cx)),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h_full()
+                                    .child(self.render_center(cx)),
+                            )
+                            .child(
+                                div()
+                                    .w(px(300.))
+                                    .h_full()
+                                    .flex_shrink_0()
+                                    .child(self.render_side_panel(cx)),
+                            ),
+                    ),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(312.))
+                        .bottom(px(4.))
+                        .text_size(theme::T12)
+                        .text_color(p.label_3)
+                        .child(self.notice.clone()),
+                )
+                .child(
+                    canvas(
+                        |_, _, _| {},
+                        move |_, _, _, _| startup.borrow_mut().on_paint_end(),
+                    )
                     .absolute()
-                    .left(px(312.))
-                    .bottom(px(4.))
-                    .text_size(theme::T12)
-                    .text_color(p.label_3)
-                    .child(self.notice.clone()),
-            )
+                    .size_0(),
+                ),
+        )
     }
 }
 

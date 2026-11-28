@@ -15,6 +15,7 @@ pub mod backend;
 pub mod controller;
 pub mod estimate;
 pub mod fake;
+pub mod frame;
 pub mod model;
 pub mod player;
 pub mod real;

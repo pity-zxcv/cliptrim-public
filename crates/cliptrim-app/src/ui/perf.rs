@@ -47,6 +47,16 @@ pub fn percentile(sorted: &[f64], p: f64) -> f64 {
     sorted[idx.min(sorted.len() - 1)]
 }
 
+static STARTUP_REPORT: OnceLock<PathBuf> = OnceLock::new();
+
+pub fn set_startup_report(path: PathBuf) {
+    let _ = STARTUP_REPORT.set(path);
+}
+
+fn startup_report_path() -> Option<&'static PathBuf> {
+    STARTUP_REPORT.get()
+}
+
 #[derive(Default)]
 pub struct Perf {
     pub main_ms_since_process: f64,
@@ -73,7 +83,23 @@ impl Perf {
     pub fn on_paint_end(&mut self) {
         let now = Instant::now();
         if self.first_paint_ms_since_process.is_none() {
-            self.first_paint_ms_since_process = Some(ms_since_process_start());
+            let first = ms_since_process_start();
+            self.first_paint_ms_since_process = Some(first);
+            if let Some(path) = startup_report_path() {
+                let report = serde_json::json!({
+                    "main_ms_since_process": self.main_ms_since_process,
+                    "first_paint_ms_since_process": first,
+                });
+                if let Some(parent) = path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                if let Err(e) = std::fs::write(
+                    path,
+                    serde_json::to_string_pretty(&report).unwrap_or_default(),
+                ) {
+                    eprintln!("startup report を書けません: {e}");
+                }
+            }
         }
         if self.recording {
             if let Some(start) = self.render_started {

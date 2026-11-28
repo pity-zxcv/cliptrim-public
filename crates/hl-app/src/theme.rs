@@ -9,8 +9,7 @@
 //!
 //! GPUI に依存するのは色の型（`Hsla`）だけ。描画しない試験からも使える。
 
-use gpui_kit::component::{Theme, ThemeMode};
-use gpui_kit::{App, FontWeight, Hsla, Pixels, Rgba, WindowAppearance, px};
+use gpui_kit::{FontWeight, Hsla, Pixels, Rgba, WindowAppearance, px};
 
 /// 画面の配色。frost-v2.html の `.mock` / `.mock[data-theme="light"]` の CSS 変数。
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -320,37 +319,6 @@ pub fn cubic_bezier(x1: f64, y1: f64, x2: f64, y2: f64, x: f64) -> f64 {
         t = (lo + hi) / 2.0;
     }
     bez(y1, y2, t)
-}
-
-/// gpui-component の部品（スクロールバー等）の色を、いまの配色へ寄せる。
-pub fn apply(pal: &Palette, cx: &mut App) {
-    let mode = if pal.dark {
-        ThemeMode::Dark
-    } else {
-        ThemeMode::Light
-    };
-    Theme::change(mode, None, cx);
-    let pal = *pal;
-    Theme::update(cx, move |theme: &mut Theme| {
-        theme.shadow = false;
-        theme.radius = R8;
-        theme.radius_lg = R20;
-        theme.font_size = T13;
-        theme.mono_font_size = T12;
-        theme.font_family = FONT.into();
-        theme.mono_font_family = MONO.into();
-        let c = &mut theme.colors;
-        c.background = pal.window;
-        c.foreground = pal.label;
-        c.muted = pal.fill_2;
-        c.muted_foreground = pal.label_2;
-        c.border = pal.separator;
-        c.scrollbar = rgba(0, 0, 0, 0.0);
-        c.scrollbar_thumb = pal.fill_3;
-        c.scrollbar_thumb_hover = pal.fill_3;
-        c.popover = pal.elevated;
-        c.popover_foreground = pal.label;
-    });
 }
 
 #[cfg(test)]

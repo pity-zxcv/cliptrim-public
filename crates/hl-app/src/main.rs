@@ -3,9 +3,9 @@
 
 use std::path::PathBuf;
 
-use gpui_kit::component::TitleBar;
 use gpui_kit::*;
 use hl_app::app::{HlAppView, Options};
+use hl_app::startup::ms_since_process_start;
 
 fn parse_args() -> Options {
     let mut o = Options {
@@ -39,6 +39,7 @@ fn parse_args() -> Options {
             "--select" => o.select_clip = args.next().and_then(|s| s.parse().ok()),
             "--panel" => o.panel = args.next(),
             "--export" => o.auto_export = args.next().map(PathBuf::from),
+            "--startup-report" => o.startup_report = args.next().map(PathBuf::from),
             _ => {}
         }
     }
@@ -46,31 +47,36 @@ fn parse_args() -> Options {
 }
 
 fn main() {
-    let opts = parse_args();
-    gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
-        .run(move |cx: &mut App| {
-            gpui_kit::init(cx);
-            let size = size(px(opts.size.0), px(opts.size.1));
-            let bounds = match opts.pos {
-                Some((x, y)) => Bounds::new(point(px(x), px(y)), size),
-                None => Bounds::centered(None, size, cx),
-            };
-            let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(gpui_kit::size(px(960.), px(640.))),
-                focus: !opts.background,
-                ..TitleBar::window_options()
-            };
-            let background = opts.background;
-            let opts = opts.clone();
-            gpui_kit::open_window(options, cx, move |window, cx| {
-                window.set_window_title("Highlight");
-                cx.new(|cx| HlAppView::new(opts, window, cx))
-            })
-            .expect("ウィンドウを開けません");
-            if !background {
-                cx.activate(true);
-            }
-        });
+    let main_ms = ms_since_process_start();
+    let mut opts = parse_args();
+    opts.main_ms_since_process = main_ms;
+    gpui_kit::application().run(move |cx: &mut App| {
+        let size = size(px(opts.size.0), px(opts.size.1));
+        let bounds = match opts.pos {
+            Some((x, y)) => Bounds::new(point(px(x), px(y)), size),
+            None => Bounds::centered(None, size, cx),
+        };
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_min_size: Some(gpui_kit::size(px(960.), px(640.))),
+            focus: !opts.background,
+            titlebar: Some(TitlebarOptions {
+                title: None,
+                appears_transparent: true,
+                traffic_light_position: Some(point(px(9.), px(9.))),
+            }),
+            app_owns_titlebar_drag: true,
+            ..Default::default()
+        };
+        let background = opts.background;
+        let opts = opts.clone();
+        cx.open_window(options, move |window, cx| {
+            window.set_window_title("Highlight");
+            cx.new(|cx| HlAppView::new(opts, window, cx))
+        })
+        .expect("ウィンドウを開けません");
+        if !background {
+            cx.activate(true);
+        }
+    });
 }

@@ -19,7 +19,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use gpui_kit::component::{h_flex, v_flex};
+use crate::frame::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -35,6 +35,7 @@ use perf::Bench;
 pub use perf::Perf;
 
 pub use perf::ms_since_process_start;
+pub use perf::set_startup_report;
 
 /// 画面が使う Backend（本物の `RealBackend` か、場面づくり用の `FakeBackend`）。
 pub type AppBackend = Box<dyn Backend>;
@@ -67,6 +68,8 @@ pub struct Options {
     pub pos: Option<(f32, f32)>,
     pub bench: Option<PathBuf>,
     pub exit_after_bench: bool,
+    /// 最初の paint が終わった時点のプロセス生成からの ms を書く（配布物計測用）。
+    pub startup_report: Option<PathBuf>,
     /// 確認再生の進みを止める（スクリーンショット用）。
     pub preview_at: Option<f64>,
     /// 録画を開いたあと、この割合の位置へシークして止める（GPU 計測用）。
@@ -163,7 +166,6 @@ impl AppView {
             Some(false) => Palette::light(),
             None => Palette::for_appearance(window.appearance()),
         };
-        theme::apply(&pal, cx);
         let glass0 = opts.glass.unwrap_or_else(|| backend.settings().glass);
         let mut ctl = Controller::boxed(backend);
         // 通知が積まれたら起こす（溜まった合図は 1 つにまとまる）。
@@ -227,7 +229,6 @@ impl AppView {
                 .push(cx.observe_window_appearance(window, |this, window, cx| {
                     if this.opts.dark.is_none() {
                         this.pal = Palette::for_appearance(window.appearance());
-                        theme::apply(&this.pal, cx);
                         cx.notify();
                     }
                 }));
@@ -1124,7 +1125,6 @@ impl AppView {
         } else {
             Palette::light()
         };
-        theme::apply(&self.pal, cx);
         self.ctl.backend.set_theme_dark(Some(dark));
         cx.notify();
     }
@@ -1352,52 +1352,54 @@ impl Render for AppView {
         let real = self.player.frame().map(|f| (f.width, f.height, f.bgra));
         let ambient_img = self.ambient.get(self.m.t, seed, real, &p, self.glass);
 
-        div()
-            .id("root")
-            .relative()
-            .size_full()
-            .bg(p.bg)
-            .text_color(p.label)
-            .font_family(theme::FONT)
-            .text_size(theme::T13)
-            .line_height(px(20.))
-            .track_focus(&self.focus)
-            .on_key_down(cx.listener(Self::on_key))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, window, cx| {
-                    this.focus.focus(window, cx);
-                    if this.m.pop.is_some() {
-                        this.m.pop = None;
-                        cx.notify();
-                    }
-                }),
-            )
-            .child(background::layer(ambient_img))
-            .child(
-                v_flex().size_full().child(self.render_toolbar(cx)).child(
-                    h_flex()
-                        .flex_1()
-                        .min_h_0()
-                        .items_start()
-                        .gap(px(12.))
-                        .px(px(12.))
-                        .pb(px(12.))
-                        .child(self.render_sidebar(cx, window_h))
-                        .child(div().flex_1().min_w_0().h_full().child(main)),
-                ),
-            )
-            .children(toast)
-            .children(pop)
-            .child(
-                // 最後に描かれる要素: ここでフレームの作業時間を締める。
-                canvas(
-                    |_, _, _| {},
-                    move |_, _, _, _| perf.borrow_mut().on_paint_end(),
+        crate::frame::client_frame(p.dark).child(
+            div()
+                .id("root")
+                .relative()
+                .size_full()
+                .bg(p.bg)
+                .text_color(p.label)
+                .font_family(theme::FONT)
+                .text_size(theme::T13)
+                .line_height(px(20.))
+                .track_focus(&self.focus)
+                .on_key_down(cx.listener(Self::on_key))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| {
+                        this.focus.focus(window, cx);
+                        if this.m.pop.is_some() {
+                            this.m.pop = None;
+                            cx.notify();
+                        }
+                    }),
                 )
-                .absolute()
-                .size_0(),
-            )
+                .child(background::layer(ambient_img))
+                .child(
+                    v_flex().size_full().child(self.render_toolbar(cx)).child(
+                        h_flex()
+                            .flex_1()
+                            .min_h_0()
+                            .items_start()
+                            .gap(px(12.))
+                            .px(px(12.))
+                            .pb(px(12.))
+                            .child(self.render_sidebar(cx, window_h))
+                            .child(div().flex_1().min_w_0().h_full().child(main)),
+                    ),
+                )
+                .children(toast)
+                .children(pop)
+                .child(
+                    // 最後に描かれる要素: ここでフレームの作業時間を締める。
+                    canvas(
+                        |_, _, _| {},
+                        move |_, _, _, _| perf.borrow_mut().on_paint_end(),
+                    )
+                    .absolute()
+                    .size_0(),
+                ),
+        )
     }
 }
 

@@ -1,6 +1,6 @@
 //! 片付け（元の録画の削除）。強検証が済み、枠の外の盛り上がりを確かめたものだけ消せる。
 
-use gpui_kit::component::{h_flex, v_flex};
+use crate::frame::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 

@@ -27,7 +27,7 @@ uuid = { workspace = true }
 image = { version = "0.25", default-features = false }
 # Background media/render work wakes the GPUI foreground through this channel.
 async-channel = "2.5"
-# Output-time preview audio device playback. The same major version is already used by alhazen.
+# Output-time preview audio device playback.
 cpal = "0.18"
-# Retained inactive alhazen playback spike used only by the legacy player module.
-alhazen-core = { git = "https://github.com/pity-zxcv/alhazen-core", rev = "8d86305" }
+
+windows-sys = { workspace = true }

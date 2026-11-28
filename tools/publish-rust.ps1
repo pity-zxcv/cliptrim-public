@@ -44,15 +44,11 @@ if ($env:CLIPTRIM_USE_SCCACHE -ne '1') {
     $env:CARGO_BUILD_RUSTC_WRAPPER = ''
 }
 
-# target は OneDrive の外に置く。同じリポジトリの worktree すべてで 1 つを
-# 共有する（git common dir のハッシュ。rust-check.ps1 と同じ決め方）。
+# target は OneDrive の外に置く。worktree・セッション複製をまたいで 1 つの
+# 固定 shared target を使う（rust-check.ps1 と同じ決め方。複製ごとの target を
+# 増やさない）。
 if (-not $env:CARGO_TARGET_DIR) {
-    $commonDir = (& git -C $projectRoot rev-parse --git-common-dir 2>$null)
-    if (-not $commonDir) { $commonDir = $projectRoot }
-    $root = ([IO.Path]::GetFullPath((Join-Path $projectRoot $commonDir))).ToLowerInvariant()
-    $sha = [System.Security.Cryptography.SHA256]::Create()
-    $hash = -join ($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($root))[0..5] | ForEach-Object { $_.ToString('x2') })
-    $env:CARGO_TARGET_DIR = Join-Path $env:LOCALAPPDATA ("cliptrim-target\" + $hash)
+    $env:CARGO_TARGET_DIR = Join-Path $env:LOCALAPPDATA 'cliptrim-target\shared'
     Write-Host "CARGO_TARGET_DIR is unset; using $env:CARGO_TARGET_DIR"
 }
 $releaseDir = Join-Path $env:CARGO_TARGET_DIR 'release'
@@ -121,8 +117,29 @@ if ($IncludeMpv -or $MpvPath) {
     $pinnedTools = -not $MpvPath
 }
 
+
+function Resolve-WindowsResourceCompiler {
+    # embed-resource の SDK 探索が環境によって落ちることがあるため、見つかる場合は
+    # rc.exe を明示する（見つからない場合は従来どおり embed-resource に任せる）。
+    $kitRoots = @(
+        'C:\Program Files (x86)\Windows Kits\10\bin',
+        'C:\Program Files\Windows Kits\10\bin'
+    )
+    foreach ($kitRoot in $kitRoots) {
+        if (-not (Test-Path -LiteralPath $kitRoot -PathType Container)) { continue }
+        $versions = Get-ChildItem -LiteralPath $kitRoot -Directory | Sort-Object Name -Descending
+        foreach ($version in $versions) {
+            $rc = Join-Path $version.FullName 'x64\rc.exe'
+            if (Test-Path -LiteralPath $rc -PathType Leaf) { return $rc }
+        }
+    }
+    return ''
+}
+
 Push-Location $projectRoot
 try {
+    $rcCompiler = Resolve-WindowsResourceCompiler
+    if ($rcCompiler -and -not $env:RC) { $env:RC = $rcCompiler }
     Write-Host 'cargo build --release（cliptrim-app / cliptrim-cli）を実行しています...'
     & cargo build --release --locked -p cliptrim-cli -p cliptrim-app
     if ($LASTEXITCODE -ne 0) { throw "cargo build に失敗しました（終了コード $LASTEXITCODE）。" }
@@ -173,6 +190,9 @@ try {
     }
     $vcRuntimeVersion = (Get-Item -LiteralPath (Join-Path $installPath 'vcruntime140.dll')).VersionInfo.ProductVersion
 
+    $licenseDirectory = Join-Path $installPath 'licenses'
+    New-Item -ItemType Directory -Path $licenseDirectory -Force | Out-Null
+
     if ($mpv) {
         Write-Host '再生ツールを同梱しています...'
         # cliptrim-media の解決順（tools.rs: tools\mpv）に合わせる。
@@ -205,8 +225,6 @@ try {
     }
 
     Write-Host 'ライセンス文書を配置しています...'
-    $licenseDirectory = Join-Path $installPath 'licenses'
-    New-Item -ItemType Directory -Path $licenseDirectory -Force | Out-Null
 
     # Rust 依存の一覧。cargo-about があればそちら、無ければ cargo metadata の
     # （名前・解決版・license フィールド）を列挙する簡易版を出す。
