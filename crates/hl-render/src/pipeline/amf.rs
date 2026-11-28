@@ -1,15 +1,12 @@
 //! Direct AMD AMF H.264 encoder.
 //!
-//! Compressed Annex-B output is streamed to a temporary `.h264` file as it
-//! arrives. ffmpeg is used only to parse that elementary stream into a donor
-//! MP4; the final output is written by the repository's packet mux.
+//! Compressed Annex-B access units are converted directly to length-prefixed
+//! MP4 samples as they arrive. No ffmpeg or donor elementary-stream pass is
+//! part of the production AMF path.
 
 use std::collections::BTreeMap;
-use std::fs::File;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -30,6 +27,7 @@ use anyhow::{Context as _, Result, anyhow, bail};
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 
 use crate::gpu::Gpu;
+use crate::pipeline::avcmux::H264Mp4Muxer;
 pub use crate::render_types::{AmfEncoderStats, AmfPreset};
 
 #[derive(Clone, Debug)]
@@ -58,22 +56,74 @@ struct SharedState {
     pending_inputs: BTreeMap<i64, PendingInput>,
     output_error: Option<String>,
     output_empty_polls: u64,
+    in_flight: usize,
+    drain_requested: bool,
+    worker_exited: bool,
 }
+
+struct Shared {
+    state: Mutex<SharedState>,
+    changed: Condvar,
+}
+
+impl Shared {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(SharedState {
+                output_frames: 0,
+                pending_inputs: BTreeMap::new(),
+                output_error: None,
+                output_empty_polls: 0,
+                in_flight: 0,
+                drain_requested: false,
+                worker_exited: false,
+            }),
+            changed: Condvar::new(),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, SharedState> {
+        self.state.lock().expect("poisoned AMF state")
+    }
+
+    fn set_output_error(&self, message: String) {
+        let mut state = self.lock();
+        if state.output_error.is_none() {
+            state.output_error = Some(message);
+        }
+        drop(state);
+        self.changed.notify_all();
+    }
+
+    fn mark_worker_exited(&self) {
+        self.lock().worker_exited = true;
+        self.changed.notify_all();
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FinalizeStage {
+    Active,
+    DrainRequested,
+    WorkerJoined,
+    OutputFinalized,
+}
+
+const WAIT_SLICE: Duration = Duration::from_millis(10);
+const STALL_TIMEOUT: Duration = Duration::from_secs(10);
+const WORKER_JOIN_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub struct AmfH264Encoder {
     context: AMFContext,
     component: AMFComponent,
     output_thread: Option<JoinHandle<Result<()>>>,
-    shared: Arc<Mutex<SharedState>>,
-    in_flight: Arc<AtomicUsize>,
-    draining: Arc<AtomicBool>,
+    shared: Arc<Shared>,
     path: PathBuf,
-    elementary_path: PathBuf,
     settings: AmfEncoderSettings,
     frame_index: i64,
     frame_duration_100ns: i64,
     pub stats: AmfEncoderStats,
-    finished: bool,
+    finalize_stage: FinalizeStage,
 }
 
 impl AmfH264Encoder {
@@ -137,25 +187,18 @@ impl AmfH264Encoder {
             }
         }
 
-        let elementary_path = path.with_extension("h264");
-        let elementary_file = File::create(&elementary_path).with_context(|| {
-            format!("create AMF elementary stream {}", elementary_path.display())
-        })?;
-        let shared = Arc::new(Mutex::new(SharedState {
-            output_frames: 0,
-            pending_inputs: BTreeMap::new(),
-            output_error: None,
-            output_empty_polls: 0,
-        }));
-        let in_flight = Arc::new(AtomicUsize::new(0));
-        let draining = Arc::new(AtomicBool::new(false));
+        let muxer = H264Mp4Muxer::create(path, settings.fps_num, settings.fps_den)?;
+        let shared = Arc::new(Shared::new());
         let output_thread = {
             let component = component.clone();
             let shared = Arc::clone(&shared);
-            let in_flight = Arc::clone(&in_flight);
-            let draining = Arc::clone(&draining);
             std::thread::spawn(move || {
-                output_loop(component, shared, in_flight, draining, elementary_file)
+                let result = output_loop(component, Arc::clone(&shared), muxer);
+                if let Err(error) = &result {
+                    shared.set_output_error(format!("{error:#}"));
+                }
+                shared.mark_worker_exited();
+                result
             })
         };
         Ok(Self {
@@ -163,10 +206,7 @@ impl AmfH264Encoder {
             component,
             output_thread: Some(output_thread),
             shared,
-            in_flight,
-            draining,
             path: path.to_path_buf(),
-            elementary_path,
             frame_duration_100ns: ((10_000_000u128 * settings.fps_den as u128
                 + settings.fps_num as u128 / 2)
                 / settings.fps_num as u128) as i64,
@@ -183,21 +223,33 @@ impl AmfH264Encoder {
                 readback,
                 ..AmfEncoderStats::default()
             },
-            finished: false,
+            finalize_stage: FinalizeStage::Active,
         })
     }
 
     pub fn in_flight(&self) -> usize {
-        self.in_flight.load(Ordering::Acquire)
+        self.shared.lock().in_flight
+    }
+
+    pub fn wait_for_in_flight_below(&self, limit: usize) -> Result<()> {
+        let started = Instant::now();
+        loop {
+            let state = self.shared.lock();
+            self.check_input_side_state(&state)?;
+            if state.in_flight < limit {
+                return Ok(());
+            }
+            if started.elapsed() > STALL_TIMEOUT {
+                bail!("AMF input queue did not drain for {STALL_TIMEOUT:?}");
+            }
+            drop(state);
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
     pub fn write_frame(&mut self, texture: &ID3D11Texture2D) -> Result<()> {
-        while self.in_flight.load(Ordering::Acquire) >= self.settings.queue_depth {
-            let wait = Instant::now();
-            std::thread::sleep(Duration::from_millis(1));
-            self.stats.queue_blocked_seconds += wait.elapsed().as_secs_f64();
-        }
-        self.check_output_error()?;
+        self.wait_for_input_credit()?;
+        self.check_input_side()?;
         let pts = self.frame_index * self.frame_duration_100ns;
         let surface = self
             .context
@@ -205,60 +257,119 @@ impl AmfH264Encoder {
             .context("wrap NV12 texture as AMFSurface")?;
         surface.set_pts(pts);
         surface.set_duration(self.frame_duration_100ns);
-        self.shared
-            .lock()
-            .expect("poisoned AMF state")
-            .pending_inputs
-            .insert(
+        {
+            let mut state = self.shared.lock();
+            state.pending_inputs.insert(
                 pts,
                 PendingInput {
                     _texture: texture.clone(),
                     _surface: surface.clone(),
                 },
             );
-        self.in_flight.fetch_add(1, Ordering::AcqRel);
+            state.in_flight += 1;
+        }
+        let mut input_full_since: Option<Instant> = None;
         loop {
+            if let Err(error) = self.check_input_side() {
+                self.rollback_unsubmitted(pts);
+                return Err(error);
+            }
             match self.component.submit_input(&surface) {
                 Ok(()) => break,
                 Err(AMFError::InputFull) => {
-                    let wait = Instant::now();
+                    let since = input_full_since.get_or_insert_with(Instant::now);
+                    if since.elapsed() > STALL_TIMEOUT {
+                        self.rollback_unsubmitted(pts);
+                        bail!("AMF InputFull persisted for {STALL_TIMEOUT:?}");
+                    }
                     self.stats.input_full_waits += 1;
-                    std::thread::sleep(Duration::from_millis(1));
+                    let wait = Instant::now();
+                    let state = self.shared.lock();
+                    let _ = self
+                        .shared
+                        .changed
+                        .wait_timeout(state, WAIT_SLICE)
+                        .expect("poisoned AMF state");
                     self.stats.input_full_wait_seconds += wait.elapsed().as_secs_f64();
                 }
                 Err(error) => {
-                    self.in_flight.fetch_sub(1, Ordering::AcqRel);
-                    self.shared
-                        .lock()
-                        .expect("poisoned AMF state")
-                        .pending_inputs
-                        .remove(&pts);
+                    self.rollback_unsubmitted(pts);
                     return Err(anyhow!("AMF SubmitInput: {error:?}"));
                 }
             }
         }
-        self.stats.max_in_flight = self
-            .stats
-            .max_in_flight
-            .max(self.in_flight.load(Ordering::Acquire));
+        self.stats.max_in_flight = self.stats.max_in_flight.max(self.in_flight());
         self.frame_index += 1;
         Ok(())
     }
 
+    fn rollback_unsubmitted(&self, pts: i64) {
+        let mut state = self.shared.lock();
+        if state.pending_inputs.remove(&pts).is_some() {
+            state.in_flight = state.in_flight.saturating_sub(1);
+        }
+        drop(state);
+        self.shared.changed.notify_all();
+    }
+
+    fn wait_for_input_credit(&mut self) -> Result<()> {
+        let started = Instant::now();
+        loop {
+            let state = self.shared.lock();
+            self.check_input_side_state(&state)?;
+            if state.in_flight < self.settings.queue_depth {
+                self.stats.queue_blocked_seconds += started.elapsed().as_secs_f64();
+                return Ok(());
+            }
+            if started.elapsed() > STALL_TIMEOUT {
+                bail!("AMF input queue made no progress for {STALL_TIMEOUT:?}");
+            }
+            let (state, _) = self
+                .shared
+                .changed
+                .wait_timeout(state, WAIT_SLICE)
+                .expect("poisoned AMF state");
+            drop(state);
+        }
+    }
+
+    fn check_input_side(&self) -> Result<()> {
+        let state = self.shared.lock();
+        self.check_input_side_state(&state)
+    }
+
+    fn check_input_side_state(&self, state: &SharedState) -> Result<()> {
+        if let Some(error) = &state.output_error {
+            bail!("AMF output thread: {error}");
+        }
+        let thread_finished = self
+            .output_thread
+            .as_ref()
+            .is_some_and(JoinHandle::is_finished);
+        if state.worker_exited || thread_finished {
+            bail!("AMF output worker stopped before drain was requested");
+        }
+        Ok(())
+    }
+
     pub fn finalize(mut self) -> Result<(usize, AmfEncoderStats)> {
-        if self.finished {
+        if self.finalize_stage != FinalizeStage::Active {
             bail!("AMF encoder finalized twice");
         }
-        self.finished = true;
-        self.component.drain().context("AMF Drain")?;
-        self.draining.store(true, Ordering::Release);
-        if let Some(thread) = self.output_thread.take() {
-            thread
-                .join()
-                .map_err(|_| anyhow!("AMF output thread panicked"))??;
+        self.finalize_stage = FinalizeStage::DrainRequested;
+        self.request_drain();
+        if let Err(error) = self.component.drain() {
+            let message = format!("AMF Drain: {error:?}");
+            self.shared.set_output_error(message.clone());
+            let _ = self.join_output_worker();
+            return Err(anyhow!(message));
         }
-        self.check_output_error()?;
-        let shared = self.shared.lock().expect("poisoned AMF state");
+        self.join_output_worker()?;
+        self.finalize_stage = FinalizeStage::WorkerJoined;
+        let shared = self.shared.lock();
+        if let Some(error) = &shared.output_error {
+            bail!("AMF output thread: {error}");
+        }
         if !shared.pending_inputs.is_empty() {
             bail!(
                 "AMF finished with {} pending inputs",
@@ -274,44 +385,52 @@ impl AmfH264Encoder {
         }
         self.stats.output_empty_polls = shared.output_empty_polls;
         drop(shared);
-        mux_annexb_with_ffmpeg(
-            &self.elementary_path,
-            &self.path,
-            self.settings.fps_num,
-            self.settings.fps_den,
-        )?;
         crate::input::mp4color::ensure_output_colr(&self.path, hl_editlist::OutputTransfer::Sdr)
             .context("write AMF output color metadata")?;
+        self.finalize_stage = FinalizeStage::OutputFinalized;
         Ok((self.frame_index as usize, self.stats.clone()))
     }
 
-    fn check_output_error(&self) -> Result<()> {
-        if let Some(error) = self
-            .shared
-            .lock()
-            .expect("poisoned AMF state")
-            .output_error
-            .clone()
-        {
-            bail!("AMF output thread: {error}");
+    fn request_drain(&self) {
+        self.shared.lock().drain_requested = true;
+        self.shared.changed.notify_all();
+    }
+
+    fn join_output_worker(&mut self) -> Result<()> {
+        let Some(thread) = self.output_thread.take() else {
+            return Ok(());
+        };
+        let started = Instant::now();
+        let mut terminate_requested = false;
+        while !thread.is_finished() {
+            if started.elapsed() > WORKER_JOIN_TIMEOUT {
+                if terminate_requested {
+                    drop(thread);
+                    bail!("AMF output worker did not finish after terminate; detached worker");
+                }
+                terminate_requested = true;
+                let _ = self.component.terminate();
+            }
+            std::thread::sleep(Duration::from_millis(1));
         }
+        thread
+            .join()
+            .map_err(|_| anyhow!("AMF output thread panicked"))??;
         Ok(())
     }
 }
 
 impl Drop for AmfH264Encoder {
     fn drop(&mut self) {
-        if !self.finished {
+        if self.finalize_stage != FinalizeStage::OutputFinalized {
+            self.request_drain();
             let _ = self.component.drain();
-            self.draining.store(true, Ordering::Release);
-            if let Some(thread) = self.output_thread.take() {
-                let _ = thread.join();
-            }
+            let _ = self.join_output_worker();
         }
         let _ = self.component.terminate();
         let _ = self.context.terminate();
-        if !self.finished {
-            let _ = std::fs::remove_file(&self.elementary_path);
+        if self.finalize_stage != FinalizeStage::OutputFinalized {
+            let _ = std::fs::remove_file(&self.path);
         }
     }
 }
@@ -471,10 +590,8 @@ fn set_bool(component: &AMFComponent, name: &widestring::WideCStr, value: bool) 
 
 fn output_loop(
     component: AMFComponent,
-    shared: Arc<Mutex<SharedState>>,
-    in_flight: Arc<AtomicUsize>,
-    draining: Arc<AtomicBool>,
-    mut elementary_file: File,
+    shared: Arc<Shared>,
+    mut muxer: H264Mp4Muxer,
 ) -> Result<()> {
     loop {
         match component.query_output() {
@@ -489,101 +606,31 @@ fn output_loop(
                     bail!("AMF output buffer is not host-visible");
                 }
                 let bytes = unsafe { std::slice::from_raw_parts(native.cast::<u8>(), size) };
-                if let Err(error) = elementary_file.write_all(bytes) {
-                    let message = format!("write AMF elementary stream: {error}");
-                    shared.lock().expect("poisoned AMF state").output_error = Some(message.clone());
-                    return Err(anyhow!(message));
+                muxer
+                    .write_access_unit(bytes)
+                    .context("mux AMF access unit directly into MP4")?;
+                let mut state = shared.lock();
+                state.output_frames += 1;
+                if state.pending_inputs.remove(&pts).is_none() {
+                    bail!("AMF output PTS {pts} has no pending input");
                 }
-                let mut shared = shared.lock().expect("poisoned AMF state");
-                shared.output_frames += 1;
-                shared.pending_inputs.remove(&pts);
-                in_flight.fetch_sub(1, Ordering::AcqRel);
+                state.in_flight = state.in_flight.saturating_sub(1);
+                drop(state);
+                shared.changed.notify_all();
             }
             Err(AMFError::Repeat) => {
-                shared
-                    .lock()
-                    .expect("poisoned AMF state")
-                    .output_empty_polls += 1;
+                shared.lock().output_empty_polls += 1;
                 std::thread::sleep(Duration::from_millis(1));
             }
             Err(AMFError::Eof) => break,
-            Err(error) => {
-                shared.lock().expect("poisoned AMF state").output_error =
-                    Some(format!("QueryOutput: {error:?}"));
-                break;
-            }
+            Err(error) => return Err(anyhow!("AMF QueryOutput: {error:?}")),
         }
-        if draining.load(Ordering::Acquire)
-            && in_flight.load(Ordering::Acquire) == 0
-            && shared
-                .lock()
-                .expect("poisoned AMF state")
-                .pending_inputs
-                .is_empty()
-        {
-            // AMF normally reports EOF after Drain. This condition is a guard
-            // for drivers which instead just become quiet after the last frame.
+        let state = shared.lock();
+        if state.drain_requested && state.in_flight == 0 && state.pending_inputs.is_empty() {
             break;
         }
     }
-    Ok(())
-}
-
-fn mux_annexb_with_ffmpeg(
-    es_path: &Path,
-    mp4_path: &Path,
-    fps_num: u32,
-    fps_den: u32,
-) -> Result<()> {
-    if std::fs::metadata(es_path)
-        .with_context(|| format!("stat AMF elementary stream {}", es_path.display()))?
-        .len()
-        == 0
-    {
-        bail!("AMF produced an empty elementary stream");
-    }
-    if let Some(parent) = mp4_path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let fps = if fps_den == 1 {
-        fps_num.to_string()
-    } else {
-        format!("{fps_num}/{fps_den}")
-    };
-    // ffmpeg is used only to parse the Annex-B elementary stream into a
-    // standards-compliant donor MP4. The production-facing final file is then
-    // written by the existing fail-closed packet mux, copying compressed
-    // packets without re-encoding.
-    let donor_path = mp4_path.with_extension("packetmux-donor.mp4");
-    let output = std::process::Command::new("ffmpeg")
-        .args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-y",
-            "-f",
-            "h264",
-            "-framerate",
-            &fps,
-            "-i",
-        ])
-        .arg(es_path)
-        .args(["-c", "copy"])
-        .arg(&donor_path)
-        .output()
-        .context("run ffmpeg for AMF donor MP4 mux")?;
-    if !output.status.success() {
-        bail!(
-            "ffmpeg could not mux AMF elementary stream: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-    let donor = crate::pipeline::packetmux::PacketMuxInput::open(&donor_path)
-        .context("open AMF donor MP4 for packet mux")?;
-    crate::pipeline::packetmux::mux_whole_files(std::slice::from_ref(&donor), mp4_path, true)
-        .context("packet-mux AMF H.264 output")?;
-    let _ = std::fs::remove_file(&donor_path);
-    let _ = std::fs::remove_file(es_path);
+    muxer.finish().context("finalize direct AMF MP4 mux")?;
     Ok(())
 }
 
