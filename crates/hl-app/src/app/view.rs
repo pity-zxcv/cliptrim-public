@@ -441,10 +441,11 @@ impl HlAppView {
                         let mut paint_img = canvas_img.clone();
                         let mut scanout_measurement = None;
                         if playing {
-                            let selection_qpc = crate::qpc::now_ticks();
+                            let selection_qpc = crate::util::qpc::now_ticks();
                             let prediction = playback_sync_control.scanout_latency_seconds();
-                            let predicted_scanout_nanos = crate::qpc::ticks_to_nanos(selection_qpc)
-                                + (prediction * 1_000_000_000.0) as u128;
+                            let predicted_scanout_nanos =
+                                crate::util::qpc::ticks_to_nanos(selection_qpc)
+                                    + (prediction * 1_000_000_000.0) as u128;
                             if let Some(target_position) = playback_ring.position_at_qpc_nanos(
                                 predicted_scanout_nanos,
                                 &playback_sync_control,

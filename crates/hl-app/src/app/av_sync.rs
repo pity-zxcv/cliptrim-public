@@ -11,7 +11,7 @@ use hl_render::preview_playback::PlaybackPreviewQuality;
 
 use super::playback::{PlaybackWorkerParams, run_playback_worker};
 use crate::preview_audio::PlaybackSyncControl;
-use crate::qpc;
+use crate::util::qpc;
 
 fn present_sync_log_path() -> Option<PathBuf> {
     std::env::var_os("HL_PRESENT_AV_SYNC_LOG").map(PathBuf::from)

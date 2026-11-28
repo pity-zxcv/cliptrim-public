@@ -1,3 +1,5 @@
+mod ci_skip;
+
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
@@ -180,6 +182,9 @@ fn best_audio_lag_frames(reference: &[i16], actual: &[i16], max_lag: isize) -> i
 
 #[test]
 fn ranged_decode_matches_full_decode_at_nonzero_offset() {
+    if ci_skip::should_skip_gpu() {
+        return;
+    }
     let _guard = gpu_test_lock().lock().unwrap();
     let dir = test_dir("audio-range-decode");
     let input = dir.join("input-av.mp4");
@@ -225,6 +230,9 @@ fn ranged_decode_matches_full_decode_at_nonzero_offset() {
 
 #[test]
 fn audio_keep_writes_aac_and_av_span_error_is_below_one_frame() {
+    if ci_skip::should_skip_gpu() {
+        return;
+    }
     let _guard = gpu_test_lock().lock().unwrap();
     let dir = test_dir("audio-keep");
     let input = dir.join("input-av.mp4");
@@ -275,6 +283,9 @@ fn audio_keep_writes_aac_and_av_span_error_is_below_one_frame() {
 
 #[test]
 fn non_unit_speed_game_audio_is_silent() {
+    if ci_skip::should_skip_gpu() {
+        return;
+    }
     let _guard = gpu_test_lock().lock().unwrap();
     let dir = test_dir("audio-silence");
     let input = dir.join("input-av.mp4");
@@ -291,6 +302,9 @@ fn non_unit_speed_game_audio_is_silent() {
 
 #[test]
 fn music_track_is_mixed_and_ducked() {
+    if ci_skip::should_skip_gpu() {
+        return;
+    }
     let _guard = gpu_test_lock().lock().unwrap();
     let dir = test_dir("audio-music");
     let input = dir.join("input-av.mp4");
@@ -332,6 +346,9 @@ fn music_track_is_mixed_and_ducked() {
 
 #[test]
 fn music_track_duration_trims_the_effective_end() {
+    if ci_skip::should_skip_gpu() {
+        return;
+    }
     let _guard = gpu_test_lock().lock().unwrap();
     let dir = test_dir("audio-duration");
     let input = dir.join("input-av.mp4");

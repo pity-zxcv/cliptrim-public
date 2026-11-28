@@ -35,6 +35,9 @@ use common::*;
 /// 保存開始時点で出力先が使えない（切断相当）場合は io-error で、出力もジャーナルも残さない。
 #[test]
 fn save_blocked_output_directory_returns_io_error_without_output() {
+    if common::skip_ci("ffmpeg/ffprobe") {
+        return;
+    }
     let workspace = TestWorkspace::new();
     let mut plan = build_plan_with_copy(&workspace);
 
@@ -63,6 +66,9 @@ fn save_blocked_output_directory_returns_io_error_without_output() {
 /// 書き込みの開始（partial 作成）で容量不足が起きた場合は io-error で、残骸を残さない。
 #[test]
 fn save_disk_full_at_begin_returns_io_error_without_output() {
+    if common::skip_ci("ffmpeg/ffprobe") {
+        return;
+    }
     let workspace = TestWorkspace::new();
     let plan = build_plan_with_copy(&workspace);
 
@@ -104,6 +110,9 @@ fn save_disk_full_at_begin_returns_io_error_without_output() {
 /// partial・成功扱いの出力・receipt を残さない。
 #[test]
 fn save_disk_full_at_commit_returns_io_error_and_cleans_partial() {
+    if common::skip_ci("ffmpeg/ffprobe") {
+        return;
+    }
     let workspace = TestWorkspace::new();
     let plan = build_plan_with_copy(&workspace);
 
@@ -169,6 +178,9 @@ fn save_disk_full_at_commit_returns_io_error_and_cleans_partial() {
 /// その receipt は Standard のままなので元動画の削除は拒否される。
 #[test]
 fn save_failure_after_receipt_write_keeps_source_undeletable() {
+    if common::skip_ci("ffmpeg/ffprobe") {
+        return;
+    }
     let workspace = TestWorkspace::new();
     let plan = build_plan_with_copy(&workspace);
     let receipts = receipts(&workspace);
@@ -230,6 +242,9 @@ fn save_failure_after_receipt_write_keeps_source_undeletable() {
 /// 失敗として返り成功扱いの出力を残さない。
 #[test]
 fn save_write_target_becomes_unreadable_fails_without_committed_output() {
+    if common::skip_ci("ffmpeg/ffprobe") {
+        return;
+    }
     let workspace = TestWorkspace::new();
     let plan = build_plan_with_copy(&workspace);
 
@@ -286,6 +301,9 @@ fn save_write_target_becomes_unreadable_fails_without_committed_output() {
 /// 入力ファイルが保存の直前に消えた（切断相当）場合は source-changed で全クリップ失敗する。
 #[test]
 fn save_source_disappears_before_write_fails_all_clips() {
+    if common::skip_ci("ffmpeg/ffprobe") {
+        return;
+    }
     let workspace = TestWorkspace::new();
     let plan = build_plan_with_copy(&workspace);
 
@@ -312,6 +330,9 @@ fn save_source_disappears_before_write_fails_all_clips() {
 /// 入力が別ファイルに置き換わった（切断後の再接続で実体が変わった相当）場合は source-changed。
 #[test]
 fn save_source_replaced_before_write_fails_all_clips() {
+    if common::skip_ci("ffmpeg/ffprobe") {
+        return;
+    }
     let workspace = TestWorkspace::new();
     let plan = build_plan_with_copy(&workspace);
 
@@ -337,6 +358,9 @@ fn save_source_replaced_before_write_fails_all_clips() {
 /// 同じ範囲の次の保存は残骸を掃除して普通に成功する。
 #[test]
 fn save_after_crash_with_partial_and_journal_recovers_and_succeeds() {
+    if common::skip_ci("ffmpeg/ffprobe") {
+        return;
+    }
     let workspace = TestWorkspace::new();
     let plan = build_plan_with_copy(&workspace);
     let clip = &plan.clips[0];
@@ -443,6 +467,9 @@ fn crash_between_receipt_and_rename_removal_stays_refused() {
 /// 全角・空白・絵文字を含む 260 文字超のパスで、計画→保存→検証→receipt が通る。
 #[test]
 fn save_long_japanese_path_exports_verifies_and_records_receipt() {
+    if common::skip_ci("ffmpeg/ffprobe") {
+        return;
+    }
     let workspace = TestWorkspace::new();
     let fixture = fixture(FixtureKind::WithAudio);
 
@@ -500,6 +527,9 @@ fn save_long_japanese_path_exports_verifies_and_records_receipt() {
 /// 強検証が実際に失敗した（出力改変）あとは、receipt が Standard のままなので削除を拒否する。
 #[test]
 fn removal_after_failed_strong_verification_is_refused() {
+    if common::skip_ci("ffmpeg/ffprobe") {
+        return;
+    }
     let workspace = TestWorkspace::new();
     let plan = build_plan_with_copy(&workspace);
     let journal = journal(&workspace);

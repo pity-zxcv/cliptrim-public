@@ -4,6 +4,8 @@
 //! ここではビルド済みの `cliptrim` を子プロセスで呼び、stdout の JSON を読む
 //! （終了コード・出力チャンネルの切り分けもそのまま検証できる）。
 
+mod ci_skip;
+
 mod common;
 
 use std::path::{Path, PathBuf};
@@ -105,6 +107,9 @@ fn 学習して採用モデルを保存しlearn_statusからも見える() {
 
 #[test]
 fn 保存したモデルをlearn_suggestが採用中モデルとして読む() {
+    if ci_skip::should_skip_ffmpeg() {
+        return;
+    }
     // 実ファイルの索引・音声抽出が要るので ffmpeg 込みの試験。
     let locator = MediaToolLocator::create_default();
     if locator

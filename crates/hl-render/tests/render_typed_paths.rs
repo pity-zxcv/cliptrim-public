@@ -1,3 +1,5 @@
+mod ci_skip;
+
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -113,6 +115,9 @@ fn relative_editlist() -> EditList {
 
 #[test]
 fn typed_and_file_entries_resolve_the_same_relative_video_audio_and_lut() {
+    if ci_skip::should_skip_gpu() {
+        return;
+    }
     let _guard = gpu_test_lock().lock().unwrap();
     let dir = test_dir();
     std::fs::create_dir_all(dir.join("media")).unwrap();

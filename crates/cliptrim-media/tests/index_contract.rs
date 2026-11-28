@@ -58,6 +58,9 @@ fn assert_indexes_equal(expected: &PacketIndex, actual: &PacketIndex) {
 
 #[test]
 fn index_csvとjsonと並行取得が同じ索引になる() {
+    if common::skip_ci("ffmpeg/ffprobe") {
+        return;
+    }
     let Some(path) = common::media_fixture().map(|p| p.to_string_lossy().into_owned()) else {
         eprintln!("SKIP: 合成素材を作れません（ffmpeg / libx265）");
         return;
@@ -110,6 +113,9 @@ fn index_csvとjsonと並行取得が同じ索引になる() {
 
 #[test]
 fn index_進捗は単調に増え最後は総量へ近づく() {
+    if common::skip_ci("ffmpeg/ffprobe") {
+        return;
+    }
     let Some(path) = common::media_fixture().map(|p| p.to_string_lossy().into_owned()) else {
         eprintln!("SKIP: 合成素材を作れません");
         return;
@@ -148,6 +154,9 @@ fn index_進捗は単調に増え最後は総量へ近づく() {
 
 #[test]
 fn index_ディスクキャッシュは同一内容で再利用し更新されたら作り直す() {
+    if common::skip_ci("ffmpeg/ffprobe") {
+        return;
+    }
     let Some(path) = common::media_fixture().map(|p| p.to_string_lossy().into_owned()) else {
         eprintln!("SKIP: 合成素材を作れません");
         return;
@@ -353,6 +362,9 @@ fn csv_reader_引用符の中のカンマと改行で列が壊れない() {
 
 #[test]
 fn probe_ディスクキャッシュから同じ解析結果と適格性になる() {
+    if common::skip_ci("ffmpeg/ffprobe") {
+        return;
+    }
     let Some(path) = common::media_fixture().map(|p| p.to_string_lossy().into_owned()) else {
         eprintln!("SKIP: 合成素材を作れません");
         return;

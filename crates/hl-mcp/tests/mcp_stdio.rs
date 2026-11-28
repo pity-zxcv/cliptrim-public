@@ -1,3 +1,5 @@
+mod ci_skip;
+
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -120,6 +122,9 @@ impl McpChild {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stdio_server_runs_required_tool_flow() -> Result<()> {
+    if ci_skip::should_skip_gpu() {
+        return Ok(());
+    }
     let _gpu_guard = GPU_TEST_LOCK.lock().await;
     let workspace = workspace();
     let video = workspace.join("synthetic.mp4");
@@ -245,6 +250,9 @@ async fn stdio_server_runs_required_tool_flow() -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn proxy_segment_rebases_media_paths_and_preserves_existing_artifacts() -> Result<()> {
+    if ci_skip::should_skip_gpu() {
+        return Ok(());
+    }
     let _gpu_guard = GPU_TEST_LOCK.lock().await;
     let workspace = workspace();
     let project = workspace.join("project");

@@ -54,6 +54,9 @@ fn create_deep_directory(root: &Path) -> PathBuf {
 
 #[test]
 fn 長い日本語パスでも実体識別とprobeと索引が取れる() {
+    if common::skip_ci("ffmpeg/ffprobe") {
+        return;
+    }
     let Some(fixture) = common::media_fixture() else {
         eprintln!("SKIP: ffmpeg / libx265 が無い環境では飛ばす");
         return;
@@ -104,6 +107,9 @@ fn 長い日本語パスでも実体識別とprobeと索引が取れる() {
 
 #[test]
 fn 入力が消えたパスはprobeと索引で入力エラーになる() {
+    if common::skip_ci("ffmpeg/ffprobe") {
+        return;
+    }
     // 切断相当: 参照先のファイルが存在しない（外付けドライブが抜けた状態と同じ入口）。
     let root = test_root();
     let missing = root

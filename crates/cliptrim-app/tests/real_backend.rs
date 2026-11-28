@@ -18,6 +18,10 @@ use cliptrim_media::tools::{MediaToolKind, MediaToolLocator};
 use cliptrim_storage::paths::ClipTrimPaths;
 
 fn media_tests_enabled() -> bool {
+    if std::env::var("CLIPTRIM_CI").ok().as_deref() == Some("1") {
+        eprintln!("SKIP: CLIPTRIM_CI=1 では ffmpeg/ffprobe を使う試験を実行しません");
+        return false;
+    }
     std::env::var("CLIPTRIM_MEDIA_TESTS").ok().as_deref() == Some("1")
 }
 

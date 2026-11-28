@@ -13,6 +13,8 @@
 //! `CLIPTRIM_KEEP_DIFF=1` を付けると試験後にディレクトリを消さない
 //! （差分の手検証用）。
 
+mod ci_skip;
+
 mod common;
 
 use std::path::{Path, PathBuf};
@@ -302,6 +304,9 @@ fn fixture() -> Option<PathBuf> {
 
 #[test]
 fn learn_status_同じ学習データでcsと一致() {
+    if ci_skip::should_skip_dotnet() {
+        return;
+    }
     if ensure_csharp_cli().is_err() {
         eprintln!("SKIP: C# CLI を使えません");
         return;
@@ -317,6 +322,9 @@ fn learn_status_同じ学習データでcsと一致() {
 
 #[test]
 fn learn_eval_同じ学習データでcsと一致() {
+    if ci_skip::should_skip_dotnet() {
+        return;
+    }
     if ensure_csharp_cli().is_err() {
         eprintln!("SKIP: C# CLI を使えません");
         return;
@@ -332,6 +340,9 @@ fn learn_eval_同じ学習データでcsと一致() {
 
 #[test]
 fn learn_train_同じ学習データでcsと一致() {
+    if ci_skip::should_skip_dotnet() {
+        return;
+    }
     if ensure_csharp_cli().is_err() {
         eprintln!("SKIP: C# CLI を使えません");
         return;
@@ -361,6 +372,9 @@ fn learn_train_同じ学習データでcsと一致() {
 
 #[test]
 fn learn_suggest_学習済みモデルでcsと一致() {
+    if ci_skip::should_skip_dotnet() {
+        return;
+    }
     if ensure_csharp_cli().is_err() {
         eprintln!("SKIP: C# CLI を使えません");
         return;

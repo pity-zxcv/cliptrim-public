@@ -11,7 +11,7 @@ pub mod media;
 pub mod media_key;
 pub mod model;
 pub mod preview_audio;
-pub(crate) mod qpc;
 pub mod startup;
 pub mod theme;
 pub mod ui;
+mod util;

@@ -1,3 +1,5 @@
+mod ci_skip;
+
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
@@ -110,6 +112,9 @@ fn write_and_render(
 
 #[test]
 fn nearest_speed_half_and_double_have_expected_frames_and_source_indices() {
+    if ci_skip::should_skip_gpu() {
+        return;
+    }
     let _guard = gpu_test_lock().lock().unwrap();
     let dir = test_dir("nearest-speeds");
     let input = dir.join("input60.mp4");
@@ -148,6 +153,9 @@ fn nearest_speed_half_and_double_have_expected_frames_and_source_indices() {
 
 #[test]
 fn piecewise_linear_timemap_has_theoretical_length() {
+    if ci_skip::should_skip_gpu() {
+        return;
+    }
     let _guard = gpu_test_lock().lock().unwrap();
     let dir = test_dir("piecewise");
     let input = dir.join("input60.mp4");
@@ -185,6 +193,9 @@ fn piecewise_linear_timemap_has_theoretical_length() {
 
 #[test]
 fn trim_and_multi_source_concatenate_in_order() {
+    if ci_skip::should_skip_gpu() {
+        return;
+    }
     let _guard = gpu_test_lock().lock().unwrap();
     let dir = test_dir("concat");
     let input_a = dir.join("a60.mp4");

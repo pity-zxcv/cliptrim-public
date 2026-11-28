@@ -1,3 +1,5 @@
+mod ci_skip;
+
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
@@ -145,6 +147,9 @@ fn impact_at_zero() -> Effect {
 
 #[test]
 fn preview_applies_clip_and_project_luts() {
+    if ci_skip::should_skip_gpu() {
+        return;
+    }
     let _guard = gpu_test_lock().lock().unwrap_or_else(|e| e.into_inner());
     let dir = test_dir("preview-lut");
     let input = dir.join("probe240.mp4");
@@ -180,6 +185,9 @@ fn preview_applies_clip_and_project_luts() {
 
 #[test]
 fn preview_applies_impact_transform() {
+    if ci_skip::should_skip_gpu() {
+        return;
+    }
     let _guard = gpu_test_lock().lock().unwrap_or_else(|e| e.into_inner());
     let dir = test_dir("preview-impact");
     let input = dir.join("probe240.mp4");
@@ -200,6 +208,9 @@ fn preview_applies_impact_transform() {
 
 #[test]
 fn playback_preview_sequences_frames_and_applies_luts() {
+    if ci_skip::should_skip_gpu() {
+        return;
+    }
     let _guard = gpu_test_lock().lock().unwrap_or_else(|e| e.into_inner());
     let dir = test_dir("playback-preview");
     let input = dir.join("probe240.mp4");
@@ -233,6 +244,9 @@ fn playback_preview_sequences_frames_and_applies_luts() {
 
 #[test]
 fn playback_preview_full_quality_matches_still_preview() {
+    if ci_skip::should_skip_gpu() {
+        return;
+    }
     let _guard = gpu_test_lock().lock().unwrap_or_else(|e| e.into_inner());
     let dir = test_dir("playback-preview-match");
     let input = dir.join("probe240.mp4");

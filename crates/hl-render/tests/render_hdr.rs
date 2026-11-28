@@ -1,3 +1,5 @@
+mod ci_skip;
+
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
@@ -113,6 +115,9 @@ fn render(edit: &EditList, dir: &Path, name: &str) -> (PathBuf, hl_render::rende
 
 #[test]
 fn hevc_main10_pq_output_is_tagged_and_p010_input_tone_maps_to_sdr() {
+    if ci_skip::should_skip_gpu() {
+        return;
+    }
     let _guard = gpu_test_lock().lock().unwrap_or_else(|e| e.into_inner());
     let dir = test_dir("main10");
     let input = dir.join("input-sdr.mp4");

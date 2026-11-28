@@ -1,6 +1,7 @@
 //! GPUI に依存しない編集モデル。EditList が唯一の正で、ここはその編集操作と
 //! undo/redo だけを持つ。画面はこのモデルを描き、操作をここへ送る。
 
+use crate::util::atomic_replace::replace_file_overwrite;
 use std::collections::HashSet;
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -1913,41 +1914,6 @@ fn create_exclusive_temp(path: &Path) -> std::io::Result<(PathBuf, std::fs::File
         std::io::ErrorKind::AlreadyExists,
         "排他的な一時ファイル名を作れません",
     ))
-}
-
-#[cfg(windows)]
-fn wide_path(path: &Path) -> Vec<u16> {
-    use std::os::windows::ffi::OsStrExt;
-
-    path.as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect()
-}
-
-#[cfg(windows)]
-fn replace_file_overwrite(source: &Path, destination: &Path) -> std::io::Result<()> {
-    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
-
-    const MOVEFILE_REPLACE_EXISTING: u32 = 0x0000_0001;
-    let source = wide_path(source);
-    let destination = wide_path(destination);
-    let ok = unsafe {
-        MoveFileExW(
-            source.as_ptr(),
-            destination.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING,
-        )
-    };
-    if ok == 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-#[cfg(not(windows))]
-fn replace_file_overwrite(source: &Path, destination: &Path) -> std::io::Result<()> {
-    std::fs::rename(source, destination)
 }
 
 pub fn format_time(seconds: f64, millis: bool) -> String {

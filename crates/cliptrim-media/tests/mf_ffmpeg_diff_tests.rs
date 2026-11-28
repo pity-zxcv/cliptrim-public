@@ -12,6 +12,12 @@ use cliptrim_media::imaging::parse_show_info_frames;
 use cliptrim_media::tools::{MediaToolKind, MediaToolLocator};
 
 fn enabled() -> bool {
+    if std::env::var("CLIPTRIM_CI").ok().as_deref() == Some("1") {
+        eprintln!(
+            "SKIP: CLIPTRIM_CI=1 では GPU/Media Foundation・ffmpeg または実素材を使う試験を実行しません"
+        );
+        return false;
+    }
     std::env::var("CLIPTRIM_MEDIA_TESTS").is_ok()
 }
 

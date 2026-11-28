@@ -1,3 +1,5 @@
+mod ci_skip;
+
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
@@ -133,6 +135,9 @@ fn lower_mean(frame: &CpuNv12Frame) -> f64 {
 
 #[test]
 fn windowed_impact_punch_transforms_the_composited_frame() {
+    if ci_skip::should_skip_gpu() {
+        return;
+    }
     let _guard = gpu_test_lock().lock().unwrap();
     let dir = test_dir("effect-punch");
     let input = dir.join("probe240.mp4");
@@ -157,6 +162,9 @@ fn windowed_impact_punch_transforms_the_composited_frame() {
 
 #[test]
 fn gpu_lut_intensity_zero_is_bypass_and_one_applies() {
+    if ci_skip::should_skip_gpu() {
+        return;
+    }
     let _guard = gpu_test_lock().lock().unwrap();
     let dir = test_dir("effect-lut");
     let input = dir.join("probe240.mp4");

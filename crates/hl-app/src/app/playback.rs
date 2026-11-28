@@ -334,7 +334,7 @@ pub(crate) fn run_playback_worker(params: &PlaybackWorkerParams) -> anyhow::Resu
     }
     let playback_start_seconds = worker_started.elapsed().as_secs_f64();
     let mut started = Instant::now();
-    let start_qpc_nanos = crate::qpc::ticks_to_nanos(crate::qpc::now_ticks());
+    let start_qpc_nanos = crate::util::qpc::ticks_to_nanos(crate::util::qpc::now_ticks());
     let clock_start_output_time = start_frame as f64 / fps;
     ring.start_clock(clock_start_output_time, start_qpc_nanos);
     if let Some(anchor) = audio_clock_anchor(&audio_player) {
@@ -460,7 +460,7 @@ pub(crate) fn run_playback_worker(params: &PlaybackWorkerParams) -> anyhow::Resu
                 started = Instant::now();
                 ring.start_clock(
                     loop_start,
-                    crate::qpc::ticks_to_nanos(crate::qpc::now_ticks()),
+                    crate::util::qpc::ticks_to_nanos(crate::util::qpc::now_ticks()),
                 );
                 continue;
             }

@@ -1,3 +1,5 @@
+mod ci_skip;
+
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
@@ -66,6 +68,9 @@ fn paint_rgb_nv12(data: &mut [u8], width: usize, height: usize, x: usize, y: usi
 
 #[test]
 fn synthetic_scene_change_video_is_detected() -> Result<()> {
+    if ci_skip::should_skip_gpu() {
+        return Ok(());
+    }
     let dir = test_dir("scene");
     let video = dir.join("scene.mp4");
     write_test_video(&video, 30, |frame, data, width, height| {
@@ -88,6 +93,9 @@ fn synthetic_scene_change_video_is_detected() -> Result<()> {
 
 #[test]
 fn synthetic_roi_rectangle_is_detected() -> Result<()> {
+    if ci_skip::should_skip_gpu() {
+        return Ok(());
+    }
     let dir = test_dir("roi");
     let video = dir.join("roi.mp4");
     write_test_video(&video, 35, |frame, data, width, height| {

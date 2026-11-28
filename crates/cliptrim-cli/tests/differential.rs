@@ -14,6 +14,8 @@
 //! 揮発キー（実行のたびに変わる値）は比較対象外: `capturedAt`（実体識別の
 //! 取得時刻）と `elapsedMs`（索引の経過時間）。
 
+mod ci_skip;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
@@ -315,6 +317,9 @@ fn real_samples() -> Vec<PathBuf> {
 
 #[test]
 fn probe_合成素材でcsと一致() {
+    if ci_skip::should_skip_dotnet() {
+        return;
+    }
     if ensure_csharp_cli().is_err() {
         eprintln!("SKIP: C# CLI を使えません");
         return;
@@ -335,6 +340,9 @@ fn probe_合成素材でcsと一致() {
 
 #[test]
 fn index_合成素材でcsと一致() {
+    if ci_skip::should_skip_dotnet() {
+        return;
+    }
     if ensure_csharp_cli().is_err() {
         eprintln!("SKIP: C# CLI を使えません");
         return;
@@ -355,6 +363,9 @@ fn index_合成素材でcsと一致() {
 
 #[test]
 fn probe_index_長い日本語・絵文字パスでcsと一致() {
+    if ci_skip::should_skip_dotnet() {
+        return;
+    }
     if ensure_csharp_cli().is_err() {
         eprintln!("SKIP: C# CLI を使えません");
         return;
@@ -384,6 +395,9 @@ fn probe_index_長い日本語・絵文字パスでcsと一致() {
 
 #[test]
 fn probe_index_実素材でcsと一致() {
+    if ci_skip::should_skip_dotnet() {
+        return;
+    }
     let samples = real_samples();
     if samples.is_empty() {
         eprintln!("SKIP: {ENABLE_VARIABLE}=1 ではないか実素材がありません");
@@ -414,6 +428,9 @@ fn probe_index_実素材でcsと一致() {
 
 #[test]
 fn usage_error_引数不正は同じ終了コード() {
+    if ci_skip::should_skip_dotnet() {
+        return;
+    }
     if ensure_csharp_cli().is_err() {
         eprintln!("SKIP: C# CLI を使えません");
         return;
@@ -644,6 +661,9 @@ fn export_verify_case(label: &str, source: &Path, range: &str, extra: &[&str]) -
 
 #[test]
 fn export_verify_fixture_report_matches() {
+    if ci_skip::should_skip_dotnet() {
+        return;
+    }
     if ensure_csharp_cli().is_err() {
         eprintln!("SKIP: C# CLI が使えません");
         return;
@@ -666,6 +686,9 @@ fn export_verify_fixture_report_matches() {
 
 #[test]
 fn export_verify_real_sample_report_matches() {
+    if ci_skip::should_skip_dotnet() {
+        return;
+    }
     let samples = real_samples();
     if samples.is_empty() {
         eprintln!("SKIP: {ENABLE_VARIABLE}=1 ではない、または実素材がありません");
