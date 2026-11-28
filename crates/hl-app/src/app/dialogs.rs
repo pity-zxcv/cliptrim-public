@@ -3,6 +3,33 @@
 use super::*;
 
 impl HlAppView {
+    /// 保存・書き出しダイアログの初期フォルダー（EditList の場所 → 選択中の素材 → 最初の素材 → 作業フォルダー）。
+    pub(super) fn suggested_save_dir(&self) -> PathBuf {
+        if let Some(dir) = self
+            .model
+            .file_path()
+            .and_then(|path| path.parent().map(Path::to_path_buf))
+        {
+            return dir;
+        }
+        if let Some(dir) = self
+            .selected_bin
+            .and_then(|index| self.bin.get(index))
+            .and_then(|meta| meta.path.parent().map(Path::to_path_buf))
+        {
+            return dir;
+        }
+        if let Some(dir) = self
+            .model
+            .source_path(0)
+            .map(|path| resolve_media_path(&self.model.base_dir(), path))
+            .and_then(|path| path.parent().map(Path::to_path_buf))
+        {
+            return dir;
+        }
+        std::env::current_dir().unwrap_or_else(|_| std::env::temp_dir())
+    }
+
     pub(super) fn open_dialog(&mut self, cx: &mut Context<Self>) {
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
