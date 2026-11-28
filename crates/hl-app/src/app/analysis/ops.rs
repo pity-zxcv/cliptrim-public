@@ -1,5 +1,7 @@
 use crate::app::*;
 
+use super::{is_kill_row_event, kill_sort_weight, summarize_kill_events};
+
 impl HlAppView {
     /// 映像素材または音声床の解析を 1 本の worker に直列化して投げる。
     /// 実際の順序は OS の mutex 取得ではなくアプリ側の FIFO で決めるので、
@@ -81,20 +83,35 @@ impl HlAppView {
                     let _ = ticker_tx.send_blocking(WorkEvent::AnalysisProgress {
                         key: ticker_key.clone(),
                         elapsed_seconds: started.elapsed().as_secs_f64(),
+                        progress: f64::NAN,
                     });
                 }
             });
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                media_analysis::analyze_cached(&path, &options, &cache_dir)
-                    .map(|cached: CachedAnalysis| {
-                        Box::new(AnalysisSuccess {
-                            document: cached.document,
-                            cache_path: cached.cache_path,
-                            from_cache: cached.from_cache,
-                            review_store: cached.review_store,
-                        })
+                let progress_tx = tx.clone();
+                let progress_key = key.clone();
+                let progress_started = started;
+                media_analysis::analyze_cached_with_progress(
+                    &path,
+                    &options,
+                    &cache_dir,
+                    Some(&move |progress| {
+                        let _ = progress_tx.send_blocking(WorkEvent::AnalysisProgress {
+                            key: progress_key.clone(),
+                            elapsed_seconds: progress_started.elapsed().as_secs_f64(),
+                            progress,
+                        });
+                    }),
+                )
+                .map(|cached: CachedAnalysis| {
+                    Box::new(AnalysisSuccess {
+                        document: cached.document,
+                        cache_path: cached.cache_path,
+                        from_cache: cached.from_cache,
+                        review_store: cached.review_store,
                     })
-                    .map_err(|e| format!("{e:#}"))
+                })
+                .map_err(|e| format!("{e:#}"))
             }))
             .unwrap_or_else(|_| Err("解析 worker が途中で終了しました".to_string()));
             ticker_stop.store(true, Ordering::Relaxed);
@@ -113,18 +130,9 @@ impl HlAppView {
         self.enqueue_analysis(path, false);
     }
 
-    pub(in crate::app) fn media_paths_equal(&self, a: &str, b: &str) -> bool {
-        let base = self.model.base_dir();
-        same_path(&resolve_path(&base, a), &resolve_path(&base, b))
-    }
-
     pub(in crate::app) fn source_index_for_clip(&self, clip_index: usize) -> Option<usize> {
         let source = self.model.source_of(clip_index)?;
-        (0..self.model.source_count()).find(|index| {
-            self.model
-                .source_path(*index)
-                .is_some_and(|path| self.media_paths_equal(path, &source.path))
-        })
+        self.source_index_for_path(&source.path)
     }
 
     pub(in crate::app) fn clip_matches_source(
@@ -166,26 +174,41 @@ impl HlAppView {
         let Some((entry, key)) = self.analysis_entry_for_source(source_index) else {
             return Vec::new();
         };
-        let mut rows = entry
+        let events = entry
             .document
             .events
             .iter()
-            .filter(|event| media_analysis::is_kill_event(&event.kind))
-            .map(|event| {
-                let occurrence = self.clip_output_for_source_event(source_index, event.time);
-                KillCandidateRow {
-                    source_index,
-                    source_key: key.clone(),
-                    source_time: event.time,
-                    kind: event.kind.clone(),
-                    confidence: event.confidence,
-                    clip_index: occurrence.map(|(clip, _)| clip),
-                    output_time: occurrence.map(|(_, output)| output),
-                    status: entry.review_store.status_for(event.time, &event.kind),
-                    manual: false,
-                }
-            })
+            .filter(|event| is_kill_row_event(event))
             .collect::<Vec<_>>();
+        let mut rows = Vec::new();
+        for summary in summarize_kill_events(&events) {
+            let representative = summary.representative;
+            let occurrence = self.clip_output_for_source_event(source_index, representative.time);
+            let status = summary
+                .events
+                .iter()
+                .map(|event| entry.review_store.status_for(event.time, &event.kind))
+                .find(|status| *status != KillReviewStatus::Unreviewed)
+                .unwrap_or_else(|| {
+                    entry
+                        .review_store
+                        .status_for(representative.time, &representative.kind)
+                });
+            rows.push(KillCandidateRow {
+                source_index,
+                source_key: key.clone(),
+                source_time: representative.time,
+                kind: representative.kind.clone(),
+                confidence: representative.confidence,
+                sort_weight: kill_sort_weight(&summary),
+                own: summary.own,
+                cluster_size: summary.cluster_size,
+                clip_index: occurrence.map(|(clip, _)| clip),
+                output_time: occurrence.map(|(_, output)| output),
+                status,
+                manual: false,
+            });
+        }
         for manual in entry.review_store.manual_candidates() {
             if rows.iter().any(|row| {
                 (row.source_time - manual.time).abs() <= KILL_REVIEW_TIME_TOLERANCE_SECONDS
@@ -199,14 +222,35 @@ impl HlAppView {
                 source_time: manual.time,
                 kind: manual.kind.clone(),
                 confidence: 1.0,
+                sort_weight: 2.0,
+                own: true,
+                cluster_size: 1,
                 clip_index: occurrence.map(|(clip, _)| clip),
                 output_time: occurrence.map(|(_, output)| output),
                 status: manual.status,
                 manual: true,
             });
         }
-        rows.sort_by(|a, b| a.source_time.total_cmp(&b.source_time));
+        rows.sort_by(|a, b| {
+            b.sort_weight
+                .total_cmp(&a.sort_weight)
+                .then(a.source_time.total_cmp(&b.source_time))
+        });
         rows
+    }
+
+    pub(in crate::app) fn filtered_kill_rows(
+        &self,
+        rows: &[KillCandidateRow],
+    ) -> Vec<KillCandidateRow> {
+        rows.iter()
+            .filter(|row| match self.kill_filter {
+                KillCandidateFilter::All => true,
+                KillCandidateFilter::OwnOnly => row.manual || row.own,
+                KillCandidateFilter::Unreviewed => row.status == KillReviewStatus::Unreviewed,
+            })
+            .cloned()
+            .collect()
     }
 
     pub(in crate::app) fn kill_occurrences(&self) -> Vec<KillCandidateRow> {
@@ -228,11 +272,7 @@ impl HlAppView {
 
     pub(in crate::app) fn current_analysis_source_index(&self) -> Option<usize> {
         if let Some(bin) = self.selected_bin.and_then(|i| self.bin.get(i))
-            && let Some(source) = (0..self.model.source_count()).find(|index| {
-                self.model
-                    .source_path(*index)
-                    .is_some_and(|path| self.media_paths_equal(path, &bin.path.to_string_lossy()))
-            })
+            && let Some(source) = self.source_index_for_path(&bin.path.to_string_lossy())
         {
             return Some(source);
         }
@@ -345,7 +385,6 @@ impl HlAppView {
             }
         }
         self.selected_kill = Some(row);
-        self.start_kill_audition();
     }
 
     pub(in crate::app) fn start_kill_audition(&mut self) {
@@ -462,6 +501,9 @@ impl HlAppView {
             source_time,
             kind: MANUAL_KILL_KIND.into(),
             confidence: 1.0,
+            sort_weight: 2.0,
+            own: true,
+            cluster_size: 1,
             clip_index: Some(clip_index),
             output_time: output,
             status: KillReviewStatus::Unreviewed,
@@ -630,30 +672,16 @@ impl HlAppView {
 
     pub(in crate::app) fn audio_output_beats(&self) -> Vec<(f64, bool, f64)> {
         let mut out = Vec::new();
-        for (index, track) in self.model.audio_tracks().iter().enumerate() {
-            let Some(entry) = self.analysis_entry_for_text(&track.path) else {
-                continue;
-            };
-            let Some(audio) = &entry.document.audio else {
-                continue;
-            };
-            let duration = self.audio_effective_duration(index);
-            let start = track.start.seconds();
-            let source_start = track.source_start.seconds();
-            let downbeats = audio
-                .downbeats
-                .iter()
-                .map(|beat| beat.time)
-                .collect::<Vec<_>>();
-            for beat in &audio.beats {
-                if beat.time < source_start || beat.time - source_start > duration {
-                    continue;
-                }
-                let output = start + beat.time - source_start;
-                let downbeat = downbeats
-                    .iter()
-                    .any(|down| (down - beat.time).abs() < 0.012);
-                out.push((output, downbeat, beat.strength));
+        for track in self.model.audio_tracks() {
+            if let Some(audio) = self
+                .analysis_entry_for_text(&track.path)
+                .and_then(|entry| entry.document.audio.as_ref())
+            {
+                out.extend(hl_analysis::audio_track_output_beats(
+                    track,
+                    audio,
+                    self.model.timeline_duration(),
+                ));
             }
         }
         out.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -662,25 +690,28 @@ impl HlAppView {
     }
 
     pub(in crate::app) fn import_analyzed_beats(&mut self) {
-        let beats = self.audio_output_beats();
-        if beats.is_empty() {
+        let imported = self
+            .model
+            .audio_tracks()
+            .iter()
+            .filter_map(|track| {
+                let audio = self
+                    .analysis_entry_for_text(&track.path)?
+                    .document
+                    .audio
+                    .as_ref()?;
+                Some(hl_analysis::audio_track_marker_beats(
+                    track,
+                    audio,
+                    self.model.timeline_duration(),
+                ))
+            })
+            .flatten()
+            .collect::<Vec<_>>();
+        if imported.is_empty() {
             self.notice = "音楽の拍解析がまだありません".into();
             return;
         }
-        let imported = beats
-            .iter()
-            .map(|(time, downbeat, strength)| {
-                (
-                    *time,
-                    if *downbeat {
-                        MarkerKind::Downbeat
-                    } else {
-                        MarkerKind::Snare
-                    },
-                    strength.clamp(0.2, 2.0),
-                )
-            })
-            .collect::<Vec<_>>();
         let count = self.model.import_beat_markers(&imported);
         self.notice = if count > 0 {
             format!("拍をマーカーへ {count} 件取り込みました")
@@ -690,42 +721,55 @@ impl HlAppView {
     }
 
     pub(in crate::app) fn nearest_marker_time(&self, output_time: f64) -> Option<f64> {
-        self.model
-            .markers()
-            .iter()
-            .map(|marker| marker.at.seconds())
-            .min_by(|a, b| {
-                (*a - output_time)
-                    .abs()
-                    .total_cmp(&(*b - output_time).abs())
+        self.model.nearest_marker_time(output_time)
+    }
+
+    pub(in crate::app) fn beat_anchor_for_clip(
+        &self,
+        clip_index: usize,
+        rows: &[KillCandidateRow],
+    ) -> Option<KillCandidateRow> {
+        let clip = self.model.video_clips().get(clip_index)?;
+        let start = clip.source_range.start.seconds();
+        let end = clip.source_range.end_seconds();
+        let matches = |row: &KillCandidateRow| {
+            row.status != KillReviewStatus::Rejected
+                && self.clip_matches_source(clip_index, row.source_index)
+                && start < row.source_time
+                && row.source_time < end
+        };
+        let resolve = |row: &KillCandidateRow| KillCandidateRow {
+            clip_index: Some(clip_index),
+            output_time: self
+                .model
+                .source_time_to_output(clip_index, row.source_time),
+            ..row.clone()
+        };
+        if let Some(row) = self.selected_kill.as_ref()
+            && row.clip_index == Some(clip_index)
+            && matches(row)
+        {
+            return Some(resolve(row));
+        }
+        rows.iter()
+            .filter(|row| matches(row))
+            .max_by(|a, b| {
+                (a.status == KillReviewStatus::Confirmed)
+                    .cmp(&(b.status == KillReviewStatus::Confirmed))
+                    .then(a.sort_weight.total_cmp(&b.sort_weight))
+                    .then(b.source_time.total_cmp(&a.source_time))
             })
+            .map(resolve)
     }
 
     pub(in crate::app) fn kill_for_selected_clip(&self) -> Option<KillCandidateRow> {
-        let selected_clip = self.model.selected_clip()?;
-        if let Some(row) = &self.selected_kill
-            && row.clip_index == Some(selected_clip)
-        {
-            return Some(row.clone());
-        }
-        let mut rows = self
-            .kill_occurrences()
-            .into_iter()
-            .filter(|row| row.clip_index == Some(selected_clip))
-            .collect::<Vec<_>>();
-        rows.sort_by(|a, b| {
-            b.confidence
-                .total_cmp(&a.confidence)
-                .then(a.source_time.total_cmp(&b.source_time))
-        });
-        rows.into_iter().next()
+        let clip_index = self.model.selected_clip()?;
+        let source_index = self.source_index_for_clip(clip_index)?;
+        self.beat_anchor_for_clip(clip_index, &self.kill_rows_for_source(source_index))
     }
 
     pub(in crate::app) fn selected_kill_deviation(&self) -> Option<(f64, f64, f64)> {
-        let row = self
-            .kill_for_selected_clip()
-            .or(self.selected_kill.clone())?;
-        let (_, output) = self.refresh_kill_output(&row)?;
+        let output = self.kill_for_selected_clip()?.output_time?;
         let marker = self.nearest_marker_time(output)?;
         Some((output, marker, (output - marker) * 1000.0))
     }
@@ -756,13 +800,43 @@ impl HlAppView {
                 self.model.seek(result.event_output_time);
                 self.request_preview();
                 self.notice = format!(
-                    "拍に合わせました・ずれ {:+.1}ms → {:+.1}ms・速度 {:.2}x",
-                    result.before_deviation_ms, result.after_deviation_ms, result.speed_scale
+                    "拍に合わせました・ずれ {:+.1}ms → 0.0ms・速度 {:.2}x",
+                    result.before_deviation_ms, result.speed_scale
                 );
             }
             Err(e) => self.notice = format!("拍に合わせられません: {e:#}"),
         }
     }
+    pub(in crate::app) fn align_all_placed_kills_to_nearest_beats(&mut self) {
+        let rows = self.kill_occurrences();
+        let events = (0..self.model.video_clips().len())
+            .filter_map(|index| {
+                let row = self.beat_anchor_for_clip(index, &rows)?;
+                Some((index, row.source_time))
+            })
+            .collect::<Vec<_>>();
+        match self.model.align_clip_events_to_nearest_markers(&events) {
+            Ok(reports) => {
+                let worst = reports
+                    .iter()
+                    .map(|report| report.after_deviation_ms.abs())
+                    .fold(0.0_f64, f64::max);
+                if let Some(anchor) = self.kill_for_selected_clip()
+                    && let Some(output) = anchor.output_time
+                {
+                    self.model.seek(output);
+                }
+                self.request_preview();
+                self.notice = format!(
+                    "{} クリップを拍に合わせました・最大ずれ {:.1}ms",
+                    reports.len(),
+                    worst
+                );
+            }
+            Err(e) => self.notice = format!("一括で拍に合わせられません: {e:#}"),
+        }
+    }
+
     pub(in crate::app) fn apply_highlight_style(&mut self, style_index: usize) {
         let Some(style) = self.style_library.styles.get(style_index).cloned() else {
             return;

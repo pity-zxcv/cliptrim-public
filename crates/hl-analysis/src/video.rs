@@ -50,6 +50,16 @@ pub fn extract_video_frames_with_cancel(
     output_width: u32,
     cancel: &CancelToken,
 ) -> Result<Vec<TimedRgbFrame>> {
+    extract_video_frames_with_cancel_and_progress(path, times_seconds, output_width, cancel, None)
+}
+
+pub fn extract_video_frames_with_cancel_and_progress(
+    path: &Path,
+    times_seconds: &[f64],
+    output_width: u32,
+    cancel: &CancelToken,
+    progress: Option<&dyn Fn(f64)>,
+) -> Result<Vec<TimedRgbFrame>> {
     check_cancel(cancel)?;
     if times_seconds.is_empty() {
         return Ok(Vec::new());
@@ -95,6 +105,7 @@ pub fn extract_video_frames_with_cancel(
     let mut drain_started = false;
     let mut drained = false;
     let mut idle_guard = 0usize;
+    let mut last_reported = usize::MAX;
     let target_context = FrameTargetContext {
         input: &input,
         scaler: &scaler,
@@ -162,6 +173,12 @@ pub fn extract_video_frames_with_cancel(
             &timestamp_to_decode,
             &mut decoded,
         )?;
+        if let Some(progress) = progress
+            && decoded.len() != last_reported
+        {
+            last_reported = decoded.len();
+            progress(decoded.len() as f64 / target_indices.len().max(1) as f64);
+        }
         if decoded.contains_key(&max_target) && decoded.len() == target_indices.len() {
             break;
         }
@@ -176,6 +193,9 @@ pub fn extract_video_frames_with_cancel(
         if !made_progress && next_decode >= input.frame_count && drained {
             break;
         }
+    }
+    if let Some(progress) = progress {
+        progress(decoded.len() as f64 / target_indices.len().max(1) as f64);
     }
     if decoded.len() != target_indices.len() {
         let missing: Vec<usize> = target_indices

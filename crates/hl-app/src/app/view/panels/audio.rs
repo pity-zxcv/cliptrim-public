@@ -98,6 +98,43 @@ impl HlAppView {
                     }
                 },
             ))
+            .child(
+                h_flex()
+                    .gap(px(4.))
+                    .child(self.mini_button(
+                        "audio-start-input",
+                        "開始を数値入力",
+                        true,
+                        cx,
+                        move |this, window, cx| {
+                            this.focus.focus(window, cx);
+                            this.numeric_input = Some(NumericInput {
+                                target: NumericInputTarget::AudioStart(index),
+                                text: String::new(),
+                            });
+                            cx.notify();
+                        },
+                    ))
+                    .child(
+                        div()
+                            .text_size(theme::T12)
+                            .font_family(theme::MONO)
+                            .text_color(if self.numeric_input.is_some() {
+                                p.label
+                            } else {
+                                p.label_3
+                            })
+                            .child(
+                                self.numeric_input
+                                    .as_ref()
+                                    .filter(|input| {
+                                        input.target == NumericInputTarget::AudioStart(index)
+                                    })
+                                    .map(|input| format!("入力中 {}_", input.text))
+                                    .unwrap_or_else(|| "Enter で確定・Esc で取消".to_string()),
+                            ),
+                    ),
+            )
             .child(self.stepper_row(
                 "audio-source",
                 "ソース",

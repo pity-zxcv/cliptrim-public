@@ -1,5 +1,22 @@
 use std::path::PathBuf;
 
+pub(in crate::app) fn merge_scan_paths(groups: Vec<Vec<PathBuf>>) -> Vec<PathBuf> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for paths in groups {
+        for path in paths {
+            let key = path
+                .to_string_lossy()
+                .replace('/', "\\")
+                .to_ascii_lowercase();
+            if seen.insert(key) {
+                out.push(path);
+            }
+        }
+    }
+    out
+}
+
 pub(in crate::app) fn split_scan_page(
     mut paths: Vec<PathBuf>,
     page_size: usize,
@@ -30,6 +47,25 @@ pub(in crate::app) fn should_select_probe_result(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn merge_scan_paths_preserves_order_and_drops_duplicate_folder_entries() {
+        let merged = merge_scan_paths(vec![
+            vec![PathBuf::from("D:/obs/a.mp4"), PathBuf::from("D:/obs/b.mp4")],
+            vec![
+                PathBuf::from("D:\\obs\\A.mp4"),
+                PathBuf::from("D:\\obs\\c.mp4"),
+            ],
+        ]);
+        assert_eq!(
+            merged,
+            vec![
+                PathBuf::from("D:/obs/a.mp4"),
+                PathBuf::from("D:/obs/b.mp4"),
+                PathBuf::from("D:\\obs\\c.mp4"),
+            ]
+        );
+    }
 
     #[test]
     fn scan_pages_keep_first_twelve_initial_and_remainder_for_more() {

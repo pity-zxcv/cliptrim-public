@@ -14,7 +14,7 @@ pub const TIME_RATE: i64 = 1_000_000;
 pub const MIN_SPEED: f64 = 0.05;
 pub const MAX_SPEED: f64 = 10.0;
 const BEAT_DUPLICATE_SECONDS: f64 = 0.025;
-const EVENT_CONTAINMENT_TOLERANCE_SECONDS: f64 = 1.0e-7;
+const EVENT_CONTAINMENT_TOLERANCE_SECONDS: f64 = 1.0 / TIME_RATE as f64;
 
 pub fn rational_time(seconds: f64) -> RationalTime {
     RationalTime::new((seconds * TIME_RATE as f64).round() as i64, TIME_RATE)
@@ -132,7 +132,11 @@ pub fn source_time_to_output(edit: &EditList, clip_index: usize, source_time: f6
         return None;
     }
     let local_output = clip.time_map.invert(rel.max(0.0));
-    Some(clip_start_times(edit).get(clip_index).copied()? + local_output)
+    let clip_start: f64 = track.clips[..clip_index]
+        .iter()
+        .map(clip_output_duration)
+        .sum();
+    Some(clip_start + local_output)
 }
 
 fn next_number<'a>(ids: impl Iterator<Item = &'a str>, prefix: &str) -> u32 {
@@ -254,11 +258,11 @@ pub fn create_clip_for_event(
                 path: path.replace('\\', "/"),
             }),
     };
+    let event_output_time =
+        timeline_duration(edit) + (event_time - clip.source_range.start.seconds()).max(0.0);
     let track = video_track_mut(edit)?;
     track.clips.push(clip);
     let clip_index = track.clips.len() - 1;
-    let event_output_time = source_time_to_output(edit, clip_index, event_time)
-        .ok_or(EditOperationError::ClipTooShort)?;
     Ok(EventClipPlacement {
         clip_index,
         clip_id,
@@ -357,7 +361,7 @@ pub fn align_clip_event_to_output_time(
         .iter()
         .find(|track| track.kind == TrackKind::Video)
         .ok_or(EditOperationError::MissingVideoTrack)?;
-    let Some(clip) = track.clips.get(clip_index).cloned() else {
+    let Some(mut clip) = track.clips.get(clip_index).cloned() else {
         return Err(EditOperationError::InvalidInput(format!(
             "clip index {clip_index} is out of range"
         )));
@@ -373,6 +377,15 @@ pub fn align_clip_event_to_output_time(
         .get(clip_index)
         .copied()
         .unwrap_or(0.0);
+    if clip.time_map.keyframes.is_empty()
+        || clip
+            .time_map
+            .keyframes
+            .iter()
+            .any(|key| !key.speed.is_finite() || key.speed <= 0.0)
+    {
+        return Err(EditOperationError::Alignment("invalid speed curve".into()));
+    }
     let current_pre_output = clip.time_map.invert(rel);
     if current_pre_output <= 1.0e-6 {
         return Err(EditOperationError::Alignment(
@@ -385,7 +398,9 @@ pub fn align_clip_event_to_output_time(
             "target beat is before the clip start, so timeMap scaling cannot align it".into(),
         ));
     }
-    let scale = current_pre_output / desired_pre_output;
+    // At fixed output time the integrated source duration scales with every
+    // key's speed. The inverse map is not proportional on an eased curve.
+    let scale = rel / clip.time_map.map_output_time(desired_pre_output);
     if !scale.is_finite() || scale <= 0.0 {
         return Err(EditOperationError::Alignment(
             "speed scale could not be calculated".into(),
@@ -413,26 +428,21 @@ pub fn align_clip_event_to_output_time(
     }
     let current_output = clip_start + current_pre_output;
     let before_ms = (current_output - target_output_time) * 1000.0;
-    let track = video_track_mut(edit)?;
-    let clip = &mut track.clips[clip_index];
     for key in &mut clip.time_map.keyframes {
         key.speed = (key.speed * scale).clamp(MIN_SPEED, MAX_SPEED);
     }
-    let clip = edit
-        .tracks
-        .iter()
-        .find(|track| track.kind == TrackKind::Video)
-        .and_then(|track| track.clips.get(clip_index))
-        .ok_or(EditOperationError::MissingVideoTrack)?;
-    let output_duration = clip_output_duration(clip);
-    let after_output = clip_start_times(edit)
-        .get(clip_index)
-        .copied()
-        .unwrap_or(0.0)
-        + clip.time_map.invert(rel);
+    let output_duration = clip_output_duration(&clip);
+    let after_output = clip_start + clip.time_map.invert(rel);
+    let after_deviation_ms = (after_output - target_output_time) * 1000.0;
+    if !after_deviation_ms.is_finite() || after_deviation_ms.abs() >= 0.05 {
+        return Err(EditOperationError::Alignment(format!(
+            "event is still {after_deviation_ms:+.1}ms from the beat"
+        )));
+    }
+    video_track_mut(edit)?.clips[clip_index] = clip;
     Ok(EventAlignmentResult {
         before_deviation_ms: before_ms,
-        after_deviation_ms: (after_output - target_output_time) * 1000.0,
+        after_deviation_ms,
         speed_scale: scale,
         event_output_time: after_output,
         target_output_time,
@@ -523,6 +533,19 @@ mod tests {
         assert!(!reused.created_clip);
         assert_eq!(reused.clip_id, created.clip_id);
         assert_eq!(edit.tracks[0].clips.len(), 1);
+    }
+
+    #[test]
+    fn zero_pre_roll_handles_rounding_at_the_event_boundary() {
+        let mut edit = edit();
+        let event = 5.000_000_6;
+        let placed =
+            create_clip_for_event(&mut edit, "src-1", event, 0.0, 2.0, None, false).unwrap();
+        assert_eq!(placed.event_output_time, 0.0);
+        assert_eq!(
+            source_time_to_output(&edit, placed.clip_index, event),
+            Some(0.0)
+        );
     }
 
     #[test]

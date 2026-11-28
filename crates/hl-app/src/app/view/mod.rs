@@ -19,7 +19,7 @@ impl HlAppView {
             )
             .child(
                 div()
-                    .h(px(TIMELINE_H))
+                    .h(px(ui::timeline_layout(self.marker_lane_expanded).timeline_h))
                     .flex_shrink_0()
                     .child(self.render_timeline(cx)),
             )

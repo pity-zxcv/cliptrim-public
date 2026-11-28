@@ -36,8 +36,27 @@ impl HlAppView {
         out
     }
 
-    pub(in crate::app) fn analysis_paint_points(&self) -> Vec<AnalysisPointPaint> {
+    fn analysis_paint_points(&self, kills: &[KillCandidateRow]) -> Vec<AnalysisPointPaint> {
         let mut points = Vec::new();
+        for row in kills {
+            let Some(output) = row.output_time else {
+                continue;
+            };
+            let selected = self.selected_kill.as_ref().is_some_and(|selected| {
+                selected.source_index == row.source_index
+                    && selected.clip_index == row.clip_index
+                    && (selected.source_time - row.source_time).abs() < 0.02
+            });
+            points.push(AnalysisPointPaint {
+                time: output,
+                kind: if row.own {
+                    AnalysisPointKind::OwnKill
+                } else {
+                    AnalysisPointKind::Kill
+                },
+                selected,
+            });
+        }
         for clip_index in 0..self.model.video_clips().len() {
             let Some(source_index) = self.source_index_for_clip(clip_index) else {
                 continue;
@@ -45,28 +64,6 @@ impl HlAppView {
             let Some((entry, _)) = self.analysis_entry_for_source(source_index) else {
                 continue;
             };
-            for event in &entry.document.events {
-                if !media_analysis::is_kill_event(&event.kind) {
-                    continue;
-                }
-                let Some(output) = self.model.source_time_to_output(clip_index, event.time) else {
-                    continue;
-                };
-                let selected = self.selected_kill.as_ref().is_some_and(|row| {
-                    row.source_index == source_index
-                        && row.clip_index == Some(clip_index)
-                        && (row.source_time - event.time).abs() < 0.02
-                });
-                points.push(AnalysisPointPaint {
-                    time: output,
-                    kind: if event.kind == "ownKillCandidate" {
-                        AnalysisPointKind::OwnKill
-                    } else {
-                        AnalysisPointKind::Kill
-                    },
-                    selected,
-                });
-            }
             if let Some(video) = &entry.document.video {
                 for scene in &video.scene_changes {
                     if let Some(output) = self.model.source_time_to_output(clip_index, scene.time) {
@@ -177,7 +174,25 @@ impl HlAppView {
             })
             .collect();
         let onsets = self.audio_output_onsets();
-        let analysis_points = self.analysis_paint_points();
+        let kills = self.kill_occurrences();
+        let analysis_points = self.analysis_paint_points(&kills);
+        let focus_time = self
+            .model
+            .selected_clip()
+            .and_then(|index| self.beat_anchor_for_clip(index, &kills))
+            .and_then(|row| row.output_time)
+            .unwrap_or_else(|| self.model.playhead());
+        let nearest_marker = self
+            .model
+            .markers()
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| {
+                (a.at.seconds() - focus_time)
+                    .abs()
+                    .total_cmp(&(b.at.seconds() - focus_time).abs())
+            })
+            .map(|(index, _)| index);
         let markers = self
             .model
             .markers()
@@ -190,6 +205,7 @@ impl HlAppView {
                     time: marker.at.seconds(),
                     kind: marker.kind,
                     selected: self.model.marker_selected(index),
+                    nearest: nearest_marker == Some(index),
                     deviation_ms: deviation,
                     deviation_level: deviation
                         .map(|ms| marker_deviation_level(ms, self.model.output_fps())),
@@ -197,6 +213,7 @@ impl HlAppView {
             })
             .collect();
         TimelinePaint {
+            layout: ui::timeline_layout(self.marker_lane_expanded),
             duration: self.model.timeline_duration(),
             view_start: self.model.view_start(),
             view_len: self.model.view_len(),
@@ -214,6 +231,7 @@ impl HlAppView {
         let spans = self.model.clip_spans();
         self.ensure_visible_waveform_chunks(&spans);
         let data = self.timeline_paint_data(&spans);
+        let layout = data.layout;
         let label_data = data.clips.clone();
         let view_start = self.model.view_start();
         let view_len = self.model.view_len();
@@ -277,7 +295,7 @@ impl HlAppView {
         let marker_label = div()
             .absolute()
             .left(px(12.))
-            .top(px(MARKER_Y + 5.0))
+            .top(px(layout.marker_y + 5.0))
             .text_size(theme::T12)
             .text_color(p.label_3)
             .child("オンセット / マーカー")
@@ -285,7 +303,7 @@ impl HlAppView {
         let analysis_label = div()
             .absolute()
             .left(px(12.))
-            .top(px(ui::ANALYSIS_Y + 5.0))
+            .top(px(layout.analysis_y + 5.0))
             .text_size(theme::T12)
             .text_color(p.label_3)
             .child("キル / シーン")
@@ -293,7 +311,7 @@ impl HlAppView {
         let beat_label = div()
             .absolute()
             .left(px(12.))
-            .top(px(ui::BEAT_Y + 5.0))
+            .top(px(layout.beat_y + 5.0))
             .text_size(theme::T12)
             .text_color(p.label_3)
             .child("ビート / オンセット")
@@ -346,6 +364,20 @@ impl HlAppView {
                 |this, _, cx| {
                     this.model.split_clip_at(this.model.playhead());
                     this.request_preview();
+                    cx.notify();
+                },
+            ))
+            .child(self.mini_button(
+                "marker-lane-expand",
+                if self.marker_lane_expanded {
+                    "マーカー縮小"
+                } else {
+                    "マーカー拡大"
+                },
+                true,
+                cx,
+                |this, _, cx| {
+                    this.marker_lane_expanded = !this.marker_lane_expanded;
                     cx.notify();
                 },
             ))

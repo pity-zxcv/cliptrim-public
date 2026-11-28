@@ -15,7 +15,9 @@ impl HlAppView {
         let Some(meta) = self.bin.get(bin_index).cloned() else {
             return;
         };
-        let source = self.model.add_source(meta.clone());
+        let Some(source) = self.source_index_for_path(&meta.path.to_string_lossy()) else {
+            return;
+        };
         match self.model.add_clip_from_source(source, 0.0, None) {
             Ok(index) => {
                 self.notice = "クリップを追加しました".into();

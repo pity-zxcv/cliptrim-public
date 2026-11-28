@@ -38,14 +38,19 @@ impl HlAppView {
         y: f32,
         w: f32,
     ) -> Option<KillCandidateRow> {
-        if !(ANALYSIS_Y..ANALYSIS_Y + ANALYSIS_H).contains(&y) {
+        let layout = ui::timeline_layout(self.marker_lane_expanded);
+        if !(layout.analysis_y..layout.analysis_y + layout.analysis_h).contains(&y) {
             return None;
         }
-        self.kill_occurrences().into_iter().find_map(|row| {
-            let output = row.output_time?;
-            let mx = self.x_of_timeline(output, w);
-            ((x - mx).abs() <= 7.0).then_some(row)
-        })
+        self.kill_occurrences()
+            .into_iter()
+            .filter_map(|row| {
+                let output = row.output_time?;
+                let distance = (x - self.x_of_timeline(output, w)).abs();
+                (distance <= 7.0).then_some((row, distance))
+            })
+            .min_by(|(_, a), (_, b)| a.total_cmp(b))
+            .map(|(row, _)| row)
     }
 
     pub(in crate::app) fn hit_audio(
@@ -76,17 +81,21 @@ impl HlAppView {
     }
 
     pub(in crate::app) fn hit_marker(&self, x: f32, y: f32, w: f32) -> Option<usize> {
-        if !(MARKER_Y..MARKER_Y + MARKER_H).contains(&y) {
+        let layout = ui::timeline_layout(self.marker_lane_expanded);
+        if !(layout.marker_y..layout.marker_y + layout.marker_h).contains(&y) {
             return None;
         }
         self.model
             .markers()
             .iter()
             .enumerate()
-            .find_map(|(index, marker)| {
+            .map(|(index, marker)| {
                 let mx = self.x_of_timeline(marker.at.seconds(), w);
-                ((x - mx).abs() <= 7.0).then_some(index)
+                (index, (x - mx).abs())
             })
+            .filter(|(_, distance)| *distance <= 7.0)
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(index, _)| index)
     }
 
     pub(in crate::app) fn on_timeline_down(
@@ -104,7 +113,7 @@ impl HlAppView {
         self.drag_undo.begin_drag();
         self.speed_focus = false;
         self.selected_speed_key = None;
-        if y >= SCROLL_Y {
+        if y >= ui::timeline_layout(self.marker_lane_expanded).scroll_y {
             let d = self.model.timeline_duration();
             let abs = (x as f64 / w.max(1.0) as f64) * d;
             let inside = abs >= self.model.view_start()
@@ -408,17 +417,61 @@ impl HlAppView {
         cx: &mut Context<Self>,
     ) {
         let k = &ev.keystroke;
+        if self.numeric_input.is_some() {
+            let mut finish = false;
+            let mut cancel = false;
+            match k.key.as_str() {
+                "enter" => finish = true,
+                "escape" => cancel = true,
+                "backspace" => {
+                    if let Some(input) = &mut self.numeric_input {
+                        input.text.pop();
+                    }
+                }
+                key if key.len() == 1 && (key.as_bytes()[0].is_ascii_digit() || key == ".") => {
+                    if let Some(input) = &mut self.numeric_input
+                        && (key != "." || !input.text.contains('.'))
+                    {
+                        input.text.push_str(key);
+                    }
+                }
+                _ => {}
+            }
+            if cancel {
+                self.numeric_input = None;
+            } else if finish && let Some(input) = self.numeric_input.take() {
+                match input.text.parse::<f64>() {
+                    Ok(value) if value.is_finite() => {
+                        match input.target {
+                            NumericInputTarget::AudioStart(index) => {
+                                self.model.move_audio_track(index, value);
+                            }
+                        }
+                        self.request_preview();
+                    }
+                    _ => {
+                        self.notice = "開始位置を数字で入れてください".into();
+                        self.numeric_input = Some(input);
+                    }
+                }
+            }
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         if k.modifiers.control {
             match k.key.as_str() {
                 "s" => self.save_current(cx),
                 "z" if !k.modifiers.shift => {
                     self.model.undo();
+                    self.synchronize_bin_with_model();
                     self.preview_key = None;
                     self.preview_queue.invalidate_completed();
                     self.request_preview();
                 }
                 "y" | "z" => {
                     self.model.redo();
+                    self.synchronize_bin_with_model();
                     self.preview_key = None;
                     self.preview_queue.invalidate_completed();
                     self.request_preview();
