@@ -387,6 +387,11 @@ impl RealBackend {
             verify_queue: (Mutex::new(VecDeque::new()), Condvar::new()),
             settings_dirty: AtomicBool::new(false),
         });
+        if shared.ledger.load_problem().is_some() {
+            shared.emit(BackendEvent::Notice {
+                message: "保存履歴を読めませんでした・履歴は書き込みません".to_string(),
+            });
+        }
         // 学習は Shared ができてから（記録係の索引の作り方が Shared のキャッシュを使う）。
         if let Some(l) = build_learning(&paths, &settings, &shared) {
             let _ = shared.learning.set(l);
@@ -656,16 +661,22 @@ impl Backend for RealBackend {
     }
 
     fn dismiss_attention(&self, path: &Path, at: MediaTime) {
-        let updated = self.s.ledger.update(path, |r| {
+        match self.s.ledger.update(path, |r| {
             let tb = TimeBase::new(r.time_base.0, r.time_base.1).unwrap_or(TimeBase::SECONDS);
             for a in r.attention.iter_mut() {
                 if (tb.to_seconds(a.at) - at.seconds()).abs() < 1e-3 {
                     a.dismissed = true;
                 }
             }
-        });
-        if updated.is_some() {
-            self.s.emit(BackendEvent::RecordingsChanged);
+        }) {
+            Ok(Some(_)) => self.s.emit(BackendEvent::RecordingsChanged),
+            Ok(None) => {}
+            Err(error) => {
+                eprintln!("保存履歴を書けませんでした: {error}");
+                self.s.emit(BackendEvent::Notice {
+                    message: "保存履歴を書けませんでした".to_string(),
+                });
+            }
         }
     }
 

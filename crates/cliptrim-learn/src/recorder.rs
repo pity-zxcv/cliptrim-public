@@ -265,11 +265,6 @@ impl LearningRecorder {
             return;
         }
 
-        if self.is_training_excluded(&plan.source) {
-            self.write_owned("record commit: 学習の記録対象外のため学習例を作りません");
-            return;
-        }
-
         let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
             let ranges = kept_ranges_of(plan);
             if ranges.is_empty() {
@@ -279,13 +274,31 @@ impl LearningRecorder {
             if ranges.len() >= 2 {
                 // 範囲が 2 つ以上の保存は学習例にしない（ui-spec v4 の規則）。
                 // 癖の違う録画を平均して学ぶと普通の録画の提案が悪くなるため。
+                // 以前 1 範囲で作った例や、修正前に残った例も学習入力から外す。
                 self.examples.set_source_excluded_reason(
                     &LearningSignalCache::key_of(&plan.source),
                     Some(ExclusionReason::MultipleRanges),
                 );
+                if let Err(error) = self.examples.update(&plan.source.sha256, &|current| {
+                    current.and_then(|c| {
+                        (!c.excluded_from_training).then(|| LearningExample {
+                            excluded_from_training: true,
+                            ..c.clone()
+                        })
+                    })
+                }) {
+                    self.write_owned(&format!(
+                        "record commit: existing example exclusion failed: {error}"
+                    ));
+                }
                 self.write_owned(
                     "record commit: 範囲が 2 つ以上のため学習例にしません（MultipleRanges）",
                 );
+                return;
+            }
+
+            if self.is_training_excluded(&plan.source) {
+                self.write_owned("record commit: 学習の記録対象外のため学習例を作りません");
                 return;
             }
 
@@ -363,7 +376,7 @@ impl LearningRecorder {
     /// その録画の学習例が学習に使える状態か。
     pub fn is_trainable(&self, source_sha256: &str) -> bool {
         match self.examples.try_load(source_sha256) {
-            Some(example) => example.is_trainable() && self.features.exists(source_sha256),
+            Some(example) => example.is_training_input() && self.features.exists(source_sha256),
             None => false,
         }
     }

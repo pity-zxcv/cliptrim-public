@@ -185,7 +185,8 @@ impl LearningTrainer {
     /// 学習の中身。`Ok` は入力の印、`Err` は train_once が返す値（キャンセル・失敗=false）。
     fn train_core(&self, is_cancelled: &dyn Fn() -> bool) -> Result<String, bool> {
         let all = self.examples.load_all();
-        let examples: Vec<&LearningExample> = all.iter().filter(|e| e.is_trainable()).collect();
+        let examples: Vec<&LearningExample> =
+            all.iter().filter(|e| e.is_training_input()).collect();
         if examples.len() < MINIMUM_EXAMPLES {
             self.write(&format!(
                 "train: 学習例が {} 本（最低 {} 本）なので学習しません",

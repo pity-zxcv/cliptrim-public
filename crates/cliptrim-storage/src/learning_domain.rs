@@ -26,8 +26,21 @@ impl LearningExample {
     pub const SCHEMA_VERSION: i32 = 1;
 
     /// 学習に使えるか（除外されておらず、保存できた範囲が 1 つ以上ある）。
+    /// C# 版と同じ判定。範囲数の製品ルールは `is_training_input` で別に見る。
     pub fn is_trainable(&self) -> bool {
         !self.excluded_from_training && !self.kept_ranges.is_empty()
+    }
+
+    /// 保存に成功した範囲が 2 つ以上あるか（ui-spec v4 の範囲ルール）。
+    pub fn has_multiple_ranges(&self) -> bool {
+        self.kept_ranges.len() > 1
+    }
+
+    /// 実際に学習・提案の入力へ入れてよいか。
+    /// 旧形式の複数範囲例は `is_trainable` を満たすことがあるため、製品ルール
+    /// （範囲が 2 つ以上の録画は学習に使わない）をここで適用する。
+    pub fn is_training_input(&self) -> bool {
+        self.is_trainable() && !self.has_multiple_ranges()
     }
 
     /// 保存できた範囲の合計秒（映像 time_base 15360 固定換算、C# `KeptSeconds`）。

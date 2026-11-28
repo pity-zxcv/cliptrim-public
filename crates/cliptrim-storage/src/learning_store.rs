@@ -185,11 +185,15 @@ impl LearningExampleStore {
         let _lock = self.gate.lock().unwrap();
         let mut set = self.load_exclusions();
         let changed = match reason {
-            Some(r) => {
-                let inserted = !set.contains(source_key);
-                set.insert(source_key.to_string(), r);
-                inserted
-            }
+            Some(r) => match set.reason(source_key) {
+                // 手動除外は利用者の意思なので、複数範囲の自動除外で理由を上書きしない。
+                Some(ExclusionReason::Manual) if r == ExclusionReason::MultipleRanges => false,
+                Some(existing) if existing == r => false,
+                _ => {
+                    set.insert(source_key.to_string(), r);
+                    true
+                }
+            },
             None => set.remove(source_key),
         };
         if changed {
