@@ -34,9 +34,9 @@ fn main() -> Result<()> {
         let analysis = analyze_media(
             &media_path,
             &AnalyzeOptions {
-                sample_fps: 1.0,
+                sample_fps: 4.0,
                 max_duration_seconds: Some(180.0),
-                sample_width: 320,
+                sample_width: 480,
                 evidence_dir: None,
                 source_type: Some("replayPov".into()),
             },
