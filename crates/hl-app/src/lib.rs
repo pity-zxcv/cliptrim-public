@@ -8,6 +8,7 @@ pub mod app;
 pub mod frame;
 pub mod kill_review;
 pub mod media;
+pub mod media_key;
 pub mod model;
 pub mod preview_audio;
 pub(crate) mod qpc;

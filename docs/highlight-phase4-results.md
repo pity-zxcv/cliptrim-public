@@ -405,3 +405,23 @@ encode-only の 2 回目は起動・finalize を含む total elapsed で数%の 
 - 実アプリ証拠: `%LOCALAPPDATA%\ClipTrim-dev-artifacts\hl-s1-review\analysis-review.png`（`evidence-editlist.json`、cache 付き 20 件の候補一覧。状態・配置が文字で見える）。
 - 回帰試験: `hl-app` 単体 20 件と `model_tests` 19 件を含む workspace test が通過。追加した試験は、出力時刻→素材時刻、結合クリップ範囲、未配置/配置済み試聴 EditList、5 秒クラスタ、状態遷移、sidecar 保存/破損 fail-open を覆う。
 - 検証: `powershell -File tools/rust-check.ps1` が build / clippy / fmt / deslop / test まで完走し、`OK: build / clippy / fmt / deslop / test all passed` で終了した。
+
+## 2026-11-28: astra レビュー上位 2・5・6・7・8（hl-t2）
+
+- **未保存編集の保護**: 新規作成・別 EditList を開く操作とウィンドウ close を同じ確認経路に寄せ、dirty なら「保存して続ける / 破棄して続ける / キャンセル」を出す。保存に失敗した場合も Save As を取消した場合も遷移せず、現在のモデルと `file_path` を保つ。保存成功後だけ新規作成・open dialog・close へ進む。`EditorModel` は最後に開いた/保存した EditList を保持し、Undo が保存済み状態へ戻ったときは dirty を落とす。
+- **EditList 保存の排他一時ファイル**: 固定 `.tmp` をやめ、`<name>.<pid>.<uuid>.tmp` を `create_new` で排他生成し、書き込みと flush 後に Windows `MoveFileExW`（replace あり）で確定する。置換失敗時は自分の一時ファイルだけを回収する。事前に置いた壊れた `editlist.json.tmp` は読まず、2 並列保存後も対象はどちらか一方の完全な JSON になる。
+- **波形・拍の素材実体キー**: 解決済みパスを lexical normalize し、サイズと更新時刻を含む `media_key` で waveform・audio bed・解析結果を引く。同じ実体の `./sub/../media.wav` のような表記は同じキーになり、A/B プロジェクトの同名 `music.wav` は別キーになる。波形 chunk と audio bed 完了には job id を付け、現在の active job と一致しない遅延完了は破棄する。表示側はプロジェクトごとの resolved-path→entity-key 対応を使うので、描画 frame ごとに disk metadata を読まない。
+- **ドラッグ Undo**: マーカー・音声・クリップ端・speed key の押下では Undo を取らず、`DragUndoRecorder` がドラッグ中の最初の mutation 直前に 1 回だけ記録する。選択だけのクリックで redo を消さず、100 movement event も 1 Undo にまとまる。
+- **タイムライン layout**: `clip_spans` が前方累積で全クリップの start/duration を 1 走査で返し、描画データ作成と可視 waveform 要求は同じ span 配列を共有する。hit test と clip reorder も累積配列を使う。`TimeMap::invert` はキーなし/定速 1 キーを直接除算し、従来の 90 回二分探索と毎回の key clone/sort を避ける。
+
+回帰試験: `hl-editlist` の定速 inverse 完全一致、`hl-app` の媒体キー（同一実体の相対表記共有・A/B 同名と内容変更で別キー）、stale waveform job 破棄、排他 temp と 2 並列保存、保存失敗時の dirty/path 保持、保存済み状態への Undo、選択だけの drag で redo 不変、100 移動で Undo 1 回、累積 span と従来 per-clip span の一致。
+
+### 100 クリップ layout 測定
+
+`crates/hl-app/examples/measure_timeline_layout.rs` を実行。従来経路は paint-data pass と visible-waveform pass の 2 pass で、各 `clip_span` が前方尺を再集計し、逆写像 90 回二分探索を再現した。after は 1 回の累積走査と定速直接除算。生 JSON: `%LOCALAPPDATA%\ClipTrim-dev-artifacts\highlight-astra-rank8-timeline.json`。
+
+| 指標 | before | after |
+|---|---:|---:|
+| 100 clips layout p95 | 53.961700 ms | 0.064200 ms |
+| 逆写像呼出回数（paint + waveform の 1 frame 相当） | 10,100 | 100 |
+| 全 clip boundary 最大差 | 0 s | 0 s |
