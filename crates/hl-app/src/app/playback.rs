@@ -10,9 +10,11 @@ use hl_render::preview_playback::{
 
 use crate::preview_audio::{AudioClockAnchor, PlaybackSyncControl, PreviewAudioPlayer};
 
-use super::{PlaybackFramePayload, WorkEvent};
-/// Shared estimate of the GPUI handoff-to-present delay. The audio callback
-/// applies it as a gradually ramped delay; the UI writes it from frame callbacks.
+use super::WorkEvent;
+use super::playback_ring::{
+    PLAYBACK_RING_AHEAD_FRAMES, PLAYBACK_RING_CAPACITY, PlaybackFrameRing, PlaybackRingFrame,
+};
+
 pub(crate) struct PlaybackWorkerParams {
     pub(crate) edit_json: String,
     pub(crate) base: PathBuf,
@@ -22,6 +24,7 @@ pub(crate) struct PlaybackWorkerParams {
     pub(crate) generation: u64,
     pub(crate) stop: Arc<AtomicBool>,
     pub(crate) sync_control: Arc<PlaybackSyncControl>,
+    pub(crate) ring: Arc<PlaybackFrameRing>,
     pub(crate) tx: async_channel::Sender<WorkEvent>,
     pub(crate) av_sync_log_path: Option<PathBuf>,
 }
@@ -39,14 +42,14 @@ fn audio_clock_anchor(player: &Option<PreviewAudioPlayer>) -> Option<AudioClockA
     player.as_ref()?.clock_anchor()
 }
 
-fn deliver_playback_frame(
+fn insert_playback_frame(
     frame: PlaybackPreviewFrame,
     fps: f64,
     skipped_frames: usize,
     produced_times: &mut std::collections::VecDeque<Instant>,
     generation: u64,
+    ring: &Arc<PlaybackFrameRing>,
     tx: &async_channel::Sender<WorkEvent>,
-    audio_clock: Option<AudioClockAnchor>,
 ) -> bool {
     let now = Instant::now();
     produced_times.push_back(now);
@@ -68,20 +71,49 @@ fn deliver_playback_frame(
     } else {
         fps
     };
-    let payload = PlaybackFramePayload {
-        timeline_frame: frame.timeline_frame,
-        output_time: frame.timeline_frame as f64 / fps,
-        frame: frame.frame,
-        effective_fps,
-        skipped_frames,
-        emitted_qpc_ticks: crate::qpc::now_ticks(),
-        audio_clock,
+    let timeline_frame = frame.timeline_frame;
+    let output_time = timeline_frame as f64 / fps;
+    let Some(image) = super::preview_render_image(frame.frame) else {
+        return true;
     };
-    tx.send_blocking(WorkEvent::PlaybackFrame {
-        generation,
-        result: Ok(payload),
-    })
-    .is_ok()
+    ring.insert(PlaybackRingFrame {
+        timeline_frame,
+        output_time,
+        image,
+    });
+    ring.set_rates(effective_fps, skipped_frames);
+    record_playback_stats(timeline_frame, output_time, effective_fps, skipped_frames);
+    if ring.mark_wake_sent() {
+        return tx
+            .send_blocking(WorkEvent::PlaybackRingReady { generation })
+            .is_ok();
+    }
+    true
+}
+
+fn record_playback_stats(
+    timeline_frame: usize,
+    output_time: f64,
+    effective_fps: f64,
+    skipped_frames: usize,
+) {
+    if !timeline_frame.is_multiple_of(30) {
+        return;
+    }
+    let Ok(path) = std::env::var("HL_PLAYBACK_STATS") else {
+        return;
+    };
+    let line = format!(
+        "frame={timeline_frame},time={output_time:.3},fps={effective_fps:.3},skipped={skipped_frames}\n"
+    );
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        use std::io::Write;
+        let _ = file.write_all(line.as_bytes());
+    }
 }
 
 pub(super) fn write_av_sync_log(
@@ -139,6 +171,7 @@ pub(crate) fn run_playback_worker(params: &PlaybackWorkerParams) -> anyhow::Resu
         generation,
         stop,
         sync_control,
+        ring,
         tx,
         av_sync_log_path,
     } = params;
@@ -182,29 +215,34 @@ pub(crate) fn run_playback_worker(params: &PlaybackWorkerParams) -> anyhow::Resu
     let mut skipped_frames = 0usize;
     let mut produced_times = std::collections::VecDeque::new();
     let mut av_sync_samples: Vec<(f64, f64, f64, f64, f64)> = Vec::new();
-    let mut cache = std::collections::BTreeMap::new();
-    // Keep the lookahead small. A deep queue is counterproductive here: when
-    // rendering is close to realtime, frames near the front of a deep queue go
-    // stale before the clock reaches them and the renderer wastes most of its
-    // throughput replacing them. A few frames absorb jitter without wasting work.
-    let lookahead = if quality.resolution_denominator > 1 {
-        4usize
+    // Keep the completed-frame ring shallow. Two frames of forward lookahead
+    // cover the scanout prediction without letting producer throughput turn
+    // into a queue of stale images; the oldest slot is replaced as soon as
+    // a newer lookahead frame is ready.
+    let lookahead = if prefetch {
+        PLAYBACK_RING_AHEAD_FRAMES
     } else {
-        3usize
+        0
     };
     // Decoder creation, shader compilation, and the first compressed-frame
     // walk are pipeline startup costs rather than playback latency. Prime the
     // first frame and the small lookahead before starting the output clock so
     // they do not appear as spurious dropped frames.
-    let Some(first_frame) = renderer.render_next()? else {
-        return Ok(());
-    };
-    if prefetch {
-        for _ in 1..lookahead {
-            let Some(frame) = renderer.render_next()? else {
-                break;
-            };
-            cache.insert(frame.timeline_frame, frame);
+    let prime_count = if prefetch { PLAYBACK_RING_CAPACITY } else { 1 };
+    for _ in 0..prime_count {
+        let Some(frame) = renderer.render_next()? else {
+            break;
+        };
+        if !insert_playback_frame(
+            frame,
+            fps,
+            skipped_frames,
+            &mut produced_times,
+            generation,
+            ring,
+            tx,
+        ) {
+            return Ok(());
         }
     }
     if audio_needed {
@@ -254,6 +292,9 @@ pub(crate) fn run_playback_worker(params: &PlaybackWorkerParams) -> anyhow::Resu
                                     }
                                     audio_device_start_seconds =
                                         device_started.elapsed().as_secs_f64();
+                                    if let Some(anchor) = player.clock_anchor() {
+                                        ring.set_audio_clock(anchor);
+                                    }
                                     audio_player = Some(player);
                                     let _ = tx.send_blocking(WorkEvent::PlaybackAudio {
                                         generation,
@@ -290,22 +331,16 @@ pub(crate) fn run_playback_worker(params: &PlaybackWorkerParams) -> anyhow::Resu
     }
     let playback_start_seconds = worker_started.elapsed().as_secs_f64();
     let started = Instant::now();
-    let first_video_position = first_frame.timeline_frame as f64 / fps;
-    if !deliver_playback_frame(
-        first_frame,
-        fps,
-        skipped_frames,
-        &mut produced_times,
-        generation,
-        tx,
-        audio_clock_anchor(&audio_player),
-    ) {
-        return Ok(());
+    let start_qpc_nanos = crate::qpc::ticks_to_nanos(crate::qpc::now_ticks());
+    let clock_start_output_time = start_frame as f64 / fps;
+    ring.start_clock(clock_start_output_time, start_qpc_nanos);
+    if let Some(anchor) = audio_clock_anchor(&audio_player) {
+        ring.set_audio_clock(anchor);
     }
     record_av_sync_sample(
         &audio_player,
         start_time,
-        first_video_position,
+        clock_start_output_time,
         fps,
         &mut av_sync_samples,
     );
@@ -323,6 +358,9 @@ pub(crate) fn run_playback_worker(params: &PlaybackWorkerParams) -> anyhow::Resu
                                 sync_control.clone(),
                             ) {
                                 Ok(player) => {
+                                    if let Some(anchor) = player.clock_anchor() {
+                                        ring.set_audio_clock(anchor);
+                                    }
                                     audio_player = Some(player);
                                     let _ = tx.send_blocking(WorkEvent::PlaybackAudio {
                                         generation,
@@ -356,6 +394,11 @@ pub(crate) fn run_playback_worker(params: &PlaybackWorkerParams) -> anyhow::Resu
                 }
             }
         }
+        if audio_player.is_some()
+            && let Some(anchor) = audio_clock_anchor(&audio_player)
+        {
+            ring.set_audio_clock(anchor);
+        }
         if audio_startup_seconds.is_none()
             && audio_player
                 .as_ref()
@@ -369,73 +412,52 @@ pub(crate) fn run_playback_worker(params: &PlaybackWorkerParams) -> anyhow::Resu
         if target >= total_frames {
             break;
         }
+        let playback_position = clock_start_output_time + elapsed;
+        let frame_duration = 1.0 / fps;
+        // Frames more than one output interval behind the playback clock can
+        // no longer be the nearest frame for a future scanout. Discard them
+        // before they consume one of the three ring slots.
+        ring.retire_before(playback_position - frame_duration);
 
         // Frames that were pre-rendered but are already behind the output
         // clock are dropped without touching the GPU again.
-        loop {
-            let oldest = cache.first_key_value().map(|(frame, _)| *frame);
-            if oldest.is_some_and(|frame| frame < target) {
-                cache.pop_first();
-                skipped_frames += 1;
-            } else {
-                break;
-            }
-        }
-        if let Some(frame) = cache.remove(&target) {
-            let video_position = frame.timeline_frame as f64 / fps;
-            if !deliver_playback_frame(
-                frame,
-                fps,
-                skipped_frames,
-                &mut produced_times,
-                generation,
-                tx,
-                audio_clock_anchor(&audio_player),
-            ) {
-                break;
-            }
-            record_av_sync_sample(
-                &audio_player,
-                start_time + started.elapsed().as_secs_f64(),
-                video_position,
-                fps,
-                &mut av_sync_samples,
-            );
-            continue;
-        }
-
-        if renderer.next_output_frame() < target {
+        let oldest_needed = start_frame.max(target.saturating_sub(1));
+        if renderer.next_output_frame() < oldest_needed {
             match renderer.skip_next()? {
                 Some(_) => {
                     skipped_frames += 1;
+                    ring.set_rates(fps, skipped_frames);
                 }
                 None => return Ok(()),
             }
             continue;
         }
-        if renderer.next_output_frame() == target {
+
+        let desired_max = (target + lookahead).min(total_frames - 1);
+        if renderer.next_output_frame() <= desired_max {
             let Some(frame) = renderer.render_next()? else {
                 return Ok(());
             };
             // Composition itself can cost a nontrivial part of a frame. If the
             // output clock advanced while this frame was being composited,
             // discard it instead of presenting late video behind the audio
-            // clock; the skip path below will catch the decoder up.
+            // clock; the skip path above will catch the decoder up.
             let current_elapsed = started.elapsed().as_secs_f64();
             let current_target = start_frame + (current_elapsed * fps + 0.5).floor() as usize;
-            if frame.timeline_frame < current_target {
+            if frame.timeline_frame < start_frame.max(current_target.saturating_sub(1)) {
                 skipped_frames += 1;
+                ring.set_rates(fps, skipped_frames);
                 continue;
             }
             let video_position = frame.timeline_frame as f64 / fps;
-            if !deliver_playback_frame(
+            if !insert_playback_frame(
                 frame,
                 fps,
                 skipped_frames,
                 &mut produced_times,
                 generation,
+                ring,
                 tx,
-                audio_clock_anchor(&audio_player),
             ) {
                 break;
             }
@@ -449,17 +471,7 @@ pub(crate) fn run_playback_worker(params: &PlaybackWorkerParams) -> anyhow::Resu
             continue;
         }
 
-        let can_prefetch = prefetch
-            && renderer.next_output_frame() < target + lookahead
-            && cache.len() < lookahead;
-        if can_prefetch {
-            let Some(frame) = renderer.render_next()? else {
-                return Ok(());
-            };
-            cache.insert(frame.timeline_frame, frame);
-        } else {
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        std::thread::sleep(Duration::from_millis(1));
     }
     write_av_sync_log(
         &av_sync_samples,

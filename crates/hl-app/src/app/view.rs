@@ -296,6 +296,12 @@ impl HlAppView {
         let time = format_time(self.model.playhead(), true);
         let total = format_time(self.model.timeline_duration(), true);
         let canvas_img = img.clone();
+        let playing = self.playing;
+        let playback_ring = self.playback_ring.clone();
+        let playback_sync_control = self.playback_sync_control.clone();
+        let scanout_sync = self.scanout_sync.clone();
+        let playback_started_at = self.playback_started_at;
+        let output_fps = self.model.output_fps();
         let video = div()
             .relative()
             .flex_1()
@@ -309,7 +315,36 @@ impl HlAppView {
                     move |_, _, _| {},
                     move |b, _, window, _| {
                         window.paint_quad(fill(b, theme::hex(0x000000)));
-                        if let Some(img) = &canvas_img {
+                        let mut paint_img = canvas_img.clone();
+                        let mut scanout_measurement = None;
+                        if playing {
+                            let selection_qpc = crate::qpc::now_ticks();
+                            let prediction = playback_sync_control.scanout_latency_seconds();
+                            let predicted_scanout_nanos = crate::qpc::ticks_to_nanos(selection_qpc)
+                                + (prediction * 1_000_000_000.0) as u128;
+                            if let Some(target_position) = playback_ring.position_at_qpc_nanos(
+                                predicted_scanout_nanos,
+                                &playback_sync_control,
+                            ) && let Some(frame) = playback_ring.nearest(target_position)
+                            {
+                                playback_ring
+                                    .mark_selected(frame.timeline_frame, frame.output_time);
+                                paint_img = Some(frame.image.clone());
+                                if let Some(audio_clock) = playback_ring.audio_clock() {
+                                    scanout_measurement = Some((
+                                        PresentSyncMeasurement {
+                                            timeline_frame: frame.timeline_frame,
+                                            output_time: frame.output_time,
+                                            output_fps,
+                                            emitted_qpc_ticks: selection_qpc,
+                                            audio_clock,
+                                        },
+                                        selection_qpc,
+                                    ));
+                                }
+                            }
+                        }
+                        if let Some(img) = &paint_img {
                             let size0 = img.size(0);
                             let iw = i32::from(size0.width).max(1) as f32;
                             let ih = i32::from(size0.height).max(1) as f32;
@@ -328,6 +363,20 @@ impl HlAppView {
                                 img.clone(),
                                 0,
                                 false,
+                            );
+                        }
+                        if let Some((measurement, selection_qpc)) = scanout_measurement
+                            && let Some(hwnd) = raw_hwnd(window)
+                        {
+                            let observe_sync = playback_started_at
+                                .map(|started| started.elapsed() >= Duration::from_secs(1))
+                                .unwrap_or(false);
+                            scanout_sync.submit(
+                                hwnd,
+                                selection_qpc,
+                                measurement,
+                                playback_sync_control.clone(),
+                                observe_sync,
                             );
                         }
                     },

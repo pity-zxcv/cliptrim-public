@@ -34,12 +34,14 @@ mod analysis_ops;
 mod av_sync;
 mod panels;
 mod playback;
+mod playback_ring;
 mod view;
 
 use crate::preview_audio::{AudioClockAnchor, PlaybackSyncControl};
 pub use av_sync::measure_preview_av_sync;
 use av_sync::reset_present_sync_log;
 use playback::{PlaybackWorkerParams, playback_worker};
+use playback_ring::PlaybackFrameRing;
 
 #[derive(Clone, Debug, Default)]
 pub struct Options {
@@ -145,9 +147,8 @@ enum WorkEvent {
         generation: u64,
         result: Result<hl_render::render::PreviewFrame, String>,
     },
-    PlaybackFrame {
+    PlaybackRingReady {
         generation: u64,
-        result: Result<PlaybackFramePayload, String>,
     },
     PlaybackAudio {
         generation: u64,
@@ -167,16 +168,6 @@ enum WorkEvent {
 }
 
 static ANALYSIS_JOB_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-
-struct PlaybackFramePayload {
-    timeline_frame: usize,
-    output_time: f64,
-    frame: hl_render::render::PreviewFrame,
-    effective_fps: f64,
-    skipped_frames: usize,
-    emitted_qpc_ticks: u64,
-    audio_clock: Option<AudioClockAnchor>,
-}
 
 #[derive(Clone, Copy)]
 pub(super) struct PresentSyncMeasurement {
@@ -263,7 +254,7 @@ pub struct HlAppView {
     playback_prefetch: bool,
     playback_fps: f64,
     playback_skipped_frames: usize,
-    present_measurement_pending: Option<PresentSyncMeasurement>,
+    playback_ring: Arc<PlaybackFrameRing>,
     scanout_sync: av_sync::ScanoutSyncDispatcher,
     window_hwnd: Option<isize>,
     playback_sync_control: Arc<PlaybackSyncControl>,
@@ -369,7 +360,7 @@ impl HlAppView {
             playback_prefetch: true,
             playback_fps: 0.0,
             playback_skipped_frames: 0,
-            present_measurement_pending: None,
+            playback_ring: Arc::new(PlaybackFrameRing::new()),
             scanout_sync: av_sync::ScanoutSyncDispatcher::new(),
             window_hwnd: None,
             playback_sync_control: Arc::new(PlaybackSyncControl::new()),
@@ -877,35 +868,25 @@ impl HlAppView {
                     Err(e) => self.preview_error = Some(e),
                 }
             }
-            WorkEvent::PlaybackFrame { generation, result } => {
+            WorkEvent::PlaybackRingReady { generation } => {
                 if generation != self.playback_generation {
                     return;
                 }
-                match result {
-                    Ok(payload) => {
-                        record_playback_stats(&payload);
-                        if let Some(audio_clock) = payload.audio_clock {
-                            self.present_measurement_pending = Some(PresentSyncMeasurement {
-                                timeline_frame: payload.timeline_frame,
-                                output_time: payload.output_time,
-                                output_fps: self.model.output_fps(),
-                                emitted_qpc_ticks: payload.emitted_qpc_ticks,
-                                audio_clock,
-                            });
-                        }
-                        if let Some(img) = preview_render_image(payload.frame) {
-                            if let Some(old) = self.player_img.replace(img) {
-                                self.retired_images.push(old);
-                            }
-                            self.player_img_pts = Some(payload.timeline_frame as f64);
-                        }
-                        self.model.seek(payload.output_time);
-                        self.playback_fps = payload.effective_fps;
-                        self.playback_skipped_frames = payload.skipped_frames;
-                        self.playback_error = None;
+                self.playback_ring.clear_wake_pending();
+                let stats = self.playback_ring.stats();
+                if let Some((timeline_frame, output_time, image)) =
+                    self.playback_ring.newest_image()
+                {
+                    if let Some(old) = self.player_img.replace(image) {
+                        self.retired_images.push(old);
                     }
-                    Err(e) => self.playback_error = Some(e),
+                    self.player_img_pts = Some(timeline_frame as f64);
+                    self.model
+                        .seek(stats.selected_output_time.unwrap_or(output_time));
                 }
+                self.playback_fps = stats.effective_fps;
+                self.playback_skipped_frames = stats.skipped_frames;
+                self.playback_error = None;
             }
             WorkEvent::PlaybackAudio { generation, result } => {
                 if generation == self.playback_generation {
@@ -1026,8 +1007,9 @@ impl HlAppView {
         self.playback_audio_error = None;
         self.playback_fps = 0.0;
         self.playback_skipped_frames = 0;
-        self.present_measurement_pending = None;
+        self.playback_ring = Arc::new(PlaybackFrameRing::new());
         reset_present_sync_log();
+        let ring = self.playback_ring.clone();
         let tx = self.wake_tx.clone();
         std::thread::spawn(move || {
             playback_worker(PlaybackWorkerParams {
@@ -1039,6 +1021,7 @@ impl HlAppView {
                 generation,
                 stop,
                 sync_control,
+                ring,
                 tx,
                 av_sync_log_path: None,
             });
@@ -1816,28 +1799,6 @@ impl HlAppView {
     }
 }
 
-fn record_playback_stats(payload: &PlaybackFramePayload) {
-    if !payload.timeline_frame.is_multiple_of(30) {
-        return;
-    }
-    let Ok(path) = std::env::var("HL_PLAYBACK_STATS") else {
-        return;
-    };
-    let line = format!(
-        "frame={},time={:.3},fps={:.3},skipped={}
-",
-        payload.timeline_frame, payload.output_time, payload.effective_fps, payload.skipped_frames
-    );
-    if let Ok(mut file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-    {
-        use std::io::Write;
-        let _ = file.write_all(line.as_bytes());
-    }
-}
-
 fn preview_render_image(frame: hl_render::render::PreviewFrame) -> Option<Arc<RenderImage>> {
     let buf = image::RgbaImage::from_raw(frame.width, frame.height, frame.bgra)?;
     Some(Arc::new(RenderImage::new(vec![image::Frame::new(buf)])))
@@ -1856,32 +1817,16 @@ impl Render for HlAppView {
         for img in self.retired_images.drain(..) {
             let _ = window.drop_image(img);
         }
+        for img in self.playback_ring.drain_retired() {
+            let _ = window.drop_image(img);
+        }
         if self.window_hwnd.is_none() {
             self.window_hwnd = raw_hwnd(window);
         }
-        if let Some(measurement) = self.present_measurement_pending.take() {
-            let playback_elapsed = self
-                .playback_started_at
-                .map(|started| started.elapsed())
-                .unwrap_or_default();
-            // The first frame carries decoder/UI pipeline startup latency that
-            // is not part of the steady emission-to-scanout delay. Keep the
-            // correction at zero through it, then estimate the delay with an EMA.
-            let observe_sync = playback_elapsed >= Duration::from_secs(1);
-            let correct_error = playback_elapsed >= Duration::from_secs(6);
-            if let Some(hwnd) = self.window_hwnd {
-                self.scanout_sync.submit(
-                    hwnd,
-                    crate::qpc::now_ticks(),
-                    measurement,
-                    self.playback_sync_control.clone(),
-                    observe_sync,
-                    correct_error,
-                );
-            }
-        }
-        if !self.preview_pending.is_empty() {
-            // 裏仕事の完了通知で再描画する。ここでは毎フレーム回さない。
+        if self.playing {
+            // 再生中は scanout ごとに完成済みリングから選び直す。映像の合成は
+            // ここでは行わず、再描画自体は表示系の垂直同期に合わせる。
+            window.request_animation_frame();
         }
         let p = self.pal;
         div()

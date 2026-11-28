@@ -30,6 +30,7 @@ pub(super) fn reset_present_sync_log() {
     );
 }
 
+#[derive(Clone)]
 pub(super) struct ScanoutSyncDispatcher {
     tx: Sender<ScanoutJob>,
 }
@@ -40,7 +41,6 @@ struct ScanoutJob {
     measurement: super::PresentSyncMeasurement,
     sync_control: Arc<PlaybackSyncControl>,
     observe_sync: bool,
-    correct_error: bool,
 }
 
 struct ActiveScanoutJob {
@@ -65,7 +65,6 @@ impl ScanoutSyncDispatcher {
         measurement: super::PresentSyncMeasurement,
         sync_control: Arc<PlaybackSyncControl>,
         observe_sync: bool,
-        correct_error: bool,
     ) {
         let _ = self.tx.send(ScanoutJob {
             hwnd,
@@ -73,7 +72,6 @@ impl ScanoutSyncDispatcher {
             measurement,
             sync_control,
             observe_sync,
-            correct_error,
         });
     }
 }
@@ -141,11 +139,11 @@ fn finish_scanout_job(job: ScanoutJob, outcome: ScanoutAfter) {
         .position_at_qpc_nanos(scanout_qpc_nanos, &job.sync_control);
     let diff = measurement.output_time - audio_position;
     if job.observe_sync {
-        job.sync_control.observe_present_measurement(
-            qpc::signed_ticks_duration_seconds(timing.scanout_qpc, measurement.emitted_qpc_ticks),
-            diff,
-            job.correct_error,
-        );
+        job.sync_control
+            .observe_scanout_latency(qpc::signed_ticks_duration_seconds(
+                timing.scanout_qpc,
+                measurement.emitted_qpc_ticks,
+            ));
     }
     record_scanout_sync_measurement(
         measurement,
@@ -303,6 +301,7 @@ pub fn measure_preview_av_sync(root: &Path) -> anyhow::Result<String> {
         generation: 1,
         stop,
         sync_control: Arc::new(PlaybackSyncControl::new()),
+        ring: Arc::new(super::playback_ring::PlaybackFrameRing::new()),
         tx,
         av_sync_log_path: Some(log.clone()),
     };

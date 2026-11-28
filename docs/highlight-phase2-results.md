@@ -384,6 +384,37 @@ GPUI `on_next_frame` proxy をやめ、Windows の DirectComposition swap chain 
 - backlog 化した frame を UI handoff で破棄し、古い frame が scanout slot を消費しないようにする。ただし freeze した前 frame を計測から外れないよう、repeat scanout も同じ時間軸で評価する必要がある
 - 並行負荷時の decode/composite 遅延そのものを減らす。240fps slow-motion 境界では scanout 位相選択だけでは decoder が供給できない
 
+## 2026-11-30 scanout 位相選択・先読みリング
+
+### 実装
+
+再生合成を UI の frame event から外し、playback worker が 3 slot の完成済み BGRA ring（現在・先読み 2 frame）へ先に書き込むようにした。UI は再生中 `request_animation_frame` で scanout ごとに再描画し、paint 直前の QPC と scanout latency の EMA から予定 scanout 時刻を推定し、WASAPI clock 上その時刻に最も近い完成済み frame を選ぶだけにした。音声そのものは遅らせず、従来の adaptive audio delay は scanout latency 推定だけへ縮小した。flip-model present が drop された場合は同じ frame を再提出し、集計では最初に scanout へ届いたものだけをその video frame の標本として数える。
+
+decoder 側は temporal window より 20 compressed frame 先まで producer の空き時間に forward decode し、frame cache を fast quality で 32 slot へ増やした。ring がいっぱいでも次の lookahead frame ができたら最古 slot を差し替え、output clock から 1 frame 以上古い frame は破棄する。
+
+### 測定
+
+同じ 1.0x→0.5x boundary EditList（`D:/obs/sample-15.mp4`、output 60fps）を `--background --seek 0 --play` で再生した。負荷なし run は `%LOCALAPPDATA%/ClipTrim-dev-artifacts/av-ring-q2/final-noload.csv`、負荷あり run は `final-load.csv`。前回値は同じ docs 上段の scanout 計測（b7a0e81）。
+
+| 条件 | window | samples | mean | median | max abs | ±1 外 | ±1 内 | emit→scanout mean | present→scanout mean |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| b7a0e81 負荷なし | ≥6s | 110 | +0.165 frame | +0.239 | 1.196 frame | 3 | 97.27% | 23.170ms | 10.273ms |
+| ring 負荷なし | ≥5s | 110 | +0.071 frame | +0.127 | **0.787 frame** | **0** | **100.00%** | 11.922ms | 9.969ms |
+| ring 負荷なし | ≥6s | 87 | +0.073 frame | +0.136 | **0.787 frame** | **0** | **100.00%** | 11.922ms | 9.969ms |
+| ring 負荷なし | ≥7s | 67 | +0.076 frame | +0.144 | **0.787 frame** | **0** | **100.00%** | 11.922ms | 9.969ms |
+| ring 負荷あり | ≥6s | 79 | -0.033 frame | -0.064 | **1.123 frame** | 1 | 98.73% | 12.431ms | 10.217ms |
+| ring 負荷あり | ≥7s | 62 | -0.026 frame | -0.071 | **1.123 frame** | 1 | 98.39% | 12.431ms | 10.217ms |
+
+負荷なし 3 秒以降は 155/155、6 秒以降は 87/87 が ±1 frame 内で、最大も b7a0e81 の 1.196 frame から **0.787 frame** へ改善した。handoff→scanout も 23.170ms から 11.922ms へほぼ半減し、decoder/UI backlog ではなく 1 present 以内の選択遅延になった。5 秒以降ではちょうど 110 sample を取れ、その 110/110 が ±1 frame 内だった。ただし b7a0e81 と同じ 6 秒以降の窓では 87 sample しか残らず、110 sample 条件を同じ窓では確認できなかった。sample 数不足は AV ずれではなく、UI present がおおよそ 30Hz で video 60fps の半分程度しか scanout されないためである。負荷ありでも 6 秒以降の最大は 5.505 frame から **1.123 frame** へ大きく改善したが、1 sample が ±1 frame を外れた。
+
+証拠は `%LOCALAPPDATA%/ClipTrim-dev-artifacts/av-ring-q2/` の `final-noload.csv`、`final-load.csv`、対応する `*.summary.json` と `*.stats.txt`。
+
+### 残作業
+
+- UI present 自体を 60fps へ近づけ、boundary EditList の 6 秒以降で 110 sample 以上を取る。現状は present 数が足りず、AV error ではなく表示刷新率が採用判定の bottleneck になっている
+- startup 直後の decoder prime 中に ±1 frame を外れる sample が残る。定常部は 0.787 frame まで改善したが、全 sample 達成には初回 GOP walk/preroll をさらに隠す必要がある
+- 負荷ありで残る 1.123 frame の外れ値を潰す。decode は 20 compressed frame 先読みでも並行負荷時に供給が遅れる
+
 ## 2026-11-27 GUI–解析接続
 
 ### 実装
