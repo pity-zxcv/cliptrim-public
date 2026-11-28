@@ -1679,7 +1679,8 @@ impl HlAppView {
             .iter()
             .enumerate()
             .find_map(|(i, k)| {
-                let kx = (k.t.seconds() / duration) as f32 * w;
+                let local_t = clip.time_map.output_time_for_curve(k.t.seconds());
+                let kx = (local_t / duration) as f32 * w;
                 let ky = ui::speed_to_y(k.speed, h);
                 ((x - kx).hypot(y - ky) <= 9.0).then_some(i)
             })

@@ -336,6 +336,12 @@ fn validate_clip_range(
 
 fn validate_time_map(clip: &Clip, clip_path: &str, report: &mut ValidationReport) {
     let base = format!("{clip_path}.timeMap");
+    if !clip.time_map.output_offset.is_valid() || clip.time_map.output_offset.is_negative() {
+        report.error(
+            format!("{base}.outputOffset"),
+            "outputOffset must be a non-negative rational time",
+        );
+    }
     if clip.time_map.keyframes.is_empty() {
         report.error(
             format!("{base}.keyframes"),
@@ -353,7 +359,7 @@ fn validate_time_map(clip: &Clip, clip_path: &str, report: &mut ValidationReport
             );
         }
         let seconds = key.t.seconds();
-        if key_index == 0 && seconds != 0.0 {
+        if key_index == 0 && clip.time_map.output_offset.is_zero() && seconds != 0.0 {
             report.error(
                 format!("{path}.t"),
                 "the first timeMap keyframe must be at output time 0",
@@ -381,13 +387,13 @@ fn validate_time_map(clip: &Clip, clip_path: &str, report: &mut ValidationReport
     // Positive speed is what makes T(t) monotonic. Check a few integrated
     // samples as a guard against future easing implementations violating it.
     if clip.time_map.keyframes.len() > 1 {
-        let last_t = clip
+        let last_curve_t = clip
             .time_map
             .keyframes
             .iter()
             .map(|k| k.t.seconds())
-            .fold(0.0_f64, f64::max)
-            .max(1.0);
+            .fold(0.0_f64, f64::max);
+        let last_t = clip.time_map.output_time_for_curve(last_curve_t).max(1.0);
         let mut previous = 0.0;
         for i in 1..=64 {
             let t = last_t * i as f64 / 64.0;
@@ -588,9 +594,9 @@ fn validate_effective_fps(
 mod tests {
     use super::*;
     use crate::{
-        AudioPolicy, Clip, Codec, ColorSpace, EditList, EncoderKind, FrameSynthesis,
-        OutputSettings, Project, RationalRate, RationalTime, Source, SourceType, TimeMap,
-        TimeRange, Track, TrackKind,
+        AudioPolicy, Clip, Codec, ColorSpace, Ease, EditList, EncoderKind, FrameSynthesis,
+        OutputSettings, Project, RationalRate, RationalTime, Source, SourceType, SpeedKeyframe,
+        TimeMap, TimeRange, Track, TrackKind,
     };
 
     fn valid_edit() -> EditList {
@@ -723,6 +729,47 @@ mod tests {
         edit.tracks[0].clips[0].time_map.keyframes[0].speed = 20.0;
         let report = validate_editlist(&edit);
         assert!(report.errors.iter().any(|e| e.path.ends_with(".speed")));
+    }
+
+    #[test]
+    fn cut_time_map_with_nonzero_output_offset_is_valid() {
+        let mut edit = valid_edit();
+        let map = TimeMap {
+            keyframes: vec![
+                SpeedKeyframe {
+                    t: RationalTime::ZERO,
+                    speed: 1.0,
+                    ease: Ease::Smooth,
+                },
+                SpeedKeyframe {
+                    t: RationalTime::new(2, 1),
+                    speed: 2.0,
+                    ease: Ease::Linear,
+                },
+                SpeedKeyframe {
+                    t: RationalTime::new(4, 1),
+                    speed: 1.0,
+                    ease: Ease::Linear,
+                },
+            ],
+            output_offset: RationalTime::ZERO,
+        };
+        edit.tracks[0].clips[0].time_map = map.cut(2.5, 3.5).expect("cut");
+        assert!(
+            edit.tracks[0].clips[0].time_map.keyframes[0].t.seconds() > 0.0,
+            "test must cover a trimmed curve whose first retained key is nonzero"
+        );
+        let report = validate_editlist(&edit);
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+
+        edit.tracks[0].clips[0].time_map.output_offset = RationalTime::new(-1, 1);
+        let report = validate_editlist(&edit);
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|e| e.path == "tracks[0].clips[0].timeMap.outputOffset")
+        );
     }
 
     #[test]

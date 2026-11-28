@@ -165,6 +165,7 @@ fn piecewise_linear_timemap_has_theoretical_length() {
                 ease: Ease::Linear,
             },
         ],
+        output_offset: RationalTime::ZERO,
     };
     // First output second consumes integral(1..2 linear) = 1.5 source seconds.
     // The remaining 1.5 source seconds at 2x take 0.75 output seconds.

@@ -86,6 +86,69 @@ fn split_clip_preserves_total_source_duration_and_speed_at_boundary() {
 }
 
 #[test]
+fn split_clip_preserves_every_ease_frame_by_frame() {
+    for ease in [
+        Ease::Hold,
+        Ease::Linear,
+        Ease::Smooth,
+        Ease::EaseIn,
+        Ease::EaseOut,
+    ] {
+        let mut model = model_with_clip();
+        assert!(model.set_speed_key_ease(0, 0, ease));
+        model.add_speed_key(0, 4.0, 0.25).expect("end speed key");
+        let original = model.video_clips()[0].clone();
+        let original_duration = EditorModel::clip_output_duration(&original);
+        let split = 2.0;
+        let second = model.split_clip_at(split).expect("split");
+        assert_eq!(second, 1, "{ease:?}");
+
+        let first = &model.video_clips()[0];
+        let tail = &model.video_clips()[1];
+        let first_duration = EditorModel::clip_output_duration(first);
+        let tail_duration = EditorModel::clip_output_duration(tail);
+        assert!(
+            (first_duration + tail_duration - original_duration).abs() < 5e-6,
+            "{ease:?}: {first_duration} + {tail_duration} != {original_duration}"
+        );
+        assert!(
+            (tail.time_map.speed_at(0.0) - original.time_map.speed_at(split)).abs() < 2e-6,
+            "{ease:?}: split speed differs"
+        );
+
+        for frame in 0..=120 {
+            let local = frame as f64 / 60.0;
+            let expected =
+                original.source_range.start.seconds() + original.time_map.map_output_time(local);
+            let actual = first.source_range.start.seconds() + first.time_map.map_output_time(local);
+            assert!(
+                (actual - expected).abs() < 2e-6,
+                "{ease:?}: first source time differs at frame {frame}: {actual} != {expected}"
+            );
+        }
+        for frame in 0..=600 {
+            let local = frame as f64 / 60.0;
+            if local >= tail_duration {
+                break;
+            }
+            let expected = original.source_range.start.seconds()
+                + original.time_map.map_output_time(split + local);
+            let actual = tail.source_range.start.seconds() + tail.time_map.map_output_time(local);
+            assert!(
+                (actual - expected).abs() < 2e-6,
+                "{ease:?}: tail source time differs at frame {frame}: {actual} != {expected}"
+            );
+            assert!(
+                (tail.time_map.speed_at(local) - original.time_map.speed_at(split + local)).abs()
+                    < 2e-6,
+                "{ease:?}: tail speed differs at frame {frame}"
+            );
+        }
+        assert_valid(&model);
+    }
+}
+
+#[test]
 fn reorder_and_delete_update_selection_and_undo_restores() {
     let mut model = model_with_clip();
     let source = model.selected_source().unwrap();
