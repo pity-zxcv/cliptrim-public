@@ -27,16 +27,98 @@ const STRIP_COUNT: usize = 24;
 const STRIP_WIDTH: i32 = 192;
 /// 行のサムネイルの幅（72×40 を高精細で描く）。
 const ROW_WIDTH: i32 = 160;
-/// 吹き出しのために前もって作る安全境界の上限（これを超えたら間引く）。
+/// 吹き出しのために保持する安全境界の上限。
 const HOVER_MAX: usize = 480;
+/// ホバー位置の前後だけを埋める 1 バッチの境界数。
+const HOVER_NEIGHBORHOOD: usize = 33;
 /// 提案の計算を待つ上限（音声の特徴を作るのに ffmpeg が要る。fail-open）。
 const SUGGESTION_TIMEOUT: Duration = Duration::from_secs(45);
 /// 先回りで提案を計算しておく「これから」の本数。
 const PREFETCH_COUNT: usize = 3;
-/// フォルダーを見張る間隔。
-const WATCH_INTERVAL: Duration = Duration::from_secs(2);
+/// 録画書き込み中だけ一覧を確かめる間隔。
+const WRITING_RECHECK_INTERVAL: Duration = Duration::from_secs(2);
+/// 変更通知を取りこぼしたときの保険の再走査間隔。
+const IDLE_RESCAN_INTERVAL: Duration = Duration::from_secs(60);
+/// 変更通知を一覧の読み直しへまとめる間隔。
+const NOTIFY_DEBOUNCE: Duration = Duration::from_millis(500);
+/// 画像キャッシュ全体の上限。現行と直近は退避しない。
+const IMAGE_CACHE_LIMIT_BYTES: usize = 32 * 1024 * 1024;
+/// パケット索引キャッシュ全体の推定バイト上限。現行と直近は退避しない。
+const INDEX_CACHE_LIMIT_BYTES: usize = 96 * 1024 * 1024;
+/// 1 回の背景 pass で優先して埋める行数（ウィンドウに見える行数の上限寄り）。
+const VISIBLE_ROW_BUDGET: usize = 12;
+/// 未処理の行が残っている間の背景 pass 間隔。
+const BACKGROUND_WORK_INTERVAL: Duration = Duration::from_millis(500);
 /// 波形の棒の本数（1 本 3px で 3600px 幅まで足りる）。
 const WAVE_BUCKETS: i32 = 1200;
+
+pub(crate) type IndexBuilder = Arc<
+    dyn Fn(&Path) -> Result<(PacketIndex, cliptrim_core::EligibilityResult), String> + Send + Sync,
+>;
+
+pub(crate) fn default_index_builder() -> IndexBuilder {
+    Arc::new(build_index)
+}
+
+#[cfg(windows)]
+pub(crate) struct WatchControl {
+    event: windows_sys::Win32::Foundation::HANDLE,
+}
+
+#[cfg(windows)]
+unsafe impl Send for WatchControl {}
+#[cfg(windows)]
+unsafe impl Sync for WatchControl {}
+
+#[cfg(windows)]
+impl WatchControl {
+    pub fn new() -> Self {
+        use windows_sys::Win32::System::Threading::CreateEventW;
+        let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        Self { event }
+    }
+
+    pub fn signal(&self) {
+        use windows_sys::Win32::System::Threading::SetEvent;
+        unsafe {
+            SetEvent(self.event);
+        }
+    }
+
+    fn reset(&self) {
+        use windows_sys::Win32::System::Threading::ResetEvent;
+        unsafe {
+            ResetEvent(self.event);
+        }
+    }
+
+    fn event(&self) -> windows_sys::Win32::Foundation::HANDLE {
+        self.event
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WatchControl {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        if !self.event.is_null() {
+            unsafe {
+                CloseHandle(self.event);
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) struct WatchControl;
+
+#[cfg(not(windows))]
+impl WatchControl {
+    pub fn new() -> Self {
+        Self
+    }
+    pub fn signal(&self) {}
+}
 
 // ───────────────────────── 一覧 ─────────────────────────
 
@@ -106,6 +188,153 @@ pub(super) fn refresh_listing(s: &Arc<Shared>) -> bool {
     }
     st.listing = listing;
     true
+}
+
+fn image_bytes(image: &ThumbnailImage) -> usize {
+    image.bgra.len()
+}
+
+fn entry_image_bytes(entry: &super::MediaEntry) -> usize {
+    entry.hover.values().map(image_bytes).sum::<usize>()
+        + entry
+            .strip
+            .iter()
+            .map(|t| image_bytes(&t.image))
+            .sum::<usize>()
+        + entry.row_thumb.as_ref().map_or(0, image_bytes)
+}
+
+fn enforce_image_cache_limit(st: &mut super::State, limit: usize) {
+    loop {
+        let total: usize = st.media.values().map(entry_image_bytes).sum();
+        if total <= limit {
+            return;
+        }
+        let mut pinned = std::collections::HashSet::new();
+        let current = st.current.clone();
+        if let Some(current) = &current {
+            pinned.insert(current.clone());
+        }
+        if let Some(latest) = st
+            .image_recent
+            .iter()
+            .rev()
+            .find(|&path| Some(path) != current.as_ref())
+            .cloned()
+        {
+            pinned.insert(latest);
+        }
+        let mut order: Vec<PathBuf> = st
+            .media
+            .keys()
+            .filter(|path| !st.image_recent.iter().any(|recent| recent == *path))
+            .cloned()
+            .collect();
+        order.extend(st.image_recent.iter().cloned());
+        let candidate = order.into_iter().find(|path| {
+            !pinned.contains(path)
+                && st.media.get(path).is_some_and(|entry| {
+                    entry_image_bytes(entry) > 0 && !entry.strip_running && !entry.hover_running
+                })
+        });
+        let Some(path) = candidate else {
+            return;
+        };
+        if let Some(entry) = st.media.get_mut(&path) {
+            entry.hover.clear();
+            entry.hover_center = None;
+            entry.strip.clear();
+            entry.row_thumb = None;
+            entry.row_thumb_tried = false;
+        }
+        if let Some(position) = st.image_recent.iter().position(|p| p == &path) {
+            st.image_recent.remove(position);
+        }
+    }
+}
+
+fn note_image_use_with_limit(s: &Arc<Shared>, path: &Path, limit: usize) {
+    let mut st = s.st.lock().unwrap();
+    if let Some(position) = st.image_recent.iter().position(|p| p == path) {
+        st.image_recent.remove(position);
+    }
+    st.image_recent.push_back(path.to_path_buf());
+    enforce_image_cache_limit(&mut st, limit);
+}
+
+fn note_image_use(s: &Arc<Shared>, path: &Path) {
+    note_image_use_with_limit(s, path, IMAGE_CACHE_LIMIT_BYTES);
+}
+
+fn packet_index_bytes(index: &PacketIndex) -> usize {
+    index
+        .tracks()
+        .iter()
+        .map(|track| track.count() * std::mem::size_of::<cliptrim_core::PacketEntry>())
+        .sum::<usize>()
+        + std::mem::size_of_val(index.safe_boundary_pts())
+}
+
+fn enforce_index_cache_limit(st: &mut super::State, limit: usize) {
+    loop {
+        let total: usize = st
+            .media
+            .values()
+            .filter_map(|entry| entry.index.as_deref().map(packet_index_bytes))
+            .sum();
+        if total <= limit {
+            return;
+        }
+        let mut pinned = std::collections::HashSet::new();
+        let current = st.current.clone();
+        if let Some(current) = &current {
+            pinned.insert(current.clone());
+        }
+        if let Some(latest) = st
+            .index_recent
+            .iter()
+            .rev()
+            .find(|&path| Some(path) != current.as_ref())
+            .cloned()
+        {
+            pinned.insert(latest);
+        }
+        let mut order: Vec<PathBuf> = st
+            .media
+            .keys()
+            .filter(|path| !st.index_recent.iter().any(|recent| recent == *path))
+            .cloned()
+            .collect();
+        order.extend(st.index_recent.iter().cloned());
+        let candidate = order.into_iter().find(|path| {
+            !pinned.contains(path)
+                && st.media.get(path).is_some_and(|entry| {
+                    entry.index.is_some() && !entry.index_running && !entry.sug_running
+                })
+        });
+        let Some(path) = candidate else {
+            return;
+        };
+        if let Some(entry) = st.media.get_mut(&path) {
+            entry.index = None;
+        }
+        if let Some(position) = st.index_recent.iter().position(|p| p == &path) {
+            st.index_recent.remove(position);
+        }
+    }
+}
+
+fn note_index_use_with_limit(s: &Arc<Shared>, path: &Path, limit: usize) {
+    let mut st = s.st.lock().unwrap();
+    if let Some(position) = st.index_recent.iter().position(|p| p == path) {
+        st.index_recent.remove(position);
+    }
+    st.index_recent.push_back(path.to_path_buf());
+    enforce_index_cache_limit(&mut st, limit);
+}
+
+fn note_index_use(s: &Arc<Shared>, path: &Path) {
+    note_index_use_with_limit(s, path, INDEX_CACHE_LIMIT_BYTES);
 }
 
 /// 「提案 0:37」などの一覧の行。
@@ -275,6 +504,7 @@ pub(super) fn open(s: &Arc<Shared>, path: &Path) -> BackendResult<RecordingSumma
         ));
     };
     s.st.lock().unwrap().current = Some(path.to_path_buf());
+    note_image_use(s, path);
     s.emit(BackendEvent::RecordingsChanged);
     Ok(RecordingSummary {
         identity: p.identity.clone(),
@@ -316,16 +546,40 @@ pub(crate) fn build_index(
 
 /// 索引を作る（済んでいれば何もしない）。呼び出したスレッドで走る。
 fn ensure_index(s: &Arc<Shared>, path: &Path) -> Option<Arc<PacketIndex>> {
-    let (have, running) = s.with_media(path, |m| (m.index.clone(), m.index_running));
-    if let Some(i) = have {
-        return Some(i);
+    let (key, have, start) = {
+        let mut st = s.st.lock().unwrap();
+        let key = super::file_key(path);
+        let entry = st.media.entry(path.to_path_buf()).or_default();
+        if entry.key != key {
+            *entry = super::MediaEntry {
+                key,
+                ..Default::default()
+            };
+        }
+        if let Some(index) = entry.index.clone() {
+            (key, Some(index), false)
+        } else if entry.index_running {
+            (key, None, false)
+        } else {
+            entry.index_running = true;
+            entry.index_failed = None;
+            (key, None, true)
+        }
+    };
+    if let Some(index) = have {
+        note_index_use(s, path);
+        return Some(index);
     }
-    if running {
-        return wait_index(s, path, Duration::from_secs(120));
+    if !start {
+        let waited = wait_index(s, path, key, Duration::from_secs(120));
+        if waited.is_some() {
+            note_index_use(s, path);
+        }
+        return waited;
     }
-    s.with_media(path, |m| m.index_running = true);
-    let built = build_index(path);
-    let index = s.with_media(path, |m| {
+
+    let built = (s.index_builder)(path);
+    let applied = s.with_media_if_key(path, key, |m| {
         m.index_running = false;
         match built {
             Ok((i, e)) => {
@@ -341,7 +595,9 @@ fn ensure_index(s: &Arc<Shared>, path: &Path) -> Option<Arc<PacketIndex>> {
             }
         }
     });
+    let index = applied.flatten();
     if index.is_some() {
+        note_index_use(s, path);
         s.emit(BackendEvent::IndexReady {
             path: path.to_path_buf(),
         });
@@ -349,15 +605,21 @@ fn ensure_index(s: &Arc<Shared>, path: &Path) -> Option<Arc<PacketIndex>> {
     index
 }
 
-/// 別のスレッドが作っている索引を待つ。
-fn wait_index(s: &Arc<Shared>, path: &Path, limit: Duration) -> Option<Arc<PacketIndex>> {
+/// 別のスレッドが作っている同じ実体キーの索引を待つ。
+fn wait_index(
+    s: &Arc<Shared>,
+    path: &Path,
+    key: (i64, i64),
+    limit: Duration,
+) -> Option<Arc<PacketIndex>> {
     let t0 = Instant::now();
     loop {
-        let (i, running, failed) = s.with_media(path, |m| {
+        let state = s.with_media_if_key(path, key, |m| {
             (m.index.clone(), m.index_running, m.index_failed.is_some())
-        });
-        if i.is_some() || failed || (!running && t0.elapsed() > Duration::from_millis(50)) {
-            return i;
+        })?;
+        let (index, running, failed) = state;
+        if index.is_some() || failed || (!running && t0.elapsed() > Duration::from_millis(50)) {
+            return index;
         }
         if t0.elapsed() > limit || s.shutdown.load(std::sync::atomic::Ordering::SeqCst) {
             return None;
@@ -466,45 +728,155 @@ pub(super) fn start_thumbnails(s: &Arc<Shared>, path: &Path) -> JobId {
             s2.emit(BackendEvent::ThumbnailsChanged { path: p.clone() });
         }
         s2.set_job(job, JobStatus::Completed);
-        // 2) 吹き出し: 安全境界すべて（多すぎれば間引く）。キーフレームだけの復号を 1 回。
-        let step = bounds.len().div_ceil(HOVER_MAX).max(1);
-        let all: Vec<i64> = bounds.iter().step_by(step).copied().collect();
-        let missing: Vec<i64> = s2.with_media(&p, |m| {
-            all.iter()
-                .copied()
-                .filter(|b| !m.hover.contains_key(b))
-                .collect()
-        });
-        if !missing.is_empty()
-            && let Ok(items) =
-                s2.thumbs
-                    .batch(&requests(&p, tb, &missing, STRIP_WIDTH), None, &cancel)
-        {
-            s2.with_media(&p, |m| {
-                for it in &items {
-                    if let Some(img) = thumbnail_image_of(&it.result) {
-                        m.hover.insert(it.request.video_pts, img);
-                    }
-                }
-            });
-            s2.emit(BackendEvent::ThumbnailsChanged { path: p.clone() });
-        }
         s2.with_media(&p, |m| m.strip_running = false);
+        maybe_start_hover(&s2, &p);
     });
     job
+}
+
+fn boundary_index(bounds: &[i64], pts: i64) -> usize {
+    bounds.partition_point(|b| *b <= pts).saturating_sub(1)
+}
+
+fn hover_neighborhood(bounds: &[i64], focus: i64) -> Vec<i64> {
+    if bounds.is_empty() {
+        return Vec::new();
+    }
+    let center = boundary_index(bounds, focus);
+    let half = HOVER_NEIGHBORHOOD / 2;
+    let mut start = center.saturating_sub(half);
+    let mut end = (start + HOVER_NEIGHBORHOOD).min(bounds.len());
+    start = end.saturating_sub(HOVER_NEIGHBORHOOD);
+    if end < start {
+        end = start;
+    }
+    bounds[start..end].to_vec()
+}
+
+fn hover_covers(bounds: &[i64], center: i64, focus: i64) -> bool {
+    boundary_index(bounds, center).abs_diff(boundary_index(bounds, focus)) <= HOVER_NEIGHBORHOOD / 2
+}
+
+fn insert_hover_capped(
+    entry: &mut super::MediaEntry,
+    center: i64,
+    pts: i64,
+    image: ThumbnailImage,
+) {
+    entry.hover.insert(pts, image);
+    while entry.hover.len() > HOVER_MAX {
+        let Some(farthest) = entry
+            .hover
+            .keys()
+            .copied()
+            .max_by_key(|pts| pts.abs_diff(center))
+        else {
+            break;
+        };
+        entry.hover.remove(&farthest);
+    }
+}
+
+fn maybe_start_hover(s: &Arc<Shared>, path: &Path) {
+    let start = s.with_media(path, |m| {
+        if m.hover_focus.is_none() || m.strip_running || m.hover_running {
+            false
+        } else {
+            m.hover_running = true;
+            true
+        }
+    });
+    if !start {
+        return;
+    }
+    let (s2, p) = (s.clone(), path.to_path_buf());
+    std::thread::spawn(move || {
+        while let Some(index) = s2.index_of(&p) {
+            let tb = index.video().time_base();
+            let bounds = index.safe_boundary_pts().to_vec();
+            let Some(focus) = s2.with_media(&p, |m| m.hover_focus) else {
+                break;
+            };
+            let wanted = hover_neighborhood(&bounds, focus);
+            let missing: Vec<i64> = s2.with_media(&p, |m| {
+                wanted
+                    .iter()
+                    .copied()
+                    .filter(|b| !m.hover.contains_key(b))
+                    .collect()
+            });
+            if !missing.is_empty() {
+                if let Ok(items) = s2.thumbs.batch(
+                    &requests(&p, tb, &missing, STRIP_WIDTH),
+                    None,
+                    CancelToken::none(),
+                ) {
+                    let mut inserted = false;
+                    s2.with_media(&p, |m| {
+                        for it in &items {
+                            if let Some(img) = thumbnail_image_of(&it.result) {
+                                insert_hover_capped(m, focus, it.request.video_pts, img);
+                                inserted = true;
+                            }
+                        }
+                        m.hover_center = Some(focus);
+                    });
+                    if inserted {
+                        note_image_use(&s2, &p);
+                    }
+                    s2.emit(BackendEvent::ThumbnailsChanged { path: p.clone() });
+                } else {
+                    s2.with_media(&p, |m| m.hover_center = Some(focus));
+                }
+            } else {
+                s2.with_media(&p, |m| m.hover_center = Some(focus));
+            }
+            let done = s2.with_media(&p, |m| {
+                let covered = m
+                    .hover_focus
+                    .zip(m.hover_center)
+                    .is_some_and(|(focus, center)| hover_covers(&bounds, center, focus));
+                if covered {
+                    m.hover_running = false;
+                }
+                covered
+            });
+            if done {
+                note_image_use(&s2, &p);
+                return;
+            }
+            if s2.shutdown.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+        }
+        s2.with_media(&p, |m| m.hover_running = false);
+    });
 }
 
 pub(super) fn thumbnail_at(s: &Arc<Shared>, path: &Path, at: MediaTime) -> Option<ThumbnailImage> {
     let index = s.index_of(path)?;
     let tb = index.video().time_base();
     let pts = cliptrim_core::rescale(at.ticks(), at.time_base(), tb).ok()?;
-    s.with_media(path, |m| {
+    let bounds = index.safe_boundary_pts().to_vec();
+    let needs = s.with_media(path, |m| {
+        m.hover_focus = Some(pts);
+        m.hover_center
+            .is_none_or(|center| !hover_covers(&bounds, center, pts))
+    });
+    if needs {
+        maybe_start_hover(s, path);
+    }
+    let image = s.with_media(path, |m| {
         m.hover
             .range(..=pts)
             .next_back()
             .or_else(|| m.hover.iter().next())
             .map(|(_, img)| img.clone())
-    })
+    });
+    if image.is_some() {
+        note_image_use(s, path);
+    }
+    image
 }
 
 // ───────────────────────── 波形 ─────────────────────────
@@ -669,8 +1041,211 @@ pub(super) fn start_suggestion(s: &Arc<Shared>, path: &Path) -> JobId {
 
 // ───────────────────────── 裏の作業 ─────────────────────────
 
-/// フォルダーの見張り・一覧の長さと行のサムネイル・提案の先回り（1 本のスレッド）。
+#[cfg(windows)]
+struct DirectoryWatch {
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    event: windows_sys::Win32::Foundation::HANDLE,
+    overlapped: windows_sys::Win32::System::IO::OVERLAPPED,
+    buffer: Vec<u8>,
+    pending: bool,
+    dir: PathBuf,
+}
+
+#[cfg(windows)]
+impl DirectoryWatch {
+    fn open(dir: &Path) -> Option<Self> {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::Storage::FileSystem::{
+            CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED, FILE_LIST_DIRECTORY,
+            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+        };
+        use windows_sys::Win32::System::Threading::CreateEventW;
+
+        let wide: Vec<u16> = dir
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            let handle = CreateFileW(
+                wide.as_ptr(),
+                FILE_LIST_DIRECTORY,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
+                std::ptr::null_mut(),
+            );
+            if handle == INVALID_HANDLE_VALUE {
+                return None;
+            }
+            let event = CreateEventW(std::ptr::null(), 0, 0, std::ptr::null());
+            if event.is_null() {
+                CloseHandle(handle);
+                return None;
+            }
+            let mut overlapped: windows_sys::Win32::System::IO::OVERLAPPED = std::mem::zeroed();
+            overlapped.hEvent = event;
+            Some(Self {
+                handle,
+                event,
+                overlapped,
+                buffer: vec![0; 16 * 1024],
+                pending: false,
+                dir: dir.to_path_buf(),
+            })
+        }
+    }
+
+    fn arm(&mut self) -> bool {
+        use windows_sys::Win32::Foundation::{ERROR_IO_PENDING, GetLastError};
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_NOTIFY_CHANGE_CREATION, FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME,
+            FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE, ReadDirectoryChangesW,
+        };
+        if self.pending {
+            return true;
+        }
+        let event = self.overlapped.hEvent;
+        self.overlapped = unsafe { std::mem::zeroed() };
+        self.overlapped.hEvent = event;
+        let filter = FILE_NOTIFY_CHANGE_FILE_NAME
+            | FILE_NOTIFY_CHANGE_DIR_NAME
+            | FILE_NOTIFY_CHANGE_SIZE
+            | FILE_NOTIFY_CHANGE_LAST_WRITE
+            | FILE_NOTIFY_CHANGE_CREATION;
+        let ok = unsafe {
+            ReadDirectoryChangesW(
+                self.handle,
+                self.buffer.as_mut_ptr().cast(),
+                self.buffer.len() as u32,
+                0,
+                filter,
+                std::ptr::null_mut(),
+                &mut self.overlapped,
+                None,
+            )
+        };
+        if ok == 0 && unsafe { GetLastError() } != ERROR_IO_PENDING {
+            return false;
+        }
+        self.pending = true;
+        true
+    }
+
+    fn finish(&mut self) {
+        use windows_sys::Win32::System::IO::GetOverlappedResult;
+        if !self.pending {
+            return;
+        }
+        self.pending = false;
+        let mut bytes = 0u32;
+        unsafe {
+            GetOverlappedResult(self.handle, &self.overlapped, &mut bytes, 0);
+        }
+    }
+
+    fn event(&self) -> windows_sys::Win32::Foundation::HANDLE {
+        self.event
+    }
+}
+
+#[cfg(windows)]
+impl Drop for DirectoryWatch {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult};
+        unsafe {
+            if self.pending {
+                CancelIoEx(self.handle, &self.overlapped);
+                let mut bytes = 0u32;
+                GetOverlappedResult(self.handle, &self.overlapped, &mut bytes, 1);
+            }
+            CloseHandle(self.event);
+            CloseHandle(self.handle);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn spawn_folder_watcher(s: &Arc<Shared>) {
+    use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows_sys::Win32::System::Threading::{INFINITE, WaitForMultipleObjects};
+
+    let weak = Arc::downgrade(s);
+    let control = s.watch_control.clone();
+    std::thread::Builder::new()
+        .name("cliptrim-folder-watch".into())
+        .spawn(move || {
+            let mut watch: Option<DirectoryWatch> = None;
+            let mut dirty = false;
+            let mut last_wake = Instant::now() - NOTIFY_DEBOUNCE;
+            loop {
+                let Some(s) = weak.upgrade() else { return };
+                control.reset();
+                if s.shutdown.load(std::sync::atomic::Ordering::SeqCst) {
+                    return;
+                }
+                let dir = s.st.lock().unwrap().dir.clone();
+                if watch
+                    .as_ref()
+                    .is_none_or(|_| watch_dir_changed(watch.as_ref(), dir.as_deref()))
+                {
+                    watch = dir.as_deref().and_then(DirectoryWatch::open);
+                }
+                drop(s);
+                let Some(active) = watch.as_mut() else {
+                    unsafe {
+                        WaitForMultipleObjects(1, &control.event(), 0, INFINITE);
+                    }
+                    continue;
+                };
+                if !active.arm() {
+                    watch = None;
+                    continue;
+                }
+                let timeout = if dirty {
+                    NOTIFY_DEBOUNCE.as_millis() as u32
+                } else {
+                    INFINITE
+                };
+                let handles = [active.event(), control.event()];
+                let waited = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, timeout) };
+                if waited == WAIT_OBJECT_0 {
+                    active.finish();
+                    if last_wake.elapsed() >= NOTIFY_DEBOUNCE {
+                        if let Some(s) = weak.upgrade() {
+                            s.wake_worker();
+                        }
+                        last_wake = Instant::now();
+                        dirty = false;
+                    } else {
+                        dirty = true;
+                    }
+                } else if waited == WAIT_TIMEOUT && dirty {
+                    if let Some(s) = weak.upgrade() {
+                        s.wake_worker();
+                    }
+                    last_wake = Instant::now();
+                    dirty = false;
+                }
+            }
+        })
+        .expect("フォルダー監視のスレッドを作れません");
+}
+
+#[cfg(windows)]
+fn watch_dir_changed(watch: Option<&DirectoryWatch>, dir: Option<&Path>) -> bool {
+    watch.is_none_or(|watch| Some(watch.dir.as_path()) != dir)
+}
+
+#[cfg(not(windows))]
+fn spawn_folder_watcher(_: &Arc<Shared>) {}
+
+/// フォルダーの見張り・一覧の長さと行のサムネイル・提案の先回り。
 pub(super) fn spawn_background(s: &Arc<Shared>) {
+    spawn_folder_watcher(s);
     let weak = Arc::downgrade(s);
     std::thread::Builder::new()
         .name("cliptrim-background".into())
@@ -683,12 +1258,19 @@ pub(super) fn spawn_background(s: &Arc<Shared>) {
                 if refresh_listing(&s) {
                     s.emit(BackendEvent::RecordingsChanged);
                 }
-                background_pass(&s);
-                // 次の見張りまで寝る（フォルダーが変わったら起こされる）。
+                let more_rows = background_pass(&s);
+                let writing = s.st.lock().unwrap().listing.iter().any(|l| l.is_writing);
+                let interval = if writing {
+                    WRITING_RECHECK_INTERVAL
+                } else if more_rows {
+                    BACKGROUND_WORK_INTERVAL
+                } else {
+                    IDLE_RESCAN_INTERVAL
+                };
                 let (lock, cv) = &s.wake;
                 let mut woken = lock.lock().unwrap();
                 if !*woken {
-                    woken = cv.wait_timeout(woken, WATCH_INTERVAL).unwrap().0;
+                    woken = cv.wait_timeout(woken, interval).unwrap().0;
                 }
                 *woken = false;
             }
@@ -696,35 +1278,91 @@ pub(super) fn spawn_background(s: &Arc<Shared>) {
         .expect("裏の作業のスレッドを作れません");
 }
 
+fn push_order(order: &mut Vec<usize>, index: usize) {
+    if !order.contains(&index) {
+        order.push(index);
+    }
+}
+
+fn background_order(listing: &[Listed], current: Option<&Path>) -> Vec<usize> {
+    if listing.is_empty() {
+        return Vec::new();
+    }
+    let anchor = current
+        .and_then(|path| listing.iter().position(|l| l.path == path))
+        .unwrap_or(0);
+    let mut order = Vec::with_capacity(listing.len());
+    push_order(&mut order, anchor);
+    if let Some(next) = (anchor + 1..listing.len()).find(|&i| !listing[i].is_writing) {
+        push_order(&mut order, next);
+    }
+    let visible_end = (anchor + VISIBLE_ROW_BUDGET).min(listing.len());
+    for i in anchor..visible_end {
+        push_order(&mut order, i);
+    }
+    for i in 0..listing.len() {
+        push_order(&mut order, i);
+    }
+    order
+}
+
+fn fill_row(s: &Arc<Shared>, l: &Listed, changed: &mut usize) {
+    let (has_probe, failed) = s.with_media(&l.path, |m| (m.probe.is_some(), m.probe_failed));
+    if !has_probe && !failed && ensure_probe(s, &l.path).is_some() {
+        *changed += 1;
+    }
+    let (tried, probe) = s.with_media(&l.path, |m| (m.row_thumb_tried, m.probe.clone()));
+    if !tried && let Some(p) = probe {
+        s.with_media(&l.path, |m| m.row_thumb_tried = true);
+        let at = (p.duration_ticks - p.time_base.from_seconds(3.0)).max(0);
+        let req = ThumbnailRequest {
+            path: l.path.to_string_lossy().into_owned(),
+            video_pts: at,
+            video_time_base: p.time_base,
+            max_width: ROW_WIDTH,
+        };
+        if let Ok(r) = s.thumbs.get(&req, CancelToken::none()) {
+            let img = thumbnail_image_of(&r);
+            s.with_media(&l.path, |m| m.row_thumb = img);
+            note_image_use(s, &l.path);
+            *changed += 1;
+        }
+    }
+}
+
+fn row_work_remaining(s: &Arc<Shared>, listing: &[Listed]) -> bool {
+    listing.iter().filter(|l| !l.is_writing).any(|l| {
+        s.with_media(&l.path, |m| {
+            (m.probe.is_none() && !m.probe_failed) || (m.probe.is_some() && !m.row_thumb_tried)
+        })
+    })
+}
+
 /// 一覧の長さ（probe）と行のサムネイルを埋め、次の録画の提案を先回りする。
-fn background_pass(s: &Arc<Shared>) {
-    let listing = s.st.lock().unwrap().listing.clone();
+/// 戻り値は未処理の行が残っているか。
+fn background_pass(s: &Arc<Shared>) -> bool {
+    let (listing, current) = {
+        let st = s.st.lock().unwrap();
+        (st.listing.clone(), st.current.clone())
+    };
+    let order = background_order(&listing, current.as_deref());
     let mut changed = 0usize;
-    for l in listing.iter().filter(|l| !l.is_writing) {
+    let mut processed = 0usize;
+    for index in order {
+        if processed >= VISIBLE_ROW_BUDGET {
+            break;
+        }
+        let Some(l) = listing.get(index) else {
+            continue;
+        };
+        if l.is_writing {
+            continue;
+        }
+        processed += 1;
         if s.shutdown.load(std::sync::atomic::Ordering::SeqCst) {
-            return;
+            return false;
         }
-        let (has_probe, failed) = s.with_media(&l.path, |m| (m.probe.is_some(), m.probe_failed));
-        if !has_probe && !failed && ensure_probe(s, &l.path).is_some() {
-            changed += 1;
-        }
-        let (tried, probe) = s.with_media(&l.path, |m| (m.row_thumb_tried, m.probe.clone()));
-        if !tried && let Some(p) = probe {
-            s.with_media(&l.path, |m| m.row_thumb_tried = true);
-            // 録画の終わり近くの 1 枚（ディスクにキャッシュされる）。
-            let at = (p.duration_ticks - p.time_base.from_seconds(3.0)).max(0);
-            let req = ThumbnailRequest {
-                path: l.path.to_string_lossy().into_owned(),
-                video_pts: at,
-                video_time_base: p.time_base,
-                max_width: ROW_WIDTH,
-            };
-            if let Ok(r) = s.thumbs.get(&req, CancelToken::none()) {
-                let img = thumbnail_image_of(&r);
-                s.with_media(&l.path, |m| m.row_thumb = img);
-                changed += 1;
-            }
-        }
+        fill_row(s, l, &mut changed);
         if changed >= 4 {
             s.emit(BackendEvent::RecordingsChanged);
             changed = 0;
@@ -734,6 +1372,7 @@ fn background_pass(s: &Arc<Shared>) {
         s.emit(BackendEvent::RecordingsChanged);
     }
     prefetch(s, &listing);
+    row_work_remaining(s, &listing)
 }
 
 /// 「これから」の先頭から数本の提案を先に計算しておく（一覧の「提案 0:37」と、開いた
@@ -744,8 +1383,10 @@ fn prefetch(s: &Arc<Shared>, listing: &[Listed]) {
     }
     let targets: Vec<PathBuf> = {
         let st = s.st.lock().unwrap();
-        listing
-            .iter()
+        let order = background_order(listing, st.current.as_deref());
+        order
+            .into_iter()
+            .filter_map(|index| listing.get(index))
             .filter(|l| !l.is_writing)
             .filter(|l| {
                 s.ledger
@@ -780,6 +1421,67 @@ fn prefetch(s: &Arc<Shared>, listing: &[Listed]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+    use std::sync::{Condvar, Mutex, mpsc};
+    use std::time::SystemTime;
+
+    use super::super::{MediaEntry, Shared, ledger::Ledger};
+    use cliptrim_media::imaging::FfmpegThumbnailService;
+    use cliptrim_storage::paths::ClipTrimPaths;
+    use cliptrim_storage::settings::AppSettingsStore;
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new(name: &str) -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "cliptrim-media-{name}-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::SeqCst)
+            ));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn shared_for_test(root: &Path, index_builder: IndexBuilder) -> Arc<Shared> {
+        let paths = ClipTrimPaths::from_root(root.join("data"));
+        paths.ensure_directories().unwrap();
+        let settings = Arc::new(AppSettingsStore::new(paths.clone()));
+        let locator = Arc::new(MediaToolLocator::create_default());
+        let thumbs = FfmpegThumbnailService::with(
+            Some(locator.clone()),
+            Some(paths.cache_directory().join("thumb")),
+            None,
+        );
+        Arc::new(Shared {
+            paths: paths.clone(),
+            settings,
+            locator,
+            services: None,
+            thumbs,
+            learning: std::sync::OnceLock::new(),
+            ledger: Ledger::open(&paths),
+            index_builder,
+            watch_control: Arc::new(WatchControl::new()),
+            st: Mutex::new(Default::default()),
+            events: Mutex::new(VecDeque::new()),
+            waker: Mutex::new(None),
+            next_job: AtomicU64::new(0),
+            shutdown: AtomicBool::new(false),
+            wake: (Mutex::new(false), Condvar::new()),
+            verify_queue: (Mutex::new(VecDeque::new()), Condvar::new()),
+            settings_dirty: AtomicBool::new(false),
+        })
+    }
 
     #[test]
     fn chip_label_follows_typical_band() {
@@ -790,5 +1492,237 @@ mod tests {
         assert_eq!(frame_rate_label("240/1"), "240fps");
         assert_eq!(frame_rate_label("60000/1001"), "60fps");
         assert_eq!(frame_rate_label("0/0"), "");
+    }
+
+    #[test]
+    fn concurrent_index_calls_join_one_build() {
+        let dir = TestDir::new("index-join");
+        let recording = dir.0.join("a.mp4");
+        std::fs::write(&recording, b"video").unwrap();
+        let count = Arc::new(AtomicUsize::new(0));
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = Mutex::new(release_rx);
+        let builder_count = count.clone();
+        let builder: IndexBuilder = Arc::new(move |_| {
+            builder_count.fetch_add(1, Ordering::SeqCst);
+            let _ = started_tx.send(());
+            let _ = release_rx.lock().unwrap().recv();
+            Err("test index".to_string())
+        });
+        let s = shared_for_test(&dir.0, builder);
+        let (s_first, path_first) = (s.clone(), recording.clone());
+        let first = std::thread::spawn(move || {
+            ensure_index(&s_first, &path_first);
+        });
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let (s, path) = (s.clone(), recording.clone());
+            handles.push(std::thread::spawn(move || {
+                ensure_index(&s, &path);
+            }));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        release_tx.send(()).unwrap();
+        first.join().unwrap();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn stale_index_result_is_not_written_after_file_replacement() {
+        let dir = TestDir::new("index-stale");
+        let recording = dir.0.join("a.mp4");
+        std::fs::write(&recording, b"video").unwrap();
+        let count = Arc::new(AtomicUsize::new(0));
+        let builder_count = count.clone();
+        let builder: IndexBuilder = Arc::new(move |_| {
+            builder_count.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(120));
+            Err("test index".to_string())
+        });
+        let s = shared_for_test(&dir.0, builder);
+        let (s2, path) = (s.clone(), recording.clone());
+        let handle = std::thread::spawn(move || {
+            ensure_index(&s2, &path);
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(&recording, b"video-with-more-bytes").unwrap();
+        handle.join().unwrap();
+        let st = s.st.lock().unwrap();
+        let entry = st.media.get(&recording).unwrap();
+        assert!(entry.index.is_none());
+        assert!(entry.index_failed.is_none());
+        drop(st);
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn hover_neighborhood_is_capped_around_focus() {
+        let bounds: Vec<i64> = (0..1000).map(|i| i * 10).collect();
+        let middle = hover_neighborhood(&bounds, 5000);
+        assert_eq!(middle.len(), HOVER_NEIGHBORHOOD);
+        assert!(middle.contains(&5000));
+        assert!(middle.first().copied().unwrap() <= 5000);
+        assert!(middle.last().copied().unwrap() >= 5000);
+        let edge = hover_neighborhood(&bounds, 0);
+        assert_eq!(edge.len(), HOVER_NEIGHBORHOOD);
+        assert_eq!(edge.first().copied(), Some(0));
+    }
+
+    #[test]
+    fn background_order_puts_current_next_and_visible_rows_first() {
+        let listed = |index: usize, writing: bool| Listed {
+            path: PathBuf::from(format!("r{index}.mp4")),
+            file_name: format!("r{index}.mp4"),
+            size: 1,
+            last_write: cliptrim_core::Timestamp::from_system_time(SystemTime::UNIX_EPOCH),
+            is_writing: writing,
+        };
+        let mut rows: Vec<Listed> = (0..20).map(|i| listed(i, false)).collect();
+        rows[8].is_writing = true;
+        let current = rows[7].path.clone();
+        let order = background_order(&rows, Some(&current));
+        assert_eq!(order[0], 7);
+        assert_eq!(order[1], 9);
+        let pos = |index: usize| order.iter().position(|i| *i == index).unwrap();
+        assert!(pos(10) < pos(0));
+        assert!(pos(18) < pos(6));
+        assert_eq!(order.len(), rows.len());
+        assert!(
+            order
+                .iter()
+                .all(|index| rows[*index].is_writing || *index != 8)
+        );
+    }
+
+    fn packet_index_for_test(packets: usize) -> PacketIndex {
+        use cliptrim_core::{
+            PacketEntry, PacketFlags, PacketTrack, SourceIdentity, StreamDescriptor, StreamKind,
+        };
+        let descriptor = StreamDescriptor {
+            index: 0,
+            kind: StreamKind::Video,
+            codec_name: "h264".to_string(),
+            codec_tag: "avc1".to_string(),
+            time_base: TimeBase::SECONDS,
+            duration_ticks: Some(packets as i64),
+            codec_config_hash: "test".to_string(),
+            video: None,
+            audio: None,
+            language: None,
+            handler_name: None,
+            is_default: true,
+        };
+        let entries = (0..packets)
+            .map(|ordinal| PacketEntry {
+                ordinal: ordinal as i32,
+                pts: ordinal as i64,
+                dts: ordinal as i64,
+                duration: 1,
+                file_offset: ordinal as i64,
+                size: 1,
+                flags: PacketFlags::KEY.raw(),
+            })
+            .collect();
+        PacketIndex::new(
+            SourceIdentity {
+                canonical_path: "test.mp4".to_string(),
+                volume_serial: String::new(),
+                file_id: String::new(),
+                size: packets as i64,
+                last_write_utc_ticks: 0,
+                captured_at_utc_ticks: 0,
+                sha256: String::new(),
+            },
+            vec![PacketTrack::new(descriptor, entries)],
+            vec![0],
+            TimeBase::SECONDS,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn quick_signature_tracks_file_creation_and_growth() {
+        let dir = TestDir::new("quick-signature");
+        let empty = quick_signature(&dir.0);
+        let file = dir.0.join("new.mp4");
+        std::fs::write(&file, [1]).unwrap();
+        let created = quick_signature(&dir.0);
+        std::fs::write(&file, [1, 2]).unwrap();
+        let grown = quick_signature(&dir.0);
+        assert_ne!(empty, created);
+        assert_ne!(created, grown);
+    }
+
+    #[test]
+    fn index_cache_evicts_old_entries_but_keeps_current_and_latest() {
+        let dir = TestDir::new("index-cache");
+        let s = shared_for_test(&dir.0, default_index_builder());
+        let paths: Vec<PathBuf> = (0..3).map(|i| dir.0.join(format!("r{i}.mp4"))).collect();
+        {
+            let mut st = s.st.lock().unwrap();
+            for path in &paths {
+                st.media.insert(
+                    path.clone(),
+                    MediaEntry {
+                        index: Some(Arc::new(packet_index_for_test(100))),
+                        ..Default::default()
+                    },
+                );
+            }
+            st.current = Some(paths[0].clone());
+            st.index_recent = paths.iter().cloned().collect();
+        }
+        let packet_size = std::mem::size_of::<cliptrim_core::PacketEntry>();
+        let limit = 100 * packet_size * 2 + 1;
+        {
+            let mut st = s.st.lock().unwrap();
+            enforce_index_cache_limit(&mut st, limit);
+        }
+        let st = s.st.lock().unwrap();
+        assert!(st.media[&paths[0]].index.is_some());
+        assert!(st.media[&paths[1]].index.is_none());
+        assert!(st.media[&paths[2]].index.is_some());
+    }
+
+    #[test]
+    fn image_cache_evicts_old_entries_but_keeps_current_and_latest() {
+        let dir = TestDir::new("image-cache");
+        let s = shared_for_test(&dir.0, default_index_builder());
+        let image = || ThumbnailImage {
+            width: 16,
+            height: 16,
+            bgra: vec![0u8; 16 * 16 * 4].into(),
+        };
+        let paths: Vec<PathBuf> = (0..3).map(|i| dir.0.join(format!("r{i}.mp4"))).collect();
+        {
+            let mut st = s.st.lock().unwrap();
+            for path in &paths {
+                st.media.insert(
+                    path.clone(),
+                    MediaEntry {
+                        row_thumb: Some(image()),
+                        row_thumb_tried: true,
+                        ..Default::default()
+                    },
+                );
+            }
+            st.current = Some(paths[0].clone());
+            st.image_recent = paths.iter().cloned().collect();
+        }
+        let limit = 16 * 16 * 4 * 2 + 1;
+        {
+            let mut st = s.st.lock().unwrap();
+            enforce_image_cache_limit(&mut st, limit);
+        }
+        let st = s.st.lock().unwrap();
+        assert!(st.media[&paths[0]].row_thumb.is_some());
+        assert!(st.media[&paths[1]].row_thumb.is_none());
+        assert!(!st.media[&paths[1]].row_thumb_tried);
+        assert!(st.media[&paths[2]].row_thumb.is_some());
     }
 }
