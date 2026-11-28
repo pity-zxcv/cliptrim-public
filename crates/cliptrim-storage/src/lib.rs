@@ -6,7 +6,7 @@
 //! - `receipts` — 出力 receipt の保存・整理
 //! - `journal` — 未完成 partial の記録（プロセス間 mutex つき）
 //! - `transaction` — partial 作成・実行中 lease・receipt 先書き commit
-//! - `learning_store` / `feature_store` / `model_store` — `learning/` 配下の学習データ
+//! - `learning_store` / `feature_store` / `model_store` / `learning_metrics_store` — `learning/` 配下の学習データ
 //! - `settings` — `settings.json`
 //! - `cache` — 再生成可能キャッシュの上限管理
 //! - `inspector` / `scanner` — 保存先の点検と残骸検出
@@ -26,6 +26,7 @@ pub mod feature_store;
 pub mod inspector;
 pub mod journal;
 pub mod learning_domain;
+pub mod learning_metrics_store;
 pub mod learning_store;
 pub mod lease;
 pub mod log_async;

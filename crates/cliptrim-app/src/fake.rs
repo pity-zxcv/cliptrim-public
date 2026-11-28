@@ -196,6 +196,26 @@ impl FakeBackend {
                 accepted_ratio: Some(0.82),
                 typical_keep_seconds: Some((40, 55)),
                 histogram_bounds_seconds: Some((10.0, 120.0)),
+                effectiveness: Some(cliptrim_learn::metrics::LearningEffectivenessSummary {
+                    window: 10,
+                    sample_count: 10,
+                    proposal_count: 10,
+                    adoption_rate: Some(0.7),
+                    correction_median_seconds: Some(1.4),
+                    series: [2.8, 1.7, 0.0, 1.2, 0.0, 2.1, 0.8, 0.0, 1.4, 0.0]
+                        .iter()
+                        .enumerate()
+                        .map(
+                            |(i, seconds)| cliptrim_learn::metrics::LearningMetricPoint {
+                                correction_seconds: Some(*seconds),
+                                accepted: seconds.abs() < 1e-9,
+                                excluded: false,
+                                has_suggestion: true,
+                                restored: i < 5,
+                            },
+                        )
+                        .collect(),
+                }),
             }),
             ..Inner::default()
         };
@@ -1186,6 +1206,7 @@ impl Backend for FakeBackend {
             accepted_ratio: None,
             typical_keep_seconds: None,
             histogram_bounds_seconds: None,
+            effectiveness: None,
         })
     }
 

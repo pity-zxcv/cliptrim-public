@@ -18,6 +18,7 @@ use cliptrim_learn::recorder::{FEATURE_PERSIST_TIMEOUT, LearningRecorder, pendin
 use cliptrim_learn::shared_task::TaskFailure;
 use cliptrim_learn::signal_cache::LearningSignalCache;
 use cliptrim_storage::learning_domain::{ExclusionReason, LearningOutcomeResult};
+use cliptrim_storage::learning_metrics_store::{LearningMetricEligibility, LearningMetricsStore};
 use cliptrim_storage::learning_store::LearningExampleStore;
 use cliptrim_storage::paths::ClipTrimPaths;
 use uuid::Uuid;
@@ -142,6 +143,19 @@ fn recorder_with_factory(
         Err(TaskFailure::new("no signals in test"))
     })));
     LearningRecorder::new(paths.clone(), index_factory, signals).expect("recorder")
+}
+
+fn metrics_store(paths: &ClipTrimPaths) -> LearningMetricsStore {
+    LearningMetricsStore::new(paths.clone()).expect("metrics store")
+}
+
+fn metric_record(
+    paths: &ClipTrimPaths,
+    source_sha256: &str,
+) -> cliptrim_storage::learning_metrics_store::LearningMetricsRecord {
+    metrics_store(paths)
+        .try_load(source_sha256)
+        .expect("metric record")
 }
 
 /// 20,000 ticks 刻み・全 10 セグメントの基礎信号（音声なし）。
@@ -798,4 +812,236 @@ fn 除外メタの書込失敗でも保存は止めず既存例で再起動後�
             .unwrap()
             .excluded_from_training
     );
+}
+
+#[test]
+fn 保存成功で学習指標が残る() {
+    let (_root, paths) = make_paths();
+    let source = source(&"8".repeat(64));
+    let recorder = recorder_no_index(&paths);
+
+    let proposal = suggestion(&source, vec![suggested(150_000, 310_000, 0.8)]);
+    recorder.note_suggestion(&source, Some(pending_suggestion_of(&proposal)));
+    let plan = plan(&source, vec![clip(144_000, 320_000, "clip01.mp4")]);
+    recorder.record_commit(&plan, &run(&plan, true));
+
+    let metrics = metrics_store(&paths);
+    let record = metrics.try_load(&source.sha256).expect("学習指標が残る");
+    assert_eq!(record.entries.len(), 1);
+    let entry = &record.entries[0];
+    assert_eq!(entry.plan_id, "plan-1");
+    assert_eq!(entry.suggestion_ranges.len(), 1);
+    assert_eq!(entry.final_ranges.len(), 1);
+    assert_eq!(entry.corrections.len(), 1);
+    assert!((entry.corrections[0].start_seconds - (-6_000.0 / 15_360.0)).abs() < 1e-9);
+    assert!((entry.corrections[0].end_seconds - (10_000.0 / 15_360.0)).abs() < 1e-9);
+    assert!(!entry.accepted_as_suggested);
+    assert_eq!(entry.range_count, 1);
+    assert_eq!(entry.eligibility, LearningMetricEligibility::Included);
+    assert_eq!(entry.model_generation.as_deref(), Some("model-1"));
+    assert!(!entry.restored);
+}
+
+#[test]
+fn 提案どおりなら指標も採用になる() {
+    let (_root, paths) = make_paths();
+    let source = source(&"9".repeat(64));
+    let recorder = recorder_no_index(&paths);
+    let proposal = suggestion(&source, vec![suggested(144_000, 320_000, 0.8)]);
+    recorder.note_suggestion(&source, Some(pending_suggestion_of(&proposal)));
+
+    let plan = plan(&source, vec![clip(144_000, 320_000, "clip01.mp4")]);
+    recorder.record_commit(&plan, &run(&plan, true));
+
+    let record = metric_record(&paths, &source.sha256);
+    let entry = &record.entries[0];
+    assert!(entry.accepted_as_suggested);
+    assert_eq!(entry.correction_seconds(), Some(0.0));
+}
+
+#[test]
+fn 複数範囲の保存は学習対象外の指標として残る() {
+    let (_root, paths) = make_paths();
+    let source = source(&"a".repeat(64));
+    let recorder = recorder_no_index(&paths);
+    let plan = plan(
+        &source,
+        vec![
+            clip(144_000, 320_000, "clip01.mp4"),
+            clip(600_000, 700_000, "clip02.mp4"),
+        ],
+    );
+
+    recorder.record_commit(&plan, &run(&plan, true));
+
+    assert!(recorder.examples().try_load(&source.sha256).is_none());
+    let record = metric_record(&paths, &source.sha256);
+    let entry = &record.entries[0];
+    assert_eq!(entry.range_count, 2);
+    assert_eq!(entry.final_ranges.len(), 2);
+    assert_eq!(entry.eligibility, LearningMetricEligibility::MultipleRanges);
+}
+
+#[test]
+fn 手動除外の保存も指標には対象外として残る() {
+    let (_root, paths) = make_paths();
+    let source = source(&"b".repeat(64));
+    let recorder = recorder_no_index(&paths);
+    recorder.set_training_excluded(&source, true);
+    let plan = plan(&source, vec![clip(144_000, 320_000, "clip01.mp4")]);
+
+    recorder.record_commit(&plan, &run(&plan, true));
+
+    assert!(recorder.examples().try_load(&source.sha256).is_none());
+    let record = metric_record(&paths, &source.sha256);
+    let entry = &record.entries[0];
+    assert_eq!(
+        entry.eligibility,
+        LearningMetricEligibility::ManualExclusion
+    );
+}
+
+#[test]
+fn 失敗した保存は指標にしない() {
+    let (_root, paths) = make_paths();
+    let source = source(&"c".repeat(64));
+    let recorder = recorder_no_index(&paths);
+    let plan = plan(&source, vec![clip(144_000, 320_000, "clip01.mp4")]);
+
+    recorder.record_commit(&plan, &run(&plan, false));
+
+    assert!(metrics_store(&paths).try_load(&source.sha256).is_none());
+}
+
+#[test]
+fn 末尾プリセットらしい範囲は指標でプリセット使用になる() {
+    let (_root, paths) = make_paths();
+    let source = source(&"d".repeat(64));
+    let recorder = recorder_no_index(&paths);
+    let mut signals = signals_20k();
+    signals.header.video_end_pts = 500_000;
+    recorder
+        .features()
+        .save(&source.sha256, &signals)
+        .expect("save features");
+    let proposal = suggestion(&source, vec![suggested(10_000, 100_000, 0.8)]);
+    recorder.note_suggestion(&source, Some(pending_suggestion_of(&proposal)));
+
+    // 末尾 30 秒（460,800 ticks）で終端に接する範囲。
+    let plan = plan(&source, vec![clip(39_200, 500_000, "clip01.mp4")]);
+    recorder.record_commit(&plan, &run(&plan, true));
+
+    let record = metric_record(&paths, &source.sha256);
+    let entry = &record.entries[0];
+    assert_eq!(entry.preset_used, Some(true));
+}
+
+#[test]
+fn 既存の学習例から過去の指標を復元する() {
+    let (_root, paths) = make_paths();
+    let source = source(&"e".repeat(64));
+    let recorder = recorder_no_index(&paths);
+    let proposal = suggestion(&source, vec![suggested(150_000, 310_000, 0.8)]);
+    recorder.note_suggestion(&source, Some(pending_suggestion_of(&proposal)));
+    let plan = plan(&source, vec![clip(144_000, 320_000, "clip01.mp4")]);
+    recorder.record_commit(&plan, &run(&plan, true));
+
+    // 指標導入前の状態を再現するため、一時フォルダー内の指標だけを消す。
+    for file in std::fs::read_dir(paths.metrics_directory()).expect("metrics dir") {
+        let file = file.expect("entry").path();
+        if file
+            .extension()
+            .is_some_and(|extension| extension == "json")
+        {
+            std::fs::remove_file(file).expect("remove metric");
+        }
+    }
+
+    let _reopened = recorder_no_index(&paths);
+    let record = metric_record(&paths, &source.sha256);
+    let entry = &record.entries[0];
+    assert!(entry.restored);
+    assert_eq!(entry.model_generation.as_deref(), Some("model-1"));
+    assert_eq!(entry.final_ranges.len(), 1);
+    assert_eq!(entry.corrections.len(), 1);
+}
+
+#[test]
+fn 複数の別計画がある学習例は範囲を推測せず復元しない() {
+    let (_root, paths) = make_paths();
+    let source = source(&"f".repeat(64));
+    let recorder = recorder_no_index(&paths);
+    let plan1 = plan(&source, vec![clip(144_000, 320_000, "clip01.mp4")]);
+    recorder.record_commit(&plan1, &run(&plan1, true));
+    let mut plan2 = plan(&source, vec![clip(600_000, 700_000, "clip01.mp4")]);
+    plan2.plan_id = "plan-2".to_string();
+    recorder.record_commit(&plan2, &run(&plan2, true));
+
+    for file in std::fs::read_dir(paths.metrics_directory()).expect("metrics dir") {
+        let file = file.expect("entry").path();
+        if file
+            .extension()
+            .is_some_and(|extension| extension == "json")
+        {
+            std::fs::remove_file(file).expect("remove metric");
+        }
+    }
+
+    let _reopened = recorder_no_index(&paths);
+    assert!(
+        metrics_store(&paths).try_load(&source.sha256).is_none(),
+        "各保存時の範囲が確定できない例を推測で復元しない"
+    );
+}
+
+#[test]
+fn 複数回保存でも残った計画ファイルから過去の範囲を復元する() {
+    let (_root, paths) = make_paths();
+    let source = source(&"3".repeat(64));
+    let recorder = recorder_no_index(&paths);
+    let plan1 = plan(&source, vec![clip(144_000, 320_000, "clip01.mp4")]);
+    recorder.record_commit(&plan1, &run(&plan1, true));
+    let mut plan2 = plan(&source, vec![clip(600_000, 700_000, "clip01.mp4")]);
+    plan2.plan_id = "plan-2".to_string();
+    recorder.record_commit(&plan2, &run(&plan2, true));
+
+    // 指標導入前の状態にし、保存時の計画ファイルだけを残す。
+    for file in std::fs::read_dir(paths.metrics_directory()).expect("metrics dir") {
+        let file = file.expect("entry").path();
+        if file
+            .extension()
+            .is_some_and(|extension| extension == "json")
+        {
+            std::fs::remove_file(file).expect("remove metric");
+        }
+    }
+    let plans = paths.base_directory().join("app").join("plans");
+    std::fs::create_dir_all(&plans).expect("plans dir");
+    std::fs::write(
+        plans.join("plan-1.json"),
+        r#"{"Clips":[{"VideoInPts":"144000","VideoOutPtsExclusive":"320000"}]}"#,
+    )
+    .expect("plan-1");
+    std::fs::write(
+        plans.join("plan-2.json"),
+        r#"{"Clips":[{"VideoInPts":"600000","VideoOutPtsExclusive":"700000"}]}"#,
+    )
+    .expect("plan-2");
+
+    let _reopened = recorder_no_index(&paths);
+    let record = metric_record(&paths, &source.sha256);
+    assert_eq!(record.entries.len(), 2);
+    assert!(record.entries.iter().all(|entry| entry.restored));
+    let first = record
+        .entries
+        .iter()
+        .find(|entry| entry.plan_id == "plan-1")
+        .expect("plan-1");
+    let second = record
+        .entries
+        .iter()
+        .find(|entry| entry.plan_id == "plan-2")
+        .expect("plan-2");
+    assert_eq!(first.final_ranges[0].start_pts, 144_000);
+    assert_eq!(second.final_ranges[0].start_pts, 600_000);
 }

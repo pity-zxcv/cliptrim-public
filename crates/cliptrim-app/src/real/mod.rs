@@ -495,6 +495,7 @@ fn build_learning(
     let recorder = LearningRecorder::with_stores(
         examples.clone(),
         features.clone(),
+        paths.clone(),
         Some(index_factory),
         signals,
     );
@@ -696,10 +697,14 @@ impl Backend for RealBackend {
                 accepted_ratio: None,
                 typical_keep_seconds: None,
                 histogram_bounds_seconds: None,
+                effectiveness: None,
             };
         };
         let examples = l.examples.load_all();
         let s = cliptrim_learn::status::learning_summary(&l.service, &examples);
+        let effectiveness = l
+            .recorder
+            .effectiveness(cliptrim_learn::metrics::EFFECTIVENESS_WINDOW);
         LearningInfo {
             enabled: true,
             status: s.status,
@@ -707,6 +712,7 @@ impl Backend for RealBackend {
             accepted_ratio: s.accepted_ratio,
             typical_keep_seconds: s.typical_keep_seconds,
             histogram_bounds_seconds: s.histogram_bounds_seconds,
+            effectiveness,
         }
     }
 

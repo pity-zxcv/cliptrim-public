@@ -12,6 +12,7 @@
 
 pub mod convert;
 pub mod export_service;
+pub mod metrics;
 pub mod prefetch;
 pub mod recorder;
 pub mod settings;

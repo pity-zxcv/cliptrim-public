@@ -23,6 +23,7 @@ pub struct ClipTrimPaths {
     features_directory: PathBuf,
     pending_directory: PathBuf,
     models_directory: PathBuf,
+    metrics_directory: PathBuf,
 }
 
 impl ClipTrimPaths {
@@ -84,6 +85,7 @@ impl ClipTrimPaths {
             features_directory: learning.join("features"),
             pending_directory: learning.join("pending"),
             models_directory: learning.join("models"),
+            metrics_directory: learning.join("metrics"),
             learning_directory: learning,
             base_directory: base,
         }
@@ -139,6 +141,11 @@ impl ClipTrimPaths {
         &self.models_directory
     }
 
+    /// 学習の効果を見るための指標（1 録画 1 ファイル）。
+    pub fn metrics_directory(&self) -> &PathBuf {
+        &self.metrics_directory
+    }
+
     /// 未完成 partial の記録ファイル。
     pub fn journal_file_path(&self) -> PathBuf {
         self.partials_directory.join("journal.json")
@@ -157,6 +164,7 @@ impl ClipTrimPaths {
             &self.features_directory,
             &self.pending_directory,
             &self.models_directory,
+            &self.metrics_directory,
         ] {
             std::fs::create_dir_all(dir)?;
         }

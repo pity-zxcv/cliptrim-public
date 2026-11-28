@@ -435,6 +435,9 @@ pub struct LearningInfo {
     pub typical_keep_seconds: Option<(u32, u32)>,
     /// 分布の横軸の両端（秒）。棒はこの間を等分した区間（軸の文字と黄色の棒の判定に使う）。
     pub histogram_bounds_seconds: Option<(f64, f64)>,
+    /// 直近の保存で提案がどれだけ当たったか（採用率・修正量・時系列）。
+    /// まだ記録が無ければ None。
+    pub effectiveness: Option<cliptrim_learn::metrics::LearningEffectivenessSummary>,
 }
 
 impl LearningInfo {

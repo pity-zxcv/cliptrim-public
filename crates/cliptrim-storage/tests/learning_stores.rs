@@ -12,6 +12,9 @@ use cliptrim_storage::feature_store::FeatureStore;
 use cliptrim_storage::learning_domain::{
     ExclusionReason, LearningExample, LearningProfile, LearningRange,
 };
+use cliptrim_storage::learning_metrics_store::{
+    EndpointCorrection, LearningMetricEligibility, LearningMetricEntry, LearningMetricsStore,
+};
 use cliptrim_storage::learning_store::LearningExampleStore;
 use cliptrim_storage::model::{
     DecoderParameters, EvaluationMetrics, PositionAnchor, TrainedModel, TrainedModelKind,
@@ -687,4 +690,82 @@ fn 手動除外の理由は複数範囲で上書きせず手動は複数範囲�
         Some(ExclusionReason::Manual),
         store.exclusion_reason("key-multi")
     );
+}
+
+fn metric_entry(plan_id: &str, unix_ms: i64) -> LearningMetricEntry {
+    LearningMetricEntry {
+        plan_id: plan_id.to_string(),
+        recorded_at: DateTimeOffset::from_unix_ms_utc(unix_ms),
+        suggestion_ranges: vec![LearningRange::new(100_000, 200_000)],
+        final_ranges: vec![LearningRange::new(101_536, 200_768)],
+        corrections: vec![EndpointCorrection {
+            start_seconds: 0.1,
+            end_seconds: 0.05,
+        }],
+        accepted_as_suggested: false,
+        preset_used: Some(false),
+        range_count: 1,
+        eligibility: LearningMetricEligibility::Included,
+        model_generation: Some("model-20261112120000".to_string()),
+        restored: false,
+    }
+}
+
+#[test]
+fn 学習指標はjsonへ往復し同じ計画を重複させない() {
+    let root = TempRoot::new("metrics");
+    let store = LearningMetricsStore::new(make_paths(&root)).unwrap();
+    let source_sha = sha('a');
+    let entry = metric_entry("plan-1", 1_762_536_943_000);
+
+    store
+        .record("entity-key", &source_sha, "Replay.mp4", entry.clone())
+        .unwrap();
+    store
+        .record("entity-key", &source_sha, "Replay.mp4", entry.clone())
+        .unwrap();
+
+    let record = store.try_load(&source_sha).expect("record");
+    assert_eq!(record.source_key, "entity-key");
+    assert_eq!(record.file_name, "Replay.mp4");
+    assert_eq!(record.entries.len(), 1);
+    let loaded = &record.entries[0];
+    assert_eq!(loaded.plan_id, entry.plan_id);
+    assert_eq!(loaded.suggestion_ranges, entry.suggestion_ranges);
+    assert_eq!(loaded.final_ranges, entry.final_ranges);
+    assert_eq!(loaded.corrections, entry.corrections);
+    assert_eq!(loaded.preset_used, entry.preset_used);
+    assert_eq!(loaded.range_count, 1);
+    assert_eq!(loaded.eligibility, LearningMetricEligibility::Included);
+    assert_eq!(loaded.model_generation, entry.model_generation);
+}
+
+#[test]
+fn 壊れた学習指標は飛ばして他の記録を読む() {
+    let root = TempRoot::new("metrics");
+    let paths = make_paths(&root);
+    let store = LearningMetricsStore::new(paths.clone()).unwrap();
+    store
+        .record("key", &sha('b'), "good.mp4", metric_entry("plan-good", 1))
+        .unwrap();
+    std::fs::write(paths.metrics_directory().join("broken.json"), "{ broken").unwrap();
+
+    let records = store.load_all();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].source_sha256, sha('b'));
+}
+
+#[test]
+fn 学習例の全消去では指標も消える() {
+    let root = TempRoot::new("metrics");
+    let paths = make_paths(&root);
+    let metrics = LearningMetricsStore::new(paths.clone()).unwrap();
+    metrics
+        .record("key", &sha('c'), "Replay.mp4", metric_entry("plan-1", 1))
+        .unwrap();
+    let examples = LearningExampleStore::new(paths).unwrap();
+
+    examples.forget_all();
+
+    assert!(metrics.load_all().is_empty());
 }

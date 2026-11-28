@@ -22,6 +22,7 @@ use crate::learning_domain::{
     ExclusionReason, LearningCommit, LearningExample, LearningOutcome, LearningOutcomeResult,
     LearningRange, LearningSuggestion,
 };
+use crate::learning_metrics_store::LearningMetricsStore;
 use crate::paths::ClipTrimPaths;
 
 const CURRENT_SCHEMA_VERSION: i32 = LearningExample::SCHEMA_VERSION;
@@ -145,6 +146,10 @@ impl LearningExampleStore {
                     let _ = fs::remove_file(path);
                 }
             }
+        }
+        // 指標も学習データの一部なのでいっしょに消す。作れなければ例の消去は止めない（I5）。
+        if let Ok(metrics) = LearningMetricsStore::new(self.paths.clone()) {
+            metrics.forget_all();
         }
         let _ = self.save_exclusions(&ExclusionSet::default());
     }

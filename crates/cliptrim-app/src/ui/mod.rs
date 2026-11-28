@@ -984,7 +984,7 @@ impl AppView {
         let (axis_lo, axis_hi) = bounds
             .map(|(a, b)| (axis(a), axis(b)))
             .unwrap_or_else(|| ("10 秒".to_string(), "2 分".to_string()));
-        let ratio = info.as_ref().and_then(|l| l.accepted_ratio);
+        let effectiveness = info.as_ref().and_then(|l| l.effectiveness.clone());
         let small = |text: String| {
             div()
                 .text_size(theme::T12)
@@ -1037,13 +1037,59 @@ impl AppView {
                     .child("残す長さ")
                     .child(axis_hi),
             )
-            .when_some(ratio, |d, r| {
+            .when_some(effectiveness, |d, effectiveness| {
+                let mut section = v_flex().mt(px(12.));
+                if let Some(rate) = effectiveness.adoption_rate {
+                    section = section.child(small(format!(
+                        "直近 {} 本の採用率 {}%",
+                        effectiveness.proposal_count,
+                        (rate * 100.0).round() as i64
+                    )));
+                }
+                if let Some(median) = effectiveness.correction_median_seconds {
+                    section = section.child(small(format!("修正量の中央値 {median:.1} 秒")));
+                }
+                const SCALE_SECONDS: f64 = 5.0;
                 d.child(
-                    small(format!(
-                        "提案をそのまま保存した割合 {}%",
-                        (r * 100.0).round() as i64
-                    ))
-                    .mt(px(12.)),
+                    section
+                        .child(
+                            h_flex()
+                                .mt(px(8.))
+                                .h(px(28.))
+                                .items_end()
+                                .gap(px(2.))
+                                .children(effectiveness.series.iter().map(|point| {
+                                    // 5 秒を上限に固定する。0 秒でも薄い棒を残し、採用を黄色で示す。
+                                    let seconds = point
+                                        .correction_seconds
+                                        .unwrap_or(0.0)
+                                        .clamp(0.0, SCALE_SECONDS);
+                                    let height = 4.0 + (seconds / SCALE_SECONDS * 24.0) as f32;
+                                    div()
+                                        .flex_1()
+                                        .h(px(height))
+                                        .rounded_tl(theme::R2)
+                                        .rounded_tr(theme::R2)
+                                        .bg(if point.excluded {
+                                            theme::alpha(p.fill_3, 0.35)
+                                        } else if point.accepted {
+                                            p.trim
+                                        } else {
+                                            p.fill_3
+                                        })
+                                })),
+                        )
+                        .child(
+                            h_flex()
+                                .mt(px(4.))
+                                .justify_between()
+                                .text_size(theme::T12)
+                                .line_height(px(16.))
+                                .text_color(p.label_3)
+                                .child("0 秒")
+                                .child("修正量の推移")
+                                .child("5 秒以上"),
+                        ),
                 )
             })
             .child(
