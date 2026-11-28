@@ -7,7 +7,7 @@ use hl_editlist::{
     Project, RationalRate, RationalTime, Source, SourceType, TimeMap, TimeRange, Track, TrackKind,
 };
 use hl_render::input::VideoInput;
-use hl_render::render::{RenderOptions, RenderReport, render_editlist};
+use hl_render::render::{RenderOptions, RenderReport, VideoEncoderBackend, render_editlist};
 use hl_render::synthetic::{write_synthetic_av_video, write_synthetic_video};
 
 fn gpu_test_lock() -> &'static Mutex<()> {
@@ -123,6 +123,8 @@ fn auto_amf_h264_output_has_valid_timing_color_and_audio() {
     let dir = test_dir("amf-output");
     let input = dir.join("input.mp4");
     write_synthetic_av_video(&input, 320, 192, 60, 60).unwrap();
+    let legacy_temp = dir.join("out-amf.tmp.mp4");
+    std::fs::write(&legacy_temp, b"pre-existing user bytes").unwrap();
     let (output, report) = render(
         &editlist(&input, AudioPolicy::Keep),
         &dir,
@@ -189,6 +191,65 @@ fn auto_amf_h264_output_has_valid_timing_color_and_audio() {
         "unexpected color range {}",
         stream["color_range"]
     );
+    assert_eq!(
+        std::fs::read(&legacy_temp).unwrap(),
+        b"pre-existing user bytes",
+        "render must not delete or reuse the legacy predictable temp path"
+    );
+}
+
+#[test]
+fn auto_and_explicit_amf_complete_without_ffmpeg_on_path() {
+    if std::env::var_os("HL_RENDER_NO_FFMPEG_INNER").is_none() {
+        let dir = test_dir("amf-no-ffmpeg");
+        let input = dir.join("input.mp4");
+        write_synthetic_video(&input, 320, 192, 60, 60).unwrap();
+        let empty_path = dir.join("empty-path");
+        std::fs::create_dir(&empty_path).unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let output = std::process::Command::new(exe)
+            .arg("auto_and_explicit_amf_complete_without_ffmpeg_on_path")
+            .arg("--exact")
+            .arg("--nocapture")
+            .env("PATH", &empty_path)
+            .env("HL_RENDER_NO_FFMPEG_INNER", "1")
+            .env("HL_RENDER_NO_FFMPEG_DIR", &dir)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "child failed
+stdout:
+{}
+stderr:
+{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    let dir = PathBuf::from(std::env::var_os("HL_RENDER_NO_FFMPEG_DIR").unwrap());
+    let input = dir.join("input.mp4");
+    for (name, backend) in [
+        ("auto", VideoEncoderBackend::Auto),
+        ("amf", VideoEncoderBackend::Amf),
+    ] {
+        let (output, report) = render(
+            &editlist(&input, AudioPolicy::Mute),
+            &dir,
+            name,
+            &RenderOptions {
+                output_size_override: Some((320, 192)),
+                video_encoder_backend: backend,
+                ..RenderOptions::default()
+            },
+        );
+        assert_eq!(report.frames, 60);
+        let probe = VideoInput::open(&output).unwrap();
+        assert_eq!(probe.codec().name(), "h264");
+        assert_eq!(probe.frame_count, 60);
+    }
 }
 
 #[test]

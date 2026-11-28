@@ -132,26 +132,15 @@ pub(crate) fn try_smart_render(request: SmartRenderRequest<'_>) -> Result<SmartR
             "no clip satisfies the packet-copy or GOP-bridge prerequisites".to_string(),
         ));
     }
-    let work_dir = request
-        .temp_output_path
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join(format!(
-            ".{}-smart-{}",
-            request
-                .temp_output_path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("render"),
-            std::process::id()
-        ));
-    if work_dir.exists() {
-        std::fs::remove_dir_all(&work_dir)?;
-    }
-    std::fs::create_dir_all(&work_dir)?;
+    let work_dir = crate::pipeline::jobtemp::ExclusiveTempDir::create(
+        request
+            .temp_output_path
+            .parent()
+            .unwrap_or_else(|| Path::new(".")),
+        "smart",
+    )?;
 
-    let result = smart_render_inner(&request, &work_dir);
-    let _ = std::fs::remove_dir_all(&work_dir);
+    let result = smart_render_inner(&request, work_dir.path());
     match result {
         Ok(report) => Ok(SmartRenderOutcome::Rendered(Box::new(report))),
         Err(error) => {
