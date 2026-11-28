@@ -101,12 +101,15 @@ fn parse_args() -> (Options, Launch) {
 
 fn main() {
     let perf = Rc::new(RefCell::new(Perf::new(ms_since_process_start())));
-    let (opts, launch) = parse_args();
+    let (mut opts, launch) = parse_args();
     if let Some(path) = opts.startup_report.clone() {
         set_startup_report(path);
     }
     // 場面づくり（確認済み・複数範囲・空）は合成データで。片付けは本物でも開ける。
     let fake = launch.fake || matches!(opts.scene, Scene::Ready | Scene::Multi | Scene::Empty);
+    if fake {
+        opts.no_mpv = true;
+    }
     let backend: Box<dyn Backend> = if fake {
         let backend = FakeBackend::new();
         if opts.scene != Scene::Empty {

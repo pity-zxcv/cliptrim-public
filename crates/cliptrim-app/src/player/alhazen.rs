@@ -14,16 +14,48 @@ use std::time::Duration;
 
 use alhazen_core::{Player as AzPlayer, PlayerConfig, Source, VideoFrame};
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PendingSeek {
+    target: f64,
+    /// シークを出す前に表示されていたフレーム。alhazen はシーク代を清めるが
+    /// `current_frame` は新しいフレームが来るまで直前の映像を返すので、
+    /// この PTS のまま変わらないものは新しい映像ではない。
+    before: f64,
+}
+
+impl PendingSeek {
+    fn arrived(self, pts: f64) -> bool {
+        // 1 フレームの中へ小さく動くシークでは、正しい新フレームがシーク前と同じ
+        // ことがある。その距離までは同じ PTS を完了とみなす（8fps までカバーする）。
+        // それより離れているときは、表示フレームの PTS が変わったときだけ完了にする。
+        const SAME_PTS_EPS: f64 = 0.0005;
+        const TARGET_FRAME_SLACK: f64 = 0.120;
+        (pts - self.before).abs() > SAME_PTS_EPS || (pts - self.target).abs() <= TARGET_FRAME_SLACK
+    }
+}
+
+fn position_from_frame(
+    pending: Option<PendingSeek>,
+    pts: f64,
+) -> (Option<PendingSeek>, Option<f64>) {
+    if let Some(p) = pending
+        && !p.arrived(pts)
+    {
+        return (Some(p), None);
+    }
+    (None, Some(pts))
+}
+
 /// 1 ファイルの再生。開き直しで Load/Unload を処理する（alhazen にファイルの
 /// 開き直しは無く、プレイヤーごと作り直すのが正しい使い方）。
 pub struct Alhazen {
     player: Option<AzPlayer>,
     volume: (u8, bool),
     speed: f64,
-    /// まだ映像が追いついていないシークの目標（秒）。mpv の seek_done 相当:
-    /// current_frame の pts が目標に届くまで time() は None にして、確認再生の
+    /// まだ映像が追いついていないシーク。mpv の seek_done 相当:
+    /// current_frame の pts が目標へ届くまで time() は None にして、確認再生の
     /// 判定がシーク前の古い位置で誤動作しないようにする。
-    pending_seek: Option<(f64, std::time::Instant)>,
+    pending_seek: Option<PendingSeek>,
     max_output_size: (u32, u32),
 }
 
@@ -71,6 +103,7 @@ impl Alhazen {
 
     pub fn load(&mut self, path: &std::path::Path) {
         self.player = None; // 前のを閉じる（スレッドは Drop で終わる）
+        self.pending_seek = None;
         let src = match Source::parse(&path.to_string_lossy()) {
             Ok(s) => s,
             Err(_) => return,
@@ -78,7 +111,6 @@ impl Alhazen {
         if let Ok(p) = AzPlayer::open(src, self.config()) {
             self.apply_state(&p);
             self.player = Some(p);
-            self.pending_seek = Some((0.0, std::time::Instant::now())); // 最初のフレームが出るまで
         }
     }
 
@@ -122,8 +154,11 @@ impl Alhazen {
     pub fn seek(&mut self, t: f64) {
         if let Some(p) = &self.player {
             let t = t.max(0.0);
+            let before = self.frame().map(|f| f.pts);
             p.seek(Duration::from_secs_f64(t));
-            self.pending_seek = Some((t, std::time::Instant::now()));
+            // まだ一度もフレームが無いときは、最初に来たフレーム自体が新しい映像なので
+            // 待つ必要はない。フレームがあるときだけ、その古い PTS を待ち除く。
+            self.pending_seek = before.map(|before| PendingSeek { target: t, before });
         }
     }
 
@@ -149,20 +184,21 @@ impl Alhazen {
             .is_some_and(|p| matches!(p.state(), alhazen_core::PlayerState::Playing))
     }
 
-    /// 再生位置（秒）。シークが未完（映像が目標に追いついていない）の間は None。
+    /// 再生位置（秒）。確認に使うのは実際に復号された映像の PTS だけにし、
+    /// シークが未完（映像が目標に追いついていない）の間は None。
     pub fn time(&mut self) -> Option<f64> {
-        let p = self.player.as_ref()?;
-        if let Some((target, at)) = self.pending_seek {
-            // 近傍判定（前後どちらのシークでも正しい）: 240fps の 2 フレーム強。
-            // 末尾へのシークなど届かない場合に備えて 1 秒で打ち切る。
-            let arrived = self.frame().is_some_and(|f| (f.pts - target).abs() < 0.010);
-            if !arrived && at.elapsed() < std::time::Duration::from_secs(1) {
-                return None;
-            }
-            self.pending_seek = None;
+        let frame = self.frame()?;
+        let waiting = self.pending_seek.is_some();
+        let (pending, position) = position_from_frame(self.pending_seek, frame.pts);
+        self.pending_seek = pending;
+        if waiting
+            && self.pending_seek.is_none()
+            && let Some(p) = &self.player
+        {
+            // シーク中は変換器の作り直しを遅らせた出力サイズを、映像が追いついたところで反映する。
             p.set_max_output_size(Some(self.max_output_size));
         }
-        Some(p.position().as_secs_f64())
+        position
     }
 
     /// 最新の復号済みフレーム（画面の描画用）。まだ無ければ None。
@@ -182,5 +218,55 @@ impl Alhazen {
             // frame_formats は既定（Bgra のみ）なので来ない。
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seek_waits_for_a_new_frame_or_the_correct_same_frame() {
+        let pending = PendingSeek {
+            target: 100.0,
+            before: 50.0,
+        };
+        assert!(!pending.arrived(50.0), "シーク前の古いフレーム");
+        assert!(pending.arrived(50.02), "表示フレームが進んだ");
+        assert!(
+            pending.arrived(49.0),
+            "後ろへのシークで表示フレームが戻った"
+        );
+
+        // 同じフレームの中への小さなシークでは、正しいフレームが変わらない。
+        let subframe = PendingSeek {
+            target: 100.05,
+            before: 100.0,
+        };
+        assert!(subframe.arrived(100.0));
+
+        // 目標から離れた同じ PTS は、エンジンがシークできなかった frozen frame なので待つ。
+        let failed = PendingSeek {
+            target: 100.0,
+            before: 99.0,
+        };
+        assert!(!failed.arrived(99.0));
+    }
+
+    #[test]
+    fn frozen_frame_pts_never_becomes_a_position() {
+        let pending = PendingSeek {
+            target: 100.0,
+            before: 50.0,
+        };
+        // いくら時計が進んでも、映像 PTS がシーク前のままなら位置は無い。
+        for _ in 0..1000 {
+            let (still_pending, position) = position_from_frame(Some(pending), 50.0);
+            assert_eq!(position, None);
+            assert_eq!(still_pending, Some(pending));
+        }
+        let (still_pending, position) = position_from_frame(Some(pending), 50.02);
+        assert_eq!(still_pending, None);
+        assert_eq!(position, Some(50.02));
     }
 }

@@ -42,6 +42,8 @@ pub struct Assets {
 #[derive(Debug, Clone, PartialEq)]
 pub enum PlayerCmd {
     Load(PathBuf),
+    /// 再生に失敗したあとの再試行で、同じ録画を開き直す。
+    Reload,
     Seek(f64),
     Play(bool),
     /// 再生の速度（確認再生の中ほどの 4 倍速）。
@@ -255,6 +257,7 @@ impl Controller {
                 Effect::Seek(t) => out.push(PlayerCmd::Seek(t)),
                 Effect::Play(p) => out.push(PlayerCmd::Play(p)),
                 Effect::Speed(v) => out.push(PlayerCmd::Speed(v)),
+                Effect::ReloadPlayer => out.push(PlayerCmd::Reload),
                 Effect::Volume { percent, muted } => {
                     self.backend.set_preview_volume(percent, muted);
                     out.push(PlayerCmd::Volume { percent, muted });
@@ -870,6 +873,13 @@ mod tests {
             .filter(|r| r.status == RecStatus::Saved)
             .count();
         assert_eq!(saved, 4);
+    }
+
+    #[test]
+    fn reload_player_effect_is_player_local() {
+        let (mut c, mut m) = setup();
+        let cmds = c.apply(&mut m, vec![Effect::ReloadPlayer]);
+        assert_eq!(cmds, vec![PlayerCmd::Reload]);
     }
 
     #[test]
