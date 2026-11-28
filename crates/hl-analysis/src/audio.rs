@@ -611,7 +611,15 @@ fn correlation_scan(segment: &[f32], template: &[f32]) -> Vec<f32> {
         let sum = sums[start + template_len] - sums[start];
         let square_sum = square_sums[start + template_len] - square_sums[start];
         let centered_power = (square_sum - sum * sum / template_len as f64).max(0.0);
-        output[start] = (numerator / (centered_power.sqrt() * template_norm + 1e-12)) as f32;
+        // Exact or near-exact digital silence has no meaningful normalized
+        // correlation. Without this guard, tiny FFT roundoff in the numerator is
+        // amplified by the nearly zero denominator and can beat the true lag by
+        // five orders of magnitude in synthetic silence.
+        output[start] = if centered_power <= 1e-10 {
+            0.0
+        } else {
+            (numerator / (centered_power.sqrt() * template_norm + 1e-12)) as f32
+        };
     }
     output
 }
@@ -951,20 +959,73 @@ mod tests {
 mod guided_scan_tests {
     use super::correlation_scan;
 
-    #[test]
-    fn guided_correlation_scan_recovers_embedded_lag() {
-        let template = (0..512)
+    fn noise_template(len: usize) -> Vec<f32> {
+        (0..len)
             .map(|index| {
-                let t = index as f32 / 512.0;
-                (t * 41.0).sin() * (1.0 - t) * 0.7 + (t * 97.0).sin() * 0.2
+                let bits = (index as u32)
+                    .wrapping_mul(1_664_525)
+                    .wrapping_add(1_013_904_223);
+                bits as f32 / u32::MAX as f32 - 0.5
             })
-            .collect::<Vec<_>>();
-        let lag = 173usize;
+            .collect()
+    }
+
+    fn direct_correlation(segment: &[f32], template: &[f32], start: usize) -> f32 {
+        let len = template.len();
+        let template_mean = template.iter().sum::<f32>() / len as f32;
+        let signal_mean = segment[start..start + len].iter().sum::<f32>() / len as f32;
+        let mut numerator = 0.0f64;
+        let mut signal_power = 0.0f64;
+        let mut template_power = 0.0f64;
+        for index in 0..len {
+            let signal = f64::from(segment[start + index] - signal_mean);
+            let template_value = f64::from(template[index] - template_mean);
+            numerator += signal * template_value;
+            signal_power += signal * signal;
+            template_power += template_value * template_value;
+        }
+        (numerator / (signal_power.sqrt() * template_power.sqrt() + 1e-12)) as f32
+    }
+
+    fn embedded_scan(template_start: usize, invert: bool) -> (Vec<f32>, Vec<f32>) {
+        let template = noise_template(512);
         let mut segment = vec![0.0f32; 4096];
         for (index, value) in template.iter().enumerate() {
-            segment[lag + index] = *value * 0.8;
+            segment[template_start + index] = if invert { -*value } else { *value } * 0.8;
         }
-        let scan = correlation_scan(&segment, &template);
+        (correlation_scan(&segment, &template), segment)
+    }
+
+    fn assert_matches_direct(template_start: usize) {
+        let template = noise_template(512);
+        let (scan, segment) = embedded_scan(template_start, false);
+        let valid_end = 4096 - 512;
+        for start in [
+            0,
+            template_start.saturating_sub(1),
+            template_start,
+            template_start + 1,
+            template_start + 500,
+            2675,
+            valid_end,
+        ]
+        .into_iter()
+        .filter(|start| *start <= valid_end)
+        {
+            let direct = direct_correlation(&segment, &template, start);
+            assert!(
+                (scan[start] - direct).abs() < 0.002,
+                "lag {start}: scan {} direct {}",
+                scan[start],
+                direct
+            );
+        }
+    }
+
+    #[test]
+    fn guided_correlation_scan_recovers_embedded_lag() {
+        let lag = 173usize;
+        let (scan, _) = embedded_scan(lag, false);
         let (best, value) = scan
             .iter()
             .enumerate()
@@ -972,5 +1033,31 @@ mod guided_scan_tests {
             .unwrap();
         assert_eq!(best, lag);
         assert!(*value > 0.99, "lag {best} correlation {value}");
+        assert_matches_direct(lag);
+    }
+
+    #[test]
+    fn guided_correlation_scan_handles_edges_and_inverted_polarity() {
+        for lag in [0usize, 4096 - 512] {
+            let (scan, _) = embedded_scan(lag, false);
+            let (best, value) = scan
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+                .unwrap();
+            assert_eq!(best, lag);
+            assert!(*value > 0.99, "lag {best} correlation {value}");
+            assert_matches_direct(lag);
+        }
+
+        let lag = 173usize;
+        let (scan, _) = embedded_scan(lag, true);
+        let (most_negative, value) = scan
+            .iter()
+            .enumerate()
+            .min_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+            .unwrap();
+        assert_eq!(most_negative, lag);
+        assert!(*value < -0.99, "lag {most_negative} correlation {value}");
     }
 }

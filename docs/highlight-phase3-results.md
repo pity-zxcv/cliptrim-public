@@ -346,7 +346,7 @@ hit 側の致命 hit reverse selection も調べた。高時間分解 broadband 
 2. visual row 検出時刻は±0.8秒アンカーとして使えるが、end-to-end では detector の行時刻量子化・重複行が残る。今回の offline 表は visual oracle 条件なので、映像側 FN は音響 FN として数えていない
 3. hit/fire 分離は未解決。最終弾候補は存在しても、kill tail 中の変動と attack/presto 特徴が重なる
 
-成果物は `%LOCALAPPDATA%\ClipTrim-dev-artifactsudio-recall-improvement\`（template scan、holdout scan、追加ラベル生成 script、`guided-scan-measurement.json`、rust-check ログ）にある。
+成果物は `%LOCALAPPDATA%\ClipTrim-dev-artifacts\audio-recall-improvement\`（template scan、holdout scan、追加ラベル生成 script、`guided-scan-measurement.json`、rust-check ログ）にある。
 
 
 ## Phase 3i: leave-one-out 評価と multi-template mean scan（2026-11-28）
@@ -398,6 +398,54 @@ killConfirm は precision だけ 0.8 を超えたが recall 0.263 で目標未�
 4. hit は end-to-end P0.455/R0.200。最終銃声に埋もれる masked hit の分離は未解決である
 
 成果物は `%LOCALAPPDATA%\ClipTrim-dev-artifacts\audio-recall-improvement\`（leave-one-out scan、feature/ML 検証、6 本 killfeed JSON、end-to-end audio 集計、rust-check ログ）にある。
+
+
+## Phase 3j: FFT normalized correlation の修正と最終測定（2026-11-28）
+
+### 修正内容
+
+`guided_correlation_scan_recovers_embedded_lag` が expected lag 173 に対して 2675/3241 などを返した原因を再現調査した。FFT convolution の向きと `start + template_len - 1` の index 換算は正しく、総当たり直接相関とも一致していた。実際の不具合は、完全無音またはほぼ無音 window では normalized correlation の分母がほぼ 0 になり、FFT roundoff だけの微小 numerator が `1e-12` の fallback 分母で増幅され、正しい lag の相関 1.0 を 5 桁上回る巨大値になっていたことだった。
+
+そこで `correlation_scan` は window の centered power が `1e-10` 以下なら相関 0 を返すようにした。合成信号試験は、中央・先頭・末尾への埋め込み、正負 1 sample のずれ、反転波形、完全無音 window を含み、FFT scan が総当たり直接相関と 0.002 未満で一致することを確認する。hl-analysis は 11/11 test pass、workspace 全体では rust-check 内 99 suite・931 passed・0 failed（1 ignored）だった。
+
+### visual oracle 条件の leave-one-out 最終値（±50ms、killConfirm sound）
+
+1 本ずつ評価対象の録画由来 template を外し、残り 4 本由来 template の lag ごと平均相関で scan した。実装と同じく threshold 0.025 と 120ms dedupe を適用し、無音 window guard も再現した offline scan である。Phase 3i の P0.474/R0.474 は guard 前 cache と実装詳細の差を含むため、下記を最終値とする。
+
+| condition | truth | predicted | TP/FP/FN | precision | recall |
+|---|---:|---:|---:|---:|---:|
+| final: leave-one-out 15-template mean scan | 19 | 20 | 10/10/9 | **0.500** | **0.526** |
+
+目標 precision ≥0.8 / recall ≥0.6 には届かなかった。これ以上の検出手法追加は行わず、この値を音声判定の generalization 最終値とする。
+
+### end-to-end 最終値（480px/4fps、180秒、±50ms）
+
+正しい guided scan を含むことをバイナリ文字列で確認した `hl_killfeed_eval` の実 `analyze_media` document を使い、5 本の audio label window 内だけを評価した。こちらは leave-one-out ではなく、評価対象と同じ録画由来 template も辞書に入った通常動作の値である。また `killConfirmSoundCandidate` には visual-guided scan と従来 onset-grid detector の両方が含まれる。
+
+| event | truth | predicted | TP/FP/FN | precision | recall |
+|---|---:|---:|---:|---:|---:|
+| fire | 56 | 23 | 17/6/39 | 0.739 | 0.304 |
+| hit | 25 | 14 | 5/9/20 | 0.357 | 0.200 |
+| killConfirm sound | 19 | 23 | 16/7/3 | **0.696** | **0.842** |
+
+内訳として visual-guided 候補だけでは 14/5/5（P0.737/R0.737）、onset-grid 候補だけでは 2/2/17（P0.500/R0.105）だった。通常動作では recall は 0.6 を超えるが、precision が 0.8 未満であり、leave-one-out の正とする値でも両指標が不足するため、目標は未達である。
+
+### キルログ非劣化（6 本、180秒、±0.5秒、480px/4fps）
+
+| condition | rows TP/FP/FN | rows P / R / F1 | own TP/FP/FN | own P / R / F1 |
+|---|---:|---:|---:|---:|
+| Phase 3f baseline | 101/4/3 | 0.962 / 0.971 / 0.967 | 28/1/2 | 0.966 / 0.933 / 0.949 |
+| Phase 3j after | 101/4/3 | **0.962 / 0.971 / 0.967** | 28/1/2 | **0.966 / 0.933 / 0.949** |
+
+音声側の変更によるキルログ検出の回帰はない。
+
+### 残る原因（最終）
+
+1. cross-recording の正例 mean correlation は 0.044–0.171 程度まで下がり、銃声や効果音の負例ピークと重なる。無音 window の数値異常は消えたが、波形そのものの類似度不足は残る
+2. visual row 時刻と音のピークは常に一致せず、複数行・重複行・遅い行が残る。end-to-end の誤検出には visual anchor 側のずれも含まれる
+3. hit は P0.357/R0.200 で、最終銃声に埋もれる masked hit の分離は未解決である
+
+成果物は `%LOCALAPPDATA%\ClipTrim-dev-artifacts\audio-recall-improvement\`（`loo_guarded_final.txt`、`loo-guarded-final.json`、`killfeed-fftfix2/`、`eval_audio_fftfix2.txt`、`rust-check-fftfix2.log`）にある。
 
 
 ## Claude Code から使う `.mcp.json` 例
