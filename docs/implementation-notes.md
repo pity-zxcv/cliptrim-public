@@ -3642,6 +3642,24 @@ N1 では「tkhd/elst の尺は四捨五入」としたが、根拠だった 156
 | peak WS/private | 未測定 | 70.53/131.01 MiB | — |
 | idle CPU | 0.00% | 0.38% | — |
 
+### 再生フレーム保持量の削減（2026-11-28）
+
+`D:\obs` の実フォルダーを開き、36 秒間 250ms 間隔で測った中央値（2 run）で、再生エンジンの出力先を固定 1920x1080 から実際の描画矩形へ変えた効果を比較した。停止は `--pause-at 0.5`、再生は `--play-at 0.5`、確認再生後は既定の自動確認再生である。エンジンなし（`--no-mpv`）は WS 約 100MiB・Private 約 130MiB・GPU dedicated/shared 約 78.4/5.7MiB で前後ほぼ不変だった。
+
+| 状態 | Working Set 前→後 | Private 前→後 | GPU dedicated 前→後 | GPU shared 前→後 |
+|---|---:|---:|---:|---:|
+| 停止中 | 326.8 → 260.0 MiB (**-20.4%**) | 494.0 → 463.9 MiB (**-6.1%**) | 130.2 → 137.0 MiB | 57.4 → 29.0 MiB (**-49.5%**) |
+| 再生中 | 271.6 → 186.2 MiB (**-31.4%**) | 394.5 → 331.8 MiB (**-15.9%**) | 143.0 → 132.9 MiB | 61.4 → 33.0 MiB (**-46.3%**) |
+| 確認再生後 | 263.7 → 181.2 MiB (**-31.3%**) | 382.2 → 324.6 MiB (**-15.1%**) | 143.9 → 138.9 MiB | 57.4 → 30.0 MiB (**-47.7%**) |
+
+エンジンなしとの差で見ると、再生エンジン側の Private は停止中で約 364→334MiB、再生中で約 264→201MiB、確認再生後で約 252→194MiB になった。GPU dedicated があまり下がらないのは、GPUI/D3D11 側の固定費がエンジンなしでも約 78MiB あり、今回小さくしたのは主に BGRA readback/staging 側だからである。alhazen 内部では BGRA frame pool が最大 8 枚（1920x1080 なら約 66MiB）、Media Foundation の変換 pending ring が 6 枚で、どちらも fork 内の private 定数である。今回はアプリ側から既存の `PlayerConfig::max_output_size` / `Player::set_max_output_size` を使い、描画矩形へ動的に追従させた。シーク中に変換器を作り直すと最初の映像が遅れるため、サイズ変更はシーク完了後へ遅延し、奇数幅・高さは 1px 内側の偶数へ丸める。整理画面へ入るときは `PlayerCmd::Unload` で decoder/player を閉じ、GPUI atlas の映像 entry も `drop_image` で外す。戻るときは従来どおり位置つきで開き直す。
+
+シーク応答の比較（確認再生開始後、再生位置が最初に進むまでの時間。値が小さいほど速い）: before は 251/234/98ms（中央値 234ms）、after は 218/259/159ms（中央値 218ms）で、悪化は見られなかった。
+
+ハイライト側では、再生が自然終了した時点で 3-slot ring・選択済み frame 追跡・retired image を残り 1 枚だけへ縮め、静止画プレビューが届いたら再生フォールバックの最終 frame も破棄するようにした。1920x1080 出力・fast preview（960x540 BGRA 約 2.1MiB/枚）では、retired 上限 16 枚と ring 3 枚で論理上 35MiB 程度の CPU 画像を終了直後に手放せる。ただし process 計測では allocator/OS の high-water と `hl-render` の NV12 FrameStore が支配的で、48 秒測定の Private/WS/GPU dedicated には有意差が出なかった（例: 再生終了後 Private 450.0→457.9MiB、GPU dedicated 349.5→349.3MiB、いずれも run 差の範囲）。2560x1440 ソースの FrameStore は 32 slot で atlas 1 枚あたり約 200MiB に達し、`cache_slots` と compressed predecode 深さは `hl-render` 内の固定値なので、ここを外から調整可能にするのが次の大きな削減候補である。AV sync は boundary 例で `samples: 240`、`max_abs_diff_output_frames: 0.578232`、`within_one_output_frame: true` を維持した。
+
+証拠は `%LOCALAPPDATA%/ClipTrim-dev-artifacts/player-memory/` の `before/`・`after/`・`hlcleanstop-*`・`seek-*.json`、および同 `av-sync-final.meta.json`。
+
 ### 残課題
 
 - private memory は allocator/OS に残る high-water 的な値を含むため、live bytes の内訳だけでは説明し切れない。プレーヤー/D3D/MF のフレーム保持を調べるには `crates/cliptrim-app/src/player` 側の変更が必要で、今回の担当範囲外

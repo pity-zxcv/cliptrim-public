@@ -179,6 +179,25 @@ impl PlaybackFrameRing {
             .unwrap_or_default()
     }
 
+    /// 再生停止時にリング中の画像をすべて外し、atlas 掃除が必要なものを返す。
+    /// 停止画面に残す最新画像だけは描画中なので除外する。
+    pub(crate) fn drain_all_except(
+        &self,
+        keep: Option<&Arc<RenderImage>>,
+    ) -> Vec<Arc<RenderImage>> {
+        self.inner
+            .lock()
+            .map(|mut inner| {
+                inner.selected_frames.clear();
+                let mut images: Vec<Arc<RenderImage>> = std::mem::take(&mut inner.retired);
+                images.extend(inner.frames.drain(..).map(|frame| frame.image));
+                images.retain(|image| keep.is_none_or(|keep| !Arc::ptr_eq(image, keep)));
+                inner.stats.newest_frame = None;
+                images
+            })
+            .unwrap_or_default()
+    }
+
     /// Returns true only for the first producer wake that is not already
     /// queued for the UI. This coalesces 60 fps production into at most one
     /// pending UI invalidation instead of a backlog of stale frame events.
@@ -200,5 +219,35 @@ fn retire_evicted(inner: &mut PlaybackRingInner, evicted: PlaybackRingFrame) {
         while inner.retired.len() > RETIRED_IMAGES_RETAINED {
             inner.retired.remove(0);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_image() -> Arc<RenderImage> {
+        let buf = image::RgbaImage::from_pixel(1, 1, image::Rgba([0, 0, 0, 255]));
+        Arc::new(RenderImage::new(vec![image::Frame::new(buf)]))
+    }
+
+    #[test]
+    fn drain_all_except_releases_every_unkept_frame() {
+        let ring = PlaybackFrameRing::new();
+        let keep = test_image();
+        let other = test_image();
+        ring.insert(PlaybackRingFrame {
+            timeline_frame: 0,
+            output_time: 0.0,
+            image: keep.clone(),
+        });
+        ring.insert(PlaybackRingFrame {
+            timeline_frame: 1,
+            output_time: 1.0 / 60.0,
+            image: other,
+        });
+        let drained = ring.drain_all_except(Some(&keep));
+        assert_eq!(drained.len(), 1);
+        assert!(ring.nearest(0.0).is_none());
     }
 }

@@ -915,6 +915,12 @@ impl HlAppView {
                                 if let Some(old) = self.preview_img.replace(img) {
                                     self.retired_images.push(old);
                                 }
+                                // 停止画が用意できたら再生フォールバック用の最終フレームは
+                                // もう表示経路に無いので、CPU 側の参照と atlas entry を外す。
+                                if let Some(old) = self.player_img.take() {
+                                    self.retired_images.push(old);
+                                }
+                                self.player_img_pts = None;
                                 self.preview_key = Some(key);
                                 self.preview_error = None;
                             }
@@ -955,6 +961,11 @@ impl HlAppView {
                 if generation == self.playback_generation {
                     self.playing = false;
                     self.playback_stop = None;
+                    // 停止中は先読み済みの合成画像を保持しない。最新の 1 枚だけ
+                    // 停止画面のフォールバックとして残し、残りは次の描画で atlas から外す。
+                    let keep = self.player_img.clone();
+                    self.retired_images
+                        .extend(self.playback_ring.drain_all_except(keep.as_ref()));
                     if let Some(error) = error {
                         self.playback_error = Some(error);
                     }

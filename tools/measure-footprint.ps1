@@ -7,6 +7,9 @@ param(
     [string]$ClipTrimExe,
     [string]$HighlightExe,
     [string]$OutDir,
+    [string]$ClipTrimArgs = '',
+    [string]$HighlightArgs = '',
+    [string]$ClipTrimDataDir = '',
     [int]$Iterations = 5,
     [int]$IdleSeconds = 4,
     [int]$TimelineSeconds = 30,
@@ -123,7 +126,8 @@ function Measure-OneApp {
     param(
         [Parameter(Mandatory=$true)][string]$Name,
         [Parameter(Mandatory=$true)][string]$Exe,
-        [string]$DataDir = ''
+        [string]$DataDir = '',
+        [string]$ExtraArgs = ''
     )
     if (-not (Test-Path -LiteralPath $Exe -PathType Leaf)) { throw "missing exe: $Exe" }
     $Exe = [IO.Path]::GetFullPath($Exe)
@@ -135,8 +139,16 @@ function Measure-OneApp {
         $psi.FileName = $Exe
         $psi.UseShellExecute = $false
         $psi.CreateNoWindow = $false
+        # Keep app stderr/stdout out of the measuring shell. PowerShell 5.1 otherwise
+        # surfaces the app's startup diagnostic as a NativeCommandError and can also
+        # keep a redirected pipeline open through the measured child process.
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
         # Windows PowerShell 5.1 (.NET Framework) has no ArgumentList.
         $psi.Arguments = '--startup-report "{0}" --pos 30,30' -f $report
+        if ($ExtraArgs) {
+            $psi.Arguments += ' ' + $ExtraArgs
+        }
         if ($Name -eq 'cliptrim') {
             $psi.EnvironmentVariables['CLIPTRIM_DATA_DIR'] = $DataDir
         }
@@ -251,15 +263,18 @@ $result = [ordered]@{
     idle_seconds = $IdleSeconds
     timeline_seconds = $TimelineSeconds
     sample_milliseconds = $SampleMilliseconds
+    cliptrim_args = $ClipTrimArgs
+    highlight_args = $HighlightArgs
+    cliptrim_data_dir = $ClipTrimDataDir
     apps = [ordered]@{}
 }
 if ($ClipTrimExe) {
-    $data = Join-Path $OutDir 'cliptrim-isolated-data'
+    $data = if ($ClipTrimDataDir) { $ClipTrimDataDir } else { Join-Path $OutDir 'cliptrim-isolated-data' }
     New-Item -ItemType Directory -Path $data -Force | Out-Null
-    $result.apps.cliptrim = Measure-OneApp -Name cliptrim -Exe $ClipTrimExe -DataDir $data
+    $result.apps.cliptrim = Measure-OneApp -Name cliptrim -Exe $ClipTrimExe -DataDir $data -ExtraArgs $ClipTrimArgs
 }
 if ($HighlightExe) {
-    $result.apps.highlight = Measure-OneApp -Name highlight -Exe $HighlightExe -DataDir ''
+    $result.apps.highlight = Measure-OneApp -Name highlight -Exe $HighlightExe -DataDir '' -ExtraArgs $HighlightArgs
 }
 $outJson = Join-Path $OutDir 'measure-footprint.json'
 $result | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $outJson -Encoding UTF8

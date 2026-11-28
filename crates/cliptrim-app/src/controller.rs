@@ -264,7 +264,12 @@ impl Controller {
                     ranges,
                     from_suggestion,
                 } => self.export(model, &path, &ranges, from_suggestion),
-                Effect::EnterTidy => self.enter_tidy(model),
+                Effect::EnterTidy => {
+                    // 整理画面では映像が見えない。戻るときに Model::open が位置つきで
+                    // 読み直すので、デコーダーとフレーム保持はここで手放す。
+                    out.push(PlayerCmd::Unload);
+                    self.enter_tidy(model)
+                }
                 Effect::DismissAttention { path, at } => {
                     let tb = self.time_base_for(&path);
                     self.backend
@@ -890,7 +895,11 @@ mod tests {
         let (mut c, mut m) = setup();
         m.enter_tidy();
         let fx = m.take_effects();
-        c.apply(&mut m, fx);
+        let cmds = c.apply(&mut m, fx);
+        assert!(
+            cmds.contains(&PlayerCmd::Unload),
+            "整理画面へ入るときは見えないプレーヤーを閉じる"
+        );
         c.pump(&mut m);
         // 15-13-25 の強検証が終わり、3 本とも検証済み。
         assert_eq!(m.tidy_ready().len(), 3);
