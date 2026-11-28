@@ -1,7 +1,7 @@
-use super::*;
+use crate::app::*;
 
 impl HlAppView {
-    pub(super) fn preview_request_key(&self) -> Option<PreviewKey> {
+    pub(in crate::app) fn preview_request_key(&self) -> Option<PreviewKey> {
         let (clip, _, local, _) = self.model.clip_at_time(self.model.playhead())?;
         let frame = (local * self.model.output_fps()).round().max(0.0) as u64;
         Some(PreviewKey {
@@ -12,7 +12,7 @@ impl HlAppView {
         })
     }
 
-    pub(super) fn request_preview(&mut self) {
+    pub(in crate::app) fn request_preview(&mut self) {
         if self.playing || self.drag.is_some() {
             return;
         }
@@ -27,7 +27,7 @@ impl HlAppView {
         }
     }
 
-    pub(super) fn start_preview_job(&mut self, key: PreviewKey) {
+    pub(in crate::app) fn start_preview_job(&mut self, key: PreviewKey) {
         self.preview_generation += 1;
         let generation = self.preview_generation;
         let edit_json = match self.model.editlist_json() {
@@ -63,5 +63,13 @@ impl HlAppView {
                 result,
             });
         });
+    }
+}
+
+impl HlAppView {
+    pub(in crate::app) fn reset_project_preview_generation(&mut self) {
+        self.project_generation = self.project_generation.wrapping_add(1);
+        self.preview_queue.reset_for_project();
+        self.preview_key = None;
     }
 }

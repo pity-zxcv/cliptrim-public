@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-pub(super) fn split_scan_page(
+pub(in crate::app) fn split_scan_page(
     mut paths: Vec<PathBuf>,
     page_size: usize,
 ) -> (Vec<PathBuf>, Vec<PathBuf>) {
@@ -9,7 +9,7 @@ pub(super) fn split_scan_page(
     (page, paths)
 }
 
-pub(super) fn is_current_scan_event(
+pub(in crate::app) fn is_current_scan_event(
     event_generation: Option<u64>,
     current_generation: u64,
 ) -> bool {
@@ -17,7 +17,7 @@ pub(super) fn is_current_scan_event(
     event_generation.is_none_or(|generation| generation == current_generation)
 }
 
-pub(super) fn should_select_probe_result(
+pub(in crate::app) fn should_select_probe_result(
     event_generation: Option<u64>,
     has_selection: bool,
 ) -> bool {

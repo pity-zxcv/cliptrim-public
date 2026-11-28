@@ -10,10 +10,10 @@ use hl_render::preview_playback::{
 
 use crate::preview_audio::{AudioClockAnchor, PlaybackSyncControl, PreviewAudioPlayer};
 
-use super::WorkEvent;
-use super::playback_ring::{
+use super::ring::{
     PLAYBACK_RING_AHEAD_FRAMES, PLAYBACK_RING_CAPACITY, PlaybackFrameRing, PlaybackRingFrame,
 };
+use crate::app::WorkEvent;
 
 pub(crate) struct PlaybackWorkerParams {
     pub(crate) edit_json: String,
@@ -30,7 +30,7 @@ pub(crate) struct PlaybackWorkerParams {
     pub(crate) av_sync_log_path: Option<PathBuf>,
 }
 
-pub(super) fn playback_worker(params: PlaybackWorkerParams) {
+pub(in crate::app) fn playback_worker(params: PlaybackWorkerParams) {
     let result = run_playback_worker(&params);
     let error = result.err().map(|e| format!("{e:#}"));
     let _ = params.tx.send_blocking(WorkEvent::PlaybackFinished {
@@ -74,7 +74,7 @@ fn insert_playback_frame(
     };
     let timeline_frame = frame.timeline_frame;
     let output_time = timeline_frame as f64 / fps;
-    let Some(image) = super::preview_render_image(frame.frame) else {
+    let Some(image) = crate::app::preview_render_image(frame.frame) else {
         return true;
     };
     ring.insert(PlaybackRingFrame {
@@ -117,7 +117,7 @@ fn record_playback_stats(
     }
 }
 
-pub(super) fn write_av_sync_log(
+pub(in crate::app) fn write_av_sync_log(
     samples: &[(f64, f64, f64, f64, f64)],
     audio_startup_seconds: Option<f64>,
     playback_start_seconds: f64,

@@ -1,10 +1,10 @@
-use super::*;
+use crate::app::*;
 
 impl HlAppView {
     /// 映像素材または音声床の解析を 1 本の worker に直列化して投げる。
     /// 実際の順序は OS の mutex 取得ではなくアプリ側の FIFO で決めるので、
     /// 選択した素材を確実に先頭へ寄せられる。
-    pub(super) fn enqueue_analysis(&mut self, path: PathBuf, video: bool) {
+    pub(in crate::app) fn enqueue_analysis(&mut self, path: PathBuf, video: bool) {
         let key = media_key_for_path(&path);
         if self.analysis.contains_key(&key) {
             return;
@@ -24,7 +24,7 @@ impl HlAppView {
         self.pump_analysis_queue();
     }
 
-    pub(super) fn prioritize_analysis_path(&mut self, path: &Path) {
+    pub(in crate::app) fn prioritize_analysis_path(&mut self, path: &Path) {
         let key = media_key_for_path(path);
         if self.analysis.contains_key(&key) || self.analysis_active_key.as_deref() == Some(&key) {
             return;
@@ -36,7 +36,7 @@ impl HlAppView {
         self.pump_analysis_queue();
     }
 
-    pub(super) fn pump_analysis_queue(&mut self) {
+    pub(in crate::app) fn pump_analysis_queue(&mut self) {
         if self.analysis_active_key.is_some() {
             return;
         }
@@ -57,7 +57,7 @@ impl HlAppView {
         }
     }
 
-    pub(super) fn spawn_analysis_worker(&self, job: AnalysisJob) {
+    pub(in crate::app) fn spawn_analysis_worker(&self, job: AnalysisJob) {
         let tx = self.wake_tx.clone();
         std::thread::spawn(move || {
             let AnalysisJob { key, path, video } = job;
@@ -65,7 +65,7 @@ impl HlAppView {
                 source_type: video.then(|| "replayPov".to_string()),
                 ..AnalyzeOptions::highlight_video()
             };
-            let cache_dir = analysis::default_cache_dir();
+            let cache_dir = media_analysis::default_cache_dir();
             let _ = tx.send_blocking(WorkEvent::AnalysisStarted { key: key.clone() });
             let ticker_stop = Arc::new(AtomicBool::new(false));
             let ticker_tx = tx.clone();
@@ -85,7 +85,7 @@ impl HlAppView {
                 }
             });
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                analysis::analyze_cached(&path, &options, &cache_dir)
+                media_analysis::analyze_cached(&path, &options, &cache_dir)
                     .map(|cached: CachedAnalysis| {
                         Box::new(AnalysisSuccess {
                             document: cached.document,
@@ -103,22 +103,22 @@ impl HlAppView {
         });
     }
 
-    pub(super) fn enqueue_video_analysis(&mut self, source_path: &str) {
+    pub(in crate::app) fn enqueue_video_analysis(&mut self, source_path: &str) {
         let path = resolve_path(&self.model.base_dir(), source_path);
         self.enqueue_analysis(path, true);
     }
 
-    pub(super) fn enqueue_audio_analysis(&mut self, track_path: &str) {
+    pub(in crate::app) fn enqueue_audio_analysis(&mut self, track_path: &str) {
         let path = resolve_path(&self.model.base_dir(), track_path);
         self.enqueue_analysis(path, false);
     }
 
-    pub(super) fn media_paths_equal(&self, a: &str, b: &str) -> bool {
+    pub(in crate::app) fn media_paths_equal(&self, a: &str, b: &str) -> bool {
         let base = self.model.base_dir();
         same_path(&resolve_path(&base, a), &resolve_path(&base, b))
     }
 
-    pub(super) fn source_index_for_clip(&self, clip_index: usize) -> Option<usize> {
+    pub(in crate::app) fn source_index_for_clip(&self, clip_index: usize) -> Option<usize> {
         let source = self.model.source_of(clip_index)?;
         (0..self.model.source_count()).find(|index| {
             self.model
@@ -127,11 +127,15 @@ impl HlAppView {
         })
     }
 
-    pub(super) fn clip_matches_source(&self, clip_index: usize, source_index: usize) -> bool {
+    pub(in crate::app) fn clip_matches_source(
+        &self,
+        clip_index: usize,
+        source_index: usize,
+    ) -> bool {
         self.source_index_for_clip(clip_index) == Some(source_index)
     }
 
-    pub(super) fn analysis_entry_for_source(
+    pub(in crate::app) fn analysis_entry_for_source(
         &self,
         source_index: usize,
     ) -> Option<(&AnalysisEntry, String)> {
@@ -140,7 +144,7 @@ impl HlAppView {
         self.analysis.get(&key).map(|entry| (entry, key))
     }
 
-    pub(super) fn clip_output_for_source_event(
+    pub(in crate::app) fn clip_output_for_source_event(
         &self,
         source_index: usize,
         source_time: f64,
@@ -155,7 +159,10 @@ impl HlAppView {
         })
     }
 
-    pub(super) fn kill_rows_for_source(&self, source_index: usize) -> Vec<KillCandidateRow> {
+    pub(in crate::app) fn kill_rows_for_source(
+        &self,
+        source_index: usize,
+    ) -> Vec<KillCandidateRow> {
         let Some((entry, key)) = self.analysis_entry_for_source(source_index) else {
             return Vec::new();
         };
@@ -163,7 +170,7 @@ impl HlAppView {
             .document
             .events
             .iter()
-            .filter(|event| analysis::is_kill_event(&event.kind))
+            .filter(|event| media_analysis::is_kill_event(&event.kind))
             .map(|event| {
                 let occurrence = self.clip_output_for_source_event(source_index, event.time);
                 KillCandidateRow {
@@ -202,7 +209,7 @@ impl HlAppView {
         rows
     }
 
-    pub(super) fn kill_occurrences(&self) -> Vec<KillCandidateRow> {
+    pub(in crate::app) fn kill_occurrences(&self) -> Vec<KillCandidateRow> {
         let mut out = Vec::new();
         for source_index in 0..self.model.source_count() {
             out.extend(
@@ -219,18 +226,7 @@ impl HlAppView {
         out
     }
 
-    pub(super) fn hit_analysis_kill(&self, x: f32, y: f32, w: f32) -> Option<KillCandidateRow> {
-        if !(ANALYSIS_Y..ANALYSIS_Y + ANALYSIS_H).contains(&y) {
-            return None;
-        }
-        self.kill_occurrences().into_iter().find_map(|row| {
-            let output = row.output_time?;
-            let mx = self.x_of_timeline(output, w);
-            ((x - mx).abs() <= 7.0).then_some(row)
-        })
-    }
-
-    pub(super) fn current_analysis_source_index(&self) -> Option<usize> {
+    pub(in crate::app) fn current_analysis_source_index(&self) -> Option<usize> {
         if let Some(bin) = self.selected_bin.and_then(|i| self.bin.get(i))
             && let Some(source) = (0..self.model.source_count()).find(|index| {
                 self.model
@@ -255,7 +251,7 @@ impl HlAppView {
         (self.model.source_count() > 0).then_some(0)
     }
 
-    pub(super) fn analyze_current_source(&mut self) {
+    pub(in crate::app) fn analyze_current_source(&mut self) {
         if let Some(index) = self.current_analysis_source_index()
             && let Some(path) = self.model.source_path(index).map(str::to_owned)
         {
@@ -269,7 +265,10 @@ impl HlAppView {
         }
     }
 
-    pub(super) fn refresh_kill_output(&self, row: &KillCandidateRow) -> Option<(usize, f64)> {
+    pub(in crate::app) fn refresh_kill_output(
+        &self,
+        row: &KillCandidateRow,
+    ) -> Option<(usize, f64)> {
         if let Some(clip_index) = row.clip_index
             && self.clip_matches_source(clip_index, row.source_index)
             && let Some(output) = self
@@ -289,7 +288,7 @@ impl HlAppView {
         if entry.cache_path.as_os_str().is_empty() {
             return Ok(());
         }
-        analysis::save_kill_review(&entry.cache_path, &entry.review_store)
+        media_analysis::save_kill_review(&entry.cache_path, &entry.review_store)
             .map_err(|error| format!("{error:#}"))
     }
 
@@ -317,7 +316,7 @@ impl HlAppView {
         Ok(())
     }
 
-    pub(super) fn set_selected_kill_status(&mut self, status: KillReviewStatus) {
+    pub(in crate::app) fn set_selected_kill_status(&mut self, status: KillReviewStatus) {
         let Some(row) = self.selected_kill.clone() else {
             self.notice = "キル候補を選んでください".into();
             return;
@@ -338,7 +337,7 @@ impl HlAppView {
         }
     }
 
-    pub(super) fn select_kill_candidate(&mut self, row: KillCandidateRow) {
+    pub(in crate::app) fn select_kill_candidate(&mut self, row: KillCandidateRow) {
         if let Some(clip) = row.clip_index {
             self.model.set_selected_clip(Some(clip));
             if let Some(output) = row.output_time {
@@ -349,7 +348,7 @@ impl HlAppView {
         self.start_kill_audition();
     }
 
-    pub(super) fn start_kill_audition(&mut self) {
+    pub(in crate::app) fn start_kill_audition(&mut self) {
         let Some(row) = self.selected_kill.clone() else {
             self.notice = "キル候補を選んでください".into();
             return;
@@ -357,7 +356,7 @@ impl HlAppView {
         let cache_path = self
             .analysis
             .get(&row.source_key)
-            .map(|entry| analysis::cache_path_text(&entry.cache_path))
+            .map(|entry| media_analysis::cache_path_text(&entry.cache_path))
             .filter(|path| !path.is_empty());
         let prepared = if let Some(clip_index) = row.clip_index {
             self.model
@@ -406,7 +405,7 @@ impl HlAppView {
         );
     }
 
-    pub(super) fn toggle_kill_audition(&mut self) {
+    pub(in crate::app) fn toggle_kill_audition(&mut self) {
         if self.playing && self.playback_audition.is_some() {
             self.stop_playback();
             self.request_preview();
@@ -415,7 +414,7 @@ impl HlAppView {
         self.start_kill_audition();
     }
 
-    pub(super) fn add_manual_kill_at_playhead(&mut self) {
+    pub(in crate::app) fn add_manual_kill_at_playhead(&mut self) {
         let Some((clip_index, source_index, source_time)) =
             self.model.output_time_to_source(self.model.playhead())
         else {
@@ -472,7 +471,7 @@ impl HlAppView {
         self.notice = "手動のキル候補を足しました".into();
     }
 
-    pub(super) fn selected_kill_cluster(&self) -> Vec<KillCandidateRow> {
+    pub(in crate::app) fn selected_kill_cluster(&self) -> Vec<KillCandidateRow> {
         let Some(selected) = &self.selected_kill else {
             return Vec::new();
         };
@@ -494,7 +493,7 @@ impl HlAppView {
         rows[first..=last].to_vec()
     }
 
-    pub(super) fn create_clip_from_selected_kill_group(&mut self) {
+    pub(in crate::app) fn create_clip_from_selected_kill_group(&mut self) {
         let Some(selected) = self.selected_kill.clone() else {
             self.notice = "キル候補を選んでください".into();
             return;
@@ -509,7 +508,7 @@ impl HlAppView {
         let cache_path = self
             .analysis
             .get(&selected.source_key)
-            .map(|entry| analysis::cache_path_text(&entry.cache_path))
+            .map(|entry| media_analysis::cache_path_text(&entry.cache_path))
             .filter(|path| !path.is_empty());
         match self.model.create_clip_from_event_span(
             selected.source_index,
@@ -556,7 +555,7 @@ impl HlAppView {
         }
     }
 
-    pub(super) fn create_clip_from_selected_kill(&mut self) {
+    pub(in crate::app) fn create_clip_from_selected_kill(&mut self) {
         let Some(row) = self.selected_kill.clone() else {
             self.notice = "キル候補を選んでください".into();
             return;
@@ -564,7 +563,7 @@ impl HlAppView {
         let cache_path = self
             .analysis
             .get(&row.source_key)
-            .map(|entry| analysis::cache_path_text(&entry.cache_path))
+            .map(|entry| media_analysis::cache_path_text(&entry.cache_path))
             .filter(|path| !path.is_empty());
         match self.model.create_clip_from_event(
             row.source_index,
@@ -598,7 +597,7 @@ impl HlAppView {
         }
     }
 
-    pub(super) fn place_impact_for_selected_kill(&mut self) {
+    pub(in crate::app) fn place_impact_for_selected_kill(&mut self) {
         let Some(row) = self.selected_kill.clone() else {
             self.notice = "キル候補を選んでください".into();
             return;
@@ -629,7 +628,7 @@ impl HlAppView {
         }
     }
 
-    pub(super) fn audio_output_beats(&self) -> Vec<(f64, bool, f64)> {
+    pub(in crate::app) fn audio_output_beats(&self) -> Vec<(f64, bool, f64)> {
         let mut out = Vec::new();
         for (index, track) in self.model.audio_tracks().iter().enumerate() {
             let Some(entry) = self.analysis_entry_for_text(&track.path) else {
@@ -662,7 +661,7 @@ impl HlAppView {
         out
     }
 
-    pub(super) fn import_analyzed_beats(&mut self) {
+    pub(in crate::app) fn import_analyzed_beats(&mut self) {
         let beats = self.audio_output_beats();
         if beats.is_empty() {
             self.notice = "音楽の拍解析がまだありません".into();
@@ -690,7 +689,7 @@ impl HlAppView {
         };
     }
 
-    pub(super) fn nearest_marker_time(&self, output_time: f64) -> Option<f64> {
+    pub(in crate::app) fn nearest_marker_time(&self, output_time: f64) -> Option<f64> {
         self.model
             .markers()
             .iter()
@@ -702,7 +701,7 @@ impl HlAppView {
             })
     }
 
-    pub(super) fn kill_for_selected_clip(&self) -> Option<KillCandidateRow> {
+    pub(in crate::app) fn kill_for_selected_clip(&self) -> Option<KillCandidateRow> {
         let selected_clip = self.model.selected_clip()?;
         if let Some(row) = &self.selected_kill
             && row.clip_index == Some(selected_clip)
@@ -722,7 +721,7 @@ impl HlAppView {
         rows.into_iter().next()
     }
 
-    pub(super) fn selected_kill_deviation(&self) -> Option<(f64, f64, f64)> {
+    pub(in crate::app) fn selected_kill_deviation(&self) -> Option<(f64, f64, f64)> {
         let row = self
             .kill_for_selected_clip()
             .or(self.selected_kill.clone())?;
@@ -731,7 +730,7 @@ impl HlAppView {
         Some((output, marker, (output - marker) * 1000.0))
     }
 
-    pub(super) fn align_selected_clip_to_nearest_beat(&mut self) {
+    pub(in crate::app) fn align_selected_clip_to_nearest_beat(&mut self) {
         let Some(row) = self.kill_for_selected_clip() else {
             self.notice = "選択クリップにキル候補がありません".into();
             return;
@@ -764,7 +763,7 @@ impl HlAppView {
             Err(e) => self.notice = format!("拍に合わせられません: {e:#}"),
         }
     }
-    pub(super) fn apply_highlight_style(&mut self, style_index: usize) {
+    pub(in crate::app) fn apply_highlight_style(&mut self, style_index: usize) {
         let Some(style) = self.style_library.styles.get(style_index).cloned() else {
             return;
         };
