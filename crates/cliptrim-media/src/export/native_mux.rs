@@ -681,15 +681,17 @@ fn build_moov(
     })
 }
 
-/// 提示長（物理長 - media_time）を movie timescale に換算する。端数は四捨五入
+/// 提示長（物理長 - media_time）を movie timescale に換算する。端数は切り上げ
 /// （ffmpeg の出力に合わせる。15626.67ms → 15627）。
+/// no-op の edit list はトラック末尾までを覆う必要があるため、最寄りに丸めて
+/// 1ms 短くなると自分の出力を再入力したとき non-trivial と判定される。
 fn presented_movie_duration(track: &TrackOut) -> u64 {
     let physical = track.total_ticks() - track.media_time;
     if physical <= 0 {
         return 0;
     }
     let numerator =
-        physical as i128 * i128::from(MOVIE_TIMESCALE) + i128::from(track.timescale) / 2;
+        physical as i128 * i128::from(MOVIE_TIMESCALE) + i128::from(track.timescale) - 1;
     (numerator / i128::from(track.timescale)) as u64
 }
 
@@ -974,28 +976,63 @@ mod tests {
         }
     }
 
-    /// 提示長の換算が ffmpeg と同じ丸め（四捨五入）であること。
-    #[test]
-    fn presented_duration_rounds_like_ffmpeg() {
-        let track = TrackOut {
+    fn uniform_track(
+        timescale: u32,
+        media_time: i64,
+        sample_duration: i32,
+        count: usize,
+        is_video: bool,
+    ) -> TrackOut {
+        TrackOut {
             trak_index: 0,
-            timescale: 48000,
-            is_video: false,
-            media_time: 1536,
+            timescale,
+            is_video,
+            media_time,
             samples: vec![
                 OutSample {
                     source_position: 0,
                     size: 1,
-                    duration: 1024,
+                    duration: sample_duration,
                     composition_offset: 0,
                     keyframe: true,
                     out_dts: 0,
                 };
-                734
+                count
             ],
-        };
+        }
+    }
+
+    /// 提示長の換算が ffmpeg と同じ切り上げであること。
+    #[test]
+    fn presented_duration_rounds_up_like_ffmpeg() {
+        let track = uniform_track(48000, 1536, 1024, 734, false);
         // 751616 - 1536 = 750080 ticks → 15626.67ms → 15627（実素材の ffmpeg 出力と同じ）。
         assert_eq!(presented_movie_duration(&track), 15627);
+    }
+
+    /// 最寄りに丸めると 1ms 短くなる境界でも、edit list がトラック末尾までを覆うこと。
+    #[test]
+    fn presented_duration_ceiling_covers_edit_list_end() {
+        let cases = [
+            // 240fps / 15360: 97・98 フレームは .166/.333ms 端数、96 フレームは整数。
+            (15360, 0, 64, 97, 405, true),
+            (15360, 0, 64, 98, 409, true),
+            (15360, 0, 64, 96, 400, true),
+            // 同じ 240fps でも timescale 90000 では 375 tick/フレーム。
+            (90000, 0, 375, 97, 405, true),
+            // 60fps / 15360: 95 フレームは 1583.333ms。
+            (15360, 0, 256, 95, 1584, true),
+            // AAC priming を除いた提示長 94432/48000s = 1967.333ms（実素材と同じ）。
+            (48000, 1824, 1024, 94, 1968, false),
+        ];
+        for (timescale, media_time, sample_duration, count, expected, is_video) in cases {
+            let track = uniform_track(timescale, media_time, sample_duration, count, is_video);
+            assert_eq!(
+                presented_movie_duration(&track),
+                expected,
+                "timescale={timescale} media_time={media_time} sample_duration={sample_duration} count={count}"
+            );
+        }
     }
 
     /// 音声の sgpd/sbgp が ffmpeg と同じバイト列であること（実素材の出力と照合済み）。

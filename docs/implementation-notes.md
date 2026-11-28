@@ -3545,3 +3545,56 @@ ffmpeg の実行時依存の実態:
 ### 配布物から mpv を除外（2026-11-26）— 375MB → 46.4MB（-88%）
 
 `publish-rust.ps1` で mpv の同梱を `-IncludeMpv` 指定時のみに変更（既定は同梱しない）。ffmpeg は Rust 版配布では元々同梱していなかった（フォールバック経路のみが使う設計）。最終配布物: cliptrim-app.exe（alhazen 静的リンク込み）+ cliptrim.exe + VC ランタイム + licenses = **46.4MB**（従来 375MB から -88%）。publish は PEXIT:0 で完走し、配布バイナリ単体で確認再生の完走を確認済み。退避経路 `CLIPTRIM_PLAYER=mpv` は mpv を別途用意した環境でのみ効く。過程で修正: licenseDirectory の巻き上げ・cargo metadata --offline 用の全プラットフォーム依存の事前取得が必要（alsa 等）・build-info 生成の mpv 依存を条件化。THIRD-PARTY-NOTICES/はじめに.txt の mpv 記述は構造修正のみで文言は未整理。
+
+## native mux: no-op edit list が 1ms 短くなる丸めを修正（2026-11-28）
+
+N1 では「tkhd/elst の尺は四捨五入」としたが、根拠だった 15626.67ms→15627ms の
+1 例では四捨五入と切り上げを区別できず、これは誤りだった。ffmpeg 8.1.1 の
+`movenc.c` は tkhd・edts/elst・mvhd の movie timescale 換算に `AV_ROUND_UP`
+を使う。C# 版は ffmpeg 経路なので、差分試験の正解側も切り上げである。
+
+### 再現（修正前）
+
+- 合成 HEVC（映像のみ・240fps・time_base 1/15360・97 フレーム）を末尾まで
+  native mux で保存すると、映像 elst は `segment_duration=404` になった。
+  正しくは 6208/15360s = 404.166...ms の切り上げ 405。ffmpeg 入力と
+  ffmpeg 経路の再出力は 405。修正前の出力は ffprobe で
+  `duration_ts=6205`・0.403971s に短縮して見えた（正しくは 6208・0.404167s）
+- 同じ出力の probe/index はどちらも成功し、Standard 13 チェックと
+  Strong 14 チェックも合格した。native index は `media_time=0` をシフトなし
+  として読み、elst 範囲の検査は最終パケットの開始が入ることだけを見るため、
+  末尾 0.166ms 分の不足を利用者向けの失敗としては検出しない
+- ただし `sample_table::has_no_op_edit_list` はトラック末尾までを ceil 換算で
+  要求するため、同じ出力を再入力すると no-op ではないと判定され、native mux の
+  前提検査で ffmpeg 経路へ退避した。video-only の再入力では結果に Lavf
+  メタデータが残り、ffmpeg が書き直した 405 に戻ることを確認した
+- 境界の依存関係: 240fps/1/15360 で 96 フレーム（400ms 丁度）は修正前でも
+  再入力が native mux のまま（Lavf なし）、97・98 フレームでは ffmpeg へ退避。
+  240fps/1/90000 の 97 フレーム、60fps/1/15360 の 95 フレームでも同じく
+  1ms 不足を再現した
+- 実素材 `D:\obs\Replay 2026-11-07 15-13-25.mp4`（読み取り専用）の末尾側
+  476 フレームでは、修正前 native mux は video `segment_duration=1983`・
+  audio `1967`、同じ計画の ffmpeg 出力は video `1984`・audio `1968` だった。
+  つまり音声側の単一 edit list も同じ丸め差を持っていた
+
+### 修正
+
+`presented_movie_duration` の端数処理を最寄りから切り上げに変えた
+（`crates/cliptrim-media/src/export/native_mux.rs`）。この関数は tkhd/mvhd/elst
+で共有しているが、ffmpeg が 3 箇所とも `AV_ROUND_UP` で書いているため、
+共有のまま切り上げる方が C# 版の尺の扱いに一致する。unit test に
+240fps/15360 の 96/97/98 フレーム、240fps/90000、60fps、AAC priming 付きの
+実素材値（94432/48000s = 1967.333ms → 1968）の境界を追加した。
+
+### 修正後の確認
+
+- 合成 97 フレーム: 出力の video elst は 405、ffprobe でも
+  `duration_ts=6208`・0.404167s に戻った。再入力でも Lavf メタデータが無く、
+  native mux のまま Standard 13 チェックに合格した。240fps/1/90000 でも同じ
+- 実素材末尾 476 フレーム: 出力は video `1984`・audio `1968` で ffmpeg 出力と
+  一致し、Lavf メタデータなし。Standard 13 チェック・Strong 14 チェックに合格
+- 調査・確認の出力は `%LOCALAPPDATA%\ClipTrim-dev-artifacts\native-mux-editlist\`。
+  `D:\obs` の実素材は読み取り専用で使い、削除・移動・上書きはしていない
+- `powershell -File tools/rust-check.ps1` 完走: build / clippy / fmt / deslop / test
+  all passed。差分試験では `export_verify_fixture_report_matches` と
+  `export_verify_real_sample_report_matches` が通り、C# 版との検証レポート一致を確認した
