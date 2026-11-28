@@ -127,7 +127,6 @@ fn rejects_unconfirmed_export_and_unrecorded_delete() {
         approval: approval(&rec, &unconfirmed_clips),
         clips: unconfirmed_clips,
         output_dir: out.dir.clone(),
-        use_for_learning: true,
     };
     assert!(matches!(
         b.start_export(&unconfirmed),
@@ -210,7 +209,6 @@ fn export_rejects_recording_replaced_after_confirmation() {
             source: rec.clone(),
             clips,
             output_dir: out.dir,
-            use_for_learning: true,
             approval: approved,
         })
         .expect_err("差し替えた録画は保存できない");
@@ -403,7 +401,6 @@ fn full_flow_on_synthetic_recordings() {
         source: a.clone(),
         clips: export_clips,
         output_dir: out_dir.clone(),
-        use_for_learning: true,
         approval: export_approval,
     };
     b.start_export(&request).unwrap();
@@ -518,4 +515,94 @@ fn full_flow_on_synthetic_recordings() {
     );
     // 削除済みは保存し直せない。
     assert!(b.start_export(&request).is_err());
+}
+
+#[test]
+fn resaving_one_range_as_two_ranges_excludes_learning_after_restart() {
+    if !media_tests_enabled() {
+        eprintln!("SKIP: CLIPTRIM_MEDIA_TESTS=1 のときだけ（ffmpeg を使う）");
+        return;
+    }
+    use cliptrim_storage::learning_domain::ExclusionReason;
+    use cliptrim_storage::learning_store::LearningExampleStore;
+
+    let ws = Workspace::new("learn-resave");
+    let source_file = make_fixture(&ws.replays(), "Replay 2026-11-07 16-19-02.mp4");
+    let b = RealBackend::open(ws.paths());
+    b.set_recordings_dir(ws.replays()).unwrap();
+    let summary = b.open_recording(&source_file).unwrap();
+    b.start_index(&source_file);
+    assert!(wait_until(&b, Duration::from_secs(30), |b| b
+        .index(&source_file)
+        .is_some()));
+    let tb = b.index(&source_file).unwrap().video().time_base();
+    let out_dir = ws.root.join("clips-resave");
+    b.set_last_output_dir(Some(out_dir.clone()));
+
+    let export_and_wait = |clips: Vec<CutRange>| {
+        let mut approved = approval(&source_file, &clips);
+        approved.path = PathBuf::from(&summary.identity.canonical_path);
+        approved.size = summary.identity.size;
+        approved.last_write_time = Timestamp::from_utc_ticks(summary.identity.last_write_utc_ticks);
+        let request = ExportRequest {
+            source: source_file.clone(),
+            clips,
+            output_dir: out_dir.clone(),
+            approval: approved,
+        };
+        b.start_export(&request).unwrap();
+        let mut finished = None;
+        let t0 = Instant::now();
+        while finished.is_none() && t0.elapsed() < Duration::from_secs(120) {
+            for event in b.drain_events() {
+                if let BackendEvent::ExportFinished {
+                    path,
+                    succeeded,
+                    message,
+                } = event
+                    && path == source_file
+                {
+                    finished = Some((succeeded, message));
+                }
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let (ok, message) = finished.expect("保存が終わる");
+        assert!(ok, "保存できない: {message:?}");
+    };
+
+    export_and_wait(vec![clip(tb, 7.0, 12.0, ReviewState::Approved)]);
+    let examples = LearningExampleStore::new(ws.paths()).unwrap();
+    assert!(wait_until(&b, Duration::from_secs(20), |_| {
+        examples.load_all().iter().any(|e| e.is_training_input())
+    }));
+
+    export_and_wait(vec![
+        clip(tb, 1.0, 2.0, ReviewState::Approved),
+        clip(tb, 7.0, 12.0, ReviewState::Approved),
+    ]);
+    let key = summary.identity.key_of();
+    assert!(wait_until(&b, Duration::from_secs(20), |_| {
+        examples.exclusion_reason(&key) == Some(ExclusionReason::MultipleRanges)
+    }));
+    assert!(
+        examples.load_all().iter().all(|e| !e.is_training_input()),
+        "1 範囲で作った既存例も学習入力から外れる"
+    );
+
+    drop(b);
+    let reopened_backend = RealBackend::open(ws.paths());
+    let reopened_examples = LearningExampleStore::new(ws.paths()).unwrap();
+    assert_eq!(
+        Some(ExclusionReason::MultipleRanges),
+        reopened_examples.exclusion_reason(&key),
+        "再起動後も実体キーの除外が効く"
+    );
+    assert!(
+        reopened_examples
+            .load_all()
+            .iter()
+            .all(|e| !e.is_training_input())
+    );
+    drop(reopened_backend);
 }

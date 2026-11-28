@@ -668,3 +668,23 @@ fn 壊れた鎖は空として扱う() {
     store.append_generation("model-2").unwrap();
     assert_eq!(vec!["model-2"], store.generations());
 }
+
+#[test]
+fn 手動除外の理由は複数範囲で上書きせず手動は複数範囲へ勝つ() {
+    let root = TempRoot::new("learn");
+    let store = LearningExampleStore::new(make_paths(&root)).unwrap();
+
+    store.set_source_excluded_reason("key-manual", Some(ExclusionReason::Manual));
+    store.set_source_excluded_reason("key-manual", Some(ExclusionReason::MultipleRanges));
+    assert_eq!(
+        Some(ExclusionReason::Manual),
+        store.exclusion_reason("key-manual")
+    );
+
+    store.set_source_excluded_reason("key-multi", Some(ExclusionReason::MultipleRanges));
+    store.set_source_excluded_reason("key-multi", Some(ExclusionReason::Manual));
+    assert_eq!(
+        Some(ExclusionReason::Manual),
+        store.exclusion_reason("key-multi")
+    );
+}
