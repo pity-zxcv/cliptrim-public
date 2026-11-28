@@ -17,7 +17,7 @@ use cliptrim_core::{
 use cliptrim_learn::recorder::{FEATURE_PERSIST_TIMEOUT, LearningRecorder, pending_suggestion_of};
 use cliptrim_learn::shared_task::TaskFailure;
 use cliptrim_learn::signal_cache::LearningSignalCache;
-use cliptrim_storage::learning_domain::LearningOutcomeResult;
+use cliptrim_storage::learning_domain::{ExclusionReason, LearningOutcomeResult};
 use cliptrim_storage::learning_store::LearningExampleStore;
 use cliptrim_storage::paths::ClipTrimPaths;
 use uuid::Uuid;
@@ -611,4 +611,191 @@ fn 学習データはcacheではなくlearningに置かれる() {
         example_path.display()
     );
     assert!(paths.examples_directory().is_dir());
+}
+
+#[test]
+fn 複数範囲で保存し直すと既存の学習例も外れ再起動後も効く() {
+    let (_root, paths) = make_paths();
+    let source = source(&"8".repeat(64));
+    let recorder = recorder_no_index(&paths);
+
+    let single = plan(&source, vec![clip(144_000, 320_000, "clip01.mp4")]);
+    recorder.record_commit(&single, &run(&single, true));
+    assert!(
+        recorder
+            .examples()
+            .try_load(&source.sha256)
+            .unwrap()
+            .is_training_input()
+    );
+
+    let multi = plan(
+        &source,
+        vec![
+            clip(144_000, 320_000, "clip01.mp4"),
+            clip(600_000, 700_000, "clip02.mp4"),
+        ],
+    );
+    recorder.record_commit(&multi, &run(&multi, true));
+
+    let key = LearningSignalCache::key_of(&source);
+    assert_eq!(
+        Some(ExclusionReason::MultipleRanges),
+        recorder.examples().exclusion_reason(&key)
+    );
+    let example = recorder.examples().try_load(&source.sha256).unwrap();
+    assert!(example.excluded_from_training);
+    assert!(!example.is_training_input());
+
+    // 再起動（記録係・ストアの作り直し）後も実体キーの除外と例のフラグが残る。
+    let reopened = recorder_no_index(&paths);
+    assert!(reopened.is_training_excluded(&source));
+    let example = reopened.examples().try_load(&source.sha256).unwrap();
+    assert!(example.excluded_from_training);
+    assert!(!example.is_training_input());
+}
+
+#[test]
+fn 手動除外の理由は複数範囲の保存で上書きしない() {
+    let (_root, paths) = make_paths();
+    let source = source(&"9".repeat(64));
+    let recorder = recorder_no_index(&paths);
+    let single = plan(&source, vec![clip(144_000, 320_000, "clip01.mp4")]);
+    recorder.record_commit(&single, &run(&single, true));
+    recorder.set_training_excluded(&source, true);
+
+    let multi = plan(
+        &source,
+        vec![
+            clip(144_000, 320_000, "clip01.mp4"),
+            clip(600_000, 700_000, "clip02.mp4"),
+        ],
+    );
+    recorder.record_commit(&multi, &run(&multi, true));
+
+    let key = LearningSignalCache::key_of(&source);
+    assert_eq!(
+        Some(ExclusionReason::Manual),
+        recorder.examples().exclusion_reason(&key),
+        "自動の MultipleRanges で手動除外の理由を消さない"
+    );
+    assert!(
+        recorder
+            .examples()
+            .try_load(&source.sha256)
+            .unwrap()
+            .excluded_from_training
+    );
+}
+
+#[test]
+fn 旧形式の複数範囲例は学習入力に入らない() {
+    // C# 互換の is_trainable（範囲が 1 つ以上）は維持しつつ、実際の学習入口では
+    // 範囲数を点検する。修正前に作られた 2 範囲例を直接保存して固定する。
+    let root = std::env::temp_dir()
+        .join("ClipTrim.RecorderTests")
+        .join(Uuid::new_v4().simple().to_string());
+    let paths = ClipTrimPaths::from_root(&root);
+    paths.ensure_directories().unwrap();
+    let store = LearningExampleStore::new(paths).unwrap();
+    let sha = "3".repeat(64);
+    let mut example = cliptrim_storage::learning_domain::LearningExample {
+        source_sha256: sha,
+        file_name: "Replay.mp4".into(),
+        directory: r"D:\obs".into(),
+        profile_key: "profile".into(),
+        feature_schema_version: 1,
+        kept_ranges: vec![
+            cliptrim_storage::learning_domain::LearningRange::new(0, 100),
+            cliptrim_storage::learning_domain::LearningRange::new(200, 300),
+        ],
+        commits: Vec::new(),
+        excluded_from_training: false,
+        first_recorded_at: cliptrim_storage::dotnet_time::DateTimeOffset::MIN,
+        updated_at: cliptrim_storage::dotnet_time::DateTimeOffset::MIN,
+    };
+    assert!(example.is_trainable(), "C# 互換の判定自体は残す");
+    assert!(!example.is_training_input());
+    example.kept_ranges.truncate(1);
+    assert!(example.is_training_input());
+    let _ = store;
+    let _ = std::fs::remove_dir_all(root);
+}
+
+struct AtomicFactoryReset;
+
+impl Drop for AtomicFactoryReset {
+    fn drop(&mut self) {
+        cliptrim_storage::atomic_json::set_temp_stream_factory(None);
+    }
+}
+
+#[test]
+fn 除外メタの書込失敗でも保存は止めず既存例で再起動後も除外が効く() {
+    let (_root, paths) = make_paths();
+    let source = source(&"7".repeat(64));
+    let recorder = recorder_no_index(&paths);
+    let single = plan(&source, vec![clip(144_000, 320_000, "clip01.mp4")]);
+    recorder.record_commit(&single, &run(&single, true));
+    assert!(
+        recorder
+            .examples()
+            .try_load(&source.sha256)
+            .unwrap()
+            .is_training_input()
+    );
+
+    let exclusions_dir = paths.learning_directory().to_path_buf();
+    let _reset = AtomicFactoryReset;
+    cliptrim_storage::atomic_json::set_temp_stream_factory(Some(std::sync::Arc::new(
+        move |path: &std::path::Path| {
+            let is_exclusions_write = path
+                .file_name()
+                .map(|name| name.to_string_lossy().starts_with("exclusions.json"))
+                .unwrap_or(false);
+            if path.starts_with(&exclusions_dir) && is_exclusions_write {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::StorageFull,
+                    "simulated full disk",
+                ))
+            } else {
+                cliptrim_storage::atomic_json::open_exclusive_write(path)
+                    .map(|file| Box::new(file) as Box<dyn cliptrim_storage::atomic_json::TempWrite>)
+            }
+        },
+    )));
+
+    let multi = plan(
+        &source,
+        vec![
+            clip(144_000, 320_000, "clip01.mp4"),
+            clip(600_000, 700_000, "clip02.mp4"),
+        ],
+    );
+    recorder.record_commit(&multi, &run(&multi, true));
+
+    let key = LearningSignalCache::key_of(&source);
+    assert_eq!(
+        None,
+        recorder.examples().exclusion_reason(&key),
+        "exclusions.json を書けないときはメタ自体は残らない"
+    );
+    assert!(
+        recorder
+            .examples()
+            .try_load(&source.sha256)
+            .unwrap()
+            .excluded_from_training,
+        "既存例側の除外で次回起動時も学習入力から外れる"
+    );
+
+    drop(_reset);
+    let reopened = recorder_no_index(&paths);
+    assert!(
+        reopened
+            .examples()
+            .try_load(&source.sha256)
+            .unwrap()
+            .excluded_from_training
+    );
 }

@@ -8,8 +8,10 @@
 //! - 控えは「保存済みの印」と片付けの材料にすぎない。削除の可否は receipt（保存領域）を
 //!   正本として storage の削除ゲートが決める（UI の控えは削除の根拠にしない。fail-closed）
 //! - 元の録画が変わった（大きさ・更新時刻が違う）控えは無いものとして扱う
-//! - 読めない控えは空として開く（学習・編集を止めない）
+//! - 読めない控え・未知の版は読み取り専用として扱い、元のバイト列を残す（上書きしない）
 
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -85,26 +87,80 @@ pub struct Ledger {
     file: PathBuf,
     plans: PathBuf,
     records: Mutex<Vec<SavedRecord>>,
+    load_problem: Option<String>,
 }
 
 fn same_path(a: &str, b: &Path) -> bool {
     a.eq_ignore_ascii_case(&b.to_string_lossy())
 }
 
+/// 読めない台帳のバイト列を別名へ控える。元の `saved.json` は動かさない。
+/// 名前は内容の FNV-1a ハッシュなので、同じ破損ファイルで起動するたびに控えが増えない。
+fn preserve_unreadable_copy(file: &Path) {
+    let Ok(bytes) = fs::read(file) else {
+        return;
+    };
+    let mut hash = 0xcbf29ce484222325u64;
+    for byte in &bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    let backup = file.with_file_name(format!("saved.unreadable-{hash:016x}.json"));
+    if backup.exists() {
+        return;
+    }
+    if fs::write(&backup, &bytes).is_ok()
+        && let Ok(metadata) = fs::metadata(&backup)
+    {
+        let mut permissions = metadata.permissions();
+        permissions.set_readonly(true);
+        let _ = fs::set_permissions(&backup, permissions);
+    }
+}
+
 impl Ledger {
     pub fn open(paths: &ClipTrimPaths) -> Self {
         let dir = paths.base_directory().join("app");
         let file = dir.join("saved.json");
-        let records = atomic_json::read::<LedgerFile>(&file)
-            .ok()
-            .flatten()
-            .filter(|f| f.schema_version == SCHEMA_VERSION)
-            .map(|f| f.records)
-            .unwrap_or_default();
+        let mut records = Vec::new();
+        let mut load_problem = None;
+        if file.exists() {
+            match atomic_json::read::<LedgerFile>(&file) {
+                Ok(Some(f)) if f.schema_version == SCHEMA_VERSION => records = f.records,
+                Ok(Some(f)) => {
+                    load_problem = Some(format!("未知の版 {} の保存履歴です", f.schema_version));
+                }
+                Ok(None) => {
+                    load_problem = Some("保存履歴が空のファイルです".to_string());
+                }
+                Err(error) => {
+                    load_problem = Some(format!("保存履歴を読めませんでした: {error}"));
+                }
+            }
+            if load_problem.is_some() {
+                preserve_unreadable_copy(&file);
+            }
+        }
         Self {
             file,
             plans: dir.join("plans"),
             records: Mutex::new(records),
+            load_problem,
+        }
+    }
+
+    /// 開くときに読めなかった理由。Some の間は書き込まない。
+    pub fn load_problem(&self) -> Option<&str> {
+        self.load_problem.as_deref()
+    }
+
+    fn ensure_writable(&self) -> io::Result<()> {
+        match &self.load_problem {
+            None => Ok(()),
+            Some(problem) => Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("{problem}。既存の保存履歴を守るため書き込みません"),
+            )),
         }
     }
 
@@ -113,14 +169,12 @@ impl Ledger {
         self.plans.join(format!("{plan_id}.json"))
     }
 
-    fn save(&self, records: &[SavedRecord]) {
+    fn save(&self, records: &[SavedRecord]) -> io::Result<()> {
         let file = LedgerFile {
             schema_version: SCHEMA_VERSION,
             records: records.to_vec(),
         };
-        if let Err(e) = atomic_json::write(&self.file, &file) {
-            eprintln!("saved.json を書けませんでした: {e}");
-        }
+        atomic_json::write(&self.file, &file)
     }
 
     /// その録画の控え（元の録画が同じ大きさ・更新時刻のものだけ）。
@@ -153,32 +207,44 @@ impl Ledger {
     }
 
     /// 控えを足す・置き換える（同じ録画の古い控えは消す）。世代は前の控えより必ず進める。
-    pub fn upsert(&self, mut record: SavedRecord) -> SavedRecord {
+    /// 書き込めたときだけメモリへ反映する（画面と再起動後の履歴が食い違わないように）。
+    pub fn upsert(&self, mut record: SavedRecord) -> io::Result<SavedRecord> {
+        self.ensure_writable()?;
         let mut records = self.records.lock().unwrap();
+        let mut next = records.clone();
         let path = PathBuf::from(&record.source_path);
-        let prev = records
+        let prev = next
             .iter()
             .filter(|r| same_path(&r.source_path, &path))
             .map(|r| r.generation)
             .max()
             .unwrap_or(0);
         record.generation = record.generation.max(prev + 1);
-        records.retain(|r| !same_path(&r.source_path, &path));
-        records.push(record.clone());
-        self.save(&records);
-        record
+        next.retain(|r| !same_path(&r.source_path, &path));
+        next.push(record.clone());
+        self.save(&next)?;
+        *records = next;
+        Ok(record)
     }
 
     /// 控えを書き換える。見つからなければ何もしない。
-    pub fn update(&self, path: &Path, f: impl FnOnce(&mut SavedRecord)) -> Option<SavedRecord> {
+    /// 書き込めたときだけメモリへ反映する。
+    pub fn update(
+        &self,
+        path: &Path,
+        f: impl FnOnce(&mut SavedRecord),
+    ) -> io::Result<Option<SavedRecord>> {
+        self.ensure_writable()?;
         let mut records = self.records.lock().unwrap();
-        let r = records
-            .iter_mut()
-            .find(|r| same_path(&r.source_path, path))?;
+        let mut next = records.clone();
+        let Some(r) = next.iter_mut().find(|r| same_path(&r.source_path, path)) else {
+            return Ok(None);
+        };
         f(r);
         let out = r.clone();
-        self.save(&records);
-        Some(out)
+        self.save(&next)?;
+        *records = next;
+        Ok(Some(out))
     }
 }
 
@@ -214,9 +280,9 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("cliptrim-ledger-{}", uuid::Uuid::new_v4()));
         let paths = ClipTrimPaths::from_root(&dir);
         let ledger = Ledger::open(&paths);
-        let a = ledger.upsert(record(r"D:\obs\a.mp4"));
+        let a = ledger.upsert(record(r"D:\obs\a.mp4")).unwrap();
         assert_eq!(a.generation, 1);
-        let a2 = ledger.upsert(record(r"D:\OBS\A.mp4"));
+        let a2 = ledger.upsert(record(r"D:\OBS\A.mp4")).unwrap();
         assert_eq!(a2.generation, 2, "保存し直すと世代が進む");
         assert_eq!(ledger.all().len(), 1, "同じ録画の古い控えは消す");
         assert!(ledger.get(Path::new(r"D:\obs\a.mp4"), 100, 7).is_some());
@@ -224,13 +290,105 @@ mod tests {
             ledger.get(Path::new(r"D:\obs\a.mp4"), 101, 7).is_none(),
             "録画が変わったら無いもの"
         );
-        ledger.update(Path::new(r"D:\obs\a.mp4"), |r| {
-            r.attention[0].dismissed = true
-        });
+        ledger
+            .update(Path::new(r"D:\obs\a.mp4"), |r| {
+                r.attention[0].dismissed = true
+            })
+            .unwrap();
         let reopened = Ledger::open(&paths);
         let r = reopened.get_by_path(Path::new(r"D:\obs\a.mp4")).unwrap();
         assert!(r.attention_cleared());
         assert_eq!(r.freed_bytes(), 70);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn temp_paths(tag: &str) -> (PathBuf, ClipTrimPaths) {
+        let dir =
+            std::env::temp_dir().join(format!("cliptrim-ledger-{tag}-{}", uuid::Uuid::new_v4()));
+        let paths = ClipTrimPaths::from_root(&dir);
+        std::fs::create_dir_all(paths.base_directory().join("app")).unwrap();
+        (dir, paths)
+    }
+
+    #[test]
+    fn unknown_version_is_read_only_and_preserves_existing_bytes() {
+        let (dir, paths) = temp_paths("unknown");
+        let file = paths.base_directory().join("app").join("saved.json");
+        let original = br#"{"schemaVersion":999,"records":[]}"#;
+        std::fs::write(&file, original).unwrap();
+
+        let ledger = Ledger::open(&paths);
+        assert!(ledger.load_problem().is_some());
+        assert!(ledger.upsert(record(r"D:\obs\a.mp4")).is_err());
+        assert!(ledger.all().is_empty(), "読めない台帳を空として扱わない");
+        assert_eq!(
+            std::fs::read(&file).unwrap(),
+            original,
+            "元の台帳を上書きしない"
+        );
+        assert!(
+            std::fs::read_dir(file.parent().unwrap())
+                .unwrap()
+                .flatten()
+                .any(|e| e
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("saved.unreadable-")),
+            "読めない台帳の退避を残す"
+        );
+
+        let reopened = Ledger::open(&paths);
+        assert!(reopened.load_problem().is_some());
+        assert_eq!(std::fs::read(&file).unwrap(), original);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    struct FactoryReset;
+
+    impl Drop for FactoryReset {
+        fn drop(&mut self) {
+            cliptrim_storage::atomic_json::set_temp_stream_factory(None);
+        }
+    }
+
+    #[test]
+    fn failed_write_does_not_change_memory_or_existing_file() {
+        let (dir, paths) = temp_paths("write-fail");
+        let ledger = Ledger::open(&paths);
+        ledger.upsert(record(r"D:\obs\a.mp4")).unwrap();
+        let file = paths.base_directory().join("app").join("saved.json");
+        let before = std::fs::read(&file).unwrap();
+
+        let root = paths.base_directory().to_path_buf();
+        let _reset = FactoryReset;
+        cliptrim_storage::atomic_json::set_temp_stream_factory(Some(std::sync::Arc::new(
+            move |path: &Path| {
+                if path.starts_with(&root) {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::StorageFull,
+                        "simulated full disk",
+                    ))
+                } else {
+                    cliptrim_storage::atomic_json::open_exclusive_write(path)
+                        .map(|f| Box::new(f) as Box<dyn cliptrim_storage::atomic_json::TempWrite>)
+                }
+            },
+        )));
+
+        let mut second = record(r"D:\obs\b.mp4");
+        second.plan_id = "second".into();
+        assert!(ledger.upsert(second).is_err(), "満杯の書き込み失敗");
+        assert_eq!(ledger.all().len(), 1, "メモリだけ成功にしない");
+        assert_eq!(
+            std::fs::read(&file).unwrap(),
+            before,
+            "既存の台帳を壊さない"
+        );
+        drop(_reset);
+
+        let reopened = Ledger::open(&paths);
+        assert_eq!(reopened.all().len(), 1, "再起動時も書けた分だけを表示する");
+        assert!(reopened.get_by_path(Path::new(r"D:\obs\b.mp4")).is_none());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

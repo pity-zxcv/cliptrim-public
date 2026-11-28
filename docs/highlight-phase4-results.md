@@ -358,8 +358,25 @@ first paint は同条件でも 150–650 ms に散る run があった。hl-app 
 
 ### 残る制限
 
-- drain / InputFull / 書込エラーの fault injection は、amffi の concrete component を差し替える encoder trait が無いため今回は実機異常系と状態検査の実装に留まった。模擬 worker による網羅試験には component abstraction の切り出しが必要
+- drain / InputFull / 書込エラーの fault injection は、amffi の concrete component を差し替える encoder trait が無いため今回は実機異常系と状態検査の実装に留まった。模擬 worker による網羅試験には component abstraction の切り出しが必要（後述の 2026-11-28 AMF fault injection 追記で解消）
 - 直接 MP4 化は現在の SDR 8-bit H.264・B frame なし AMF 設定を前提にしている。将来 B frame を有効化する場合は DTS/CTS offset を access unit 単位で構成する必要がある
+
+### 2026-11-28 追記: AMF fault injection 用の静的抽象化
+
+- `pipeline/amf.rs` の submit/query/drain/output 書込みを `AmfComponentIo`・`AmfInputContext`・`AmfOutputData`・`AmfOutputWriter` に分け、本番は従来どおり amffi と `H264Mp4Muxer` を使う `FfiAmfComponent` / `FfiAmfInputContext` / `Mp4OutputWriter` を使う。公開 API は `AmfH264Encoder` の薄い wrapper として残し、encoder core は generic な静的ディスパッチなので hot path に trait object を置いていない
+- pending input は D3D11 texture と AMF surface の所有権 token のまま output PTS 対応で解放する。drain 要求前の `EOF` は正常終端ではなくエラーにし、output worker が先に止まった待機・drain 失敗・output 変換/書込失敗でも呼び出し側を固めない
+- 模擬 component/context/writer/output による回帰試験は `pipeline/amf_tests.rs`。`premature output EOF`、持続する `InputFull`、output cast 失敗、null/empty host buffer、output write 失敗、drain 失敗、finalize 前 drop/cancel の 7 系統で、いずれもエラーまたは drop で終端し、component/context/pending surface/texture の生存カウンタが 0 に戻り、component/context terminate が呼ばれることを確認した。rust-check では `hl-render` unit test 44 件すべて成功
+- 測定条件は従来どおり RX 9070 XT、2560x1440 60fps、3,600 frame、36 Mbps CBR、AMF transcoding-speed、queue depth 8。encode-only は合成 NV12 texture、全体測定は `Replay 2026-11-20 20-35-00.mp4` 先頭 60 秒を 240fps→60fps `windowed(equal, blurAmount=1)`、mute、serial encode。全体測定の after は baseline と同じ EditList/CLI 引数で 2 回行った。成果物は `%LOCALAPPDATA%\ClipTrim-dev-artifacts\hl-amf-injection\` の `before-encode2` / `before-full` / `after-encode1` / `after-encode2` / `after-full` / `after-full2`
+
+| 測定 | 指標 | 変更前 | 変更後 | 差 |
+|---|---|---:|---:|---:|
+| encode-only | elapsed | 8.7275 s | 8.7866 s / 9.0475 s | 1 回目 +0.7%、平均 +2.2% |
+| encode-only | encode fps / realtime | 412.49 fps / 6.875x | 409.72 fps / 6.829x、397.90 fps / 6.632x | run ばらつきを含む |
+| encode-only | queue blocked / empty polls / max in-flight | 8.260 s / 5,736 / 8 | 7.974 s / 5,641 / 8、8.150 s / 5,478 / 8 | hot path の待ちは悪化なし |
+| 全体 60 秒 | wall / renderer elapsed | 26.316 s / 24.843 s | 25.763 s / 25.725 s、23.903 s / 23.829 s | renderer elapsed 平均 -0.3% |
+| 全体 60 秒 | realtime / frames | 2.415x / 3,600 | 2.332x / 3,600、2.518x / 3,600 | 平均 2.425x（+0.4%） |
+
+encode-only の 2 回目は起動・finalize を含む total elapsed で数%の run ばらつきが出たが、1 回目は -0.7% 差で、submit 側の queue blocked / empty polls / max in-flight は両 run とも悪化しなかった。baseline と同じ EditList/CLI 引数で行った全体 60 秒測定は 2 回平均で realtime が +0.4%、renderer elapsed が -0.3% で、正常時の速度低下は見られない。どちらも AMF readback は usage transcoding・Speed・CBR 36 Mbps・Baseline・B frame なし・IDR 1,000,000 で一致した。
 
 ## 2026-11-28: 相対パス共通入口・素材走査/解析順・停止画・書き出し前診断
 
@@ -379,3 +396,12 @@ first paint は同条件でも 150–650 ms に散る run があった。hl-app 
 - preflight の出力衝突は引き続き開始不可の Error で、表示は「既存ファイルがあります・上書きはできません」にそろえた。事前に既存ファイルがある場合は書き出しを始めず、開始後に別プロセスが先に確定した競合だけ no-overwrite commit が失敗として検出する
 
 統合後の検証: 最新 `tools/rust-check.ps1`（mutex と `Sync-SharedTargetCheckout` 入り）を完走し、末尾は `OK: build / clippy / fmt / deslop / test all passed`。`render_typed_paths` は typed/file 出力一致に加えて、旧来の予測可能な temp path が触られず job 固有ディレクトリが残らないことを確認した。
+
+## 2026-11-28: キル候補レビューと一枠試聴（hl-s1）
+
+- キル候補に `未確認 / 確認済み / 保留 / 却下` を追加し、解析キャッシュ本体ではなく `analysis-*.user.json` sidecar に fail-open で保存する。却下候補は既定で一覧から隠し、「却下も表示」で確認できる。
+- 候補選択で、前 3.0 秒・後 2.0 秒（stepper で変更可）だけを合成済みプレビューとしてループ試聴する。未配置候補は末尾へ仮クリップを足した一時 EditList、配置済み候補は現在の編集を使い、試聴用 EditList では `audioPolicy: keep` にして素材音声も確認する。
+- 「クリップを作る」「ここに impact」は試聴中の候補から直接実行でき、成功時に候補を確認済みへ記録する。近い候補は 5 秒以内の切れ目でクラスタ化し、先頭の前余白から末尾の後余白までを 1 クリップにできる。再生位置を手動キル候補として同じ一覧へ追加できる。
+- 実アプリ証拠: `%LOCALAPPDATA%\ClipTrim-dev-artifacts\hl-s1-review\analysis-review.png`（`evidence-editlist.json`、cache 付き 20 件の候補一覧。状態・配置が文字で見える）。
+- 回帰試験: `hl-app` 単体 20 件と `model_tests` 19 件を含む workspace test が通過。追加した試験は、出力時刻→素材時刻、結合クリップ範囲、未配置/配置済み試聴 EditList、5 秒クラスタ、状態遷移、sidecar 保存/破損 fail-open を覆う。
+- 検証: `powershell -File tools/rust-check.ps1` が build / clippy / fmt / deslop / test まで完走し、`OK: build / clippy / fmt / deslop / test all passed` で終了した。

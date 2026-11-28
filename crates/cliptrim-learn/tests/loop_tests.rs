@@ -225,3 +225,46 @@ fn model(id: &str) -> TrainedModel {
         reasons: Vec::new(),
     }
 }
+
+#[test]
+fn 旧形式の複数範囲例は再学習の入力に入らない() {
+    let fixture = Fixture::new();
+
+    // すべて単一範囲なら採用される状態を作り、1 本ずつ旧形式の 2 範囲例へ変える。
+    for i in 0..12 {
+        let sha = hex_sha(i);
+        let mut saved = example(&sha, i);
+        saved
+            .kept_ranges
+            .push(cliptrim_storage::learning_domain::LearningRange::new(
+                500_000, 600_000,
+            ));
+        fixture.examples.save(&saved).expect("save example");
+        fixture
+            .features
+            .save(&sha, &signals(i))
+            .expect("save signals");
+    }
+
+    let trainer = LearningTrainer::new(
+        fixture.examples.clone(),
+        fixture.features.clone(),
+        fixture.models.clone(),
+        None,
+    );
+    trainer.train_once(&|| false);
+
+    assert!(
+        fixture.models.current_model_id().is_none(),
+        "旧形式の複数範囲例だけでは学習しない"
+    );
+    assert_eq!(
+        0,
+        fixture
+            .examples
+            .load_all()
+            .iter()
+            .filter(|example| example.is_training_input())
+            .count()
+    );
+}

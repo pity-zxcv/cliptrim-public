@@ -136,6 +136,8 @@ pub enum BackendEvent {
     },
     /// 学習の状態が変わった（`learning` を見る）。
     LearningChanged,
+    /// 利用者へ出す案内（保存履歴の書き込み失敗など、操作の成功/失敗とは別に知らせるもの）。
+    Notice { message: String },
     /// 設定が変わった（`settings` を見る）。
     SettingsChanged,
     /// ジョブの状態が変わった（`job_status` を見る）。
@@ -305,9 +307,6 @@ pub struct ExportRequest {
     /// 保存する範囲（`ClipSet` の完成したクリップ）。
     pub clips: Vec<CutRange>,
     pub output_dir: PathBuf,
-    /// 学習の記録に使ってよいか。範囲が 2 つ以上の録画は切り方がふだんと違うので false
-    /// （docs/rust-rewrite-plan.md §1。U1 で追加）。
-    pub use_for_learning: bool,
     /// 確認画面で確かめた録画の実体と正規化済み範囲。
     pub approval: ExportApproval,
 }

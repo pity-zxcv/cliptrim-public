@@ -344,13 +344,19 @@ fn run_export(
 
 fn finish_export(s: &Arc<Shared>, req: &ExportRequest, outcome: ExportOutcomeResult, job: JobId) {
     let path = &req.source;
+    let mut ledger_write_failed = false;
     let (succeeded, message) = match outcome {
         Ok((plan, run)) if run.all_succeeded() => {
-            let record = remember(s, req, &plan, &run);
-            // 学習の記録（範囲 2 つ以上は記録係が学習例にしない。fail-open）。
-            if req.use_for_learning
-                && let Some(l) = s.learning.get()
-            {
+            let record = match remember(s, req, &plan, &run) {
+                Ok(record) => Some(record),
+                Err(error) => {
+                    ledger_write_failed = true;
+                    eprintln!("保存履歴を書けませんでした: {error}");
+                    None
+                }
+            };
+            // 学習の記録（範囲数の判定は記録係が行う。fail-open）。
+            if let Some(l) = s.learning.get() {
                 let recorder = l.recorder.clone();
                 let (plan, run) = (plan.clone(), run.clone());
                 std::thread::spawn(move || {
@@ -362,14 +368,19 @@ fn finish_export(s: &Arc<Shared>, req: &ExportRequest, outcome: ExportOutcomeRes
             let mut st = s.st.lock().unwrap();
             st.output_problem = None;
             st.runs.insert(path.clone(), run.clone());
-            st.verify.insert(
-                path.clone(),
-                VerifyEntry {
-                    state: VerificationState::None,
-                    plan_id: Some(record.plan_id.clone()),
-                    generation: Some(record.generation),
-                },
-            );
+            if let Some(record) = record {
+                st.verify.insert(
+                    path.clone(),
+                    VerifyEntry {
+                        state: VerificationState::None,
+                        plan_id: Some(record.plan_id.clone()),
+                        generation: Some(record.generation),
+                    },
+                );
+            } else {
+                // 履歴を書けなかった保存は片付けの材料にしない（再起動後と食い違わないように）。
+                st.verify.remove(path);
+            }
             if let Some(e) = st.exporting.get_mut(path) {
                 e.running = false;
                 e.result = Some(outcome_of(&run));
@@ -424,7 +435,12 @@ fn finish_export(s: &Arc<Shared>, req: &ExportRequest, outcome: ExportOutcomeRes
         message,
     });
     s.emit(BackendEvent::RecordingsChanged);
-    if succeeded {
+    if ledger_write_failed {
+        s.emit(BackendEvent::Notice {
+            message: "保存しましたが、保存履歴を書けませんでした".to_string(),
+        });
+    }
+    if succeeded && !ledger_write_failed {
         // 保存のすぐあとに強検証（backend が自分で始める。ui-spec v4 §12 の推奨）。
         enqueue_verification(s, path);
     }
@@ -454,10 +470,10 @@ fn remember(
     req: &ExportRequest,
     plan: &ExportPlan,
     run: &ExportRunResult,
-) -> SavedRecord {
+) -> Result<SavedRecord, String> {
     let plan_path = s.ledger.plan_path(&plan.plan_id);
     if let Err(e) = plan_file::save(&plan_path.to_string_lossy(), plan) {
-        eprintln!("保存計画を控えられませんでした: {e}");
+        return Err(format!("保存計画を控えられませんでした: {e}"));
     }
     let tb = plan.movie_time_base;
     let video_tb = plan
@@ -541,7 +557,9 @@ fn remember(
         generation: 0,
         deleted: false,
     };
-    s.ledger.upsert(record)
+    s.ledger
+        .upsert(record)
+        .map_err(|error| format!("saved.json を書けませんでした: {error}"))
 }
 
 /// 控えから計画と実行結果を組み立てる（再起動後の強検証・削除用）。
@@ -840,7 +858,7 @@ fn verify_one(s: &Arc<Shared>, path: &Path) {
             // 照合の世代を進める（片付けで見せた世代と照らす）。検証の途中で
             // 保存し直されていたら、この古い結果は新しい保存へ適用しない。
             let mut generation = None;
-            s.ledger.update(path, |r| {
+            let updated = s.ledger.update(path, |r| {
                 if r.plan_id == verified_plan_id
                     && r.generation == verified_from_generation
                     && !r.deleted
@@ -849,6 +867,13 @@ fn verify_one(s: &Arc<Shared>, path: &Path) {
                     generation = Some(r.generation);
                 }
             });
+            if let Err(error) = updated {
+                eprintln!("保存履歴を書けませんでした: {error}");
+                s.emit(BackendEvent::Notice {
+                    message: "保存履歴を書けませんでした".to_string(),
+                });
+                return;
+            }
             let Some(generation) = generation else {
                 return;
             };
@@ -1099,7 +1124,12 @@ fn remove(s: &Arc<Shared>, path: &Path, ticket: &RemovalTicket) -> Result<i64, S
             .error_message
             .unwrap_or_else(|| "削除できませんでした".to_string()));
     }
-    s.ledger.update(path, |r| r.deleted = true);
+    if let Err(error) = s.ledger.update(path, |r| r.deleted = true) {
+        eprintln!("保存履歴を書けませんでした: {error}");
+        s.emit(BackendEvent::Notice {
+            message: "削除しましたが、保存履歴を書けませんでした".to_string(),
+        });
+    }
     let mut st = s.st.lock().unwrap();
     st.verify.remove(path);
     st.runs.remove(path);
@@ -1255,7 +1285,7 @@ mod tests {
             generation: 1,
             deleted: false,
         };
-        s.ledger.upsert(record);
+        s.ledger.upsert(record).unwrap();
         s.st.lock().unwrap().verify.insert(
             source.clone(),
             VerifyEntry {
@@ -1339,10 +1369,12 @@ mod tests {
         let s = fixture.backend.s.clone();
         let source = fixture.source.clone();
         let result = retry_while_locked(&fixture, move || {
-            s.ledger.update(&source, |r| {
-                r.plan_id = "resaved-plan".to_string();
-                r.generation += 1;
-            });
+            s.ledger
+                .update(&source, |r| {
+                    r.plan_id = "resaved-plan".to_string();
+                    r.generation += 1;
+                })
+                .unwrap();
         });
         assert_eq!(result.unwrap_err(), "確かめた内容が変わりました");
         assert!(fixture.source.is_file(), "再保存後の元動画は消さない");
@@ -1370,5 +1402,110 @@ mod tests {
         let err = result.unwrap_err();
         assert!(err.contains("保存記録") || err.contains("削除"), "{err}");
         assert!(fixture.source.is_file(), "receipt が変われば消さない");
+    }
+
+    use crate::backend::ExportApproval;
+    use cliptrim_core::{ExportClipResult, ExportRunResult};
+    use cliptrim_storage::atomic_json;
+
+    struct FactoryReset;
+
+    impl Drop for FactoryReset {
+        fn drop(&mut self) {
+            atomic_json::set_temp_stream_factory(None);
+        }
+    }
+
+    #[test]
+    fn export_success_with_failed_ledger_write_notifies_and_does_not_offer_cleanup() {
+        let fixture = removal_fixture("ledger-write-fail");
+        let s = fixture.backend.s.clone();
+        let record = s.ledger.get_by_path(&fixture.source).unwrap();
+        let plan = plan_file::load(&record.plan_file).unwrap();
+        let ledger_file = Path::new(&record.plan_file)
+            .parent()
+            .and_then(Path::parent)
+            .unwrap()
+            .join("saved.json");
+        let before = std::fs::read(&ledger_file).unwrap();
+        let app_dir = ledger_file.parent().unwrap().to_path_buf();
+
+        let _reset = FactoryReset;
+        atomic_json::set_temp_stream_factory(Some(std::sync::Arc::new(move |path: &Path| {
+            if path.starts_with(&app_dir) {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::StorageFull,
+                    "simulated full disk",
+                ))
+            } else {
+                atomic_json::open_exclusive_write(path)
+                    .map(|file| Box::new(file) as Box<dyn atomic_json::TempWrite>)
+            }
+        })));
+
+        let run = ExportRunResult {
+            plan_id: plan.plan_id.clone(),
+            clips: record
+                .clips
+                .iter()
+                .map(|clip| ExportClipResult {
+                    range_id: Uuid::parse_str(&clip.range_id).unwrap(),
+                    output_path: clip.output_path.clone(),
+                    succeeded: true,
+                    size: clip.size,
+                    verification: None,
+                    error_code: None,
+                    error_message: None,
+                    audio_priming_mode: None,
+                    effective_clip: plan
+                        .clips
+                        .iter()
+                        .find(|planned| planned.range_id.to_string() == clip.range_id)
+                        .cloned(),
+                })
+                .collect(),
+            cancelled: false,
+            completed_at: Timestamp::now(),
+        };
+        let request = ExportRequest {
+            source: fixture.source.clone(),
+            clips: Vec::new(),
+            output_dir: fixture._root.0.clone(),
+            approval: ExportApproval {
+                path: fixture.source.clone(),
+                size: 0,
+                last_write_time: Timestamp::from_utc_ticks(0),
+                ranges: Vec::new(),
+            },
+        };
+        let job = s.new_job(None);
+
+        finish_export(&s, &request, Ok((plan, run)), job);
+
+        let events = fixture.backend.drain_events();
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                BackendEvent::Notice { message }
+                    if message.contains("保存履歴を書けませんでした")
+            )),
+            "書き込み失敗を利用者へ通知する: {events:?}"
+        );
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                BackendEvent::ExportFinished {
+                    succeeded: true,
+                    ..
+                }
+            )),
+            "動画の保存成功と履歴の失敗は分ける"
+        );
+        assert!(
+            !s.st.lock().unwrap().verify.contains_key(&fixture.source),
+            "履歴に残らなかった保存を片付け対象にしない"
+        );
+        assert_eq!(std::fs::read(&ledger_file).unwrap(), before);
+        assert_eq!(s.ledger.all().len(), 1, "メモリだけ新しい履歴にしない");
     }
 }

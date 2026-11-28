@@ -31,4 +31,4 @@ async-channel = "2.5"
 cpal = "0.18"
 raw-window-handle = { workspace = true }
 gpui-pre-windows = "=0.3.12"
-windows-sys = { workspace = true, features = ["Win32_System_Performance"] }
+windows-sys = { workspace = true, features = ["Win32_System_Performance", "Win32_Storage_FileSystem"] }

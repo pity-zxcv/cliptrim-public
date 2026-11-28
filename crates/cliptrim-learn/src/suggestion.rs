@@ -565,7 +565,7 @@ fn prior_for(inner: &Arc<Inner>, anchor: learning::PositionAnchor) -> PositionPr
     let mut examples_core = Vec::new();
     let mut signals = Vec::new();
     for example in inner.examples.load_all() {
-        if !example.is_trainable() {
+        if !example.is_training_input() {
             continue;
         }
         let Some(signal) = inner.features.try_load(&example.source_sha256) else {
@@ -597,7 +597,7 @@ fn build_snapshot(
 ) -> LearningPanelView {
     let model_id = model.map(|m| m.model_id.clone()).unwrap_or_default();
     let examples = inner.examples.load_all();
-    let trainable = examples.iter().filter(|e| e.is_trainable()).count() as i64;
+    let trainable = examples.iter().filter(|e| e.is_training_input()).count() as i64;
     let settings = inner
         .level_settings
         .as_ref()
@@ -615,8 +615,11 @@ fn build_snapshot(
         return snapshot.clone();
     }
 
-    let core_examples: Vec<learning::LearningExample> =
-        examples.iter().map(convert::to_core_example).collect();
+    let core_examples: Vec<learning::LearningExample> = examples
+        .iter()
+        .filter(|e| e.is_training_input())
+        .map(convert::to_core_example)
+        .collect();
     let assessment = learning::LevelAssessment::create(
         &core_examples,
         model.map(|m| m.metrics.clip_recall).unwrap_or(0.0),

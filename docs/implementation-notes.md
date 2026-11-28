@@ -3684,3 +3684,26 @@ Codex 改善レビューの順位 2・3・5 に対応した。元動画を勝手
 ### 検証
 
 `powershell -File tools/rust-check.ps1` 完走: build / clippy / fmt / deslop / test all passed
+
+## ClipTrim: 複数範囲の再保存の学習除外と台帳保持（2026-11-28）
+
+Codex 改善レビュー（第 2）の順位 4・9 に対応した。元動画を勝手に消さない、学習 fail-open、実体キー（パス・サイズ・更新時刻）の不変条件は変えていない。
+
+### 修正
+
+- 保存成功時は範囲数に関係なく学習記録係へ到達し、記録係が範囲数を判定する。2 範囲以上では実体キーへ `MultipleRanges` を書くとともに、保存後に確定した SHA-256 の既存学習例へ `excluded_from_training` を書く。除外メタだけ書けない場合でも、既存例があれば再起動後の学習入力から外れる。手動除外の `Manual` は自動の `MultipleRanges` で上書きしない
+- 学習・提案・学習状態の入力では `is_training_input`（C# 互換の `is_trainable` に加えて範囲数が 1 つ）を使う。旧形式で残った 2 範囲例は保存形式や `is_trainable` を変えずに学習入力から外す
+- `saved.json` が未知版・壊れた JSON・空ファイルなどで読めないときは読み取り専用として扱い、元のバイト列を上書きしない。内容ハッシュを付けた `saved.unreadable-*.json` に退避し、再起動でも同じ判定にする
+- 台帳の `upsert` / `update` は原子的な書き込みが成功したときだけメモリへ反映する。保存動画そのものは成功として扱いつつ、履歴を書けなかった場合は `BackendEvent::Notice` で利用者へ知らせ、強検証・片付け対象へ進めない
+
+### 回帰試験
+
+- `複数範囲で保存し直すと既存の学習例も外れ再起動後も効く` / `手動除外の理由は複数範囲の保存で上書きしない` / `除外メタの書込失敗でも保存は止めず既存例で再起動後も除外が効く`（cliptrim-learn）
+- `旧形式の複数範囲例は再学習の入力に入らない`（cliptrim-learn）
+- `resaving_one_range_as_two_ranges_excludes_learning_after_restart`（実保存。`CLIPTRIM_MEDIA_TESTS=1` 時）
+- `unknown_version_is_read_only_and_preserves_existing_bytes` / `failed_write_does_not_change_memory_or_existing_file`（台帳）
+- `export_success_with_failed_ledger_write_notifies_and_does_not_offer_cleanup`（保存成功と履歴失敗の分離、通知、片付け不可）
+
+### 検証
+
+`powershell -File tools/rust-check.ps1` 完走: build / clippy / fmt / deslop / test all passed。差分試験では `export_verify_fixture_report_matches`・`export_verify_real_sample_report_matches`・`learn_eval_同じ学習データでcsと一致`・`learn_train_同じ学習データでcsと一致` が通り、C# 版との一致を確認した

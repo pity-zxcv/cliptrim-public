@@ -1369,6 +1369,21 @@ impl EditorModel {
         true
     }
 
+    /// 出力時刻を含むクリップと、その位置に対応するソース時刻を返す。
+    /// 手動のキル候補を、再生中に見た場面から同じ候補経路へ足すために使う。
+    pub fn output_time_to_source(&self, output_time: f64) -> Option<(usize, usize, f64)> {
+        let (clip_index, _, local_output, _) = self.clip_at_time(output_time)?;
+        let clip = self.video_clips().get(clip_index)?;
+        let consumed = clip.time_map.map_output_time(local_output);
+        let source_time = clip.source_range.start.seconds() + consumed;
+        let source_index = self
+            .edit
+            .sources
+            .iter()
+            .position(|source| source.id == clip.source_id)?;
+        Some((clip_index, source_index, source_time))
+    }
+
     /// ソース時刻がこのクリップ内で出力タイムラインのどこへ出るかを返す。
     /// timeMap は output -> source 消費量なので、ここでは逆写像を使う。
     pub fn source_time_to_output(&self, clip_index: usize, source_time: f64) -> Option<f64> {
@@ -1411,6 +1426,115 @@ impl EditorModel {
             });
         }
         Ok(index)
+    }
+
+    /// 近接した複数イベントをまたぐ 1 本のクリップを末尾へ作る。
+    /// 先頭イベントの前余白から末尾イベントの後余白までを素材範囲へクランプして含める。
+    pub fn create_clip_from_event_span(
+        &mut self,
+        source_index: usize,
+        first_event_time: f64,
+        last_event_time: f64,
+        pre_seconds: f64,
+        post_seconds: f64,
+        analysis_path: Option<&str>,
+    ) -> Result<usize> {
+        let first = first_event_time.min(last_event_time);
+        let last = first_event_time.max(last_event_time);
+        let Some(source) = self.edit.sources.get(source_index).cloned() else {
+            bail!("素材がありません");
+        };
+        let source_duration = source.duration.seconds();
+        if source_duration <= 0.0
+            || !(0.0..=source_duration).contains(&first)
+            || !(0.0..=source_duration).contains(&last)
+        {
+            bail!("イベント時刻が素材の範囲外です");
+        }
+        let start = (first - pre_seconds.max(0.0)).clamp(0.0, first);
+        let end = (last + post_seconds.max(0.0)).clamp(last, source_duration);
+        let duration = end - start;
+        if duration < 0.1 {
+            bail!("素材端ではクリップを作れません");
+        }
+        let index = self.add_clip_from_source(source_index, start, Some(duration))?;
+        if let Some(path) = analysis_path.filter(|p| !p.trim().is_empty()) {
+            self.video_clips_mut()[index].analysis_ref = Some(AnalysisRef {
+                path: path.replace('\\', "/"),
+            });
+        }
+        Ok(index)
+    }
+
+    /// 追加前のキル候補を試聴するための一時 EditList を作る。
+    /// 実際に `create_clip_from_event` したときと同じ末尾位置へ仮のクリップを足し、
+    /// 素材音声を確認できるよう複製側だけ audioPolicy を Keep にする。
+    pub fn audition_editlist_for_event(
+        &self,
+        source_index: usize,
+        event_time: f64,
+        pre_seconds: f64,
+        post_seconds: f64,
+        analysis_path: Option<&str>,
+    ) -> Result<(EditList, f64, f64)> {
+        let Some(source) = self.edit.sources.get(source_index).cloned() else {
+            bail!("素材がありません");
+        };
+        let source_duration = source.duration.seconds();
+        if source_duration <= 0.0 || !(0.0..=source_duration).contains(&event_time) {
+            bail!("イベント時刻が素材の範囲外です");
+        }
+        let start = (event_time - pre_seconds.max(0.0)).clamp(0.0, event_time);
+        let end = (event_time + post_seconds.max(0.0)).clamp(event_time, source_duration);
+        let duration = end - start;
+        if duration < 0.1 {
+            bail!("素材端では試聴できません");
+        }
+        let mut edit = self.edit.clone();
+        edit.project.audio_policy = AudioPolicy::Keep;
+        edit.tracks[0].clips.push(Clip {
+            id: "audition-kill".into(),
+            source_id: source.id,
+            source_range: TimeRange {
+                start: rational(start),
+                duration: rational(duration),
+            },
+            time_map: TimeMap::constant(1.0),
+            frame_synthesis: FrameSynthesis::Blend2,
+            effects: Vec::new(),
+            interpolate: None,
+            lut: None,
+            analysis_ref: analysis_path
+                .filter(|path| !path.trim().is_empty())
+                .map(|path| AnalysisRef {
+                    path: path.replace('\\', "/"),
+                }),
+        });
+        let output_start = self.timeline_duration();
+        let output_end = output_start + duration;
+        Ok((edit, output_start, output_end))
+    }
+
+    /// 既にクリップへ配置済みの候補を、現在の編集内容込みでループ試聴するための
+    /// EditList と出力範囲を返す。時間伸縮済みのクリップでは出力時間の前後パッドになる。
+    pub fn audition_editlist_for_placed_event(
+        &self,
+        clip_index: usize,
+        source_time: f64,
+        pre_seconds: f64,
+        post_seconds: f64,
+    ) -> Option<(EditList, f64, f64)> {
+        let output = self.source_time_to_output(clip_index, source_time)?;
+        let (clip_start, duration) = self.clip_span(clip_index)?;
+        let clip_end = clip_start + duration;
+        let start = (output - pre_seconds.max(0.0)).clamp(clip_start, output);
+        let end = (output + post_seconds.max(0.0)).clamp(output, clip_end);
+        if end - start < 1.0 / self.output_fps() {
+            return None;
+        }
+        let mut edit = self.edit.clone();
+        edit.project.audio_policy = AudioPolicy::Keep;
+        Some((edit, start, end))
     }
 
     /// クリップに含まれるソースイベントへ impact を置く。`at` は clip-local 出力秒。

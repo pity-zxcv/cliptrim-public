@@ -10,6 +10,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::frame::{h_flex, v_flex};
+use crate::kill_review::{
+    KILL_CLUSTER_GAP_SECONDS, KILL_REVIEW_TIME_TOLERANCE_SECONDS, KillReviewStatus,
+    KillReviewStore, MANUAL_KILL_KIND, contiguous_cluster,
+};
 use gpui_kit::*;
 use hl_analysis::{AnalysisDocument, AnalyzeOptions};
 use hl_editlist::{AudioPolicy, Ease, EncoderKind, MarkerKind, PunchKind};
@@ -102,6 +106,7 @@ struct AnalysisEntry {
     document: AnalysisDocument,
     cache_path: PathBuf,
     from_cache: bool,
+    review_store: KillReviewStore,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -117,6 +122,7 @@ struct AnalysisSuccess {
     document: AnalysisDocument,
     cache_path: PathBuf,
     from_cache: bool,
+    review_store: KillReviewStore,
 }
 
 #[derive(Clone, Debug)]
@@ -128,6 +134,8 @@ struct KillCandidateRow {
     confidence: f64,
     clip_index: Option<usize>,
     output_time: Option<f64>,
+    status: KillReviewStatus,
+    manual: bool,
 }
 
 enum WorkEvent {
@@ -271,6 +279,7 @@ pub struct HlAppView {
     selected_kill: Option<KillCandidateRow>,
     kill_pad_before: f64,
     kill_pad_after: f64,
+    show_rejected_kills: bool,
     preview_img: Option<Arc<RenderImage>>,
     preview_key: Option<PreviewKey>,
     preview_queue: PreviewQueue,
@@ -282,10 +291,12 @@ pub struct HlAppView {
     playing: bool,
     playback_stop: Option<Arc<AtomicBool>>,
     playback_generation: u64,
+    playback_ring_generation: u64,
     playback_fast: bool,
     playback_prefetch: bool,
     playback_fps: f64,
     playback_skipped_frames: usize,
+    playback_audition: Option<(String, f64)>,
     playback_ring: Arc<PlaybackFrameRing>,
     scanout_sync: av_sync::ScanoutSyncDispatcher,
     window_hwnd: Option<isize>,
@@ -387,6 +398,7 @@ impl HlAppView {
             selected_kill: None,
             kill_pad_before: 3.0,
             kill_pad_after: 2.0,
+            show_rejected_kills: false,
             preview_img: None,
             preview_key: None,
             preview_queue: PreviewQueue::default(),
@@ -398,10 +410,12 @@ impl HlAppView {
             playing: false,
             playback_stop: None,
             playback_generation: 0,
+            playback_ring_generation: 0,
             playback_fast: true,
             playback_prefetch: true,
             playback_fps: 0.0,
             playback_skipped_frames: 0,
+            playback_audition: None,
             playback_ring: Arc::new(PlaybackFrameRing::new()),
             scanout_sync: av_sync::ScanoutSyncDispatcher::new(),
             window_hwnd: None,
@@ -867,6 +881,7 @@ impl HlAppView {
                                 document: success.document,
                                 cache_path: success.cache_path,
                                 from_cache: success.from_cache,
+                                review_store: success.review_store,
                             },
                         );
                         if !cache_path.as_os_str().is_empty() {
@@ -945,8 +960,10 @@ impl HlAppView {
                         self.retired_images.push(old);
                     }
                     self.player_img_pts = Some(timeline_frame as f64);
-                    self.model
-                        .seek(stats.selected_output_time.unwrap_or(output_time));
+                    let position = stats.selected_output_time.unwrap_or(output_time);
+                    if self.playback_audition.is_none() {
+                        self.model.seek(position);
+                    }
                 }
                 self.playback_fps = stats.effective_fps;
                 self.playback_skipped_frames = stats.skipped_frames;
@@ -958,14 +975,15 @@ impl HlAppView {
                 }
             }
             WorkEvent::PlaybackFinished { generation, error } => {
+                // 停止操作で playback_generation が先に進んでいても、イベントが今の ring の
+                // ものなら遅れて届いた最後の frame までここで外す。試聴ループの停止もこの経路。
+                if generation == self.playback_ring_generation {
+                    self.release_playback_ring();
+                }
                 if generation == self.playback_generation {
                     self.playing = false;
                     self.playback_stop = None;
-                    // 停止中は先読み済みの合成画像を保持しない。最新の 1 枚だけ
-                    // 停止画面のフォールバックとして残し、残りは次の描画で atlas から外す。
-                    let keep = self.player_img.clone();
-                    self.retired_images
-                        .extend(self.playback_ring.drain_all_except(keep.as_ref()));
+                    self.playback_audition = None;
                     if let Some(error) = error {
                         self.playback_error = Some(error);
                     }
@@ -997,31 +1015,24 @@ impl HlAppView {
         cx.notify();
     }
 
-    fn stop_playback(&mut self) {
-        self.playing = false;
-        self.playback_generation += 1;
-        self.playback_started_at = None;
-        if let Some(stop) = self.playback_stop.take() {
-            stop.store(true, Ordering::Relaxed);
-        }
+    fn release_playback_ring(&mut self) {
+        // 停止中は先読み済みの合成画像を保持しない。最新の 1 枚だけ停止画面の
+        // フォールバックとして残し、残りは次の描画で atlas から外す。
+        let keep = self.player_img.clone();
+        self.retired_images
+            .extend(self.playback_ring.drain_all_except(keep.as_ref()));
     }
 
-    fn toggle_play(&mut self) {
-        if self.playing {
-            self.stop_playback();
-            self.request_preview();
-            return;
-        }
-        if self.model.clip_at_time(self.model.playhead()).is_none() {
-            return;
-        }
+    fn start_playback_session(
+        &mut self,
+        edit_json: String,
+        start_time: f64,
+        loop_range: Option<(f64, f64)>,
+        audition: Option<(String, f64)>,
+    ) {
         self.playback_generation += 1;
         let generation = self.playback_generation;
-        let Ok(edit_json) = self.model.editlist_json() else {
-            return;
-        };
         let base = self.model.base_dir();
-        let start_time = self.model.playhead();
         let quality = if self.playback_fast {
             PlaybackPreviewQuality::fast()
         } else {
@@ -1039,7 +1050,9 @@ impl HlAppView {
         self.playback_audio_error = None;
         self.playback_fps = 0.0;
         self.playback_skipped_frames = 0;
+        self.playback_audition = audition;
         self.playback_ring = Arc::new(PlaybackFrameRing::new());
+        self.playback_ring_generation = generation;
         reset_present_sync_log();
         let ring = self.playback_ring.clone();
         let tx = self.wake_tx.clone();
@@ -1048,6 +1061,7 @@ impl HlAppView {
                 edit_json,
                 base,
                 start_time,
+                loop_range,
                 quality,
                 prefetch,
                 generation,
@@ -1058,6 +1072,33 @@ impl HlAppView {
                 av_sync_log_path: None,
             });
         });
+    }
+
+    fn stop_playback(&mut self) {
+        self.playing = false;
+        self.playback_generation += 1;
+        self.playback_started_at = None;
+        self.playback_audition = None;
+        if let Some(stop) = self.playback_stop.take() {
+            stop.store(true, Ordering::Relaxed);
+        }
+        self.release_playback_ring();
+    }
+
+    fn toggle_play(&mut self) {
+        if self.playing {
+            self.stop_playback();
+            self.request_preview();
+            return;
+        }
+        if self.model.clip_at_time(self.model.playhead()).is_none() {
+            return;
+        }
+        let Ok(edit_json) = self.model.editlist_json() else {
+            return;
+        };
+        let start_time = self.model.playhead();
+        self.start_playback_session(edit_json, start_time, None, None);
     }
 
     fn toggle_playback_quality(&mut self) {

@@ -45,7 +45,7 @@ pub fn learning_summary_of(
     // 残す長さ（秒）を範囲ごとに集める（学習に使う例だけ。除外した録画の癖は出さない）。
     let mut lengths: Vec<f64> = examples
         .iter()
-        .filter(|e| e.is_trainable())
+        .filter(|e| e.is_training_input())
         .flat_map(|e| {
             e.kept_ranges
                 .iter()

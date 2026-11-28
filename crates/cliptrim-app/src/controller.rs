@@ -517,7 +517,6 @@ impl Controller {
             source: path.to_path_buf(),
             clips,
             output_dir,
-            use_for_learning: ranges.len() == 1,
             approval: ExportApproval {
                 path: PathBuf::from(&approval_identity.canonical_path),
                 size: approval_identity.size,
@@ -619,6 +618,7 @@ impl Controller {
                 BackendEvent::LearningChanged => {
                     self.assets.learning = Some(self.backend.learning());
                 }
+                BackendEvent::Notice { message } => model.toast(&message),
                 BackendEvent::SettingsChanged => self.refresh_output(model),
                 BackendEvent::JobChanged { job } => {
                     if let Some((p, j)) = self.sug_job.clone()
@@ -855,7 +855,7 @@ mod tests {
         assert!(ms > 15_000.0, "2 つの範囲を順に流す: {ms}");
         assert!(m.save_next());
         let fx = m.take_effects();
-        // FakeBackend は use_for_learning を記録しないので、組み立てを直接確かめる。
+        // FakeBackend でも保存要求の組み立てを直接確かめる。
         let export = fx.iter().find_map(|e| match e {
             Effect::Export { ranges, .. } => Some(ranges.len()),
             _ => None,
