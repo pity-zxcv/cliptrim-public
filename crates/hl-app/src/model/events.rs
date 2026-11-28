@@ -19,13 +19,11 @@ impl EditorModel {
     /// ソース時刻がこのクリップ内で出力タイムラインのどこへ出るかを返す。
     /// timeMap は output -> source 消費量なので、ここでは逆写像を使う。
     pub fn source_time_to_output(&self, clip_index: usize, source_time: f64) -> Option<f64> {
-        let clip = self.video_clips().get(clip_index)?;
-        let rel = source_time - clip.source_range.start.seconds();
-        if rel < -1e-7 || rel > clip.source_range.duration.seconds() + 1e-7 {
-            return None;
-        }
-        let local_output = clip.time_map.invert(rel.max(0.0));
-        Some(self.clip_start_time(clip_index) + local_output)
+        hl_editlist::source_time_to_output(&self.edit, clip_index, source_time)
+    }
+
+    pub fn nearest_marker_time(&self, output_time: f64) -> Option<f64> {
+        hl_editlist::nearest_marker_time(&self.edit, output_time)
     }
 
     /// キル候補などのソース時刻を中心に、前後の余白付きクリップを末尾へ作る。
@@ -38,26 +36,30 @@ impl EditorModel {
         post_seconds: f64,
         analysis_path: Option<&str>,
     ) -> Result<usize> {
-        let Some(source) = self.edit.sources.get(source_index).cloned() else {
-            bail!("素材がありません");
-        };
-        let source_duration = source.duration.seconds();
-        if source_duration <= 0.0 || !(0.0..=source_duration).contains(&event_time) {
-            bail!("イベント時刻が素材の範囲外です");
-        }
-        let start = (event_time - pre_seconds.max(0.0)).clamp(0.0, event_time);
-        let end = (event_time + post_seconds.max(0.0)).clamp(event_time, source_duration);
-        let duration = end - start;
-        if duration < 0.1 {
-            bail!("素材端ではクリップを作れません");
-        }
-        let index = self.add_clip_from_source(source_index, start, Some(duration))?;
-        if let Some(path) = analysis_path.filter(|p| !p.trim().is_empty()) {
-            self.video_clips_mut()[index].analysis_ref = Some(AnalysisRef {
-                path: path.replace('\\', "/"),
-            });
-        }
-        Ok(index)
+        let source = self
+            .edit
+            .sources
+            .get(source_index)
+            .context("素材がありません")?;
+        let mut edited = self.edit.clone();
+        let placement = hl_editlist::create_clip_for_event(
+            &mut edited,
+            &source.id,
+            event_time,
+            pre_seconds,
+            post_seconds,
+            analysis_path,
+            false,
+        )?;
+        self.next_clip = self.next_clip.max(next_number(
+            std::iter::once(placement.clip_id.as_str()),
+            "clip-",
+        ));
+        self.record_undo();
+        self.edit = edited;
+        self.selected_clip = Some(placement.clip_index);
+        self.after_edit_restore();
+        Ok(placement.clip_index)
     }
 
     /// 近接した複数イベントをまたぐ 1 本のクリップを末尾へ作る。
@@ -73,29 +75,21 @@ impl EditorModel {
     ) -> Result<usize> {
         let first = first_event_time.min(last_event_time);
         let last = first_event_time.max(last_event_time);
-        let Some(source) = self.edit.sources.get(source_index).cloned() else {
-            bail!("素材がありません");
-        };
-        let source_duration = source.duration.seconds();
-        if source_duration <= 0.0
-            || !(0.0..=source_duration).contains(&first)
-            || !(0.0..=source_duration).contains(&last)
-        {
+        let source = self
+            .edit
+            .sources
+            .get(source_index)
+            .context("素材がありません")?;
+        if !(0.0..=source.duration.seconds()).contains(&last) {
             bail!("イベント時刻が素材の範囲外です");
         }
-        let start = (first - pre_seconds.max(0.0)).clamp(0.0, first);
-        let end = (last + post_seconds.max(0.0)).clamp(last, source_duration);
-        let duration = end - start;
-        if duration < 0.1 {
-            bail!("素材端ではクリップを作れません");
-        }
-        let index = self.add_clip_from_source(source_index, start, Some(duration))?;
-        if let Some(path) = analysis_path.filter(|p| !p.trim().is_empty()) {
-            self.video_clips_mut()[index].analysis_ref = Some(AnalysisRef {
-                path: path.replace('\\', "/"),
-            });
-        }
-        Ok(index)
+        self.create_clip_from_event(
+            source_index,
+            first,
+            pre_seconds,
+            last - first + post_seconds.max(0.0),
+            analysis_path,
+        )
     }
 
     /// 追加前のキル候補を試聴するための一時 EditList を作る。
@@ -109,42 +103,24 @@ impl EditorModel {
         post_seconds: f64,
         analysis_path: Option<&str>,
     ) -> Result<(EditList, f64, f64)> {
-        let Some(source) = self.edit.sources.get(source_index).cloned() else {
-            bail!("素材がありません");
-        };
-        let source_duration = source.duration.seconds();
-        if source_duration <= 0.0 || !(0.0..=source_duration).contains(&event_time) {
-            bail!("イベント時刻が素材の範囲外です");
-        }
-        let start = (event_time - pre_seconds.max(0.0)).clamp(0.0, event_time);
-        let end = (event_time + post_seconds.max(0.0)).clamp(event_time, source_duration);
-        let duration = end - start;
-        if duration < 0.1 {
-            bail!("素材端では試聴できません");
-        }
+        let source = self
+            .edit
+            .sources
+            .get(source_index)
+            .context("素材がありません")?;
         let mut edit = self.edit.clone();
         edit.project.audio_policy = AudioPolicy::Keep;
-        edit.tracks[0].clips.push(Clip {
-            id: "audition-kill".into(),
-            source_id: source.id,
-            source_range: TimeRange {
-                start: rational(start),
-                duration: rational(duration),
-            },
-            time_map: TimeMap::constant(1.0),
-            frame_synthesis: FrameSynthesis::Blend2,
-            effects: Vec::new(),
-            interpolate: None,
-            lut: None,
-            analysis_ref: analysis_path
-                .filter(|path| !path.trim().is_empty())
-                .map(|path| AnalysisRef {
-                    path: path.replace('\\', "/"),
-                }),
-        });
-        let output_start = self.timeline_duration();
-        let output_end = output_start + duration;
-        Ok((edit, output_start, output_end))
+        hl_editlist::create_clip_for_event(
+            &mut edit,
+            &source.id,
+            event_time,
+            pre_seconds,
+            post_seconds,
+            analysis_path,
+            false,
+        )?;
+        let output_end = hl_editlist::timeline_duration(&edit);
+        Ok((edit, self.timeline_duration(), output_end))
     }
 
     /// 既にクリップへ配置済みの候補を、現在の編集内容込みでループ試聴するための
@@ -184,121 +160,77 @@ impl EditorModel {
         self.add_impact(clip_index, at)
     }
 
-    /// 選択クリップ中のソースイベントを指定した出力時刻（多くは最寄りの拍）へ合わせる。
-    /// クリップの配置は連結リストなので動かせず、timeMap の全キー速度を同じ比で
-    /// スケールする。カーブ形状は保たれるが、クリップ出力長と後続クリップの開始は動く。
     pub fn align_clip_event_to_output_time(
         &mut self,
         clip_index: usize,
         source_time: f64,
         target_output_time: f64,
     ) -> Result<EventAlignmentResult> {
-        let Some(clip) = self.video_clips().get(clip_index).cloned() else {
-            bail!("クリップがありません");
-        };
-        let rel = source_time - clip.source_range.start.seconds();
-        if rel <= 0.0 || rel >= clip.source_range.duration.seconds() {
-            bail!("イベントがクリップの内側にありません");
-        }
-        let clip_start = self.clip_start_time(clip_index);
-        let current_pre_output = clip.time_map.invert(rel);
-        if current_pre_output <= 1.0e-6 {
-            bail!("イベントの出力位置を計算できません");
-        }
-        let desired_pre_output = target_output_time - clip_start;
-        if desired_pre_output <= 1.0 / self.output_fps() {
-            bail!("拍がクリップ開始より前なので timeMap では合わせられません");
-        }
-        let scale = current_pre_output / desired_pre_output;
-        if !scale.is_finite() || scale <= 0.0 {
-            bail!("速度スケールを計算できません");
-        }
-        let max_speed = clip
-            .time_map
-            .keyframes
-            .iter()
-            .map(|key| key.speed)
-            .fold(0.0_f64, f64::max);
-        let min_speed = clip
-            .time_map
-            .keyframes
-            .iter()
-            .map(|key| key.speed)
-            .fold(f64::INFINITY, f64::min);
-        let allowed_low = MIN_SPEED / min_speed.max(1e-9);
-        let allowed_high = MAX_SPEED / max_speed.max(1e-9);
-        if scale < allowed_low || scale > allowed_high {
-            bail!(
-                "速度が {:.2}x..{:.2}x の範囲を外れます",
-                MIN_SPEED,
-                MAX_SPEED
-            );
-        }
-        let current_output = clip_start + current_pre_output;
-        let before_ms = (current_output - target_output_time) * 1000.0;
+        let mut edited = self.edit.clone();
+        let report = hl_editlist::align_clip_event_to_output_time(
+            &mut edited,
+            clip_index,
+            source_time,
+            target_output_time,
+        )?;
         self.record_undo();
-        let clip = &mut self.video_clips_mut()[clip_index];
-        for key in &mut clip.time_map.keyframes {
-            key.speed = (key.speed * scale).clamp(MIN_SPEED, MAX_SPEED);
-        }
+        self.edit = edited;
         self.selected_clip = Some(clip_index);
         self.after_edit_restore();
-        let clip = self.video_clips().get(clip_index).cloned().unwrap();
-        let output_duration = Self::clip_output_duration(&clip);
-        let after_output = self.clip_start_time(clip_index) + clip.time_map.invert(rel);
-        Ok(EventAlignmentResult {
-            before_deviation_ms: before_ms,
-            after_deviation_ms: (after_output - target_output_time) * 1000.0,
-            speed_scale: scale,
-            event_output_time: after_output,
-            target_output_time,
-            output_duration,
-        })
+        Ok(report)
     }
 
-    /// 解析済みの拍列を確定マーカーへ取り込む。既存マーカーに 25ms 以内の
-    /// ものは重複登録しない。戻り値は新規に足した件数。
-    pub fn import_beat_markers(&mut self, beats: &[(f64, MarkerKind, f64)]) -> usize {
-        let mut sorted = beats
-            .iter()
-            .copied()
-            .filter(|(time, _, _)| time.is_finite() && *time >= 0.0)
-            .collect::<Vec<_>>();
-        sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let mut additions = Vec::new();
-        for (time, kind, weight) in sorted {
-            let duplicate = self
-                .edit
-                .markers
-                .iter()
-                .any(|marker| (marker.at.seconds() - time).abs() <= 0.025)
-                || additions
-                    .iter()
-                    .any(|(added, _, _): &(f64, MarkerKind, f64)| (*added - time).abs() <= 0.025);
-            if !duplicate {
-                additions.push((time, kind, weight.clamp(0.0, 2.0)));
-            }
+    /// 前のクリップの変更を反映した位置から、各クリップの最寄り拍を選ぶ。
+    /// 全件の計算が成功してから 1 回の編集として適用する。
+    pub fn align_clip_events_to_nearest_markers(
+        &mut self,
+        events: &[(usize, f64)],
+    ) -> Result<Vec<EventAlignmentResult>> {
+        if events.is_empty() {
+            bail!("拍に合わせるクリップがありません");
         }
-        if additions.is_empty() {
-            return 0;
+        if self.edit.markers.is_empty() {
+            bail!("マーカーがありません");
+        }
+        let mut unique = std::collections::BTreeMap::new();
+        for &(clip_index, source_time) in events {
+            unique.entry(clip_index).or_insert(source_time);
+        }
+        let mut edited = self.edit.clone();
+        let mut reports = Vec::with_capacity(unique.len());
+        for (clip_index, source_time) in unique {
+            let output = hl_editlist::source_time_to_output(&edited, clip_index, source_time)
+                .context("キル候補の出力位置を計算できません")?;
+            let target = hl_editlist::nearest_marker_time(&edited, output)
+                .context("マーカーがありません")?;
+            let report = hl_editlist::align_clip_event_to_output_time(
+                &mut edited,
+                clip_index,
+                source_time,
+                target,
+            )
+            .with_context(|| format!("クリップ {} を拍に合わせられません", clip_index + 1))?;
+            reports.push(report);
         }
         self.record_undo();
-        let count = additions.len();
-        for (time, kind, weight) in additions {
-            let id = format!("marker-{}", self.next_marker);
-            self.next_marker += 1;
-            self.edit.markers.push(Marker {
-                id,
-                at: rational(time),
-                kind,
-                weight,
-            });
-        }
-        self.edit
-            .markers
-            .sort_by(|a, b| a.at.seconds().total_cmp(&b.at.seconds()));
+        self.edit = edited;
         self.after_edit_restore();
-        count
+        Ok(reports)
+    }
+
+    pub fn import_beat_markers(&mut self, beats: &[(f64, MarkerKind, f64)]) -> usize {
+        let mut edited = self.edit.clone();
+        let imported = hl_editlist::import_beat_markers(&mut edited, beats);
+        if imported.added > 0 {
+            self.next_marker = self.next_marker.max(next_number(
+                imported.marker_ids.iter().map(String::as_str),
+                "marker-",
+            ));
+            self.record_undo();
+            self.edit = edited;
+            self.after_edit_restore();
+        }
+        imported.added
     }
 
     /// 素材パスに対応するクリップへ解析 JSON への参照を付ける。既に持つクリップは変えない。

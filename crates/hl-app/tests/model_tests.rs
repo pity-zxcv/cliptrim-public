@@ -782,3 +782,124 @@ fn cumulative_clip_spans_match_legacy_per_clip_spans_for_mixed_timemaps() {
         assert!((span.1 - legacy.1).abs() < 1e-9);
     }
 }
+
+#[test]
+fn adding_source_material_does_not_create_timeline_clip() {
+    let mut model = EditorModel::new();
+    let source = model.add_source(meta());
+    assert_eq!(source, 0);
+    assert_eq!(model.source_count(), 1);
+    assert!(model.video_clips().is_empty());
+}
+
+#[test]
+fn batch_beat_alignment_uses_one_undo_and_lands_on_zero_ms() {
+    let mut model = EditorModel::new();
+    let source = model.add_source(meta());
+    let first = model
+        .create_clip_from_event(source, 10.0, 3.0, 2.0, None)
+        .unwrap();
+    let second = model
+        .create_clip_from_event(source, 20.0, 3.0, 2.0, None)
+        .unwrap();
+    model.add_marker(3.2, hl_editlist::MarkerKind::Downbeat);
+    model.add_marker(8.2, hl_editlist::MarkerKind::Downbeat);
+    let undo_before = model.undo_depth();
+    let reports = model
+        .align_clip_events_to_nearest_markers(&[(first, 10.0), (second, 20.0)])
+        .expect("batch align");
+    assert_eq!(reports.len(), 2);
+    assert_eq!(model.undo_depth(), undo_before + 1);
+    for report in &reports {
+        assert!(
+            report.after_deviation_ms.abs() < 0.1,
+            "after={}ms",
+            report.after_deviation_ms
+        );
+    }
+    let first_out = model.source_time_to_output(first, 10.0).unwrap();
+    let second_out = model.source_time_to_output(second, 20.0).unwrap();
+    assert!((first_out - 3.2).abs() < 0.0002, "first={first_out}");
+    assert!((second_out - 8.2).abs() < 0.0002, "second={second_out}");
+    assert!(model.undo());
+    assert!((model.source_time_to_output(first, 10.0).unwrap() - 3.0).abs() < 1e-6);
+    assert!((model.source_time_to_output(second, 20.0).unwrap() - 8.0).abs() < 1e-6);
+}
+
+#[test]
+fn expanded_marker_lane_layout_moves_lower_lanes_down() {
+    let compact = hl_app::ui::timeline_layout(false);
+    let expanded = hl_app::ui::timeline_layout(true);
+    assert!(expanded.marker_h > compact.marker_h);
+    assert!(expanded.analysis_y > compact.analysis_y);
+    assert!(expanded.scroll_y > compact.scroll_y);
+    assert!(expanded.timeline_h > compact.timeline_h);
+}
+
+#[test]
+fn failed_batch_alignment_rolls_back_without_redo_or_extra_undo() {
+    let mut model = EditorModel::new();
+    let source = model.add_source(meta());
+    let first = model
+        .create_clip_from_event(source, 10.0, 3.0, 2.0, None)
+        .unwrap();
+    let second = model
+        .create_clip_from_event(source, 20.0, 3.0, 2.0, None)
+        .unwrap();
+    model.add_marker(3.1, hl_editlist::MarkerKind::Downbeat);
+    model.add_marker(4.4, hl_editlist::MarkerKind::Downbeat);
+    let undo_before = model.undo_depth();
+    let redo_before = model.redo_depth();
+    let first_time_map = model.video_clips()[first].time_map.clone();
+    let second_time_map = model.video_clips()[second].time_map.clone();
+
+    let result = model.align_clip_events_to_nearest_markers(&[(first, 10.0), (second, 17.2)]);
+
+    assert!(result.is_err());
+    assert_eq!(model.undo_depth(), undo_before);
+    assert_eq!(model.redo_depth(), redo_before);
+    assert_eq!(model.video_clips()[first].time_map, first_time_map);
+    assert_eq!(model.video_clips()[second].time_map, second_time_map);
+}
+
+#[test]
+fn beat_alignment_uses_source_consumption_for_nonlinear_speed_curves() {
+    let mut model = EditorModel::new();
+    let source = model.add_source(meta());
+    let clip = model
+        .create_clip_from_event(source, 10.0, 3.0, 2.0, None)
+        .unwrap();
+    model.add_speed_key(clip, 1.0, 1.5).unwrap();
+    model.add_speed_key(clip, 2.0, 0.4).unwrap();
+    model.add_speed_key(clip, 2.6, 1.2).unwrap();
+    let before = model.source_time_to_output(clip, 10.0).unwrap();
+    let target = before + 0.1;
+
+    let report = model
+        .align_clip_event_to_output_time(clip, 10.0, target)
+        .expect("align nonlinear curve");
+
+    assert!(report.after_deviation_ms.abs() < 0.02);
+    let after = model.source_time_to_output(clip, 10.0).unwrap();
+    assert!(
+        (after - target).abs() < 0.00002,
+        "after={after} target={target}"
+    );
+}
+
+#[test]
+fn failed_single_alignment_does_not_create_an_undo_step() {
+    let mut model = EditorModel::new();
+    let source = model.add_source(meta());
+    let clip = model
+        .create_clip_from_event(source, 20.0, 3.0, 2.0, None)
+        .unwrap();
+    let undo_before = model.undo_depth();
+    let time_map = model.video_clips()[clip].time_map.clone();
+
+    let result = model.align_clip_event_to_output_time(clip, 17.2, 0.018);
+
+    assert!(result.is_err());
+    assert_eq!(model.undo_depth(), undo_before);
+    assert_eq!(model.video_clips()[clip].time_map, time_map);
+}

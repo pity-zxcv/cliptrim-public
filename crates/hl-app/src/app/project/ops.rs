@@ -1,3 +1,4 @@
+use super::dialogs::write_last_save_dir;
 use crate::app::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -11,6 +12,7 @@ impl HlAppView {
     fn new_project(&mut self) {
         self.model = EditorModel::new();
         self.media_keys.clear();
+        self.reset_project_bin();
         self.stop_playback();
         self.preview_img = None;
         self.reset_project_preview_generation();
@@ -46,6 +48,9 @@ impl HlAppView {
         if self.model.file_path().is_some() {
             let close = match self.model.save() {
                 Ok(()) => {
+                    if let Some(path) = self.model.file_path() {
+                        write_last_save_dir(path);
+                    }
                     self.notice = "保存しました".into();
                     self.perform_project_action(action, cx)
                 }
@@ -72,6 +77,7 @@ impl HlAppView {
             let close = this
                 .update(cx, |v, cx| match v.model.save_to(&path) {
                     Ok(()) => {
+                        write_last_save_dir(&path);
                         v.notice = "保存しました".into();
                         v.perform_project_action(action, cx)
                     }

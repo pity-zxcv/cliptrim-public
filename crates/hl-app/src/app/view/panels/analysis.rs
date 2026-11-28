@@ -1,3 +1,4 @@
+use crate::app::analysis::kill_row_label;
 use crate::app::*;
 
 impl HlAppView {
@@ -70,8 +71,8 @@ impl HlAppView {
         );
 
         rows.sort_by(|a, b| {
-            b.confidence
-                .total_cmp(&a.confidence)
+            b.sort_weight
+                .total_cmp(&a.sort_weight)
                 .then(a.source_time.total_cmp(&b.source_time))
         });
         let total_count = rows.len();
@@ -82,8 +83,10 @@ impl HlAppView {
         if !self.show_rejected_kills {
             rows.retain(|row| row.status != KillReviewStatus::Rejected);
         }
+        rows = self.filtered_kill_rows(&rows);
+        let visible_count = rows.len();
         let mut row_elements: Vec<AnyElement> = Vec::new();
-        for (row_index, row) in rows.iter().take(8).cloned().enumerate() {
+        for (row_index, row) in rows.iter().cloned().enumerate() {
             let click_row = row.clone();
             let active = self.selected_kill.as_ref().is_some_and(|selected| {
                 selected.source_index == row.source_index
@@ -93,13 +96,7 @@ impl HlAppView {
                 .output_time
                 .map(|time| format!("出力 {time:.2}s"))
                 .unwrap_or_else(|| "未配置".to_string());
-            let label = if row.manual {
-                "手動"
-            } else if row.kind == "ownKillCandidate" {
-                "自分"
-            } else {
-                "キル"
-            };
+            let label = kill_row_label(row.manual, row.own, row.cluster_size);
             row_elements.push(
                 div()
                     .id(("kill-row", row_index))
@@ -112,7 +109,11 @@ impl HlAppView {
                     .cursor_pointer()
                     .bg(if active { p.fill_3 } else { p.bg })
                     .on_click(cx.listener(move |this, _, _, cx| {
+                        this.stop_playback_for_seek();
                         this.select_kill_candidate(click_row.clone());
+                        if click_row.output_time.is_some() {
+                            this.request_preview();
+                        }
                         cx.notify();
                     }))
                     .child(
@@ -154,7 +155,14 @@ impl HlAppView {
             )
             .unwrap_or(p.label_3);
         let deviation_text = deviation
-            .map(|(kill, marker, ms)| format!("キル {kill:.3}s・拍 {marker:.3}s・ずれ {ms:+.1}ms"))
+            .map(|(kill, marker, ms)| {
+                let offset = if ms.abs() < 0.05 {
+                    "0.0".into()
+                } else {
+                    format!("{ms:+.1}")
+                };
+                format!("キル {kill:.3}s・拍 {marker:.3}s・ずれ {offset}ms")
+            })
             .unwrap_or_else(|| "キルと拍マーカーを選ぶとずれを表示します".to_string());
         let has_kill = self.selected_kill.is_some();
         let auditioning = self.playing && self.playback_audition.is_some();
@@ -336,6 +344,46 @@ impl HlAppView {
             .child(
                 h_flex()
                     .gap(px(4.))
+                    .child(self.choice_button(
+                        "kill-filter-all",
+                        "全部",
+                        self.kill_filter == KillCandidateFilter::All,
+                        true,
+                        cx,
+                        |this, _, cx| {
+                            this.kill_filter = KillCandidateFilter::All;
+                            this.kill_scroll.set_offset(point(px(0.), px(0.)));
+                            cx.notify();
+                        },
+                    ))
+                    .child(self.choice_button(
+                        "kill-filter-own",
+                        "自分だけ",
+                        self.kill_filter == KillCandidateFilter::OwnOnly,
+                        true,
+                        cx,
+                        |this, _, cx| {
+                            this.kill_filter = KillCandidateFilter::OwnOnly;
+                            this.kill_scroll.set_offset(point(px(0.), px(0.)));
+                            cx.notify();
+                        },
+                    ))
+                    .child(self.choice_button(
+                        "kill-filter-unreviewed",
+                        "未確認だけ",
+                        self.kill_filter == KillCandidateFilter::Unreviewed,
+                        true,
+                        cx,
+                        |this, _, cx| {
+                            this.kill_filter = KillCandidateFilter::Unreviewed;
+                            this.kill_scroll.set_offset(point(px(0.), px(0.)));
+                            cx.notify();
+                        },
+                    )),
+            )
+            .child(
+                h_flex()
+                    .gap(px(4.))
                     .child(self.button(
                         "beat-import",
                         "拍をマーカーへ",
@@ -357,6 +405,17 @@ impl HlAppView {
                             this.align_selected_clip_to_nearest_beat();
                             cx.notify();
                         },
+                    ))
+                    .child(self.button(
+                        "beat-align-all",
+                        "すべて拍に",
+                        false,
+                        !self.model.markers().is_empty(),
+                        cx,
+                        |this, _, cx| {
+                            this.align_all_placed_kills_to_nearest_beats();
+                            cx.notify();
+                        },
                     )),
             )
             .child(
@@ -371,10 +430,17 @@ impl HlAppView {
                     .text_size(theme::T12)
                     .text_color(p.label_3)
                     .child(format!(
-                        "キル候補 {total_count} 件・confidence 上位 8 件・非表示 {hidden_count} 件"
+                        "キル候補 {total_count} 件・表示 {visible_count} 件・非表示 {hidden_count} 件"
                     )),
             )
-            .child(v_flex().gap(px(4.)).children(row_elements))
+            .child(
+                div()
+                    .id("kill-candidate-list")
+                    .h(px(176.))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.kill_scroll)
+                    .child(v_flex().gap(px(4.)).children(row_elements)),
+            )
             .into_any_element()
     }
 }

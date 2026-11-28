@@ -38,9 +38,8 @@ use crate::model::{
 };
 use crate::theme::{self, Palette};
 use crate::ui::{
-    self, ANALYSIS_H, ANALYSIS_Y, AUDIO_H, AUDIO_Y, AnalysisPointKind, AnalysisPointPaint,
-    AudioTrackPaint, CLIP_H, CLIP_Y, ImpactPaint, MARKER_H, MARKER_Y, MarkerPaint, SCROLL_Y,
-    SPEED_H, SpeedKeyPaint, SpeedPaint, TIMELINE_H, TimelineClipPaint, TimelinePaint,
+    self, AUDIO_H, AUDIO_Y, AnalysisPointKind, AnalysisPointPaint, AudioTrackPaint, CLIP_H, CLIP_Y,
+    ImpactPaint, MarkerPaint, SPEED_H, SpeedKeyPaint, SpeedPaint, TimelineClipPaint, TimelinePaint,
 };
 
 mod analysis;
@@ -110,6 +109,7 @@ struct AnalysisStatus {
     queued: bool,
     active: bool,
     elapsed_seconds: f64,
+    progress: f64,
     error: Option<String>,
 }
 
@@ -121,6 +121,24 @@ struct AnalysisSuccess {
     review_store: KillReviewStore,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KillCandidateFilter {
+    All,
+    OwnOnly,
+    Unreviewed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum NumericInputTarget {
+    AudioStart(usize),
+}
+
+#[derive(Clone, Debug)]
+struct NumericInput {
+    target: NumericInputTarget,
+    text: String,
+}
+
 #[derive(Clone, Debug)]
 struct KillCandidateRow {
     source_index: usize,
@@ -128,6 +146,9 @@ struct KillCandidateRow {
     source_time: f64,
     kind: String,
     confidence: f64,
+    sort_weight: f64,
+    own: bool,
+    cluster_size: usize,
     clip_index: Option<usize>,
     output_time: Option<f64>,
     status: KillReviewStatus,
@@ -143,6 +164,7 @@ enum WorkEvent {
         generation: u64,
     },
     Probe {
+        project_generation: u64,
         generation: Option<u64>,
         result: Result<SourceMeta, String>,
     },
@@ -163,6 +185,7 @@ enum WorkEvent {
     AnalysisProgress {
         key: String,
         elapsed_seconds: f64,
+        progress: f64,
     },
     AnalysisDone {
         key: String,
@@ -280,6 +303,10 @@ pub struct HlAppView {
     kill_pad_before: f64,
     kill_pad_after: f64,
     show_rejected_kills: bool,
+    kill_filter: KillCandidateFilter,
+    kill_scroll: ScrollHandle,
+    marker_lane_expanded: bool,
+    numeric_input: Option<NumericInput>,
     preview_img: Option<Arc<RenderImage>>,
     preview_key: Option<PreviewKey>,
     preview_queue: PreviewQueue,

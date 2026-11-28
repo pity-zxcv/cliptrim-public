@@ -256,6 +256,22 @@ impl HlAppView {
             .enumerate()
             .map(|(i, meta)| {
                 let selected = self.selected_bin == Some(i);
+                let key = media_key_for_path(&meta.path);
+                let chip = if self.analysis.contains_key(&key) {
+                    ("完了".to_string(), p.green)
+                } else if let Some(status) = self.analysis_status.get(&key) {
+                    if status.error.is_some() {
+                        ("失敗".to_string(), p.red)
+                    } else if status.active {
+                        (format!("解析中 {:.0}%", status.progress * 100.0), p.trim)
+                    } else if status.queued {
+                        ("待ち".to_string(), p.label_3)
+                    } else {
+                        ("未解析".to_string(), p.label_3)
+                    }
+                } else {
+                    ("未解析".to_string(), p.label_3)
+                };
                 let name = meta
                     .path
                     .file_name()
@@ -282,18 +298,40 @@ impl HlAppView {
                             .child(name),
                     )
                     .child(
-                        div()
+                        h_flex()
                             .mt(px(4.))
-                            .font_family(theme::MONO)
-                            .text_size(theme::T12)
-                            .text_color(if selected { p.inv_fg } else { p.label_2 })
-                            .child(format!(
-                                "{}x{}・{:.0}fps・{}",
-                                meta.width,
-                                meta.height,
-                                meta.fps,
-                                format_time(meta.duration_seconds, false)
-                            )),
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .font_family(theme::MONO)
+                                    .text_size(theme::T12)
+                                    .text_color(if selected { p.inv_fg } else { p.label_2 })
+                                    .child(format!(
+                                        "{}x{}・{:.0}fps・{}",
+                                        meta.width,
+                                        meta.height,
+                                        meta.fps,
+                                        format_time(meta.duration_seconds, false)
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .px(px(6.))
+                                    .h(px(20.))
+                                    .rounded(theme::R8)
+                                    .flex()
+                                    .items_center()
+                                    .bg(if selected {
+                                        theme::alpha(p.inv_fg, 0.14)
+                                    } else {
+                                        p.fill_2
+                                    })
+                                    .text_size(theme::T12)
+                                    .text_color(if selected { p.inv_fg } else { chip.1 })
+                                    .child(chip.0),
+                            ),
                     )
                     .into_any_element()
             })

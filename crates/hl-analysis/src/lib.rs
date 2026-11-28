@@ -18,8 +18,9 @@ use hl_render::input::VideoInput;
 pub use audio::{analyze_pcm, analyze_pcm_with_cancel};
 pub use beatmap::{audio_track_marker_beats, audio_track_output_beats};
 pub use cache::{
-    CachedAnalysis, analyze_cached, analyze_cached_with_cancel, cache_file_path, cache_key,
-    cache_path_text, default_cache_dir, is_kill_event, normalized_path,
+    CachedAnalysis, analyze_cached, analyze_cached_with_cancel,
+    analyze_cached_with_cancel_and_progress, cache_file_path, cache_key, cache_path_text,
+    default_cache_dir, is_kill_event, normalized_path,
 };
 pub use eval::{
     AudioEvaluationWindow, AudioEventEvaluation, AudioLabel, AudioLabelDocument,
@@ -31,7 +32,8 @@ pub use model::*;
 pub use scaler::RgbFrame;
 pub use video::{
     BOTTOM_HUD_ROI, KILL_FEED_ROI, TimedRgbFrame, analyze_video_samples, extract_video_frames,
-    extract_video_frames_with_cancel, write_contact_sheet, write_rgb_png,
+    extract_video_frames_with_cancel, extract_video_frames_with_cancel_and_progress,
+    write_contact_sheet, write_rgb_png,
 };
 
 pub const ANALYSIS_CANCELLED: &str = "analysis cancelled";
@@ -52,6 +54,18 @@ pub fn analyze_media_with_cancel(
     options: &AnalyzeOptions,
     cancel: &CancelToken,
 ) -> Result<AnalysisDocument> {
+    analyze_media_with_cancel_and_progress(path, options, cancel, None)
+}
+
+pub fn analyze_media_with_cancel_and_progress(
+    path: &Path,
+    options: &AnalyzeOptions,
+    cancel: &CancelToken,
+    progress: Option<&dyn Fn(f64)>,
+) -> Result<AnalysisDocument> {
+    if let Some(progress) = progress {
+        progress(0.02);
+    }
     check_cancel(cancel)?;
     let path = path
         .canonicalize()
@@ -65,6 +79,9 @@ pub fn analyze_media_with_cancel(
         .strip_prefix("\\\\?\\")
         .map(PathBuf::from)
         .unwrap_or_else(|| path.clone());
+    if let Some(progress) = progress {
+        progress(0.08);
+    }
     let pcm = decode_audio_file(&mf_path).ok().map(|mut pcm| {
         if let Some(max_duration) = options.max_duration_seconds {
             let frames = (max_duration * pcm.sample_rate as f64).round() as usize;
@@ -80,6 +97,9 @@ pub fn analyze_media_with_cancel(
         Some(pcm_audio) => Some(analyze_pcm_with_cancel(pcm_audio, cancel)?),
         None => None,
     };
+    if let Some(progress) = progress {
+        progress(0.25);
+    }
     check_cancel(cancel)?;
     let probe = NativeProbe::new()
         .probe_document(&path.to_string_lossy())
@@ -105,7 +125,20 @@ pub fn analyze_media_with_cancel(
             .map(|index| (index as f64 / sample_fps).min(input.duration_seconds - 1e-6))
             .collect::<Vec<_>>();
         check_cancel(cancel)?;
-        let frames = extract_video_frames_with_cancel(&path, &times, options.sample_width, cancel)?;
+        let frames = if let Some(progress) = progress {
+            extract_video_frames_with_cancel_and_progress(
+                &path,
+                &times,
+                options.sample_width,
+                cancel,
+                Some(&|fraction| progress(0.25 + fraction.clamp(0.0, 1.0) * 0.55)),
+            )?
+        } else {
+            extract_video_frames_with_cancel(&path, &times, options.sample_width, cancel)?
+        };
+        if let Some(progress) = progress {
+            progress(0.82);
+        }
         check_cancel(cancel)?;
         let (analysis, visual_events) = analyze_video_samples(
             &frames,
@@ -117,6 +150,9 @@ pub fn analyze_media_with_cancel(
         video_analysis = Some(analysis);
         events.extend(visual_events);
         video_frames = frames;
+        if let Some(progress) = progress {
+            progress(0.9);
+        }
     }
 
     if let (Some(audio), Some(pcm_audio)) = (&audio_analysis, pcm.as_ref()) {
@@ -306,6 +342,9 @@ pub fn analyze_media_with_cancel(
         .map(|input| input.duration_seconds)
         .or_else(|| audio_analysis.as_ref().map(|audio| audio.duration_seconds))
         .unwrap_or(0.0);
+    if let Some(progress) = progress {
+        progress(1.0);
+    }
     Ok(AnalysisDocument {
         schema_version: 1,
         media: MediaInfo {

@@ -29,7 +29,22 @@ pub fn analyze_cached(
     options: &AnalyzeOptions,
     cache_dir: &Path,
 ) -> Result<CachedAnalysis> {
-    let cached = hl_analysis::analyze_cached(path, options, cache_dir)?;
+    analyze_cached_with_progress(path, options, cache_dir, None)
+}
+
+pub fn analyze_cached_with_progress(
+    path: &Path,
+    options: &AnalyzeOptions,
+    cache_dir: &Path,
+    progress: Option<&dyn Fn(f64)>,
+) -> Result<CachedAnalysis> {
+    let cached = hl_analysis::analyze_cached_with_cancel_and_progress(
+        path,
+        options,
+        cache_dir,
+        cliptrim_media::CancelToken::none(),
+        progress,
+    )?;
     let review_store = load_kill_review(&cached.cache_path);
     Ok(CachedAnalysis {
         document: cached.document,

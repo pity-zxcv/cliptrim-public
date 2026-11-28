@@ -2,32 +2,72 @@
 
 use crate::app::*;
 
+fn dir_is_writable(dir: &Path) -> bool {
+    if std::fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let probe = dir.join(format!(".hl-write-test-{}", std::process::id()));
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(_) => {
+            let _ = std::fs::remove_file(probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+fn default_edit_dir() -> PathBuf {
+    let root = std::env::var_os("USERPROFILE")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let dir = root.join("Videos").join("ClipTrim Edits");
+    if dir_is_writable(&dir) {
+        dir
+    } else {
+        std::env::temp_dir()
+    }
+}
+
+fn save_preference_path() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("ClipTrim")
+        .join("highlight-editor.json")
+}
+
+fn read_last_save_dir() -> Option<PathBuf> {
+    let text = std::fs::read_to_string(save_preference_path()).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    value
+        .get("lastSaveDir")
+        .and_then(|value| value.as_str())
+        .map(PathBuf::from)
+}
+
+pub(super) fn write_last_save_dir(file: &Path) {
+    let Some(dir) = file.parent() else { return };
+    let pref = save_preference_path();
+    if let Some(parent) = pref.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let json = serde_json::json!({ "lastSaveDir": dir.to_string_lossy().replace('\\', "/") });
+    let _ = std::fs::write(
+        pref,
+        serde_json::to_string_pretty(&json).unwrap_or_default(),
+    );
+}
+
 impl HlAppView {
-    /// 保存・書き出しダイアログの初期フォルダー（EditList の場所 → 選択中の素材 → 最初の素材 → 作業フォルダー）。
     pub(in crate::app) fn suggested_save_dir(&self) -> PathBuf {
-        if let Some(dir) = self
-            .model
-            .file_path()
-            .and_then(|path| path.parent().map(Path::to_path_buf))
-        {
+        if let Some(dir) = read_last_save_dir().filter(|dir| dir_is_writable(dir)) {
             return dir;
         }
-        if let Some(dir) = self
-            .selected_bin
-            .and_then(|index| self.bin.get(index))
-            .and_then(|meta| meta.path.parent().map(Path::to_path_buf))
-        {
-            return dir;
-        }
-        if let Some(dir) = self
-            .model
-            .source_path(0)
-            .map(|path| resolve_media_path(&self.model.base_dir(), path))
-            .and_then(|path| path.parent().map(Path::to_path_buf))
-        {
-            return dir;
-        }
-        std::env::current_dir().unwrap_or_else(|_| std::env::temp_dir())
+        default_edit_dir()
     }
 
     pub(in crate::app) fn open_dialog(&mut self, cx: &mut Context<Self>) {
@@ -64,7 +104,10 @@ impl HlAppView {
             }
             let _ = this.update(cx, |v, cx| {
                 match v.model.save_to(&path) {
-                    Ok(()) => v.notice = "保存しました".into(),
+                    Ok(()) => {
+                        write_last_save_dir(&path);
+                        v.notice = "保存しました".into();
+                    }
                     Err(e) => v.notice = format!("保存できません: {e:#}"),
                 }
                 cx.notify();
@@ -95,18 +138,16 @@ impl HlAppView {
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
-            multiple: false,
+            multiple: true,
             prompt: Some("素材のフォルダーを選ぶ".into()),
         });
         cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(paths))) = rx.await else {
                 return;
             };
-            let Some(dir) = paths.into_iter().next() else {
-                return;
-            };
+            let dirs = paths;
             let _ = this.update(cx, |v, cx| {
-                v.scan_folder(dir);
+                v.scan_folders(dirs);
                 cx.notify();
             });
         })
@@ -117,18 +158,18 @@ impl HlAppView {
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
-            multiple: false,
+            multiple: true,
             prompt: Some("素材ファイルを選ぶ".into()),
         });
         cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(paths))) = rx.await else {
                 return;
             };
-            let Some(path) = paths.into_iter().next() else {
-                return;
-            };
+            let files = paths;
             let _ = this.update(cx, |v, cx| {
-                v.probe_media_file(path);
+                for path in files {
+                    v.probe_media_file(path);
+                }
                 cx.notify();
             });
         })
@@ -151,7 +192,7 @@ impl HlAppView {
             };
             let _ = this.update(cx, |v, cx| {
                 let text = path.to_string_lossy().replace('\\', "/");
-                let index = v.model.add_audio_track(&text, v.model.playhead());
+                let index = v.model.add_audio_track(&text, 0.0);
                 v.model.set_selected_audio_track(Some(index));
                 v.request_audio_bed(&text);
                 v.enqueue_audio_analysis(&text);
@@ -255,7 +296,7 @@ impl HlAppView {
             Ok(model) => {
                 self.model = model;
                 self.media_keys.clear();
-                self.populate_bin_from_model();
+                self.reset_project_bin();
                 for i in 0..self.model.source_count() {
                     if let Some(p) = self.model.source_path(i).map(str::to_owned) {
                         let duration = self
@@ -292,7 +333,12 @@ impl HlAppView {
             return;
         }
         match self.model.save() {
-            Ok(()) => self.notice = "保存しました".into(),
+            Ok(()) => {
+                if let Some(path) = self.model.file_path().map(Path::to_path_buf) {
+                    write_last_save_dir(&path);
+                }
+                self.notice = "保存しました".into();
+            }
             Err(e) => self.notice = format!("保存できません: {e:#}"),
         }
     }

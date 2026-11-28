@@ -1,6 +1,42 @@
 use crate::app::*;
 
 impl HlAppView {
+    pub(in crate::app) fn media_paths_equal(&self, a: &str, b: &str) -> bool {
+        let base = self.model.base_dir();
+        same_path(&resolve_path(&base, a), &resolve_path(&base, b))
+    }
+
+    pub(in crate::app) fn source_index_for_path(&self, path: &str) -> Option<usize> {
+        (0..self.model.source_count()).find(|index| {
+            self.model
+                .source_path(*index)
+                .is_some_and(|source| self.media_paths_equal(source, path))
+        })
+    }
+
+    pub(in crate::app) fn reset_project_bin(&mut self) {
+        self.scan_generation = self.scan_generation.wrapping_add(1);
+        self.scan_pending.clear();
+        self.scanning = false;
+        self.bin.clear();
+        self.selected_bin = None;
+        self.selected_kill = None;
+        self.numeric_input = None;
+        self.populate_bin_from_model();
+    }
+
+    pub(in crate::app) fn synchronize_bin_with_model(&mut self) {
+        let selected = self.selected_bin.and_then(|index| self.bin.get(index));
+        let previous = selected.map(|meta| meta.path.clone());
+        self.bin.clear();
+        self.populate_bin_from_model();
+        self.selected_bin = previous.and_then(|path| {
+            self.bin
+                .iter()
+                .position(|meta| same_path(&meta.path, &path))
+        });
+    }
+
     pub(in crate::app) fn populate_bin_from_model(&mut self) {
         let base = self.model.base_dir();
         for i in 0..self.model.source_count() {
@@ -28,17 +64,30 @@ impl HlAppView {
     }
 
     pub(in crate::app) fn scan_folder(&mut self, dir: PathBuf) {
+        self.scan_folders(vec![dir]);
+    }
+
+    pub(in crate::app) fn scan_folders(&mut self, dirs: Vec<PathBuf>) {
+        if dirs.is_empty() {
+            return;
+        }
         self.scan_generation = self.scan_generation.wrapping_add(1);
         let generation = self.scan_generation;
+        let project_generation = self.project_generation;
         self.scanning = true;
         self.scan_pending.clear();
         self.notice = "素材を読んでいます".into();
         let tx = self.wake_tx.clone();
         std::thread::spawn(move || {
-            let (initial, paths) = scan::split_scan_page(media::scan_mp4s(&dir, usize::MAX), 12);
+            let scanned = dirs
+                .iter()
+                .map(|dir| media::scan_mp4s(dir, usize::MAX))
+                .collect::<Vec<_>>();
+            let (initial, paths) = scan::split_scan_page(scan::merge_scan_paths(scanned), 12);
             for path in initial {
                 let result = media::probe_source(&path).map_err(|e| format!("{e:#}"));
                 let _ = tx.send_blocking(WorkEvent::Probe {
+                    project_generation,
                     generation: Some(generation),
                     result,
                 });
@@ -55,6 +104,7 @@ impl HlAppView {
             return;
         }
         let generation = self.scan_generation;
+        let project_generation = self.project_generation;
         let (page, rest) = scan::split_scan_page(std::mem::take(&mut self.scan_pending), 12);
         self.scan_pending = rest;
         self.scanning = true;
@@ -64,6 +114,7 @@ impl HlAppView {
             for path in page {
                 let result = media::probe_source(&path).map_err(|e| format!("{e:#}"));
                 let _ = tx.send_blocking(WorkEvent::Probe {
+                    project_generation,
                     generation: Some(generation),
                     result,
                 });
@@ -75,9 +126,11 @@ impl HlAppView {
     pub(in crate::app) fn probe_media_file(&mut self, path: PathBuf) {
         self.notice = "素材を読んでいます".into();
         let tx = self.wake_tx.clone();
+        let project_generation = self.project_generation;
         std::thread::spawn(move || {
             let result = media::probe_source(&path).map_err(|e| format!("{e:#}"));
             let _ = tx.send_blocking(WorkEvent::Probe {
+                project_generation,
                 generation: None,
                 result,
             });

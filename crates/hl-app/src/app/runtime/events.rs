@@ -36,12 +36,22 @@ impl HlAppView {
                     };
                 }
             }
-            WorkEvent::Probe { generation, result } => {
-                if !scan::is_current_scan_event(generation, self.scan_generation) {
+            WorkEvent::Probe {
+                project_generation,
+                generation,
+                result,
+            } => {
+                if project_generation != self.project_generation
+                    || !scan::is_current_scan_event(generation, self.scan_generation)
+                {
                     return;
                 }
                 match result {
                     Ok(meta) => {
+                        let path = meta.path.to_string_lossy();
+                        if self.source_index_for_path(&path).is_none() {
+                            self.model.add_source(meta.clone());
+                        }
                         let i = self.push_bin_unique(meta);
                         if scan::should_select_probe_result(generation, self.selected_bin.is_some())
                         {
@@ -114,20 +124,24 @@ impl HlAppView {
                 status.queued = false;
                 status.active = true;
                 status.elapsed_seconds = 0.0;
+                status.progress = 0.0;
             }
             WorkEvent::AnalysisProgress {
                 key,
                 elapsed_seconds,
+                progress,
             } => {
                 if let Some(status) = self.analysis_status.get_mut(&key) {
                     status.elapsed_seconds = elapsed_seconds;
+                    if progress.is_finite() {
+                        status.progress = status.progress.max(progress.clamp(0.0, 1.0));
+                    }
                 }
             }
             WorkEvent::AnalysisDone { key, result } => {
                 if self.analysis_active_key.as_deref() == Some(&key) {
                     self.analysis_active_key = None;
                 }
-                self.analysis_status.remove(&key);
                 match result {
                     Ok(success) => {
                         let success = *success;
@@ -147,6 +161,16 @@ impl HlAppView {
                         let from_cache = success.from_cache;
                         let media_path = success.document.media.path.clone();
                         let cache_path = success.cache_path.clone();
+                        self.analysis_status.insert(
+                            key.clone(),
+                            AnalysisStatus {
+                                queued: false,
+                                active: false,
+                                elapsed_seconds: 0.0,
+                                progress: 1.0,
+                                error: None,
+                            },
+                        );
                         self.analysis.insert(
                             key,
                             AnalysisEntry {

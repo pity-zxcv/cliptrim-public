@@ -9,7 +9,7 @@ use anyhow::{Context, Result, bail};
 use cliptrim_media::CancelToken;
 use serde::{Deserialize, Serialize};
 
-use crate::{AnalysisDocument, AnalyzeOptions, analyze_media_with_cancel};
+use crate::{AnalysisDocument, AnalyzeOptions, analyze_media_with_cancel_and_progress};
 
 const CACHE_VERSION: u32 = 1;
 
@@ -185,19 +185,33 @@ pub fn analyze_cached_with_cancel(
     cache_dir: &Path,
     cancel: &CancelToken,
 ) -> Result<CachedAnalysis> {
+    analyze_cached_with_cancel_and_progress(path, options, cache_dir, cancel, None)
+}
+
+/// `analyze_cached` の中止・進行率つき。進行率は 0.0..=1.0 の単調増加を目安に送る。
+pub fn analyze_cached_with_cancel_and_progress(
+    path: &Path,
+    options: &AnalyzeOptions,
+    cache_dir: &Path,
+    cancel: &CancelToken,
+    progress: Option<&dyn Fn(f64)>,
+) -> Result<CachedAnalysis> {
     if !path.is_file() {
         bail!("素材がありません: {}", path.display());
     }
     let key = cache_key(path, options)?;
     let cache_path = cache_file_path(cache_dir, &key);
     if let Some(document) = read_cache(&cache_path, &key) {
+        if let Some(progress) = progress {
+            progress(1.0);
+        }
         return Ok(CachedAnalysis {
             document,
             cache_path,
             from_cache: true,
         });
     }
-    let document = analyze_media_with_cancel(path, options, cancel)?;
+    let document = analyze_media_with_cancel_and_progress(path, options, cancel, progress)?;
     let write_ok = write_cache(&cache_path, &key, &document).is_ok();
     let cache_path = if write_ok { cache_path } else { PathBuf::new() };
     Ok(CachedAnalysis {

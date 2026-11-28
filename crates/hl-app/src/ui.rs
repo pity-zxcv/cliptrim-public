@@ -27,6 +27,35 @@ pub const BEAT_H: f32 = 28.0;
 pub const SCROLL_Y: f32 = 284.0;
 pub const SPEED_H: f32 = 168.0;
 
+#[derive(Clone, Copy, Debug)]
+pub struct TimelineLayout {
+    pub timeline_h: f32,
+    pub marker_y: f32,
+    pub marker_h: f32,
+    pub analysis_y: f32,
+    pub analysis_h: f32,
+    pub beat_y: f32,
+    pub beat_h: f32,
+    pub scroll_y: f32,
+}
+
+pub fn timeline_layout(expanded_markers: bool) -> TimelineLayout {
+    let marker_h = if expanded_markers { 56.0 } else { MARKER_H };
+    let analysis_y = MARKER_Y + marker_h + 8.0;
+    let beat_y = analysis_y + ANALYSIS_H + 4.0;
+    let scroll_y = beat_y + BEAT_H + 8.0;
+    TimelineLayout {
+        timeline_h: TIMELINE_H + marker_h - MARKER_H,
+        marker_y: MARKER_Y,
+        marker_h,
+        analysis_y,
+        analysis_h: ANALYSIS_H,
+        beat_y,
+        beat_h: BEAT_H,
+        scroll_y,
+    }
+}
+
 pub const SPEED_MIN: f64 = 0.05;
 pub const SPEED_MAX: f64 = 10.0;
 
@@ -71,6 +100,7 @@ pub struct MarkerPaint {
     pub time: f64,
     pub kind: MarkerKind,
     pub selected: bool,
+    pub nearest: bool,
     pub deviation_ms: Option<f64>,
     pub deviation_level: Option<MarkerDeviationLevel>,
 }
@@ -93,6 +123,7 @@ pub struct AnalysisPointPaint {
 }
 
 pub struct TimelinePaint {
+    pub layout: TimelineLayout,
     pub duration: f64,
     pub view_start: f64,
     pub view_len: f64,
@@ -196,6 +227,14 @@ fn rect(x: f32, y: f32, w: f32, h: f32, origin: Point<Pixels>) -> Bounds<Pixels>
 }
 
 pub fn paint_timeline(window: &mut Window, b: Bounds<Pixels>, d: &TimelinePaint, p: &Palette) {
+    let layout = d.layout;
+    let marker_y = layout.marker_y;
+    let marker_h = layout.marker_h;
+    let analysis_y = layout.analysis_y;
+    let analysis_h = layout.analysis_h;
+    let beat_y = layout.beat_y;
+    let beat_h = layout.beat_h;
+    let scroll_y = layout.scroll_y;
     let w = f32::from(b.size.width);
     if w <= 0.0 {
         return;
@@ -377,7 +416,7 @@ pub fn paint_timeline(window: &mut Window, b: Bounds<Pixels>, d: &TimelinePaint,
         }
     }
 
-    let marker = rect(0.0, MARKER_Y, w, MARKER_H, b.origin);
+    let marker = rect(0.0, marker_y, w, marker_h, b.origin);
     window.paint_quad(fill(marker, p.fill).corner_radii(theme::R8));
     window.paint_quad(quad(
         marker,
@@ -391,7 +430,7 @@ pub fn paint_timeline(window: &mut Window, b: Bounds<Pixels>, d: &TimelinePaint,
         let x = x_of(*onset);
         if x >= 0.0 && x <= w {
             window.paint_quad(fill(
-                rect(x, MARKER_Y + MARKER_H - 9.0, 1.0, 7.0, b.origin),
+                rect(x, marker_y + marker_h - 9.0, 1.0, 7.0, b.origin),
                 theme::alpha(p.label_3, 0.65),
             ));
         }
@@ -413,12 +452,23 @@ pub fn paint_timeline(window: &mut Window, b: Bounds<Pixels>, d: &TimelinePaint,
             MarkerKind::BassDrop => 21.0,
             MarkerKind::Manual => 14.0,
         };
+        let height = if marker_h > MARKER_H {
+            height + 20.0
+        } else {
+            height
+        };
         let width = if marker.selected { 3.0 } else { 2.0 };
+        if marker.nearest {
+            window.paint_quad(
+                fill(rect(x - 5.0, marker_y + 2.0, 10.0, 5.0, b.origin), p.trim)
+                    .corner_radii(px(2.)),
+            );
+        }
         window.paint_quad(
             fill(
                 rect(
                     x - width / 2.0,
-                    MARKER_Y + MARKER_H - height - 2.0,
+                    marker_y + marker_h - height - 2.0,
                     width,
                     height,
                     b.origin,
@@ -429,13 +479,13 @@ pub fn paint_timeline(window: &mut Window, b: Bounds<Pixels>, d: &TimelinePaint,
         );
         if marker.kind == MarkerKind::BassDrop {
             window.paint_quad(fill(
-                rect(x + 3.0, MARKER_Y + 6.0, 2.0, height - 4.0, b.origin),
+                rect(x + 3.0, marker_y + 6.0, 2.0, height - 4.0, b.origin),
                 theme::alpha(color, 0.65),
             ));
         }
         if marker.selected {
             window.paint_quad(quad(
-                rect(x - 5.0, MARKER_Y + 1.0, 10.0, 10.0, b.origin),
+                rect(x - 5.0, marker_y + 1.0, 10.0, 10.0, b.origin),
                 px(5.),
                 theme::alpha(p.trim, 0.0),
                 px(1.5),
@@ -447,7 +497,7 @@ pub fn paint_timeline(window: &mut Window, b: Bounds<Pixels>, d: &TimelinePaint,
 
     // 映像解析層（キル候補とシーンチェンジ）。キルは赤、自分のキルは Frost の黄色、
     // シーンチェンジは弱い文字色に分ける。
-    let analysis = rect(0.0, ANALYSIS_Y, w, ANALYSIS_H, b.origin);
+    let analysis = rect(0.0, analysis_y, w, analysis_h, b.origin);
     window.paint_quad(fill(analysis, theme::alpha(p.fill, 0.78)).corner_radii(theme::R8));
     window.paint_quad(quad(
         analysis,
@@ -478,7 +528,7 @@ pub fn paint_timeline(window: &mut Window, b: Bounds<Pixels>, d: &TimelinePaint,
             fill(
                 rect(
                     x - width / 2.0,
-                    ANALYSIS_Y + ANALYSIS_H - height - 2.0,
+                    analysis_y + analysis_h - height - 2.0,
                     width,
                     height,
                     b.origin,
@@ -489,7 +539,7 @@ pub fn paint_timeline(window: &mut Window, b: Bounds<Pixels>, d: &TimelinePaint,
         );
         if point.selected {
             window.paint_quad(quad(
-                rect(x - 5.0, ANALYSIS_Y + 2.0, 10.0, 10.0, b.origin),
+                rect(x - 5.0, analysis_y + 2.0, 10.0, 10.0, b.origin),
                 px(5.),
                 theme::alpha(p.trim, 0.0),
                 px(1.5),
@@ -500,7 +550,7 @@ pub fn paint_timeline(window: &mut Window, b: Bounds<Pixels>, d: &TimelinePaint,
     }
 
     // 音楽解析層（オンセットとビート）。確定マーカーとは別に、解析の生の拍を薄く残す。
-    let beats = rect(0.0, BEAT_Y, w, BEAT_H, b.origin);
+    let beats = rect(0.0, beat_y, w, beat_h, b.origin);
     window.paint_quad(fill(beats, theme::alpha(p.fill, 0.78)).corner_radii(theme::R8));
     window.paint_quad(quad(
         beats,
@@ -531,7 +581,7 @@ pub fn paint_timeline(window: &mut Window, b: Bounds<Pixels>, d: &TimelinePaint,
             fill(
                 rect(
                     x - width / 2.0,
-                    BEAT_Y + BEAT_H - height - 2.0,
+                    beat_y + beat_h - height - 2.0,
                     width,
                     height,
                     b.origin,
@@ -543,21 +593,21 @@ pub fn paint_timeline(window: &mut Window, b: Bounds<Pixels>, d: &TimelinePaint,
     }
 
     // スクロールバー。
-    let sb = rect(0.0, SCROLL_Y, w, 8.0, b.origin);
+    let sb = rect(0.0, scroll_y, w, 8.0, b.origin);
     window.paint_quad(fill(sb, p.fill).corner_radii(px(4.)));
     let dur = d.duration.max(0.001);
     if d.view_len < dur - 1e-6 {
         let sx = ((d.view_start / dur) as f32) * w;
         let sw = (((d.view_len / dur) as f32) * w).max(24.0);
         window
-            .paint_quad(fill(rect(sx, SCROLL_Y, sw, 8.0, b.origin), p.fill_3).corner_radii(px(4.)));
+            .paint_quad(fill(rect(sx, scroll_y, sw, 8.0, b.origin), p.fill_3).corner_radii(px(4.)));
     }
 
     // 再生位置（線 2px、頭 12px）。
     let xp = x_of(d.playhead);
     if xp >= -8.0 && xp <= w + 8.0 {
         window.paint_quad(
-            fill(rect(xp - 1.0, 8.0, 2.0, SCROLL_Y - 8.0, b.origin), p.label).corner_radii(px(1.)),
+            fill(rect(xp - 1.0, 8.0, 2.0, scroll_y - 8.0, b.origin), p.label).corner_radii(px(1.)),
         );
         window.paint_quad(
             fill(rect(xp - 6.0, 4.0, 12.0, 12.0, b.origin), p.label).corner_radii(px(6.)),

@@ -85,15 +85,7 @@ pub enum LutTarget {
     Project,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct EventAlignmentResult {
-    pub before_deviation_ms: f64,
-    pub after_deviation_ms: f64,
-    pub speed_scale: f64,
-    pub event_output_time: f64,
-    pub target_output_time: f64,
-    pub output_duration: f64,
-}
+pub use hl_editlist::EventAlignmentResult;
 
 #[derive(Clone, Debug)]
 pub struct SourceMeta {
