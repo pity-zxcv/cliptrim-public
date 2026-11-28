@@ -58,6 +58,7 @@ field-leak cliptrim_storage::log_async::DropOldestQueue::inner
 shallow-module cliptrim_app::model
 shallow-module cliptrim_core::packets
 shallow-module cliptrim_core::planning
+shallow-module hl_app::model
 wide-directory crates/cliptrim-core/src/
 wide-directory crates/cliptrim-core/tests/
 wide-directory crates/cliptrim-media/src/

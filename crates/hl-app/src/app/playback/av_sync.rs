@@ -9,7 +9,8 @@ use gpui_windows::ScanoutAfter;
 use hl_editlist::{AudioPolicy, EncoderKind, OutputTransfer};
 use hl_render::preview_playback::PlaybackPreviewQuality;
 
-use super::playback::{PlaybackWorkerParams, run_playback_worker};
+use super::worker::{PlaybackWorkerParams, run_playback_worker};
+use crate::app::PresentSyncMeasurement;
 use crate::preview_audio::PlaybackSyncControl;
 use crate::util::qpc;
 
@@ -17,7 +18,7 @@ fn present_sync_log_path() -> Option<PathBuf> {
     std::env::var_os("HL_PRESENT_AV_SYNC_LOG").map(PathBuf::from)
 }
 
-pub(super) fn reset_present_sync_log() {
+pub(in crate::app) fn reset_present_sync_log() {
     let Some(path) = present_sync_log_path() else {
         return;
     };
@@ -31,14 +32,14 @@ pub(super) fn reset_present_sync_log() {
 }
 
 #[derive(Clone)]
-pub(super) struct ScanoutSyncDispatcher {
+pub(in crate::app) struct ScanoutSyncDispatcher {
     tx: Sender<ScanoutJob>,
 }
 
 struct ScanoutJob {
     hwnd: isize,
     submitted_after_qpc: u64,
-    measurement: super::PresentSyncMeasurement,
+    measurement: PresentSyncMeasurement,
     sync_control: Arc<PlaybackSyncControl>,
     observe_sync: bool,
 }
@@ -49,7 +50,7 @@ struct ActiveScanoutJob {
 }
 
 impl ScanoutSyncDispatcher {
-    pub(super) fn new() -> Self {
+    pub(in crate::app) fn new() -> Self {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::Builder::new()
             .name("hl-scanout-sync".to_string())
@@ -58,11 +59,11 @@ impl ScanoutSyncDispatcher {
         Self { tx }
     }
 
-    pub(super) fn submit(
+    pub(in crate::app) fn submit(
         &self,
         hwnd: isize,
         submitted_after_qpc: u64,
-        measurement: super::PresentSyncMeasurement,
+        measurement: PresentSyncMeasurement,
         sync_control: Arc<PlaybackSyncControl>,
         observe_sync: bool,
     ) {
@@ -155,7 +156,7 @@ fn finish_scanout_job(job: ScanoutJob, outcome: ScanoutAfter) {
 }
 
 fn record_scanout_sync_measurement(
-    measurement: super::PresentSyncMeasurement,
+    measurement: PresentSyncMeasurement,
     timing: gpui_windows::ScanoutFrameTiming,
     audio_position: f64,
     diff: f64,
@@ -303,7 +304,7 @@ pub fn measure_preview_av_sync(root: &Path) -> anyhow::Result<String> {
         generation: 1,
         stop,
         sync_control: Arc::new(PlaybackSyncControl::new()),
-        ring: Arc::new(super::playback_ring::PlaybackFrameRing::new()),
+        ring: Arc::new(super::ring::PlaybackFrameRing::new()),
         tx,
         av_sync_log_path: Some(log.clone()),
     };

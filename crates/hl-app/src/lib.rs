@@ -7,9 +7,12 @@ pub mod analysis;
 pub mod app;
 pub mod frame;
 pub mod kill_review;
+#[path = "media/media.rs"]
 pub mod media;
+#[path = "media/media_key.rs"]
 pub mod media_key;
 pub mod model;
+#[path = "media/preview_audio.rs"]
 pub mod preview_audio;
 pub mod startup;
 pub mod theme;

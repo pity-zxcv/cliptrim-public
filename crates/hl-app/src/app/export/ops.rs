@@ -1,8 +1,8 @@
-use super::*;
+use crate::app::*;
 
 impl HlAppView {
     /// 出力先が決まった時点で診断を表示し、開始は利用者の確認まで待つ。
-    pub(super) fn prepare_export(&mut self, output: PathBuf) {
+    pub(in crate::app) fn prepare_export(&mut self, output: PathBuf) {
         if self.export.as_ref().is_some_and(|e| e.running) {
             return;
         }
@@ -10,11 +10,11 @@ impl HlAppView {
         self.pending_export = Some(PendingExport { output, preflight });
     }
 
-    pub(super) fn cancel_pending_export(&mut self) {
+    pub(in crate::app) fn cancel_pending_export(&mut self) {
         self.pending_export = None;
     }
 
-    pub(super) fn confirm_pending_export(&mut self) {
+    pub(in crate::app) fn confirm_pending_export(&mut self) {
         let Some(pending) = self.pending_export.take() else {
             return;
         };
@@ -26,7 +26,7 @@ impl HlAppView {
         self.start_export(pending.output);
     }
 
-    pub(super) fn start_export(&mut self, output: PathBuf) {
+    pub(in crate::app) fn start_export(&mut self, output: PathBuf) {
         if self.export.as_ref().is_some_and(|e| e.running) {
             return;
         }

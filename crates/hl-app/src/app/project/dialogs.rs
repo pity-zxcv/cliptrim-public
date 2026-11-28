@@ -1,10 +1,10 @@
 //! ファイル選択ダイアログ（EditList・書き出し先・フォルダー・素材・BGM・LUT）。
 
-use super::*;
+use crate::app::*;
 
 impl HlAppView {
     /// 保存・書き出しダイアログの初期フォルダー（EditList の場所 → 選択中の素材 → 最初の素材 → 作業フォルダー）。
-    pub(super) fn suggested_save_dir(&self) -> PathBuf {
+    pub(in crate::app) fn suggested_save_dir(&self) -> PathBuf {
         if let Some(dir) = self
             .model
             .file_path()
@@ -30,7 +30,7 @@ impl HlAppView {
         std::env::current_dir().unwrap_or_else(|_| std::env::temp_dir())
     }
 
-    pub(super) fn open_dialog(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::app) fn open_dialog(&mut self, cx: &mut Context<Self>) {
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -52,7 +52,7 @@ impl HlAppView {
         .detach();
     }
 
-    pub(super) fn save_dialog(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::app) fn save_dialog(&mut self, cx: &mut Context<Self>) {
         let dir = self.suggested_save_dir();
         let rx = cx.prompt_for_new_path(&dir, Some("editlist.json"));
         cx.spawn(async move |this, cx| {
@@ -73,7 +73,7 @@ impl HlAppView {
         .detach();
     }
 
-    pub(super) fn export_dialog(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::app) fn export_dialog(&mut self, cx: &mut Context<Self>) {
         let dir = self.model.base_dir();
         let rx = cx.prompt_for_new_path(&dir, Some("highlight.mp4"));
         cx.spawn(async move |this, cx| {
@@ -91,7 +91,7 @@ impl HlAppView {
         .detach();
     }
 
-    pub(super) fn folder_dialog(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::app) fn folder_dialog(&mut self, cx: &mut Context<Self>) {
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
@@ -113,7 +113,7 @@ impl HlAppView {
         .detach();
     }
 
-    pub(super) fn media_file_dialog(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::app) fn media_file_dialog(&mut self, cx: &mut Context<Self>) {
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -135,7 +135,7 @@ impl HlAppView {
         .detach();
     }
 
-    pub(super) fn audio_file_dialog(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::app) fn audio_file_dialog(&mut self, cx: &mut Context<Self>) {
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -162,7 +162,7 @@ impl HlAppView {
         .detach();
     }
 
-    pub(super) fn lut_file_dialog(&mut self, target: LutTarget, cx: &mut Context<Self>) {
+    pub(in crate::app) fn lut_file_dialog(&mut self, target: LutTarget, cx: &mut Context<Self>) {
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -187,7 +187,7 @@ impl HlAppView {
         })
         .detach();
     }
-    pub(super) fn open_style_dialog(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::app) fn open_style_dialog(&mut self, cx: &mut Context<Self>) {
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -220,7 +220,7 @@ impl HlAppView {
         .detach();
     }
 
-    pub(super) fn save_style_dialog(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::app) fn save_style_dialog(&mut self, cx: &mut Context<Self>) {
         let dir = self
             .style_path
             .as_ref()
@@ -246,5 +246,54 @@ impl HlAppView {
             });
         })
         .detach();
+    }
+}
+
+impl HlAppView {
+    pub(in crate::app) fn open_editlist(&mut self, path: PathBuf) {
+        match EditorModel::open(&path) {
+            Ok(model) => {
+                self.model = model;
+                self.media_keys.clear();
+                self.populate_bin_from_model();
+                for i in 0..self.model.source_count() {
+                    if let Some(p) = self.model.source_path(i).map(str::to_owned) {
+                        let duration = self
+                            .model
+                            .source_info(i)
+                            .map(|(_, _, _, _, duration)| duration)
+                            .unwrap_or(1.0);
+                        self.request_waveform(&p, duration);
+                        self.enqueue_video_analysis(&p);
+                    }
+                }
+                let beds: Vec<String> = self
+                    .model
+                    .audio_tracks()
+                    .iter()
+                    .map(|track| track.path.clone())
+                    .collect();
+                for path in beds {
+                    self.request_audio_bed(&path);
+                    self.enqueue_audio_analysis(&path);
+                }
+                self.reset_project_preview_generation();
+                self.stop_playback();
+                self.notice = "EditList を開きました".into();
+                self.request_preview();
+            }
+            Err(e) => self.notice = format!("EditList を開けません: {e:#}"),
+        }
+    }
+
+    pub(in crate::app) fn save_current(&mut self, cx: &mut Context<Self>) {
+        if self.model.file_path().is_none() {
+            self.save_dialog(cx);
+            return;
+        }
+        match self.model.save() {
+            Ok(()) => self.notice = "保存しました".into(),
+            Err(e) => self.notice = format!("保存できません: {e:#}"),
+        }
     }
 }

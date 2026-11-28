@@ -1,5 +1,5 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(super) struct PreviewKey {
+pub(in crate::app) struct PreviewKey {
     pub project_generation: u64,
     pub clip: usize,
     pub frame: u64,
@@ -11,7 +11,7 @@ pub(super) struct PreviewKey {
 /// while an already-running renderer is discarded when its completion event
 /// arrives (the renderer itself has no safe mid-decode cancellation primitive).
 #[derive(Default)]
-pub(super) struct PreviewQueue {
+pub(in crate::app) struct PreviewQueue {
     active: Option<PreviewKey>,
     waiting: Option<PreviewKey>,
     completed: Option<PreviewKey>,

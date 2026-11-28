@@ -1,0 +1,407 @@
+use crate::app::*;
+
+impl HlAppView {
+    pub(in crate::app) fn audio_output_onsets(&self) -> Vec<f64> {
+        let mut out = Vec::new();
+        for (index, track) in self.model.audio_tracks().iter().enumerate() {
+            let duration = self.audio_effective_duration(index);
+            let start = track.start.seconds();
+            let source_start = track.source_start.seconds();
+            if let Some(entry) = self.analysis_entry_for_text(&track.path)
+                && let Some(audio) = &entry.document.audio
+            {
+                out.extend(
+                    audio
+                        .onsets
+                        .iter()
+                        .filter(|onset| onset.strength >= 0.18)
+                        .map(|onset| onset.time)
+                        .filter(|onset| *onset >= source_start && *onset - source_start <= duration)
+                        .map(|onset| start + onset - source_start),
+                );
+                continue;
+            }
+            let Some(info) = self.audio_beds.get(&self.project_media_key(&track.path)) else {
+                continue;
+            };
+            out.extend(
+                info.onsets
+                    .iter()
+                    .copied()
+                    .filter(|onset| *onset >= source_start && *onset - source_start <= duration)
+                    .map(|onset| start + onset - source_start),
+            );
+        }
+        out.sort_by(|a, b| a.total_cmp(b));
+        out
+    }
+
+    pub(in crate::app) fn analysis_paint_points(&self) -> Vec<AnalysisPointPaint> {
+        let mut points = Vec::new();
+        for clip_index in 0..self.model.video_clips().len() {
+            let Some(source_index) = self.source_index_for_clip(clip_index) else {
+                continue;
+            };
+            let Some((entry, _)) = self.analysis_entry_for_source(source_index) else {
+                continue;
+            };
+            for event in &entry.document.events {
+                if !media_analysis::is_kill_event(&event.kind) {
+                    continue;
+                }
+                let Some(output) = self.model.source_time_to_output(clip_index, event.time) else {
+                    continue;
+                };
+                let selected = self.selected_kill.as_ref().is_some_and(|row| {
+                    row.source_index == source_index
+                        && row.clip_index == Some(clip_index)
+                        && (row.source_time - event.time).abs() < 0.02
+                });
+                points.push(AnalysisPointPaint {
+                    time: output,
+                    kind: if event.kind == "ownKillCandidate" {
+                        AnalysisPointKind::OwnKill
+                    } else {
+                        AnalysisPointKind::Kill
+                    },
+                    selected,
+                });
+            }
+            if let Some(video) = &entry.document.video {
+                for scene in &video.scene_changes {
+                    if let Some(output) = self.model.source_time_to_output(clip_index, scene.time) {
+                        points.push(AnalysisPointPaint {
+                            time: output,
+                            kind: AnalysisPointKind::Scene,
+                            selected: false,
+                        });
+                    }
+                }
+            }
+            if let Some(audio) = &entry.document.audio {
+                for onset in audio.onsets.iter().filter(|onset| onset.strength >= 0.28) {
+                    if let Some(output) = self.model.source_time_to_output(clip_index, onset.time) {
+                        points.push(AnalysisPointPaint {
+                            time: output,
+                            kind: AnalysisPointKind::Onset,
+                            selected: false,
+                        });
+                    }
+                }
+            }
+        }
+        for (time, downbeat, _) in self.audio_output_beats() {
+            points.push(AnalysisPointPaint {
+                time,
+                kind: if downbeat {
+                    AnalysisPointKind::Downbeat
+                } else {
+                    AnalysisPointKind::Beat
+                },
+                selected: false,
+            });
+        }
+        for onset in self.audio_output_onsets() {
+            points.push(AnalysisPointPaint {
+                time: onset,
+                kind: AnalysisPointKind::Onset,
+                selected: false,
+            });
+        }
+        points
+    }
+
+    pub(in crate::app) fn timeline_paint_data(&self, spans: &[(f64, f64)]) -> TimelinePaint {
+        let mut clips = Vec::new();
+        for (index, clip) in self.model.video_clips().iter().enumerate() {
+            let Some((start, duration)) = spans.get(index).copied() else {
+                continue;
+            };
+            let Some(source) = self.model.source_of(index) else {
+                continue;
+            };
+            let peaks = self
+                .waveforms
+                .get(&self.project_media_key(&source.path))
+                .cloned();
+            let impacts = clip
+                .effects
+                .iter()
+                .enumerate()
+                .map(|(effect_index, effect)| {
+                    let hl_editlist::Effect::Impact { at, intensity, .. } = effect;
+                    ImpactPaint {
+                        t: at.seconds(),
+                        selected: self.selected_impact == Some((index, effect_index)),
+                        intensity: *intensity,
+                    }
+                })
+                .collect();
+            clips.push(TimelineClipPaint {
+                index,
+                start,
+                duration,
+                source_start: clip.source_range.start.seconds(),
+                source_end: clip.source_range.end_seconds(),
+                source_duration: source.duration.seconds(),
+                selected: self.model.selected_clip() == Some(index),
+                label: clip.id.clone(),
+                peaks,
+                time_map: clip.time_map.clone(),
+                impacts,
+            });
+        }
+        let audio_tracks = self
+            .model
+            .audio_tracks()
+            .iter()
+            .enumerate()
+            .map(|(index, track)| {
+                let key = self.project_media_key(&track.path);
+                let info = self.audio_beds.get(&key);
+                AudioTrackPaint {
+                    index,
+                    start: track.start.seconds(),
+                    duration: self.audio_effective_duration(index),
+                    source_start: track.source_start.seconds(),
+                    source_duration: info.map(|i| i.duration_seconds).unwrap_or(1.0),
+                    selected: self.model.selected_audio_track() == Some(index),
+                    label: track.id.clone(),
+                    peaks: self.waveforms.get(&key).cloned(),
+                    ducking: track
+                        .ducking
+                        .iter()
+                        .map(|d| (d.start.seconds(), d.duration.seconds(), d.gain))
+                        .collect(),
+                }
+            })
+            .collect();
+        let onsets = self.audio_output_onsets();
+        let analysis_points = self.analysis_paint_points();
+        let markers = self
+            .model
+            .markers()
+            .iter()
+            .enumerate()
+            .map(|(index, marker)| {
+                let deviation = marker_deviation_ms(marker.at.seconds(), &onsets);
+                MarkerPaint {
+                    index,
+                    time: marker.at.seconds(),
+                    kind: marker.kind,
+                    selected: self.model.marker_selected(index),
+                    deviation_ms: deviation,
+                    deviation_level: deviation
+                        .map(|ms| marker_deviation_level(ms, self.model.output_fps())),
+                }
+            })
+            .collect();
+        TimelinePaint {
+            duration: self.model.timeline_duration(),
+            view_start: self.model.view_start(),
+            view_len: self.model.view_len(),
+            playhead: self.model.playhead(),
+            clips,
+            audio_tracks,
+            markers,
+            onset_candidates: onsets,
+            analysis_points,
+        }
+    }
+
+    pub(in crate::app) fn render_timeline(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.pal;
+        let spans = self.model.clip_spans();
+        self.ensure_visible_waveform_chunks(&spans);
+        let data = self.timeline_paint_data(&spans);
+        let label_data = data.clips.clone();
+        let view_start = self.model.view_start();
+        let view_len = self.model.view_len();
+        let entity = cx.entity();
+        let tl_cell = self.tl_bounds.clone();
+        let ent_move = entity.clone();
+        let canvas_el = canvas(
+            move |b, window, _| {
+                let old = tl_cell.replace(b);
+                if old.size != b.size {
+                    window.refresh();
+                }
+                b
+            },
+            move |_, bounds, window, _| {
+                ui::paint_timeline(window, bounds, &data, &p);
+                let ent = ent_move.clone();
+                window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
+                    if phase != DispatchPhase::Bubble
+                        || ev.pressed_button != Some(MouseButton::Left)
+                    {
+                        return;
+                    }
+                    ent.update(cx, |this, cx| this.on_drag_move(ev.position, cx));
+                });
+                let ent = ent_move.clone();
+                window.on_mouse_event(move |ev: &MouseUpEvent, phase, _, cx| {
+                    if phase != DispatchPhase::Bubble || ev.button != MouseButton::Left {
+                        return;
+                    }
+                    ent.update(cx, |this, cx| this.on_drag_up(cx));
+                });
+            },
+        )
+        .absolute()
+        .size_full();
+
+        let labels: Vec<AnyElement> = label_data
+            .iter()
+            .filter_map(|clip| {
+                let f0 = ((clip.start - view_start) / view_len) as f32;
+                let f1 = ((clip.start + clip.duration - view_start) / view_len) as f32;
+                if f1 < 0.0 || f0 > 1.0 {
+                    return None;
+                }
+                Some(
+                    div()
+                        .absolute()
+                        .left(relative(f0.max(0.0)))
+                        .top(px(CLIP_Y + 12.0))
+                        .ml(px(12.))
+                        .text_size(theme::T12)
+                        .font_family(theme::MONO)
+                        .text_color(p.label)
+                        .child(clip.label.clone())
+                        .into_any_element(),
+                )
+            })
+            .collect();
+
+        let marker_label = div()
+            .absolute()
+            .left(px(12.))
+            .top(px(MARKER_Y + 5.0))
+            .text_size(theme::T12)
+            .text_color(p.label_3)
+            .child("オンセット / マーカー")
+            .into_any_element();
+        let analysis_label = div()
+            .absolute()
+            .left(px(12.))
+            .top(px(ui::ANALYSIS_Y + 5.0))
+            .text_size(theme::T12)
+            .text_color(p.label_3)
+            .child("キル / シーン")
+            .into_any_element();
+        let beat_label = div()
+            .absolute()
+            .left(px(12.))
+            .top(px(ui::BEAT_Y + 5.0))
+            .text_size(theme::T12)
+            .text_color(p.label_3)
+            .child("ビート / オンセット")
+            .into_any_element();
+        let header = h_flex()
+            .h(px(32.))
+            .px(px(12.))
+            .gap(px(8.))
+            .items_center()
+            .child(
+                div()
+                    .text_size(theme::T14)
+                    .font_weight(theme::W500)
+                    .child("タイムライン"),
+            )
+            .child(div().flex_1())
+            .child(self.mini_button(
+                "clip-left",
+                "←",
+                self.model.selected_clip().is_some_and(|i| i > 0),
+                cx,
+                |this, _, cx| {
+                    if let Some(i) = this.model.selected_clip() {
+                        this.model.reorder_clip(i, i - 1);
+                    }
+                    cx.notify();
+                },
+            ))
+            .child(
+                self.mini_button(
+                    "clip-right",
+                    "→",
+                    self.model
+                        .selected_clip()
+                        .is_some_and(|i| i + 1 < self.model.video_clips().len()),
+                    cx,
+                    |this, _, cx| {
+                        if let Some(i) = this.model.selected_clip() {
+                            this.model.reorder_clip(i, i + 1);
+                        }
+                        cx.notify();
+                    },
+                ),
+            )
+            .child(self.mini_button(
+                "split",
+                "分割",
+                self.model.clip_at_time(self.model.playhead()).is_some(),
+                cx,
+                |this, _, cx| {
+                    this.model.split_clip_at(this.model.playhead());
+                    this.request_preview();
+                    cx.notify();
+                },
+            ))
+            .child(self.mini_button("zoom-out", "−", true, cx, |this, _, cx| {
+                this.model.zoom_at(2.0, this.model.playhead());
+                cx.notify();
+            }))
+            .child(self.mini_button("zoom-in", "+", true, cx, |this, _, cx| {
+                this.model.zoom_at(0.5, this.model.playhead());
+                cx.notify();
+            }))
+            .into_any_element();
+
+        self.panel(
+            v_flex()
+                .size_full()
+                .child(header)
+                .child(
+                    div().flex_1().min_h_0().px(px(12.)).pb(px(12.)).child(
+                        div()
+                            .id("timeline-body")
+                            .relative()
+                            .size_full()
+                            .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
+                                let delta = ev.delta.pixel_delta(px(16.));
+                                let (dx, dy) = (f32::from(delta.x), f32::from(delta.y));
+                                if ev.modifiers.shift || dx.abs() > dy.abs() {
+                                    let w =
+                                        f32::from(this.tl_bounds.get().size.width).max(1.0) as f64;
+                                    let amount = if dx.abs() > dy.abs() { dx } else { dy } as f64;
+                                    this.model
+                                        .pan_view_seconds(-amount / w * this.model.view_len());
+                                    this.model.clamp_view();
+                                } else {
+                                    let b = this.tl_bounds.get();
+                                    let x = f32::from(ev.position.x - b.origin.x);
+                                    let t = this.timeline_time_at(x);
+                                    this.model.zoom_at((1.0015f64).powf(-dy as f64), t);
+                                }
+                                cx.notify();
+                            }))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, ev, window, cx| {
+                                    this.on_timeline_down(ev, window, cx)
+                                }),
+                            )
+                            .child(canvas_el)
+                            .children(labels)
+                            .child(marker_label)
+                            .child(analysis_label)
+                            .child(beat_label)
+                            .into_any_element(),
+                    ),
+                )
+                .into_any_element(),
+        )
+    }
+}

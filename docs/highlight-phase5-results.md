@@ -44,3 +44,11 @@
 ## Dogfood follow-up（2026-11-29）
 
 GUI/MCP で実素材 4 本から highlight Edit を通し作りした記録を `docs/highlight-dogfood.md` に追加した。dogfood で見つかった小さい問題として、解析対象 source の focus 順、古い clip index での style 適用失敗、style 適用後の output time が clip-local だった問題、MCP write verification の過剰な厳密等値を修正した。大きい課題（アクセシビリティ、kill 候補の整理、batch beat alignment、MCP batch/scaffold API）は同文書に提案として残した。
+
+## 2026-11-29: hl-app の構造分割（hl-u7）
+
+- 振る舞いと公開名を変えずに `hl-app` の大きなファイルを責務別へ分けた。`app.rs` は shared state/types を残す `app/mod.rs` と、入力・WorkEvent・lifecycle の `runtime/`、playback、preview、project、analysis、export、描画の `view/` に分けた。`panels.rs` はパネル別、`view.rs` は layout/timeline/speed に分け、`render_center` だけを view の合成点へ残して layout との相互依存を避けた。
+- `model.rs` は EditList の状態と公開型を `model/mod.rs` に残し、永続化・timeline・undo/redo・clip 編集・speed key・audio・marker・effect・設定・event/beat 操作へ分けた。`EditorModel` の公開メソッド名と `hl_app::model` / `hl_app::app` から見える試験用 API は変えていない。
+- 下位層の media key/waveform/scan/probe を `media_state.rs` と `scan.rs` に寄せ、project→analysis/runtime、project 内部、view 内部に出た module cycle を依存方向の整理で解消した。`EditorModel` の操作面が元から広いことは公開 API を変えられない今回の範囲では縮められないため、既存 architectural debt として `shallow-module hl_app::model` を lint baseline に記録した（新規の cycle/tangle ではない）。
+- 分割後は `crates/hl-app/src` 12 項目、`app/` 10 項目、`model/` 11 項目で、hl-app 内の最大ファイルは `app/analysis/ops.rs` の 844 行。`media`・`media_key`・`preview_audio` は公開名を保ったまま `src/media/` に集め、目標の 1 ファイル 1200 行以下・1 フォルダー 12 項目以下を満たす。
+- 検証: `powershell -File tools/rust-check.ps1` が build / clippy / fmt / deslop / test まで完走。実アプリを `--demo --background` で起動し、実録画の preview・速度カーブ・3 クリップの timeline・side panel が描画されることを `%LOCALAPPDATA%\ClipTrim-dev-artifacts\hl-app-split\hl-app-after-split.png` で確認した。

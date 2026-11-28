@@ -1,0 +1,181 @@
+use crate::app::*;
+
+impl HlAppView {
+    pub fn new(opts: Options, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let pal = match opts.dark {
+            Some(true) => Palette::dark(),
+            Some(false) => Palette::light(),
+            None => Palette::for_appearance(window.appearance()),
+        };
+        let mut model = if let Some(path) = &opts.editlist {
+            EditorModel::open(path).unwrap_or_else(|e| {
+                eprintln!("hl-app: EditList を開けません: {e:#}");
+                EditorModel::new()
+            })
+        } else {
+            EditorModel::new()
+        };
+        if opts.demo && model.video_clips().is_empty() {
+            make_demo_model(&mut model);
+        }
+        if let Some(i) = opts.select_clip
+            && i < model.video_clips().len()
+        {
+            model.set_selected_clip(Some(i));
+        }
+        if let Some(t) = opts.seek {
+            model.seek(t);
+        }
+        model.fit_view();
+        if !model.audio_tracks().is_empty() {
+            model.set_selected_audio_track(Some(0));
+        }
+        if !model.markers().is_empty() {
+            model.select_marker(0, false);
+        }
+        let initial_impact = model.selected_clip().and_then(|clip| {
+            model
+                .video_clips()
+                .get(clip)
+                .filter(|clip| !clip.effects.is_empty())
+                .map(|_| (clip, 0))
+        });
+
+        let initial_panel = match opts.panel.as_deref() {
+            Some("analysis") => PanelTab::Analysis,
+            Some("markers") => PanelTab::Markers,
+            Some("effects") => PanelTab::Effects,
+            Some("settings") => PanelTab::Settings,
+            _ => PanelTab::Audio,
+        };
+        let (wake_tx, wake_rx) = async_channel::unbounded();
+        let startup = Rc::new(std::cell::RefCell::new(StartupPerf::new(
+            opts.main_ms_since_process,
+            opts.startup_report.clone(),
+        )));
+        let mut this = Self {
+            model,
+            pal,
+            focus: cx.focus_handle(),
+            opts,
+            bin: Vec::new(),
+            selected_bin: None,
+            scanning: false,
+            scan_generation: 0,
+            scan_pending: Vec::new(),
+            notice: "素材を足すとここに表示します".into(),
+            waveforms: HashMap::new(),
+            waveform_jobs: HashMap::new(),
+            audio_beds: HashMap::new(),
+            media_keys: HashMap::new(),
+            audio_bed_pending: HashMap::new(),
+            next_audio_bed_job: 0,
+            analysis: HashMap::new(),
+            analysis_status: HashMap::new(),
+            analysis_queue: AnalysisQueue::default(),
+            analysis_active_key: None,
+            selected_kill: None,
+            kill_pad_before: 3.0,
+            kill_pad_after: 2.0,
+            show_rejected_kills: false,
+            preview_img: None,
+            preview_key: None,
+            preview_queue: PreviewQueue::default(),
+            project_generation: 1,
+            preview_error: None,
+            player_img: None,
+            player_img_pts: None,
+            retired_images: Vec::new(),
+            playing: false,
+            playback_stop: None,
+            playback_generation: 0,
+            playback_ring_generation: 0,
+            playback_fast: true,
+            playback_prefetch: true,
+            playback_fps: 0.0,
+            playback_skipped_frames: 0,
+            playback_audition: None,
+            playback_ring: Arc::new(PlaybackFrameRing::new()),
+            scanout_sync: ScanoutSyncDispatcher::new(),
+            window_hwnd: None,
+            playback_sync_control: Arc::new(PlaybackSyncControl::new()),
+            playback_started_at: None,
+            playback_error: None,
+            playback_audio_error: None,
+            export: None,
+            pending_export: None,
+            drag: None,
+            drag_undo: DragUndoRecorder::default(),
+            unsaved_prompt_active: false,
+            speed_focus: false,
+            selected_speed_key: None,
+            panel_tab: initial_panel,
+            marker_kind: MarkerKind::Downbeat,
+            selected_impact: initial_impact,
+            selected_ducking: 0,
+            style_library: builtin_style_library(),
+            style_path: None,
+            style_grade: KillGrade::Normal,
+            clip_lut_bounds: Rc::new(Cell::new(Bounds::default())),
+            project_lut_bounds: Rc::new(Cell::new(Bounds::default())),
+            tl_bounds: Rc::new(Cell::new(Bounds::default())),
+            speed_bounds: Rc::new(Cell::new(Bounds::default())),
+            preview_generation: 0,
+            wake_tx,
+            startup,
+            _tasks: Vec::new(),
+        };
+        this.populate_bin_from_model();
+        if !this.opts.background {
+            this.focus.focus(window, cx);
+        }
+        this.start_listening(wake_rx, cx);
+        for i in 0..this.model.source_count() {
+            if let Some(path) = this.model.source_path(i).map(str::to_owned) {
+                let duration = this
+                    .model
+                    .source_info(i)
+                    .map(|(_, _, _, _, duration)| duration)
+                    .unwrap_or(1.0);
+                this.request_waveform(&path, duration);
+                this.enqueue_video_analysis(&path);
+            }
+        }
+        for i in 0..this.model.audio_tracks().len() {
+            if let Some(path) = this.model.audio_tracks().get(i).map(|t| t.path.clone()) {
+                this.request_audio_bed(&path);
+                this.enqueue_audio_analysis(&path);
+            }
+        }
+        if let Some(dir) = this.opts.dir.clone() {
+            this.scan_folder(dir);
+        }
+        this.request_preview();
+        if this.opts.play {
+            this.toggle_play();
+        }
+        if let Some(out) = this.opts.auto_export.clone() {
+            // --auto-export is a non-interactive regression/automation path; the
+            // interactive export dialog remains behind the preflight confirmation.
+            this.start_export(out);
+        }
+        this
+    }
+
+    pub(in crate::app) fn start_listening(
+        &mut self,
+        rx: async_channel::Receiver<WorkEvent>,
+        cx: &mut Context<Self>,
+    ) {
+        self._tasks.push(cx.spawn(async move |this, cx| {
+            while let Ok(ev) = rx.recv().await {
+                if this
+                    .update(cx, |v, cx| v.handle_work_event(ev, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }));
+    }
+}

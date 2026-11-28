@@ -1,4 +1,4 @@
-use super::*;
+use crate::app::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PendingProjectAction {
@@ -88,7 +88,7 @@ impl HlAppView {
         .detach();
     }
 
-    pub(super) fn confirm_unsaved_then(
+    pub(in crate::app) fn confirm_unsaved_then(
         &mut self,
         action: PendingProjectAction,
         window: &mut Window,

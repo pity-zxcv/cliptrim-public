@@ -1,0 +1,416 @@
+//! GPUI の画面と入力。編集操作はすべて [`crate::model::EditorModel`] へ送り、
+//! ここは描画・ファイル dialog・裏仕事（probe/波形/preview/render）の接着だけを持つ。
+
+use std::cell::Cell;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use crate::frame::{h_flex, v_flex};
+use crate::kill_review::{
+    KILL_CLUSTER_GAP_SECONDS, KILL_REVIEW_TIME_TOLERANCE_SECONDS, KillReviewStatus,
+    KillReviewStore, MANUAL_KILL_KIND, contiguous_cluster,
+};
+use gpui_kit::*;
+use hl_analysis::{AnalysisDocument, AnalyzeOptions};
+use hl_editlist::{
+    AudioPolicy, Ease, EncoderKind, EncoderQuality, HighlightStyleLibrary, KillGrade, MarkerKind,
+    PunchKind, builtin_style_library, load_style_library, save_style_library,
+};
+use hl_render::preview_playback::PlaybackPreviewQuality;
+use hl_render::render::{
+    RenderOptions, RenderReport, RenderStage, render_preview_frame,
+    render_typed_editlist_with_progress,
+};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+use crate::analysis::{self as media_analysis, CachedAnalysis};
+use crate::media::{self, WaveformPeaks};
+use crate::media_key::{
+    media_key_for_path, media_key_for_text, normalized_path_text, resolve_media_path,
+};
+use crate::model::{
+    ClipEdge, DragUndoRecorder, EditorModel, LutTarget, SourceMeta, format_time,
+    marker_deviation_level, marker_deviation_ms,
+};
+use crate::theme::{self, Palette};
+use crate::ui::{
+    self, ANALYSIS_H, ANALYSIS_Y, AUDIO_H, AUDIO_Y, AnalysisPointKind, AnalysisPointPaint,
+    AudioTrackPaint, CLIP_H, CLIP_Y, ImpactPaint, MARKER_H, MARKER_Y, MarkerPaint, SCROLL_Y,
+    SPEED_H, SpeedKeyPaint, SpeedPaint, TIMELINE_H, TimelineClipPaint, TimelinePaint,
+};
+
+mod analysis;
+mod export;
+mod media_state;
+mod playback;
+mod preview;
+mod project;
+mod runtime;
+mod scan;
+mod view;
+
+use crate::preview_audio::{AudioClockAnchor, PlaybackSyncControl};
+use crate::startup::StartupPerf;
+use analysis::{AnalysisJob, AnalysisQueue};
+use export::{ExportPreflight, PreflightSeverity, build_export_preflight};
+pub use playback::measure_preview_av_sync;
+use playback::{
+    PlaybackFrameRing, PlaybackWorkerParams, ScanoutSyncDispatcher, playback_worker,
+    reset_present_sync_log,
+};
+use preview::{PreviewKey, PreviewQueue, WaveformJobState};
+use project::PendingProjectAction;
+
+#[derive(Clone, Debug, Default)]
+pub struct Options {
+    pub dark: Option<bool>,
+    pub background: bool,
+    pub size: (f32, f32),
+    pub pos: Option<(f32, f32)>,
+    pub editlist: Option<PathBuf>,
+    pub dir: Option<PathBuf>,
+    pub demo: bool,
+    pub seek: Option<f64>,
+    pub play: bool,
+    pub select_clip: Option<usize>,
+    pub panel: Option<String>,
+    pub auto_export: Option<PathBuf>,
+    pub startup_report: Option<PathBuf>,
+    pub main_ms_since_process: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PanelTab {
+    Analysis,
+    Audio,
+    Markers,
+    Effects,
+    Settings,
+}
+
+struct AudioBedInfo {
+    duration_seconds: f64,
+    onsets: Vec<f64>,
+}
+
+#[derive(Clone, Debug)]
+struct AnalysisEntry {
+    document: AnalysisDocument,
+    cache_path: PathBuf,
+    from_cache: bool,
+    review_store: KillReviewStore,
+}
+
+#[derive(Clone, Debug, Default)]
+struct AnalysisStatus {
+    queued: bool,
+    active: bool,
+    elapsed_seconds: f64,
+    error: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct AnalysisSuccess {
+    document: AnalysisDocument,
+    cache_path: PathBuf,
+    from_cache: bool,
+    review_store: KillReviewStore,
+}
+
+#[derive(Clone, Debug)]
+struct KillCandidateRow {
+    source_index: usize,
+    source_key: String,
+    source_time: f64,
+    kind: String,
+    confidence: f64,
+    clip_index: Option<usize>,
+    output_time: Option<f64>,
+    status: KillReviewStatus,
+    manual: bool,
+}
+
+enum WorkEvent {
+    ScanInventory {
+        generation: u64,
+        remaining: Vec<PathBuf>,
+    },
+    ScanBatchDone {
+        generation: u64,
+    },
+    Probe {
+        generation: Option<u64>,
+        result: Result<SourceMeta, String>,
+    },
+    Waveform {
+        key: String,
+        chunk: usize,
+        job_id: u64,
+        peaks: Option<Vec<f32>>,
+    },
+    AudioBed {
+        key: String,
+        job_id: u64,
+        duration_seconds: Option<f64>,
+    },
+    AnalysisStarted {
+        key: String,
+    },
+    AnalysisProgress {
+        key: String,
+        elapsed_seconds: f64,
+    },
+    AnalysisDone {
+        key: String,
+        result: Result<Box<AnalysisSuccess>, String>,
+    },
+    Preview {
+        key: PreviewKey,
+        generation: u64,
+        result: Result<hl_render::render::PreviewFrame, String>,
+    },
+    PlaybackRingReady {
+        generation: u64,
+    },
+    PlaybackAudio {
+        generation: u64,
+        result: Result<(), String>,
+    },
+    PlaybackFinished {
+        generation: u64,
+        error: Option<String>,
+    },
+    ExportProgress {
+        done: usize,
+        total: usize,
+    },
+    ExportStage {
+        stage: RenderStage,
+    },
+    ExportDone {
+        result: Result<Box<RenderReport>, String>,
+    },
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct PresentSyncMeasurement {
+    timeline_frame: usize,
+    output_time: f64,
+    output_fps: f64,
+    emitted_qpc_ticks: u64,
+    audio_clock: AudioClockAnchor,
+}
+
+#[derive(Clone, Debug)]
+enum Drag {
+    SeekTimeline,
+    ScrollTimeline {
+        grab_offset: f64,
+    },
+    Trim {
+        index: usize,
+        edge: ClipEdge,
+        last_t: f64,
+    },
+    MoveClip {
+        index: usize,
+        moved: bool,
+    },
+    SpeedKey {
+        clip: usize,
+        key: usize,
+    },
+    MoveAudio {
+        index: usize,
+        grab_offset: f64,
+    },
+    TrimAudio {
+        index: usize,
+        edge: ClipEdge,
+        last_t: f64,
+        effective_duration: f64,
+    },
+    MoveMarkers {
+        last_t: f64,
+    },
+    LutIntensity {
+        target: LutTarget,
+    },
+}
+
+struct ExportState {
+    done: usize,
+    total: usize,
+    status: String,
+    running: bool,
+    stage: Option<RenderStage>,
+}
+
+struct PendingExport {
+    output: PathBuf,
+    preflight: ExportPreflight,
+}
+
+pub struct HlAppView {
+    model: EditorModel,
+    pal: Palette,
+    focus: FocusHandle,
+    opts: Options,
+    bin: Vec<SourceMeta>,
+    selected_bin: Option<usize>,
+    scanning: bool,
+    scan_generation: u64,
+    scan_pending: Vec<PathBuf>,
+    notice: String,
+    waveforms: HashMap<String, WaveformPeaks>,
+    waveform_jobs: HashMap<String, WaveformJobState>,
+    audio_beds: HashMap<String, AudioBedInfo>,
+    media_keys: HashMap<String, String>,
+    audio_bed_pending: HashMap<String, u64>,
+    next_audio_bed_job: u64,
+    analysis: HashMap<String, AnalysisEntry>,
+    analysis_status: HashMap<String, AnalysisStatus>,
+    analysis_queue: AnalysisQueue,
+    analysis_active_key: Option<String>,
+    selected_kill: Option<KillCandidateRow>,
+    kill_pad_before: f64,
+    kill_pad_after: f64,
+    show_rejected_kills: bool,
+    preview_img: Option<Arc<RenderImage>>,
+    preview_key: Option<PreviewKey>,
+    preview_queue: PreviewQueue,
+    project_generation: u64,
+    preview_error: Option<String>,
+    player_img: Option<Arc<RenderImage>>,
+    player_img_pts: Option<f64>,
+    retired_images: Vec<Arc<RenderImage>>,
+    playing: bool,
+    playback_stop: Option<Arc<AtomicBool>>,
+    playback_generation: u64,
+    playback_ring_generation: u64,
+    playback_fast: bool,
+    playback_prefetch: bool,
+    playback_fps: f64,
+    playback_skipped_frames: usize,
+    playback_audition: Option<(String, f64)>,
+    playback_ring: Arc<PlaybackFrameRing>,
+    scanout_sync: ScanoutSyncDispatcher,
+    window_hwnd: Option<isize>,
+    playback_sync_control: Arc<PlaybackSyncControl>,
+    playback_started_at: Option<Instant>,
+    playback_error: Option<String>,
+    playback_audio_error: Option<String>,
+    export: Option<ExportState>,
+    pending_export: Option<PendingExport>,
+    drag: Option<Drag>,
+    drag_undo: DragUndoRecorder,
+    unsaved_prompt_active: bool,
+    speed_focus: bool,
+    selected_speed_key: Option<usize>,
+    panel_tab: PanelTab,
+    marker_kind: MarkerKind,
+    selected_impact: Option<(usize, usize)>,
+    selected_ducking: usize,
+    style_library: HighlightStyleLibrary,
+    style_path: Option<PathBuf>,
+    style_grade: KillGrade,
+    clip_lut_bounds: Rc<Cell<Bounds<Pixels>>>,
+    project_lut_bounds: Rc<Cell<Bounds<Pixels>>>,
+    tl_bounds: Rc<Cell<Bounds<Pixels>>>,
+    speed_bounds: Rc<Cell<Bounds<Pixels>>>,
+    preview_generation: u64,
+    wake_tx: async_channel::Sender<WorkEvent>,
+    startup: Rc<std::cell::RefCell<StartupPerf>>,
+    _tasks: Vec<Task<()>>,
+}
+
+fn export_stage_label(stage: Option<RenderStage>) -> &'static str {
+    match stage {
+        Some(RenderStage::Preparation) | None => "準備",
+        Some(RenderStage::Synthesis) => "合成",
+        Some(RenderStage::Encoding) => "エンコード",
+        Some(RenderStage::Mux) => "mux",
+        Some(RenderStage::Validation) => "検査",
+    }
+}
+
+fn export_completion_text(report: &RenderReport) -> String {
+    let fallback = report
+        .warnings
+        .iter()
+        .filter(|warning| {
+            warning.contains("fell back")
+                || warning.contains("fallback")
+                || warning.contains("initialization failed")
+                || warning.contains("skipped")
+        })
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(" / ");
+    let fallback = if fallback.is_empty() {
+        String::new()
+    } else {
+        format!("・fallback: {fallback}")
+    };
+    format!(
+        "書き出し完了・{}・{} フレーム・{:.1} 秒・{:.2}x・経路 {}{}",
+        report.output_path,
+        report.frames,
+        report.output_duration_seconds,
+        report.realtime_multiplier,
+        report.encoder_name,
+        fallback
+    )
+}
+
+fn preview_render_image(frame: hl_render::render::PreviewFrame) -> Option<Arc<RenderImage>> {
+    let buf = image::RgbaImage::from_raw(frame.width, frame.height, frame.bgra)?;
+    Some(Arc::new(RenderImage::new(vec![image::Frame::new(buf)])))
+}
+
+fn raw_hwnd(window: &Window) -> Option<isize> {
+    let handle = HasWindowHandle::window_handle(window).ok()?;
+    match handle.as_raw() {
+        RawWindowHandle::Win32(handle) => Some(handle.hwnd.get()),
+        _ => None,
+    }
+}
+
+// ウィンドウの WindowOptions は main.rs が組み立てる（中央寄せに App 参照が要るため）。
+
+fn make_demo_model(model: &mut EditorModel) {
+    let Some(path) = media::scan_mp4s(Path::new(r"D:\obs"), 1).into_iter().next() else {
+        return;
+    };
+    let Ok(meta) = media::probe_source(&path) else {
+        return;
+    };
+    let source = model.add_source(meta);
+    let Ok(first) = model.add_clip_from_source(source, 2.0, Some(2.0)) else {
+        return;
+    };
+    let Ok(second) = model.add_clip_from_source(source, 8.0, Some(4.0)) else {
+        return;
+    };
+    let _ = model.add_clip_from_source(source, 16.0, Some(2.0));
+    model.add_speed_key(second, 1.0, 1.0);
+    model.add_speed_key(second, 1.5, 0.1);
+    model.add_speed_key(second, 2.0, 1.0);
+    model.set_selected_clip(Some(second.max(first)));
+    model.seek(model.clip_start_time(second) + 1.5);
+}
+
+fn resolve_path(base: &Path, path: &str) -> PathBuf {
+    let p = PathBuf::from(path);
+    if p.is_absolute() { p } else { base.join(p) }
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    a.to_string_lossy()
+        .replace('\\', "/")
+        .eq_ignore_ascii_case(&b.to_string_lossy().replace('\\', "/"))
+}

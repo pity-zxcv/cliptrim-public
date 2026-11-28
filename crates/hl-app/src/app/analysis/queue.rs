@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct AnalysisJob {
+pub(in crate::app) struct AnalysisJob {
     pub key: String,
     pub path: PathBuf,
     pub video: bool,
@@ -13,7 +13,7 @@ pub(super) struct AnalysisJob {
 /// coalesced before worker threads are spawned, so probe order cannot steal the
 /// mutex in an arbitrary order.
 #[derive(Default)]
-pub(super) struct AnalysisQueue {
+pub(in crate::app) struct AnalysisQueue {
     jobs: VecDeque<AnalysisJob>,
 }
 

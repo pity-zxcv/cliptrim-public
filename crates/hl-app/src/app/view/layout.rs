@@ -1,0 +1,654 @@
+use crate::app::*;
+
+impl HlAppView {
+    pub(in crate::app) fn button(
+        &self,
+        id: &'static str,
+        label: impl Into<SharedString>,
+        primary: bool,
+        enabled: bool,
+        cx: &mut Context<Self>,
+        on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> Stateful<Div> {
+        let p = self.pal;
+        let mut el = div()
+            .id(id)
+            .h(px(32.))
+            .px(px(12.))
+            .rounded(theme::R8)
+            .flex()
+            .items_center()
+            .justify_center()
+            .flex_shrink_0()
+            .text_size(theme::T12)
+            .font_weight(theme::W500)
+            .whitespace_nowrap()
+            .bg(if primary { p.primary_bg } else { p.fill_2 })
+            .text_color(if primary { p.primary_fg } else { p.label })
+            .child(label.into());
+        if enabled {
+            el = el
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)));
+        } else {
+            el = el.opacity(0.4);
+        }
+        el
+    }
+
+    pub(in crate::app) fn render_export_confirm(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(pending) = &self.pending_export else {
+            return div().into_any_element();
+        };
+        let p = self.pal;
+        let can_start = pending.preflight.can_start();
+        let rows: Vec<AnyElement> = pending
+            .preflight
+            .items
+            .iter()
+            .map(|item| {
+                let (mark, color) = match item.severity {
+                    PreflightSeverity::Ok => ("確認済み", p.label_3),
+                    PreflightSeverity::Warning => ("注意", p.trim_text),
+                    PreflightSeverity::Error => ("不足", p.red),
+                };
+                h_flex()
+                    .items_start()
+                    .gap(px(8.))
+                    .child(
+                        div().w(px(64.)).flex_shrink_0().child(
+                            div()
+                                .text_size(theme::T12)
+                                .font_weight(theme::W500)
+                                .text_color(color)
+                                .child(mark),
+                        ),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_size(theme::T12)
+                                    .font_weight(theme::W500)
+                                    .text_color(p.label)
+                                    .child(item.label.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(theme::T12)
+                                    .text_color(p.label_2)
+                                    .child(item.detail.clone()),
+                            ),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+        div()
+            .absolute()
+            .top(px(60.))
+            .right(px(324.))
+            .w(px(420.))
+            .p(px(12.))
+            .rounded(theme::R20)
+            .bg(p.glass_2)
+            .border_1()
+            .border_color(p.float_line)
+            .child(
+                v_flex()
+                    .gap(px(12.))
+                    .child(
+                        v_flex()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .text_size(theme::T14)
+                                    .font_weight(theme::W500)
+                                    .text_color(p.label)
+                                    .child("書き出し前の確認"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(theme::T12)
+                                    .text_color(p.label_2)
+                                    .text_ellipsis()
+                                    .child(pending.output.display().to_string()),
+                            ),
+                    )
+                    .child(v_flex().gap(px(8.)).children(rows))
+                    .child(
+                        h_flex()
+                            .justify_end()
+                            .gap(px(8.))
+                            .child(self.button(
+                                "export-cancel",
+                                "やめる",
+                                false,
+                                true,
+                                cx,
+                                |this, _, cx| {
+                                    this.cancel_pending_export();
+                                    cx.notify();
+                                },
+                            ))
+                            .child(self.button(
+                                "export-start",
+                                "書き出す",
+                                true,
+                                can_start,
+                                cx,
+                                |this, _, cx| {
+                                    this.confirm_pending_export();
+                                    cx.notify();
+                                },
+                            )),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    pub(in crate::app) fn render_toolbar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.pal;
+        let file = self
+            .model
+            .file_path()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .unwrap_or_else(|| "新規 EditList".into());
+        let dirty = if self.model.dirty() {
+            "・未保存"
+        } else {
+            ""
+        };
+        let export_text = self.export.as_ref().map(|e| {
+            if e.running {
+                let pct = if e.total > 0 {
+                    e.done as f64 / e.total as f64 * 100.0
+                } else {
+                    0.0
+                };
+                format!("{} {:.0}%", export_stage_label(e.stage), pct)
+            } else {
+                e.status.clone()
+            }
+        });
+        h_flex()
+            .h(px(48.))
+            .px(px(12.))
+            .gap(px(8.))
+            .items_center()
+            .child(
+                div()
+                    .text_size(theme::T14)
+                    .font_weight(theme::W500)
+                    .child("Highlight"),
+            )
+            .child(
+                self.button("new", "新規", false, true, cx, |this, window, cx| {
+                    this.confirm_unsaved_then(PendingProjectAction::New, window, cx);
+                    cx.notify();
+                }),
+            )
+            .child(
+                self.button("open", "開く", false, true, cx, |this, window, cx| {
+                    this.confirm_unsaved_then(PendingProjectAction::Open, window, cx)
+                }),
+            )
+            .child(self.button("save", "保存", false, true, cx, |this, _, cx| {
+                this.save_current(cx)
+            }))
+            .child(
+                div()
+                    .ml(px(8.))
+                    .text_size(theme::T12)
+                    .text_color(p.label_2)
+                    .text_ellipsis()
+                    .child(format!("{file}{dirty}")),
+            )
+            .child(div().flex_1())
+            .children(export_text.map(|text| {
+                let export = self.export.as_ref().unwrap();
+                let frac = if export.total > 0 {
+                    export.done as f32 / export.total as f32
+                } else {
+                    0.0
+                };
+                h_flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .w(px(120.))
+                            .h(px(4.))
+                            .rounded(px(2.))
+                            .bg(p.fill_2)
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(relative(frac.clamp(0.0, 1.0)))
+                                    .rounded(px(2.))
+                                    .bg(p.trim),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(theme::T12)
+                            .text_color(p.label_2)
+                            .child(text),
+                    )
+                    .into_any_element()
+            }))
+            .child(self.button(
+                "export",
+                "書き出し",
+                true,
+                !self.model.video_clips().is_empty(),
+                cx,
+                |this, _, cx| this.export_dialog(cx),
+            ))
+    }
+
+    pub(in crate::app) fn render_bin(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.pal;
+        let rows: Vec<AnyElement> = self
+            .bin
+            .iter()
+            .enumerate()
+            .map(|(i, meta)| {
+                let selected = self.selected_bin == Some(i);
+                let name = meta
+                    .path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| meta.path.display().to_string());
+                div()
+                    .id(("source", i))
+                    .mx(px(8.))
+                    .mb(px(4.))
+                    .p(px(8.))
+                    .rounded(theme::R12)
+                    .bg(if selected { p.inv } else { p.fill })
+                    .text_color(if selected { p.inv_fg } else { p.label })
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.select_bin(i);
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .text_size(theme::T13)
+                            .font_weight(theme::W500)
+                            .text_ellipsis()
+                            .child(name),
+                    )
+                    .child(
+                        div()
+                            .mt(px(4.))
+                            .font_family(theme::MONO)
+                            .text_size(theme::T12)
+                            .text_color(if selected { p.inv_fg } else { p.label_2 })
+                            .child(format!(
+                                "{}x{}・{:.0}fps・{}",
+                                meta.width,
+                                meta.height,
+                                meta.fps,
+                                format_time(meta.duration_seconds, false)
+                            )),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+        self.panel(
+            v_flex()
+                .size_full()
+                .child(
+                    h_flex()
+                        .h(px(48.))
+                        .px(px(12.))
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(theme::T14)
+                                .font_weight(theme::W500)
+                                .child("素材"),
+                        )
+                        .child(
+                            div()
+                                .text_size(theme::T12)
+                                .text_color(p.label_3)
+                                .child(if self.scanning { "読み込み中" } else { "" }),
+                        ),
+                )
+                .child(
+                    div().px(px(12.)).pb(px(8.)).child(
+                        h_flex()
+                            .gap(px(8.))
+                            .child(self.button(
+                                "pick-folder",
+                                "フォルダー",
+                                false,
+                                true,
+                                cx,
+                                |this, _, cx| this.folder_dialog(cx),
+                            ))
+                            .child(self.button(
+                                "pick-media-file",
+                                "ファイル",
+                                false,
+                                true,
+                                cx,
+                                |this, _, cx| this.media_file_dialog(cx),
+                            )),
+                    ),
+                )
+                .child(v_flex().flex_1().min_h_0().children(rows))
+                .child(div().px(px(12.)).pb(px(8.)).child(self.button(
+                    "scan-more",
+                    format!("さらに読む・{} 件", self.scan_pending.len()),
+                    false,
+                    !self.scanning && !self.scan_pending.is_empty(),
+                    cx,
+                    |this, _, cx| {
+                        this.load_more_scanned_media();
+                        cx.notify();
+                    },
+                )))
+                .child(div().p(px(12.)).child(self.button(
+                    "add-clip",
+                    "タイムラインに追加",
+                    true,
+                    self.selected_bin.is_some(),
+                    cx,
+                    |this, _, cx| {
+                        this.add_selected_clip();
+                        cx.notify();
+                    },
+                )))
+                .into_any_element(),
+        )
+    }
+
+    pub(in crate::app) fn panel(&self, content: AnyElement) -> Div {
+        div()
+            .relative()
+            .size_full()
+            .rounded(theme::R20)
+            .overflow_hidden()
+            .child(ui::glass_surface(self.pal, theme::R20, true))
+            .child(content)
+    }
+
+    pub(in crate::app) fn current_player_image(&mut self) -> Option<Arc<RenderImage>> {
+        self.player_img.clone()
+    }
+
+    pub(in crate::app) fn render_preview(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.pal;
+        let img = if self.playing {
+            self.current_player_image()
+        } else {
+            self.preview_img
+                .clone()
+                .or_else(|| self.current_player_image())
+        };
+        let status = if self.playing {
+            let quality = if self.playback_fast {
+                "1/2・少tap"
+            } else {
+                "フル"
+            };
+            let audio = if self.playback_audio_error.is_some() {
+                "・音声なし"
+            } else {
+                ""
+            };
+            format!(
+                "合成再生・{quality}・{:.1} fps・落 {} fr{}",
+                self.playback_fps, self.playback_skipped_frames, audio
+            )
+        } else if let Some(e) = &self.playback_error {
+            format!("再生プレビュー: {e}")
+        } else if let Some(e) = &self.preview_error {
+            format!("合成プレビュー: {e}")
+        } else if !self.preview_queue.has_pending() {
+            "停止フレームは hl-render の合成です".to_string()
+        } else {
+            "合成プレビューを作っています".to_string()
+        };
+        let time = format_time(self.model.playhead(), true);
+        let total = format_time(self.model.timeline_duration(), true);
+        let canvas_img = img.clone();
+        let playing = self.playing;
+        let playback_ring = self.playback_ring.clone();
+        let playback_sync_control = self.playback_sync_control.clone();
+        let scanout_sync = self.scanout_sync.clone();
+        let playback_started_at = self.playback_started_at;
+        let output_fps = self.model.output_fps();
+        let video = div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .m(px(12.))
+            .rounded(theme::R16)
+            .overflow_hidden()
+            .bg(p.video_bg)
+            .child(
+                canvas(
+                    move |_, _, _| {},
+                    move |b, _, window, _| {
+                        window.paint_quad(fill(b, theme::hex(0x000000)));
+                        let mut paint_img = canvas_img.clone();
+                        let mut scanout_measurement = None;
+                        if playing {
+                            let selection_qpc = crate::util::qpc::now_ticks();
+                            let prediction = playback_sync_control.scanout_latency_seconds();
+                            let predicted_scanout_nanos =
+                                crate::util::qpc::ticks_to_nanos(selection_qpc)
+                                    + (prediction * 1_000_000_000.0) as u128;
+                            if let Some(target_position) = playback_ring.position_at_qpc_nanos(
+                                predicted_scanout_nanos,
+                                &playback_sync_control,
+                            ) && let Some(frame) = playback_ring.nearest(target_position)
+                            {
+                                playback_ring
+                                    .mark_selected(frame.timeline_frame, frame.output_time);
+                                paint_img = Some(frame.image.clone());
+                                if let Some(audio_clock) = playback_ring.audio_clock() {
+                                    scanout_measurement = Some((
+                                        PresentSyncMeasurement {
+                                            timeline_frame: frame.timeline_frame,
+                                            output_time: frame.output_time,
+                                            output_fps,
+                                            emitted_qpc_ticks: selection_qpc,
+                                            audio_clock,
+                                        },
+                                        selection_qpc,
+                                    ));
+                                }
+                            }
+                        }
+                        if let Some(img) = &paint_img {
+                            let size0 = img.size(0);
+                            let iw = i32::from(size0.width).max(1) as f32;
+                            let ih = i32::from(size0.height).max(1) as f32;
+                            let bw = f32::from(b.size.width);
+                            let bh = f32::from(b.size.height);
+                            let scale = (bw / iw).min(bh / ih);
+                            let tw = iw * scale;
+                            let th = ih * scale;
+                            let x = f32::from(b.origin.x) + (bw - tw) / 2.0;
+                            let y = f32::from(b.origin.y) + (bh - th) / 2.0;
+                            let target = Bounds::new(point(px(x), px(y)), size(px(tw), px(th)));
+                            let _ = window.paint_image(
+                                target,
+                                target,
+                                Corners::all(theme::R16),
+                                img.clone(),
+                                0,
+                                false,
+                            );
+                        }
+                        if let Some((measurement, selection_qpc)) = scanout_measurement
+                            && let Some(hwnd) = raw_hwnd(window)
+                        {
+                            let observe_sync = playback_started_at
+                                .map(|started| started.elapsed() >= Duration::from_secs(1))
+                                .unwrap_or(false);
+                            scanout_sync.submit(
+                                hwnd,
+                                selection_qpc,
+                                measurement,
+                                playback_sync_control.clone(),
+                                observe_sync,
+                            );
+                        }
+                    },
+                )
+                .size_full(),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left(px(12.))
+                    .bottom(px(12.))
+                    .px(px(8.))
+                    .h(px(24.))
+                    .rounded(theme::R8)
+                    .bg(theme::alpha(p.glass_2, 0.85))
+                    .flex()
+                    .items_center()
+                    .font_family(theme::MONO)
+                    .text_size(theme::T12)
+                    .text_color(p.label)
+                    .child(format!("{time} / {total}")),
+            );
+        let play_label = if self.playing { "停止" } else { "再生" };
+        self.panel(
+            v_flex()
+                .size_full()
+                .child(video.into_any_element())
+                .child(
+                    h_flex()
+                        .h(px(52.))
+                        .px(px(12.))
+                        .pb(px(12.))
+                        .gap(px(8.))
+                        .items_center()
+                        .child(self.button(
+                            "play",
+                            play_label,
+                            false,
+                            !self.model.video_clips().is_empty(),
+                            cx,
+                            |this, _, cx| {
+                                this.toggle_play();
+                                cx.notify();
+                            },
+                        ))
+                        .child(
+                            div()
+                                .text_size(theme::T12)
+                                .text_color(p.label_2)
+                                .text_ellipsis()
+                                .child(status),
+                        )
+                        .child(div().flex_1())
+                        .child(self.button(
+                            "playback-quality",
+                            if self.playback_fast {
+                                "画質 1/2"
+                            } else {
+                                "画質 フル"
+                            },
+                            false,
+                            true,
+                            cx,
+                            |this, _, cx| {
+                                this.toggle_playback_quality();
+                                cx.notify();
+                            },
+                        ))
+                        .child(self.button(
+                            "playback-prefetch",
+                            if self.playback_prefetch {
+                                "先読み あり"
+                            } else {
+                                "先読み なし"
+                            },
+                            false,
+                            true,
+                            cx,
+                            |this, _, cx| {
+                                this.toggle_playback_prefetch();
+                                cx.notify();
+                            },
+                        ))
+                        .child(self.effective_fps_label().into_any_element()),
+                )
+                .into_any_element(),
+        )
+    }
+
+    pub(in crate::app) fn effective_fps_label(&self) -> Div {
+        let p = self.pal;
+        let text = if self.playing {
+            format!(
+                "再生 {:.1} fps・落 {}",
+                self.playback_fps, self.playback_skipped_frames
+            )
+        } else if let Some((clip, _, local, _)) = self.model.clip_at_time(self.model.playhead()) {
+            match self.model.effective_fps_at(clip, local) {
+                Some(fps) => {
+                    let warn = self.model.low_fps_at(clip, local);
+                    format!("実効 {:.1} fps{}", fps, if warn { "・低い" } else { "" })
+                }
+                None => "実効 fps なし".into(),
+            }
+        } else {
+            "実効 fps なし".into()
+        };
+        div()
+            .h(px(24.))
+            .px(px(8.))
+            .rounded(theme::R8)
+            .bg(p.fill)
+            .flex()
+            .items_center()
+            .font_family(theme::MONO)
+            .text_size(theme::T12)
+            .text_color(p.label_2)
+            .child(text)
+    }
+
+    pub(in crate::app) fn mini_button(
+        &self,
+        id: impl Into<ElementId>,
+        label: impl Into<SharedString>,
+        enabled: bool,
+        cx: &mut Context<Self>,
+        on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> Stateful<Div> {
+        let p = self.pal;
+        let mut el = div()
+            .id(id)
+            .h(px(24.))
+            .px(px(8.))
+            .rounded(theme::R8)
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(theme::T12)
+            .text_color(p.label)
+            .bg(p.fill)
+            .child(label.into());
+        if enabled {
+            el = el
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)));
+        } else {
+            el = el.opacity(0.4);
+        }
+        el
+    }
+}

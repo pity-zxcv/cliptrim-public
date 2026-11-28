@@ -5,21 +5,21 @@ use hl_editlist::{Codec, EncoderKind, OutputTransfer, resolve_editlist_path};
 use crate::model::{EditorModel, LutTarget};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum PreflightSeverity {
+pub(in crate::app) enum PreflightSeverity {
     Ok,
     Warning,
     Error,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct PreflightItem {
+pub(in crate::app) struct PreflightItem {
     pub label: String,
     pub detail: String,
     pub severity: PreflightSeverity,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct ExportPreflight {
+pub(in crate::app) struct ExportPreflight {
     pub items: Vec<PreflightItem>,
 }
 
@@ -83,7 +83,10 @@ fn summarize_paths(base: &Path, raws: &[String], noun: &str) -> (String, Preflig
 /// Export preflight shown before the user confirms rendering. It intentionally
 /// uses cheap filesystem/static encoder checks only; the authoritative encoder
 /// route remains the RenderReport produced by the actual render.
-pub(super) fn build_export_preflight(model: &EditorModel, output: &Path) -> ExportPreflight {
+pub(in crate::app) fn build_export_preflight(
+    model: &EditorModel,
+    output: &Path,
+) -> ExportPreflight {
     let base = model.base_dir();
     let source_paths: Vec<String> = (0..model.source_count())
         .filter_map(|index| model.source_path(index).map(str::to_owned))
