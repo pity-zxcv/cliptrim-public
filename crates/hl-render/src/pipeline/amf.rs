@@ -17,6 +17,7 @@ use amffi::components::component::AMFComponent;
 use amffi::components::video_encoder_vce::*;
 use amffi::core::buffer::AMFBuffer;
 use amffi::core::context::AMFContext;
+use amffi::core::data::AMFData;
 use amffi::core::interface::Interface;
 use amffi::core::platform::{AMFRate, AMFSize};
 use amffi::core::result::AMFError;
@@ -41,19 +42,146 @@ pub struct AmfEncoderSettings {
     pub queue_depth: usize,
 }
 
-struct PendingInput {
-    _texture: ID3D11Texture2D,
-    _surface: AMFSurface,
+trait AmfOutputWriter: Send + 'static {
+    fn write_access_unit(&mut self, bytes: &[u8]) -> Result<()>;
+    fn finish(self) -> Result<()>;
 }
 
-// These objects are only ownership tokens while AMF asynchronously consumes
-// the input. The renderer's D3D11 device is created with multithread
-// protection, and no rendering method is invoked on the textures here.
-unsafe impl Send for PendingInput {}
+trait AmfOutputData {
+    fn pts(&self) -> i64;
+    fn write_access_unit<W: AmfOutputWriter + ?Sized>(&self, writer: &mut W) -> Result<()>;
+}
 
-struct SharedState {
+trait AmfComponentIo: Clone + Send + 'static {
+    type Surface: Clone + Send + 'static;
+    type Output: AmfOutputData;
+
+    fn submit_input(&self, surface: &Self::Surface) -> Result<(), AMFError>;
+    fn query_output(&self) -> Result<Self::Output, AMFError>;
+    fn drain(&self) -> Result<(), AMFError>;
+    fn terminate(&self) -> Result<(), AMFError>;
+}
+
+trait AmfInputContext<T> {
+    type Surface;
+
+    fn create_surface(&self, texture: &T, pts: i64, duration: i64) -> Result<Self::Surface>;
+    fn terminate(&self) -> Result<(), AMFError>;
+}
+
+#[derive(Clone)]
+struct FfiInputSurface {
+    inner: AMFSurface,
+}
+
+// The surface is only an ownership token while AMF asynchronously consumes the
+// input. No surface method is invoked on the output worker; it only drops the
+// reference after the encoded output for that input arrives.
+unsafe impl Send for FfiInputSurface {}
+
+#[derive(Clone)]
+struct FfiAmfComponent {
+    component: AMFComponent,
+}
+
+impl AmfComponentIo for FfiAmfComponent {
+    type Surface = FfiInputSurface;
+    type Output = AMFData;
+
+    fn submit_input(&self, surface: &Self::Surface) -> Result<(), AMFError> {
+        self.component.submit_input(&surface.inner)
+    }
+
+    fn query_output(&self) -> Result<Self::Output, AMFError> {
+        self.component.query_output()
+    }
+
+    fn drain(&self) -> Result<(), AMFError> {
+        self.component.drain()
+    }
+
+    fn terminate(&self) -> Result<(), AMFError> {
+        self.component.terminate()
+    }
+}
+
+struct FfiAmfInputContext {
+    context: AMFContext,
+}
+
+impl AmfInputContext<ID3D11Texture2D> for FfiAmfInputContext {
+    type Surface = FfiInputSurface;
+
+    fn create_surface(
+        &self,
+        texture: &ID3D11Texture2D,
+        pts: i64,
+        duration: i64,
+    ) -> Result<Self::Surface> {
+        let surface = self
+            .context
+            .create_surface_from_dx11_native(texture)
+            .context("wrap NV12 texture as AMFSurface")?;
+        surface.set_pts(pts);
+        surface.set_duration(duration);
+        Ok(FfiInputSurface { inner: surface })
+    }
+
+    fn terminate(&self) -> Result<(), AMFError> {
+        self.context.terminate()
+    }
+}
+
+struct Mp4OutputWriter {
+    muxer: H264Mp4Muxer,
+}
+
+impl AmfOutputWriter for Mp4OutputWriter {
+    fn write_access_unit(&mut self, bytes: &[u8]) -> Result<()> {
+        self.muxer
+            .write_access_unit(bytes)
+            .context("mux AMF access unit directly into MP4")
+    }
+
+    fn finish(self) -> Result<()> {
+        self.muxer
+            .finish()
+            .map(|_| ())
+            .context("finalize direct AMF MP4 mux")
+    }
+}
+
+impl AmfOutputData for AMFData {
+    fn pts(&self) -> i64 {
+        self.get_pts()
+    }
+
+    fn write_access_unit<W: AmfOutputWriter + ?Sized>(&self, writer: &mut W) -> Result<()> {
+        let buffer = self
+            .cast::<AMFBuffer>()
+            .context("AMF output is not a buffer")?;
+        let size = buffer.get_size().max(0) as usize;
+        let native = buffer.get_native();
+        if native.is_null() || size == 0 {
+            bail!("AMF output buffer is not host-visible");
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(native.cast::<u8>(), size) };
+        writer.write_access_unit(bytes)
+    }
+}
+
+struct PendingInput<T, S> {
+    _texture: T,
+    _surface: S,
+}
+
+// The D3D11 texture is only an ownership token while the encoder asynchronously
+// consumes the input. The production renderer's device is created with
+// multithread protection, and no rendering method is invoked on it here.
+
+struct SharedState<T, S> {
     output_frames: usize,
-    pending_inputs: BTreeMap<i64, PendingInput>,
+    pending_inputs: BTreeMap<i64, PendingInput<T, S>>,
     output_error: Option<String>,
     output_empty_polls: u64,
     in_flight: usize,
@@ -61,12 +189,12 @@ struct SharedState {
     worker_exited: bool,
 }
 
-struct Shared {
-    state: Mutex<SharedState>,
+struct Shared<T, S> {
+    state: Mutex<SharedState<T, S>>,
     changed: Condvar,
 }
 
-impl Shared {
+impl<T, S> Shared<T, S> {
     fn new() -> Self {
         Self {
             state: Mutex::new(SharedState {
@@ -82,7 +210,7 @@ impl Shared {
         }
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, SharedState> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, SharedState<T, S>> {
         self.state.lock().expect("poisoned AMF state")
     }
 
@@ -114,17 +242,10 @@ const STALL_TIMEOUT: Duration = Duration::from_secs(10);
 const WORKER_JOIN_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub struct AmfH264Encoder {
-    context: AMFContext,
-    component: AMFComponent,
-    output_thread: Option<JoinHandle<Result<()>>>,
-    shared: Arc<Shared>,
-    path: PathBuf,
-    settings: AmfEncoderSettings,
-    frame_index: i64,
-    frame_duration_100ns: i64,
-    pub stats: AmfEncoderStats,
-    finalize_stage: FinalizeStage,
+    core: ProductionAmfCore,
 }
+
+type ProductionAmfCore = AmfEncoderCore<FfiAmfComponent, FfiAmfInputContext, ID3D11Texture2D>;
 
 impl AmfH264Encoder {
     pub fn new(gpu: &Gpu, path: &Path, settings: AmfEncoderSettings) -> Result<Self> {
@@ -188,12 +309,99 @@ impl AmfH264Encoder {
         }
 
         let muxer = H264Mp4Muxer::create(path, settings.fps_num, settings.fps_den)?;
-        let shared = Arc::new(Shared::new());
+        let stats = AmfEncoderStats {
+            runtime_version: format!(
+                "{}.{}.{}.{}",
+                version >> 48,
+                (version >> 32) & 0xffff,
+                (version >> 16) & 0xffff,
+                version & 0xffff
+            ),
+            readback,
+            ..AmfEncoderStats::default()
+        };
+        let core: ProductionAmfCore = AmfEncoderCore::from_parts(
+            FfiAmfInputContext { context },
+            FfiAmfComponent { component },
+            Mp4OutputWriter { muxer },
+            path.to_path_buf(),
+            settings,
+            stats,
+            STALL_TIMEOUT,
+            WORKER_JOIN_TIMEOUT,
+        )?;
+        Ok(Self { core })
+    }
+
+    pub fn in_flight(&self) -> usize {
+        self.core.in_flight()
+    }
+
+    pub fn wait_for_in_flight_below(&self, limit: usize) -> Result<()> {
+        self.core.wait_for_in_flight_below(limit)
+    }
+
+    pub fn write_frame(&mut self, texture: &ID3D11Texture2D) -> Result<()> {
+        self.core.write_frame(texture)
+    }
+
+    pub fn finalize(self) -> Result<(usize, AmfEncoderStats)> {
+        self.core.finalize()
+    }
+}
+
+struct AmfEncoderCore<C, F, T>
+where
+    C: AmfComponentIo,
+    F: AmfInputContext<T, Surface = <C as AmfComponentIo>::Surface>,
+    T: Clone + Send + 'static,
+{
+    input_context: F,
+    component: C,
+    output_thread: Option<JoinHandle<Result<()>>>,
+    shared: Arc<Shared<T, <C as AmfComponentIo>::Surface>>,
+    path: PathBuf,
+    settings: AmfEncoderSettings,
+    frame_index: i64,
+    frame_duration_100ns: i64,
+    stats: AmfEncoderStats,
+    finalize_stage: FinalizeStage,
+    stall_timeout: Duration,
+    worker_join_timeout: Duration,
+}
+
+impl<C, F, T> AmfEncoderCore<C, F, T>
+where
+    C: AmfComponentIo,
+    F: AmfInputContext<T, Surface = <C as AmfComponentIo>::Surface>,
+    T: Clone + Send + 'static,
+{
+    #[allow(clippy::too_many_arguments)]
+    fn from_parts<W>(
+        input_context: F,
+        component: C,
+        output_writer: W,
+        path: PathBuf,
+        settings: AmfEncoderSettings,
+        stats: AmfEncoderStats,
+        stall_timeout: Duration,
+        worker_join_timeout: Duration,
+    ) -> Result<Self>
+    where
+        W: AmfOutputWriter,
+    {
+        if settings.queue_depth == 0 || settings.fps_num == 0 || settings.fps_den == 0 {
+            bail!("invalid AMF encoder queue depth or frame rate");
+        }
+        let frame_duration_100ns = ((10_000_000u128 * settings.fps_den as u128
+            + settings.fps_num as u128 / 2)
+            / settings.fps_num as u128) as i64;
+        let shared: Arc<Shared<T, <C as AmfComponentIo>::Surface>> = Arc::new(Shared::new());
         let output_thread = {
             let component = component.clone();
             let shared = Arc::clone(&shared);
             std::thread::spawn(move || {
-                let result = output_loop(component, Arc::clone(&shared), muxer);
+                let result = output_loop(component, Arc::clone(&shared), output_writer);
                 if let Err(error) = &result {
                     shared.set_output_error(format!("{error:#}"));
                 }
@@ -202,36 +410,26 @@ impl AmfH264Encoder {
             })
         };
         Ok(Self {
-            context,
+            input_context,
             component,
             output_thread: Some(output_thread),
             shared,
-            path: path.to_path_buf(),
-            frame_duration_100ns: ((10_000_000u128 * settings.fps_den as u128
-                + settings.fps_num as u128 / 2)
-                / settings.fps_num as u128) as i64,
+            path,
             settings,
             frame_index: 0,
-            stats: AmfEncoderStats {
-                runtime_version: format!(
-                    "{}.{}.{}.{}",
-                    version >> 48,
-                    (version >> 32) & 0xffff,
-                    (version >> 16) & 0xffff,
-                    version & 0xffff
-                ),
-                readback,
-                ..AmfEncoderStats::default()
-            },
+            frame_duration_100ns,
+            stats,
             finalize_stage: FinalizeStage::Active,
+            stall_timeout,
+            worker_join_timeout,
         })
     }
 
-    pub fn in_flight(&self) -> usize {
+    fn in_flight(&self) -> usize {
         self.shared.lock().in_flight
     }
 
-    pub fn wait_for_in_flight_below(&self, limit: usize) -> Result<()> {
+    fn wait_for_in_flight_below(&self, limit: usize) -> Result<()> {
         let started = Instant::now();
         loop {
             let state = self.shared.lock();
@@ -239,24 +437,21 @@ impl AmfH264Encoder {
             if state.in_flight < limit {
                 return Ok(());
             }
-            if started.elapsed() > STALL_TIMEOUT {
-                bail!("AMF input queue did not drain for {STALL_TIMEOUT:?}");
+            if started.elapsed() > self.stall_timeout {
+                bail!("AMF input queue did not drain for {:?}", self.stall_timeout);
             }
             drop(state);
             std::thread::sleep(Duration::from_millis(1));
         }
     }
 
-    pub fn write_frame(&mut self, texture: &ID3D11Texture2D) -> Result<()> {
+    fn write_frame(&mut self, texture: &T) -> Result<()> {
         self.wait_for_input_credit()?;
         self.check_input_side()?;
         let pts = self.frame_index * self.frame_duration_100ns;
         let surface = self
-            .context
-            .create_surface_from_dx11_native(texture)
-            .context("wrap NV12 texture as AMFSurface")?;
-        surface.set_pts(pts);
-        surface.set_duration(self.frame_duration_100ns);
+            .input_context
+            .create_surface(texture, pts, self.frame_duration_100ns)?;
         {
             let mut state = self.shared.lock();
             state.pending_inputs.insert(
@@ -278,9 +473,9 @@ impl AmfH264Encoder {
                 Ok(()) => break,
                 Err(AMFError::InputFull) => {
                     let since = input_full_since.get_or_insert_with(Instant::now);
-                    if since.elapsed() > STALL_TIMEOUT {
+                    if since.elapsed() > self.stall_timeout {
                         self.rollback_unsubmitted(pts);
-                        bail!("AMF InputFull persisted for {STALL_TIMEOUT:?}");
+                        bail!("AMF InputFull persisted for {:?}", self.stall_timeout);
                     }
                     self.stats.input_full_waits += 1;
                     let wait = Instant::now();
@@ -321,8 +516,11 @@ impl AmfH264Encoder {
                 self.stats.queue_blocked_seconds += started.elapsed().as_secs_f64();
                 return Ok(());
             }
-            if started.elapsed() > STALL_TIMEOUT {
-                bail!("AMF input queue made no progress for {STALL_TIMEOUT:?}");
+            if started.elapsed() > self.stall_timeout {
+                bail!(
+                    "AMF input queue made no progress for {:?}",
+                    self.stall_timeout
+                );
             }
             let (state, _) = self
                 .shared
@@ -338,7 +536,10 @@ impl AmfH264Encoder {
         self.check_input_side_state(&state)
     }
 
-    fn check_input_side_state(&self, state: &SharedState) -> Result<()> {
+    fn check_input_side_state(
+        &self,
+        state: &SharedState<T, <C as AmfComponentIo>::Surface>,
+    ) -> Result<()> {
         if let Some(error) = &state.output_error {
             bail!("AMF output thread: {error}");
         }
@@ -352,7 +553,7 @@ impl AmfH264Encoder {
         Ok(())
     }
 
-    pub fn finalize(mut self) -> Result<(usize, AmfEncoderStats)> {
+    fn finalize(mut self) -> Result<(usize, AmfEncoderStats)> {
         if self.finalize_stage != FinalizeStage::Active {
             bail!("AMF encoder finalized twice");
         }
@@ -403,7 +604,7 @@ impl AmfH264Encoder {
         let started = Instant::now();
         let mut terminate_requested = false;
         while !thread.is_finished() {
-            if started.elapsed() > WORKER_JOIN_TIMEOUT {
+            if started.elapsed() > self.worker_join_timeout {
                 if terminate_requested {
                     drop(thread);
                     bail!("AMF output worker did not finish after terminate; detached worker");
@@ -420,7 +621,12 @@ impl AmfH264Encoder {
     }
 }
 
-impl Drop for AmfH264Encoder {
+impl<C, F, T> Drop for AmfEncoderCore<C, F, T>
+where
+    C: AmfComponentIo,
+    F: AmfInputContext<T, Surface = <C as AmfComponentIo>::Surface>,
+    T: Clone + Send + 'static,
+{
     fn drop(&mut self) {
         if self.finalize_stage != FinalizeStage::OutputFinalized {
             self.request_drain();
@@ -428,7 +634,7 @@ impl Drop for AmfH264Encoder {
             let _ = self.join_output_worker();
         }
         let _ = self.component.terminate();
-        let _ = self.context.terminate();
+        let _ = self.input_context.terminate();
         if self.finalize_stage != FinalizeStage::OutputFinalized {
             let _ = std::fs::remove_file(&self.path);
         }
@@ -588,27 +794,16 @@ fn set_bool(component: &AMFComponent, name: &widestring::WideCStr, value: bool) 
         .with_context(|| format!("set {}", name.to_string_lossy()))
 }
 
-fn output_loop(
-    component: AMFComponent,
-    shared: Arc<Shared>,
-    mut muxer: H264Mp4Muxer,
-) -> Result<()> {
+fn output_loop<C, W, T, S>(component: C, shared: Arc<Shared<T, S>>, mut writer: W) -> Result<()>
+where
+    C: AmfComponentIo<Surface = S>,
+    W: AmfOutputWriter,
+{
     loop {
         match component.query_output() {
             Ok(data) => {
-                let pts = data.get_pts();
-                let buffer = data
-                    .cast::<AMFBuffer>()
-                    .context("AMF output is not a buffer")?;
-                let size = buffer.get_size().max(0) as usize;
-                let native = buffer.get_native();
-                if native.is_null() || size == 0 {
-                    bail!("AMF output buffer is not host-visible");
-                }
-                let bytes = unsafe { std::slice::from_raw_parts(native.cast::<u8>(), size) };
-                muxer
-                    .write_access_unit(bytes)
-                    .context("mux AMF access unit directly into MP4")?;
+                let pts = data.pts();
+                data.write_access_unit(&mut writer)?;
                 let mut state = shared.lock();
                 state.output_frames += 1;
                 if state.pending_inputs.remove(&pts).is_none() {
@@ -622,7 +817,12 @@ fn output_loop(
                 shared.lock().output_empty_polls += 1;
                 std::thread::sleep(Duration::from_millis(1));
             }
-            Err(AMFError::Eof) => break,
+            Err(AMFError::Eof) => {
+                if !shared.lock().drain_requested {
+                    bail!("AMF QueryOutput: EOF before drain was requested");
+                }
+                break;
+            }
             Err(error) => return Err(anyhow!("AMF QueryOutput: {error:?}")),
         }
         let state = shared.lock();
@@ -630,7 +830,7 @@ fn output_loop(
             break;
         }
     }
-    muxer.finish().context("finalize direct AMF MP4 mux")?;
+    writer.finish()?;
     Ok(())
 }
 
@@ -644,3 +844,7 @@ fn variant_string(value: &AMFVariants<'_, amffi::core::interface::AMFInterface>)
         _ => "non-scalar".into(),
     }
 }
+
+#[cfg(test)]
+#[path = "amf_tests.rs"]
+mod tests;
