@@ -56,6 +56,7 @@ pub struct Alhazen {
     /// current_frame の pts が目標へ届くまで time() は None にして、確認再生の
     /// 判定がシーク前の古い位置で誤動作しないようにする。
     pending_seek: Option<PendingSeek>,
+    max_output_size: (u32, u32),
 }
 
 /// 復号済みの最新フレーム（画面が描画に使う）。
@@ -73,6 +74,9 @@ impl Default for Alhazen {
             volume: (40, false),
             speed: 1.0,
             pending_seek: None,
+            // 既定は画面の映像領域より少し広い程度に抑え、実際の物理サイズは
+            // レイアウト後に set_max_output_size で合わせる。
+            max_output_size: (1280, 720),
         }
     }
 }
@@ -82,11 +86,11 @@ impl Alhazen {
         Self::default()
     }
 
-    fn config() -> PlayerConfig {
-        // ビューサイズに縮小してから変換する（変換の帯域を大幅に減らす）。
-        // 映像領域はレイアウト上せいぜい 1280 幅なので 2 倍の余裕を見る。
+    fn config(&self) -> PlayerConfig {
+        // ビューの物理サイズに縮小してから BGRA 化する。デコード自体は入力解像度だが、
+        // 変換・readback・アプリ側のフレーム保持はこの上限に比例する。
         PlayerConfig {
-            max_output_size: Some((1920, 1080)),
+            max_output_size: Some(self.max_output_size),
             ..Default::default()
         }
     }
@@ -104,7 +108,7 @@ impl Alhazen {
             Ok(s) => s,
             Err(_) => return,
         };
-        if let Ok(p) = AzPlayer::open(src, Self::config()) {
+        if let Ok(p) = AzPlayer::open(src, self.config()) {
             self.apply_state(&p);
             self.player = Some(p);
         }
@@ -112,6 +116,25 @@ impl Alhazen {
 
     pub fn unload(&mut self) {
         self.player = None;
+    }
+
+    /// 画面に実際に並べる物理画素の上限。拡大縮小のたびに読み込み直さず、
+    /// alhazen 側の動的な変換先変更に渡す。
+    pub fn set_max_output_size(&mut self, width: u32, height: u32) {
+        // 動画プロセッサーは奇数幅・高さを拒む環境があるため、表示より最大 1px だけ
+        // 小さい偶数へ丸める。
+        let size = (width.max(2) & !1, height.max(2) & !1);
+        if self.max_output_size == size {
+            return;
+        }
+        self.max_output_size = size;
+        // 変換器の作り直しがシーク中の最初の映像を遅らせることがあるため、
+        // シーク完了までは新しい上限だけを覚えておく。
+        if self.pending_seek.is_none()
+            && let Some(p) = &self.player
+        {
+            p.set_max_output_size(Some(size));
+        }
     }
 
     pub fn loaded(&self) -> bool {
@@ -165,8 +188,16 @@ impl Alhazen {
     /// シークが未完（映像が目標に追いついていない）の間は None。
     pub fn time(&mut self) -> Option<f64> {
         let frame = self.frame()?;
+        let waiting = self.pending_seek.is_some();
         let (pending, position) = position_from_frame(self.pending_seek, frame.pts);
         self.pending_seek = pending;
+        if waiting
+            && self.pending_seek.is_none()
+            && let Some(p) = &self.player
+        {
+            // シーク中は変換器の作り直しを遅らせた出力サイズを、映像が追いついたところで反映する。
+            p.set_max_output_size(Some(self.max_output_size));
+        }
         position
     }
 
@@ -202,7 +233,10 @@ mod tests {
         };
         assert!(!pending.arrived(50.0), "シーク前の古いフレーム");
         assert!(pending.arrived(50.02), "表示フレームが進んだ");
-        assert!(pending.arrived(49.0), "後ろへのシークで表示フレームが戻った");
+        assert!(
+            pending.arrived(49.0),
+            "後ろへのシークで表示フレームが戻った"
+        );
 
         // 同じフレームの中への小さなシークでは、正しいフレームが変わらない。
         let subframe = PendingSeek {

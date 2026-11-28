@@ -449,3 +449,7 @@ decoder 側は temporal window より 20 compressed frame 先まで producer の
 - `hl-analysis` には進捗コールバックとキャンセル API がないため、GUI の進捗は経過時間表示のみで、ジョブ中断もできない。長い素材の初回解析では解析スレッドの完了を待つ
 - 拍合わせは timeMap の速度スケールで行うため、イベントを拍へ合わせる代わりにクリップ出力長が変わる。固定長を保つ配置調整は連結タイムラインの編集モデル側の拡張が必要
 - 再生中プレビュー品質の残作業（clip 境界 preroll、D3D11 共有テクスチャ、scanout を含む end-to-end sync）は前節のまま残る
+
+## 2026-11-28 再生終了後の画像保持削減
+
+再生が自然終了した時点で、3-slot playback ring・選択済み frame 追跡・retired image を、停止画面フォールバックの最新 1 枚だけ残して破棄するようにした。静止画プレビューが届いた後はそのフォールバックも破棄する。fast preview（960x540 BGRA 約 2.1MiB/枚）では retired 上限 16 枚と ring 3 枚分、論理上 35MiB 程度の CPU 画像を終了直後に手放せる。process 計測では allocator/OS の high-water と hl-render の NV12 FrameStore が支配的なため、48 秒測定の Private/WS/GPU dedicated には有意差が出なかった。2560x1440 ソースでは FrameStore 32 slot の atlas が約 200MiB で、cache_slots と compressed predecode 深さを外から調整可能にするのが次の削減候補である。AV sync は既存の軽量 boundary 例で max_abs_diff_output_frames: 0.578232、within_one_output_frame: true を維持した。再構成した 4 秒 sample では before/after とも最大約 2.47 frame で、従来からの未達が残るが変更差はなかった。

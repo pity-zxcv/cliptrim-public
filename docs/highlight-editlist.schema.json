@@ -408,7 +408,7 @@
       ]
     },
     "TimeMap": {
-      "description": "Piecewise speed curve. The authoritative mapping is its integral `T(t)`.\n\nTimes are clip-local output seconds. The first keyframe is expected at\n`t = 0`; validation reports malformed curves. Methods are nevertheless\ntotal so malformed input cannot panic rendering-adjacent callers.",
+      "description": "Piecewise speed curve. The authoritative mapping is its integral `T(t)`.\n\nKeyframe times are curve-coordinate output seconds. `outputOffset` is the\ncurve-coordinate time represented by clip-local output time zero. It is zero\nfor ordinary clips; nonzero values let a cut segment keep the original easing\ndomain exactly instead of approximating a partial nonlinear curve. Methods\nare total so malformed input cannot panic rendering-adjacent callers.",
       "type": "object",
       "properties": {
         "keyframes": {
@@ -416,6 +416,9 @@
           "items": {
             "$ref": "#/$defs/SpeedKeyframe"
           }
+        },
+        "outputOffset": {
+          "$ref": "#/$defs/RationalTime"
         }
       },
       "required": [
@@ -423,7 +426,7 @@
       ]
     },
     "SpeedKeyframe": {
-      "description": "Instantaneous source speed at an output time local to its clip.\n\n`speed` is `dT/dt`: source seconds consumed per output second. It must be\npositive, so the integrated output-time -> source-time map is monotonic.",
+      "description": "Instantaneous source speed at a curve-coordinate output time.\n\n`speed` is `dT/dt`: source seconds consumed per output second. It must be\npositive, so the integrated output-time -> source-time map is monotonic.\nClip-local output times are curve times minus the parent `outputOffset`.",
       "type": "object",
       "properties": {
         "t": {

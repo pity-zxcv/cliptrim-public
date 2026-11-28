@@ -291,6 +291,7 @@ pub struct HlAppView {
     playing: bool,
     playback_stop: Option<Arc<AtomicBool>>,
     playback_generation: u64,
+    playback_ring_generation: u64,
     playback_fast: bool,
     playback_prefetch: bool,
     playback_fps: f64,
@@ -409,6 +410,7 @@ impl HlAppView {
             playing: false,
             playback_stop: None,
             playback_generation: 0,
+            playback_ring_generation: 0,
             playback_fast: true,
             playback_prefetch: true,
             playback_fps: 0.0,
@@ -928,6 +930,12 @@ impl HlAppView {
                                 if let Some(old) = self.preview_img.replace(img) {
                                     self.retired_images.push(old);
                                 }
+                                // 停止画が用意できたら再生フォールバック用の最終フレームは
+                                // もう表示経路に無いので、CPU 側の参照と atlas entry を外す。
+                                if let Some(old) = self.player_img.take() {
+                                    self.retired_images.push(old);
+                                }
+                                self.player_img_pts = None;
                                 self.preview_key = Some(key);
                                 self.preview_error = None;
                             }
@@ -967,6 +975,11 @@ impl HlAppView {
                 }
             }
             WorkEvent::PlaybackFinished { generation, error } => {
+                // 停止操作で playback_generation が先に進んでいても、イベントが今の ring の
+                // ものなら遅れて届いた最後の frame までここで外す。試聴ループの停止もこの経路。
+                if generation == self.playback_ring_generation {
+                    self.release_playback_ring();
+                }
                 if generation == self.playback_generation {
                     self.playing = false;
                     self.playback_stop = None;
@@ -1002,6 +1015,14 @@ impl HlAppView {
         cx.notify();
     }
 
+    fn release_playback_ring(&mut self) {
+        // 停止中は先読み済みの合成画像を保持しない。最新の 1 枚だけ停止画面の
+        // フォールバックとして残し、残りは次の描画で atlas から外す。
+        let keep = self.player_img.clone();
+        self.retired_images
+            .extend(self.playback_ring.drain_all_except(keep.as_ref()));
+    }
+
     fn start_playback_session(
         &mut self,
         edit_json: String,
@@ -1031,6 +1052,7 @@ impl HlAppView {
         self.playback_skipped_frames = 0;
         self.playback_audition = audition;
         self.playback_ring = Arc::new(PlaybackFrameRing::new());
+        self.playback_ring_generation = generation;
         reset_present_sync_log();
         let ring = self.playback_ring.clone();
         let tx = self.wake_tx.clone();
@@ -1060,6 +1082,7 @@ impl HlAppView {
         if let Some(stop) = self.playback_stop.take() {
             stop.store(true, Ordering::Relaxed);
         }
+        self.release_playback_ring();
     }
 
     fn toggle_play(&mut self) {
@@ -1679,7 +1702,8 @@ impl HlAppView {
             .iter()
             .enumerate()
             .find_map(|(i, k)| {
-                let kx = (k.t.seconds() / duration) as f32 * w;
+                let local_t = clip.time_map.output_time_for_curve(k.t.seconds());
+                let kx = (local_t / duration) as f32 * w;
                 let ky = ui::speed_to_y(k.speed, h);
                 ((x - kx).hypot(y - ky) <= 9.0).then_some(i)
             })

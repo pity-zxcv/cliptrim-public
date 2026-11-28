@@ -77,6 +77,14 @@ impl Player {
         self.sim_at = now;
     }
 
+    /// 映像を実際に描く物理画素に合わせて変換後サイズの上限を変える。
+    /// mpv 経路ではウィンドウ側が描画時に縮小するため何もしない。
+    pub fn set_output_size(&mut self, width: u32, height: u32) {
+        if self.use_alhazen {
+            self.alhazen.set_max_output_size(width, height);
+        }
+    }
+
     /// 実ファイルを映している（画面はプレースホルダーを描かない）。
     pub fn is_active(&self) -> bool {
         if self.disabled {

@@ -3,20 +3,23 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use hl_render::synthetic::write_synthetic_av_video;
+use hl_render::synthetic::{write_synthetic_av_video, write_synthetic_video_with_offset};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::time::timeout;
 
 fn workspace() -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("hl-mcp-it-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = std::env::temp_dir().join(format!(
+        "hl-mcp-it-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
     std::fs::create_dir_all(&dir).unwrap();
     dir
 }
 
-fn editlist(video_path: &Path) -> Value {
+fn editlist_with_path(video_path: &str) -> Value {
     json!({
         "schemaVersion": 1,
         "project": {
@@ -24,7 +27,7 @@ fn editlist(video_path: &Path) -> Value {
             "audioPolicy": "mute"
         },
         "sources": [{
-            "id": "src", "path": video_path.to_string_lossy(), "fps": 30.0, "width": 320, "height": 192,
+            "id": "src", "path": video_path, "fps": 30.0, "width": 320, "height": 192,
             "duration": {"value": 2, "rate": 1}, "colorSpace": "bt709Limited", "sourceType": "replayPov"
         }],
         "tracks": [{"id": "v", "kind": "video", "clips": [{
@@ -35,6 +38,12 @@ fn editlist(video_path: &Path) -> Value {
         }]}]
     })
 }
+
+fn editlist(video_path: &Path) -> Value {
+    editlist_with_path(&video_path.to_string_lossy())
+}
+
+static GPU_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 struct McpChild {
     child: Child,
@@ -111,6 +120,7 @@ impl McpChild {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stdio_server_runs_required_tool_flow() -> Result<()> {
+    let _gpu_guard = GPU_TEST_LOCK.lock().await;
     let workspace = workspace();
     let video = workspace.join("synthetic.mp4");
     write_synthetic_av_video(&video, 320, 192, 30, 60)?;
@@ -229,6 +239,113 @@ async fn stdio_server_runs_required_tool_flow() -> Result<()> {
     assert!(Path::new(frames["frames"][0].as_str().unwrap()).exists());
 
     let _ = std::fs::remove_file(&outside_editlist);
+    mcp.child.kill().await.ok();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn proxy_segment_rebases_media_paths_and_preserves_existing_artifacts() -> Result<()> {
+    let _gpu_guard = GPU_TEST_LOCK.lock().await;
+    let workspace = workspace();
+    let project = workspace.join("project");
+    let renders = workspace.join("renders");
+    std::fs::create_dir_all(project.join("media"))?;
+    std::fs::create_dir_all(renders.join("media"))?;
+
+    let correct_video = project.join("media").join("same.mp4");
+    let decoy_video = renders.join("media").join("same.mp4");
+    write_synthetic_video_with_offset(&correct_video, 320, 192, 30, 60, 0)?;
+    write_synthetic_video_with_offset(&decoy_video, 320, 192, 30, 60, 100)?;
+    assert_ne!(
+        std::fs::read(&correct_video)?,
+        std::fs::read(&decoy_video)?,
+        "test needs distinct same-name videos"
+    );
+
+    let editlist_path = project.join("editlist.json");
+    let edit = editlist_with_path("media/same.mp4");
+    std::fs::write(&editlist_path, serde_json::to_string_pretty(&edit)?)?;
+    let original_editlist_bytes = std::fs::read(&editlist_path)?;
+
+    let requested_output = renders.join("proxy.mp4");
+    let existing_mp4 = b"existing mp4 bytes".to_vec();
+    std::fs::write(&requested_output, &existing_mp4)?;
+    let stale_segment = renders.join("proxy.segment.editlist.json");
+    let existing_segment = b"existing segment json bytes".to_vec();
+    std::fs::write(&stale_segment, &existing_segment)?;
+
+    let mut mcp = McpChild::spawn(&workspace).await?;
+    mcp.request(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "hl-mcp-artifact-test", "version": "0.1"}
+        }),
+    )
+    .await?;
+    mcp.notify("notifications/initialized").await?;
+
+    let rendered = mcp
+        .call_tool(
+            "render_proxy_segment",
+            json!({
+                "editlistPath": "project/editlist.json",
+                "start": 0.0,
+                "end": 0.6,
+                "width": 320,
+                "height": 192,
+                "fps": 10.0,
+                "outputPath": "renders/proxy.mp4"
+            }),
+        )
+        .await?;
+    assert_eq!(rendered["rendered"], true, "{rendered}");
+    let transaction_id = rendered["transactionId"].as_str().unwrap();
+    let output_path = PathBuf::from(rendered["outputPath"].as_str().unwrap());
+    let segment_path = PathBuf::from(rendered["segmentEditlistPath"].as_str().unwrap());
+    assert_ne!(output_path, requested_output);
+    assert_ne!(segment_path, stale_segment);
+    assert!(
+        output_path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .contains(transaction_id),
+        "output is not job-specific: {}",
+        output_path.display()
+    );
+    assert!(
+        segment_path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .contains(transaction_id),
+        "segment EditList is not job-specific: {}",
+        segment_path.display()
+    );
+    assert!(output_path.exists());
+    assert!(segment_path.exists());
+    assert_eq!(std::fs::read(&requested_output)?, existing_mp4);
+    assert_eq!(std::fs::read(&stale_segment)?, existing_segment);
+    assert_eq!(std::fs::read(&editlist_path)?, original_editlist_bytes);
+
+    let segment_json: Value = serde_json::from_slice(&std::fs::read(&segment_path)?)?;
+    let rebased_source = segment_json["sources"][0]["path"]
+        .as_str()
+        .expect("segment source path");
+    assert!(
+        !PathBuf::from(rebased_source).is_absolute(),
+        "rebased source should stay relative inside the workspace: {rebased_source}"
+    );
+    let resolved = segment_path
+        .parent()
+        .unwrap()
+        .join(rebased_source)
+        .canonicalize()?;
+    assert_eq!(resolved, correct_video.canonicalize()?);
+    assert_ne!(resolved, decoy_video.canonicalize()?);
+
     mcp.child.kill().await.ok();
     Ok(())
 }

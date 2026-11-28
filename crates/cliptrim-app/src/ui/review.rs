@@ -863,6 +863,9 @@ impl AppView {
                     h: ((y + h) * scale).floor() as i32 - (y * scale).ceil() as i32,
                 };
                 entity.update(cx, |this, _| {
+                    if phys.w > 0 && phys.h > 0 {
+                        this.player.set_output_size(phys.w as u32, phys.h as u32);
+                    }
                     this.player.place(Some(Placement {
                         rect: phys,
                         radius: (16.0 * scale).round() as i32,

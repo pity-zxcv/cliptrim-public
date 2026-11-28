@@ -8,7 +8,9 @@ use hl_analysis::{
     AnalysisDocument, AnalyzeOptions, analyze_media, extract_video_frames, write_contact_sheet,
     write_rgb_png,
 };
-use hl_editlist::{EditList, Effect, RationalRate, RationalTime, validate_editlist};
+use hl_editlist::{
+    EditList, Effect, RationalRate, RationalTime, rebase_editlist_paths, validate_editlist,
+};
 use hl_render::input::VideoInput;
 use hl_render::render::{RenderOptions, render_editlist};
 use rmcp::handler::server::wrapper::{Json, Parameters};
@@ -194,6 +196,22 @@ fn rational_seconds(seconds: f64) -> RationalTime {
     RationalTime::new((seconds * 1_000_000.0).round() as i64, 1_000_000)
 }
 
+fn job_artifact_paths(requested_output: &Path, transaction_id: &str) -> (PathBuf, PathBuf) {
+    let parent = requested_output.parent().unwrap_or_else(|| Path::new("."));
+    let stem = requested_output
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("proxy");
+    let extension = requested_output
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .filter(|extension| !extension.is_empty())
+        .unwrap_or("mp4");
+    let output = parent.join(format!("{stem}-{transaction_id}.{extension}"));
+    let segment = parent.join(format!("{stem}-{transaction_id}.segment.editlist.json"));
+    (output, segment)
+}
+
 fn segment_editlist(edit: &EditList, start: f64, end: f64) -> Result<EditList> {
     if !(start.is_finite() && end.is_finite() && start >= 0.0 && end > start) {
         bail!("invalid segment range");
@@ -223,20 +241,10 @@ fn segment_editlist(edit: &EditList, start: f64, end: f64) -> Result<EditList> {
             rational_seconds(clip.source_range.start.seconds() + consumed_start);
         next.source_range.duration =
             rational_seconds((consumed_end - consumed_start).max(1.0 / 240.0));
-        let mut keys = vec![hl_editlist::SpeedKeyframe {
-            t: RationalTime::ZERO,
-            speed: clip.time_map.speed_at(local_start),
-            ease: hl_editlist::Ease::Linear,
-        }];
-        for key in &clip.time_map.keyframes {
-            let t = key.t.seconds();
-            if t > local_start + 1e-9 && t < local_end - 1e-9 {
-                let mut shifted = *key;
-                shifted.t = rational_seconds(t - local_start);
-                keys.push(shifted);
-            }
-        }
-        next.time_map.keyframes = keys;
+        next.time_map = clip
+            .time_map
+            .cut(local_start, local_end)
+            .ok_or_else(|| anyhow!("invalid timeMap segment"))?;
         next.effects = clip
             .effects
             .iter()
@@ -738,19 +746,26 @@ impl HlMcpServer {
                 None,
             ));
         }
-        let output = match &input.output_path {
+        let requested_output = match &input.output_path {
             Some(path) => self.write_path(path).map_err(err)?,
-            None => self
-                .write_path(&format!("renders/proxy-{transaction_id}.mp4"))
-                .map_err(err)?,
+            None => self.write_path("renders/proxy.mp4").map_err(err)?,
         };
+        let (output, segment_path) = job_artifact_paths(&requested_output, &transaction_id);
+        if output.exists() || segment_path.exists() {
+            return Err(McpError::internal_error(
+                "job artifact collision; refusing to overwrite existing files",
+                None,
+            ));
+        }
         if let Some(parent) = output.parent() {
             std::fs::create_dir_all(parent).map_err(|e| err(e.into()))?;
         }
         let mut segment = segment_editlist(&edit, input.start, input.end).map_err(err)?;
         segment.project.output.bitrate = segment.project.output.bitrate.min(4_000_000);
+        let original_base = editlist_path.parent().unwrap_or_else(|| Path::new("."));
+        let segment_base = segment_path.parent().unwrap_or_else(|| Path::new("."));
+        rebase_editlist_paths(&mut segment, original_base, segment_base);
         let proxy_fps = RationalRate::new((fps * 1000.0).round() as u32, 1000);
-        let segment_path = output.with_extension("segment.editlist.json");
         atomic_json::write(&segment_path, &segment).map_err(|e| err(e.into()))?;
         let report = render_editlist(
             &segment_path,
@@ -769,7 +784,7 @@ impl HlMcpServer {
             "render_proxy_segment",
             json!({"editlistPath": input.editlist_path, "start": input.start, "end": input.end}),
             &hash,
-            json!({"width": width, "height": height, "fps": fps, "outputPath": output.to_string_lossy()}),
+            json!({"width": width, "height": height, "fps": fps, "requestedOutputPath": requested_output.to_string_lossy(), "outputPath": output.to_string_lossy(), "segmentEditlistPath": segment_path.to_string_lossy()}),
             validation_json(&validation),
         )
         .map_err(err)?;
@@ -814,6 +829,118 @@ pub async fn serve_stdio(workspace: impl AsRef<Path>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn edit_with_speed_curve(ease: hl_editlist::Ease) -> EditList {
+        serde_json::from_value(serde_json::json!({
+            "schemaVersion": 1,
+            "project": {
+                "output": {
+                    "width": 1920,
+                    "height": 1080,
+                    "fps": { "num": 60, "den": 1 },
+                    "codec": "h264",
+                    "bitrate": 12_000_000
+                },
+                "audioPolicy": "mute"
+            },
+            "sources": [{
+                "id": "s1",
+                "path": "source.mp4",
+                "fps": 60.0,
+                "width": 1920,
+                "height": 1080,
+                "duration": { "value": 20, "rate": 1 },
+                "colorSpace": "bt709Limited",
+                "sourceType": "replayPov"
+            }],
+            "tracks": [{
+                "id": "v1",
+                "kind": "video",
+                "clips": [{
+                    "id": "c1",
+                    "sourceId": "s1",
+                    "sourceRange": {
+                        "start": { "value": 10, "rate": 1 },
+                        "duration": { "value": 6, "rate": 1 }
+                    },
+                    "timeMap": {
+                        "keyframes": [
+                            { "t": { "value": 0, "rate": 1 }, "speed": 1.0, "ease": ease },
+                            { "t": { "value": 2, "rate": 1 }, "speed": 3.0, "ease": "linear" }
+                        ]
+                    },
+                    "frameSynthesis": { "mode": "nearest" }
+                }]
+            }]
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn proxy_segment_preserves_speed_curve_frame_by_frame_for_every_ease() {
+        for ease in [
+            hl_editlist::Ease::Hold,
+            hl_editlist::Ease::Linear,
+            hl_editlist::Ease::Smooth,
+            hl_editlist::Ease::EaseIn,
+            hl_editlist::Ease::EaseOut,
+        ] {
+            let edit = edit_with_speed_curve(ease);
+            let start = 0.5;
+            let end = 1.5;
+            let segment = segment_editlist(&edit, start, end).expect("segment");
+            let original = &edit.tracks[0].clips[0];
+            let cut = &segment.tracks[0].clips[0];
+            assert!(cut.time_map.output_offset.seconds() > 0.0, "{ease:?}");
+            for frame in 0..=60 {
+                let local = frame as f64 / 60.0;
+                let expected = original.source_range.start.seconds()
+                    + original.time_map.map_output_time(start + local);
+                let actual = cut.source_range.start.seconds() + cut.time_map.map_output_time(local);
+                assert!(
+                    (actual - expected).abs() < 2e-6,
+                    "{ease:?}: source time differs at frame {frame}: {actual} != {expected}"
+                );
+                assert!(
+                    (cut.time_map.speed_at(local) - original.time_map.speed_at(start + local))
+                        .abs()
+                        < 2e-6,
+                    "{ease:?}: speed differs at frame {frame}"
+                );
+            }
+            let consumed = cut.source_range.duration.seconds();
+            assert!(
+                (cut.time_map.output_duration_for_source_duration(consumed) - (end - start)).abs()
+                    < 5e-6,
+                "{ease:?}: segment output length differs"
+            );
+            assert!(
+                validate_editlist(&segment).errors.is_empty(),
+                "{ease:?}: segment validation failed"
+            );
+        }
+    }
+
+    #[test]
+    fn job_artifact_paths_are_transaction_specific() {
+        let requested = Path::new("renders").join("proxy.mp4");
+        let (output, segment) = job_artifact_paths(&requested, "transaction-1");
+        assert_eq!(output, Path::new("renders").join("proxy-transaction-1.mp4"));
+        assert_eq!(
+            segment,
+            Path::new("renders").join("proxy-transaction-1.segment.editlist.json")
+        );
+        assert_ne!(output, requested);
+        assert_ne!(segment, requested.with_extension("segment.editlist.json"));
+
+        let collision_shape = Path::new("project").join("edit");
+        let (_, collision_safe_segment) = job_artifact_paths(&collision_shape, "transaction-1");
+        assert_ne!(
+            collision_safe_segment,
+            Path::new("project").join("edit.segment.editlist.json"),
+            "a source EditList with the old byproduct name must not be overwritten"
+        );
+    }
 
     #[test]
     fn beat_event_alignment_uses_timemap_output_time_with_speed_changes() {

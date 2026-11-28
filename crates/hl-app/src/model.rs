@@ -625,8 +625,8 @@ impl EditorModel {
         true
     }
 
-    /// 再生位置でクリップを 2 つに分ける。timeMap の分割点速度は連続だが、
-    /// 分割点が easing 区間の途中にあるときの残り区間のカーブ形状は近似になる。
+    /// 再生位置でクリップを 2 つに分ける。timeMap は hl-editlist の共通分割を使い、
+    /// easing 区間の途中でも速度と積分済み写像を保つ。
     pub fn split_clip_at(&mut self, timeline_time: f64) -> Option<usize> {
         let (index, _, local, duration) = self.clip_at_time(timeline_time)?;
         if local <= 0.01 || local >= duration - 0.01 {
@@ -647,7 +647,7 @@ impl EditorModel {
         if consumed <= 0.0 || consumed >= source_duration {
             return None;
         }
-        let (first_map, second_map) = split_timemap(&clip.time_map, local_output);
+        let (first_map, second_map) = clip.time_map.split_at(local_output)?;
         let second_id = format!("clip-{}", self.next_clip);
         self.next_clip += 1;
         let mut second = clip.clone();
@@ -682,9 +682,10 @@ impl EditorModel {
         let clip = self.video_clips_mut().get_mut(clip_index)?;
         let duration = Self::clip_output_duration(clip);
         let t = t.clamp(0.0, duration);
+        let curve_t = clip.time_map.curve_time_for_output(t);
         let speed = speed.clamp(MIN_SPEED, MAX_SPEED);
         let key = SpeedKeyframe {
-            t: rational(t),
+            t: rational(curve_t),
             speed,
             ease: Ease::Linear,
         };
@@ -692,16 +693,16 @@ impl EditorModel {
             .time_map
             .keyframes
             .iter()
-            .position(|k| (k.t.seconds() - t).abs() < 0.005)
+            .position(|k| (k.t.seconds() - curve_t).abs() < 0.005)
             .or_else(|| {
                 let pos = clip
                     .time_map
                     .keyframes
-                    .partition_point(|k| k.t.seconds() < t);
+                    .partition_point(|k| k.t.seconds() < curve_t);
                 Some(pos)
             })?;
         if pos < clip.time_map.keyframes.len()
-            && (clip.time_map.keyframes[pos].t.seconds() - t).abs() < 0.005
+            && (clip.time_map.keyframes[pos].t.seconds() - curve_t).abs() < 0.005
         {
             clip.time_map.keyframes[pos].speed = speed;
         } else {
@@ -738,12 +739,13 @@ impl EditorModel {
         sort_time_keys(&mut clip.time_map);
         let duration = Self::clip_output_duration(clip);
         let mut t = t.clamp(0.0, duration);
-        if key_index == 0 {
+        if key_index == 0 && clip.time_map.output_offset.is_zero() {
             t = 0.0;
         } else {
             t = t.max(0.005);
         }
-        clip.time_map.keyframes[key_index].t = rational(t);
+        let curve_t = clip.time_map.curve_time_for_output(t);
+        clip.time_map.keyframes[key_index].t = rational(curve_t);
         clip.time_map.keyframes[key_index].speed = speed.clamp(MIN_SPEED, MAX_SPEED);
         sort_time_keys(&mut clip.time_map);
         self.mark_dirty();
@@ -1803,46 +1805,11 @@ fn sort_time_keys(map: &mut TimeMap) {
 }
 
 fn clip_index_key_pos(clip: &Clip, t: f64) -> Option<usize> {
+    let curve_t = clip.time_map.curve_time_for_output(t);
     clip.time_map
         .keyframes
         .iter()
-        .position(|k| (k.t.seconds() - t).abs() < 0.006)
-}
-
-fn split_timemap(map: &TimeMap, split: f64) -> (TimeMap, TimeMap) {
-    let mut keys = map.keyframes.clone();
-    keys.sort_by(|a, b| a.t.seconds().total_cmp(&b.t.seconds()));
-    let split_speed = map.speed_at(split);
-    let mut first = Vec::new();
-    for key in keys.iter().filter(|k| k.t.seconds() < split - 1e-7) {
-        first.push(*key);
-    }
-    if first.is_empty() {
-        first.push(SpeedKeyframe {
-            t: RationalTime::ZERO,
-            speed: split_speed,
-            ease: Ease::Linear,
-        });
-    }
-    first.push(SpeedKeyframe {
-        t: rational(split),
-        speed: split_speed,
-        ease: Ease::Linear,
-    });
-
-    let mut second = vec![SpeedKeyframe {
-        t: RationalTime::ZERO,
-        speed: split_speed,
-        ease: Ease::Linear,
-    }];
-    for key in keys.iter().filter(|k| k.t.seconds() > split + 1e-7) {
-        second.push(SpeedKeyframe {
-            t: rational(key.t.seconds() - split),
-            speed: key.speed,
-            ease: key.ease,
-        });
-    }
-    (TimeMap { keyframes: first }, TimeMap { keyframes: second })
+        .position(|k| (k.t.seconds() - curve_t).abs() < 0.006)
 }
 
 fn next_number<'a>(ids: impl Iterator<Item = &'a str>, prefix: &str) -> u32 {
