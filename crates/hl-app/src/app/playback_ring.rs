@@ -137,6 +137,18 @@ impl PlaybackFrameRing {
         self.inner.lock().ok()?.audio_clock
     }
 
+    /// ループの先頭へ戻るときに、末尾側の完成画と旧い選択記録を外す。
+    /// 同じ output frame 番号が次の周で再度使われるため、選択済み集合もここで切る。
+    pub(crate) fn reset_for_loop(&self) {
+        if let Ok(mut inner) = self.inner.lock() {
+            while let Some(evicted) = inner.frames.pop_front() {
+                retire_evicted(&mut inner, evicted);
+            }
+            inner.selected_frames.clear();
+            inner.audio_clock = None;
+        }
+    }
+
     pub(crate) fn start_clock(&self, start_time: f64, start_qpc_nanos: u128) {
         if let Ok(mut inner) = self.inner.lock() {
             inner.clock_start_time = start_time;

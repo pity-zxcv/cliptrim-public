@@ -379,3 +379,12 @@ first paint は同条件でも 150–650 ms に散る run があった。hl-app 
 - preflight の出力衝突は引き続き開始不可の Error で、表示は「既存ファイルがあります・上書きはできません」にそろえた。事前に既存ファイルがある場合は書き出しを始めず、開始後に別プロセスが先に確定した競合だけ no-overwrite commit が失敗として検出する
 
 統合後の検証: 最新 `tools/rust-check.ps1`（mutex と `Sync-SharedTargetCheckout` 入り）を完走し、末尾は `OK: build / clippy / fmt / deslop / test all passed`。`render_typed_paths` は typed/file 出力一致に加えて、旧来の予測可能な temp path が触られず job 固有ディレクトリが残らないことを確認した。
+
+## 2026-11-28: キル候補レビューと一枠試聴（hl-s1）
+
+- キル候補に `未確認 / 確認済み / 保留 / 却下` を追加し、解析キャッシュ本体ではなく `analysis-*.user.json` sidecar に fail-open で保存する。却下候補は既定で一覧から隠し、「却下も表示」で確認できる。
+- 候補選択で、前 3.0 秒・後 2.0 秒（stepper で変更可）だけを合成済みプレビューとしてループ試聴する。未配置候補は末尾へ仮クリップを足した一時 EditList、配置済み候補は現在の編集を使い、試聴用 EditList では `audioPolicy: keep` にして素材音声も確認する。
+- 「クリップを作る」「ここに impact」は試聴中の候補から直接実行でき、成功時に候補を確認済みへ記録する。近い候補は 5 秒以内の切れ目でクラスタ化し、先頭の前余白から末尾の後余白までを 1 クリップにできる。再生位置を手動キル候補として同じ一覧へ追加できる。
+- 実アプリ証拠: `%LOCALAPPDATA%\ClipTrim-dev-artifacts\hl-s1-review\analysis-review.png`（`evidence-editlist.json`、cache 付き 20 件の候補一覧。状態・配置が文字で見える）。
+- 回帰試験: `hl-app` 単体 20 件と `model_tests` 19 件を含む workspace test が通過。追加した試験は、出力時刻→素材時刻、結合クリップ範囲、未配置/配置済み試聴 EditList、5 秒クラスタ、状態遷移、sidecar 保存/破損 fail-open を覆う。
+- 検証: `powershell -File tools/rust-check.ps1` が build / clippy / fmt / deslop / test まで完走し、`OK: build / clippy / fmt / deslop / test all passed` で終了した。

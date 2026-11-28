@@ -19,6 +19,7 @@ pub(crate) struct PlaybackWorkerParams {
     pub(crate) edit_json: String,
     pub(crate) base: PathBuf,
     pub(crate) start_time: f64,
+    pub(crate) loop_range: Option<(f64, f64)>,
     pub(crate) quality: PlaybackPreviewQuality,
     pub(crate) prefetch: bool,
     pub(crate) generation: u64,
@@ -166,6 +167,7 @@ pub(crate) fn run_playback_worker(params: &PlaybackWorkerParams) -> anyhow::Resu
         edit_json,
         base,
         start_time,
+        loop_range,
         quality,
         prefetch,
         generation,
@@ -176,6 +178,7 @@ pub(crate) fn run_playback_worker(params: &PlaybackWorkerParams) -> anyhow::Resu
         av_sync_log_path,
     } = params;
     let start_time = *start_time;
+    let loop_range = *loop_range;
     let quality = *quality;
     let prefetch = *prefetch;
     let generation = *generation;
@@ -206,6 +209,7 @@ pub(crate) fn run_playback_worker(params: &PlaybackWorkerParams) -> anyhow::Resu
     renderer.seek_output_frame(start_frame);
 
     let mut audio_player = None;
+    let mut audio_timeline = None;
     let mut audio_launch_attempted = false;
     let mut audio_startup_seconds = None;
     let mut audio_mix_wait_seconds = 0.0;
@@ -254,11 +258,10 @@ pub(crate) fn run_playback_worker(params: &PlaybackWorkerParams) -> anyhow::Resu
                     Ok(Some(timeline)) => {
                         audio_mix_wait_seconds = sync_started.elapsed().as_secs_f64();
                         let device_started = Instant::now();
-                        match PreviewAudioPlayer::start(
-                            Arc::new(timeline),
-                            start_time,
-                            sync_control.clone(),
-                        ) {
+                        let timeline = Arc::new(timeline);
+                        audio_timeline = Some(timeline.clone());
+                        match PreviewAudioPlayer::start(timeline, start_time, sync_control.clone())
+                        {
                             Ok(player) => {
                                 let callback_deadline = Instant::now() + Duration::from_secs(2);
                                 while player.playback_timing().is_none()
@@ -330,7 +333,7 @@ pub(crate) fn run_playback_worker(params: &PlaybackWorkerParams) -> anyhow::Resu
         audio_sync_priming_seconds = sync_started.elapsed().as_secs_f64();
     }
     let playback_start_seconds = worker_started.elapsed().as_secs_f64();
-    let started = Instant::now();
+    let mut started = Instant::now();
     let start_qpc_nanos = crate::qpc::ticks_to_nanos(crate::qpc::now_ticks());
     let clock_start_output_time = start_frame as f64 / fps;
     ring.start_clock(clock_start_output_time, start_qpc_nanos);
@@ -352,8 +355,10 @@ pub(crate) fn run_playback_worker(params: &PlaybackWorkerParams) -> anyhow::Resu
                     match result {
                         Ok(Some(timeline)) => {
                             let position = start_time + started.elapsed().as_secs_f64();
+                            let timeline = Arc::new(timeline);
+                            audio_timeline = Some(timeline.clone());
                             match PreviewAudioPlayer::start(
-                                Arc::new(timeline),
+                                timeline,
                                 position,
                                 sync_control.clone(),
                             ) {
@@ -409,7 +414,57 @@ pub(crate) fn run_playback_worker(params: &PlaybackWorkerParams) -> anyhow::Resu
         }
         let elapsed = started.elapsed().as_secs_f64();
         let target = start_frame + (elapsed * fps + 0.5).floor() as usize;
-        if target >= total_frames {
+        if let Some((loop_start, loop_end)) = loop_range {
+            let loop_start_frame = ((loop_start * fps).round() as usize).min(total_frames - 1);
+            let loop_end_frame =
+                ((loop_end * fps).round() as usize).clamp(loop_start_frame + 1, total_frames);
+            if target >= loop_end_frame {
+                renderer.seek_output_frame(loop_start_frame);
+                ring.reset_for_loop();
+                for _ in 0..prime_count {
+                    if stop.load(Ordering::Relaxed) {
+                        return Ok(());
+                    }
+                    let Some(frame) = renderer.render_next()? else {
+                        break;
+                    };
+                    if !insert_playback_frame(
+                        frame,
+                        fps,
+                        skipped_frames,
+                        &mut produced_times,
+                        generation,
+                        ring,
+                        tx,
+                    ) {
+                        return Ok(());
+                    }
+                }
+                if let Some(timeline) = audio_timeline.clone() {
+                    drop(audio_player.take());
+                    match PreviewAudioPlayer::start(timeline, loop_start, sync_control.clone()) {
+                        Ok(player) => {
+                            if let Some(anchor) = player.clock_anchor() {
+                                ring.set_audio_clock(anchor);
+                            }
+                            audio_player = Some(player);
+                        }
+                        Err(error) => {
+                            let _ = tx.send_blocking(WorkEvent::PlaybackAudio {
+                                generation,
+                                result: Err(error),
+                            });
+                        }
+                    }
+                }
+                started = Instant::now();
+                ring.start_clock(
+                    loop_start,
+                    crate::qpc::ticks_to_nanos(crate::qpc::now_ticks()),
+                );
+                continue;
+            }
+        } else if target >= total_frames {
             break;
         }
         let playback_position = clock_start_output_time + elapsed;

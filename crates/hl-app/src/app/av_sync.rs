@@ -296,6 +296,7 @@ pub fn measure_preview_av_sync(root: &Path) -> anyhow::Result<String> {
         edit_json,
         base: root.to_path_buf(),
         start_time: 0.0,
+        loop_range: None,
         quality: PlaybackPreviewQuality::fast(),
         prefetch: false,
         generation: 1,
