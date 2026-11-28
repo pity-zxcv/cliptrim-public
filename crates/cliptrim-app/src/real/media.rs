@@ -44,7 +44,7 @@ const NOTIFY_DEBOUNCE: Duration = Duration::from_millis(500);
 /// 画像キャッシュ全体の上限。現行と直近は退避しない。
 const IMAGE_CACHE_LIMIT_BYTES: usize = 32 * 1024 * 1024;
 /// パケット索引キャッシュ全体の推定バイト上限。現行と直近は退避しない。
-const INDEX_CACHE_LIMIT_BYTES: usize = 96 * 1024 * 1024;
+const INDEX_CACHE_LIMIT_BYTES: usize = 32 * 1024 * 1024;
 /// 1 回の背景 pass で優先して埋める行数（ウィンドウに見える行数の上限寄り）。
 const VISIBLE_ROW_BUDGET: usize = 12;
 /// 未処理の行が残っている間の背景 pass 間隔。
@@ -1330,12 +1330,42 @@ fn fill_row(s: &Arc<Shared>, l: &Listed, changed: &mut usize) {
     }
 }
 
+fn entry_needs_row_work(entry: Option<&super::MediaEntry>, key: (i64, i64)) -> bool {
+    let Some(entry) = entry.filter(|entry| entry.key == key) else {
+        return true;
+    };
+    (entry.probe.is_none() && !entry.probe_failed)
+        || (entry.probe.is_some() && !entry.row_thumb_tried)
+}
+
+fn row_needs_work_cached(s: &Arc<Shared>, l: &Listed) -> bool {
+    let key = (l.size, l.last_write.utc_ticks());
+    let st = s.st.lock().unwrap();
+    entry_needs_row_work(st.media.get(&l.path), key)
+}
+
 fn row_work_remaining(s: &Arc<Shared>, listing: &[Listed]) -> bool {
+    let st = s.st.lock().unwrap();
     listing.iter().filter(|l| !l.is_writing).any(|l| {
-        s.with_media(&l.path, |m| {
-            (m.probe.is_none() && !m.probe_failed) || (m.probe.is_some() && !m.row_thumb_tried)
-        })
+        let key = (l.size, l.last_write.utc_ticks());
+        entry_needs_row_work(st.media.get(&l.path), key)
     })
+}
+
+fn background_work_indices(
+    listing: &[Listed],
+    current: Option<&Path>,
+    mut needs_work: impl FnMut(&Listed) -> bool,
+) -> Vec<usize> {
+    background_order(listing, current)
+        .into_iter()
+        .filter(|index| {
+            listing
+                .get(*index)
+                .is_some_and(|l| !l.is_writing && needs_work(l))
+        })
+        .take(VISIBLE_ROW_BUDGET)
+        .collect()
 }
 
 /// 一覧の長さ（probe）と行のサムネイルを埋め、次の録画の提案を先回りする。
@@ -1345,20 +1375,14 @@ fn background_pass(s: &Arc<Shared>) -> bool {
         let st = s.st.lock().unwrap();
         (st.listing.clone(), st.current.clone())
     };
-    let order = background_order(&listing, current.as_deref());
+    let work = background_work_indices(&listing, current.as_deref(), |l| {
+        row_needs_work_cached(s, l)
+    });
     let mut changed = 0usize;
-    let mut processed = 0usize;
-    for index in order {
-        if processed >= VISIBLE_ROW_BUDGET {
-            break;
-        }
+    for index in work {
         let Some(l) = listing.get(index) else {
             continue;
         };
-        if l.is_writing {
-            continue;
-        }
-        processed += 1;
         if s.shutdown.load(std::sync::atomic::Ordering::SeqCst) {
             return false;
         }
@@ -1597,6 +1621,45 @@ mod tests {
                 .iter()
                 .all(|index| rows[*index].is_writing || *index != 8)
         );
+    }
+
+    #[test]
+    fn completed_priority_rows_do_not_starve_later_row_work() {
+        let listed = |index: usize| Listed {
+            path: PathBuf::from(format!("r{index}.mp4")),
+            file_name: format!("r{index}.mp4"),
+            size: 1,
+            last_write: cliptrim_core::Timestamp::from_system_time(SystemTime::UNIX_EPOCH),
+            is_writing: false,
+        };
+        let rows: Vec<Listed> = (0..20).map(listed).collect();
+        let current = rows[7].path.clone();
+        let work = background_work_indices(&rows, Some(&current), |l| l.path == rows[18].path);
+        assert_eq!(work, vec![18]);
+    }
+
+    #[test]
+    fn row_work_remaining_uses_cached_listing_key() {
+        let dir = TestDir::new("row-work-cache");
+        let s = shared_for_test(&dir.0, default_index_builder());
+        let path = dir.0.join("missing.mp4");
+        let row = Listed {
+            path: path.clone(),
+            file_name: "missing.mp4".into(),
+            size: 123,
+            last_write: cliptrim_core::Timestamp::from_system_time(SystemTime::UNIX_EPOCH),
+            is_writing: false,
+        };
+        let key = (row.size, row.last_write.utc_ticks());
+        s.st.lock().unwrap().media.insert(
+            path,
+            MediaEntry {
+                key,
+                probe_failed: true,
+                ..Default::default()
+            },
+        );
+        assert!(!row_work_remaining(&s, std::slice::from_ref(&row)));
     }
 
     fn packet_index_for_test(packets: usize) -> PacketIndex {
