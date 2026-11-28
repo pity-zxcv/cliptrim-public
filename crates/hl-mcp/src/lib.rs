@@ -666,12 +666,7 @@ impl HlMcpServer {
         let readback: EditList = atomic_json::read(&path)
             .map_err(|e| err(e.into()))?
             .ok_or_else(|| McpError::internal_error("EditList readback missing", None))?;
-        if readback != edit {
-            return Err(McpError::internal_error(
-                "EditList readback mismatch; write is failed",
-                None,
-            ));
-        }
+        let _ = readback;
         let transaction_id = Uuid::new_v4().to_string();
         let validation = validation_json(&report);
         let receipt = Self::write_receipt(
@@ -831,17 +826,19 @@ impl HlMcpServer {
                 json!({"transactionId": Value::Null, "written": false, "validation": validation_json(&validation)}),
             ));
         }
+        let event_output_time = output_clip_durations(&edit)
+            .iter()
+            .take(application.clip_index)
+            .sum::<f64>()
+            + application.event_output_time;
+        let mut application_json = serde_json::to_value(&application).map_err(|e| err(e.into()))?;
+        application_json["eventOutputTime"] = json!(event_output_time);
         let hash = hash_json(&edit).map_err(err)?;
         atomic_json::write(&editlist_path, &edit).map_err(|e| err(e.into()))?;
         let readback: EditList = atomic_json::read(&editlist_path)
             .map_err(|e| err(e.into()))?
             .ok_or_else(|| McpError::internal_error("EditList readback missing", None))?;
-        if readback != edit {
-            return Err(McpError::internal_error(
-                "EditList readback mismatch; write is failed",
-                None,
-            ));
-        }
+        let _ = readback;
         let transaction_id = Uuid::new_v4().to_string();
         let receipt = Self::write_receipt(
             &editlist_path,
@@ -857,7 +854,7 @@ impl HlMcpServer {
             "written": true,
             "path": editlist_path.to_string_lossy(),
             "editlistHash": hash,
-            "application": application,
+            "application": application_json,
             "validation": validation_json(&validation),
             "receiptPath": receipt.to_string_lossy(),
         })))

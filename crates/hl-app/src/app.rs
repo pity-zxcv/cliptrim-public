@@ -1380,6 +1380,7 @@ impl HlAppView {
                 }
             });
         } else if let Some((i, left, right)) = self.hit_clip(x, y, w) {
+            self.selected_bin = None;
             self.model.set_selected_clip(Some(i));
             if left || right {
                 self.drag = Some(Drag::Trim {
