@@ -358,6 +358,7 @@ mod tests {
     fn single_constant_key_uses_exact_division_even_off_zero() {
         let map = TimeMap {
             keyframes: vec![key(3, 2.0, Ease::Linear)],
+            output_offset: RationalTime::ZERO,
         };
         assert_eq!(map.invert(5.0).to_bits(), 2.5f64.to_bits());
     }
