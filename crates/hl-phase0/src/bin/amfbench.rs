@@ -5,6 +5,7 @@ use anyhow::{Context, Result, bail};
 use clap::Parser;
 use hl_render::amf::AmfPreset;
 use hl_render::amfbench::{EncodeOnlyReport, run_encode_only};
+use hl_render::gpu::AdapterSelection;
 use serde::Serialize;
 
 mod metrics {
@@ -64,6 +65,7 @@ fn main() -> Result<()> {
                 36_000_000,
                 8,
                 &mp4,
+                AdapterSelection::Auto,
             )?;
             println!(
                 "encode {} mf: {:.1}fps x{:.2}",
@@ -88,6 +90,7 @@ fn main() -> Result<()> {
                         36_000_000,
                         q,
                         &mp4,
+                        AdapterSelection::Auto,
                     ) {
                         Ok(r) => {
                             println!(

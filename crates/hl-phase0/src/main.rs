@@ -12,6 +12,9 @@ use anyhow::{Context, Result, bail};
 use clap::Parser;
 
 use crate::input::VideoInput;
+use hl_render::amf::AmfPreset;
+use hl_render::gpu::{AdapterSelection, enumerate_adapters};
+use windows::Win32::Foundation::LUID;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::CoTaskMemFree;
 
@@ -35,6 +38,29 @@ struct Args {
     /// Benchmark matrix: original, extended, or software-only.
     #[arg(long, default_value = "original")]
     suite: String,
+    /// Print DXGI hardware adapters and exit.
+    #[arg(long)]
+    list_adapters: bool,
+    /// Run an encode-only synthetic-texture benchmark instead of the input pipeline.
+    #[arg(long)]
+    encode_only: Option<String>,
+    /// Adapter for encode-only: auto, integrated, discrete, or luid:0xHIGH:0xLOW.
+    #[arg(long, default_value = "auto")]
+    adapter: String,
+    #[arg(long, default_value_t = 2560)]
+    encode_width: u32,
+    #[arg(long, default_value_t = 1440)]
+    encode_height: u32,
+    #[arg(long, default_value_t = 60)]
+    encode_fps: u32,
+    #[arg(long, default_value_t = 600)]
+    encode_frames: usize,
+    #[arg(long, default_value_t = 36_000_000)]
+    encode_bitrate: u32,
+    #[arg(long, default_value = "transcoding-speed")]
+    amf_preset: String,
+    #[arg(long, default_value_t = 8)]
+    amf_queue_depth: usize,
 }
 
 fn main() -> Result<()> {
@@ -43,11 +69,54 @@ fn main() -> Result<()> {
         enumerate_encoders()?;
         return Ok(());
     }
+    if args.list_adapters {
+        for adapter in enumerate_adapters()? {
+            println!(
+                "{}: {} | luid 0x{:08x}/0x{:08x} | dedicated {:.1} MiB | shared {:.1} MiB",
+                adapter.index,
+                adapter.name,
+                adapter.luid.HighPart as u32,
+                adapter.luid.LowPart,
+                adapter.dedicated_video_memory as f64 / 1_048_576.0,
+                adapter.shared_system_memory as f64 / 1_048_576.0,
+            );
+        }
+        return Ok(());
+    }
+    let output = args.output.clone().unwrap_or_else(default_artifact_dir);
+    std::fs::create_dir_all(&output)?;
+    if let Some(backend) = args.encode_only.as_deref() {
+        if !args.inputs.is_empty() {
+            bail!("encode-only mode does not take input files");
+        }
+        let adapter = parse_adapter_selection(&args.adapter)?;
+        let preset = parse_amf_preset(&args.amf_preset)?;
+        let encode_output = output.join(format!(
+            "encode-only-{}-{}x{}-{}fps.mp4",
+            backend, args.encode_width, args.encode_height, args.encode_fps
+        ));
+        let report = hl_render::amfbench::run_encode_only(
+            backend,
+            preset,
+            args.encode_width,
+            args.encode_height,
+            args.encode_fps,
+            args.encode_frames,
+            args.encode_bitrate,
+            args.amf_queue_depth,
+            &encode_output,
+            adapter,
+        )?;
+        let report_path = output.join("encode-only-report.json");
+        std::fs::write(&report_path, serde_json::to_string_pretty(&report)?)
+            .with_context(|| format!("write {}", report_path.display()))?;
+        println!("report: {}", report_path.display());
+        println!("{}", serde_json::to_string(&report)?);
+        return Ok(());
+    }
     if args.inputs.is_empty() || args.inputs.len() > 3 {
         bail!("one to three input files are required");
     }
-    let output = args.output.unwrap_or_else(default_artifact_dir);
-    std::fs::create_dir_all(&output)?;
     let mut inputs = Vec::new();
     for path in &args.inputs {
         let input = VideoInput::open(path)?;
@@ -96,6 +165,44 @@ fn main() -> Result<()> {
         );
     }
     Ok(())
+}
+
+fn parse_amf_preset(text: &str) -> Result<AmfPreset> {
+    match text {
+        "transcoding-balanced" => Ok(AmfPreset::TranscodingBalanced),
+        "transcoding-speed" => Ok(AmfPreset::TranscodingSpeed),
+        "lowlatency-speed" => Ok(AmfPreset::LowLatencySpeed),
+        other => bail!("unknown AMF preset {other}"),
+    }
+}
+
+fn parse_adapter_selection(text: &str) -> Result<AdapterSelection> {
+    match text {
+        "auto" => Ok(AdapterSelection::Auto),
+        "integrated" => Ok(AdapterSelection::Integrated),
+        "discrete" => Ok(AdapterSelection::Discrete),
+        _ => {
+            let Some(rest) = text.strip_prefix("luid:") else {
+                bail!("unknown adapter selection {text}");
+            };
+            let Some((high, low)) = rest.split_once(':') else {
+                bail!("adapter LUID must be luid:0xHIGH:0xLOW");
+            };
+            Ok(AdapterSelection::Luid(LUID {
+                HighPart: parse_u32(high)? as i32,
+                LowPart: parse_u32(low)?,
+            }))
+        }
+    }
+}
+
+fn parse_u32(text: &str) -> Result<u32> {
+    if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+        u32::from_str_radix(hex, 16).with_context(|| format!("parse hex integer {text}"))
+    } else {
+        text.parse::<u32>()
+            .with_context(|| format!("parse integer {text}"))
+    }
 }
 
 fn default_artifact_dir() -> PathBuf {
