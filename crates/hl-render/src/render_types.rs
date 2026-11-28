@@ -1,10 +1,50 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::Result;
 use hl_editlist::{Clip, RationalRate, SmartRenderEvaluation};
 use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, Default, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub enum AmfPreset {
+    TranscodingBalanced,
+    #[default]
+    TranscodingSpeed,
+    LowLatencySpeed,
+}
+
+impl AmfPreset {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::TranscodingBalanced => "amf-transcoding-balanced",
+            Self::TranscodingSpeed => "amf-transcoding-speed",
+            Self::LowLatencySpeed => "amf-lowlatency-speed",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct AmfEncoderStats {
+    pub input_full_waits: u64,
+    pub input_full_wait_seconds: f64,
+    pub queue_blocked_seconds: f64,
+    pub output_empty_polls: u64,
+    pub max_in_flight: usize,
+    pub runtime_version: String,
+    pub readback: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum VideoEncoderBackend {
+    /// Prefer the direct AMF hardware encoder for supported H.264 output and
+    /// fall back to Media Foundation when AMF is unavailable or unsupported.
+    #[default]
+    Auto,
+    Mf,
+    Amf,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RenderOptions {
@@ -30,6 +70,18 @@ pub struct RenderOptions {
     /// resolve the hl-render binary automatically.
     #[doc(hidden)]
     pub parallel_child_exe: Option<PathBuf>,
+    /// Video encoder implementation. `auto` prefers direct AMF for supported
+    /// hardware H.264 output and falls back to Media Foundation.
+    #[serde(default)]
+    pub video_encoder_backend: VideoEncoderBackend,
+    #[serde(default = "default_amf_queue_depth")]
+    pub amf_queue_depth: usize,
+    #[serde(default)]
+    pub amf_preset: AmfPreset,
+    /// Test-only fault injection for auto fallback verification.
+    #[doc(hidden)]
+    #[serde(default)]
+    pub amf_force_init_failure: bool,
 }
 
 impl Default for RenderOptions {
@@ -43,6 +95,10 @@ impl Default for RenderOptions {
             parallel_segments: 2,
             parallel_tap_source_ranges: HashMap::new(),
             parallel_child_exe: None,
+            video_encoder_backend: VideoEncoderBackend::Auto,
+            amf_queue_depth: default_amf_queue_depth(),
+            amf_preset: AmfPreset::TranscodingSpeed,
+            amf_force_init_failure: false,
         }
     }
 }
@@ -58,6 +114,8 @@ pub struct RenderReport {
     pub height: u32,
     pub fps: f64,
     pub encoder_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub amf_stats: Option<AmfEncoderStats>,
     pub warnings: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parallel: Option<ParallelRenderReport>,
@@ -77,6 +135,10 @@ pub struct ParallelRenderReport {
 
 /// Progress callback: `(completed_output_frames, expected_total_output_frames)`.
 pub type RenderProgressCallback = Arc<dyn Fn(usize, usize) + Send + Sync>;
+
+fn default_amf_queue_depth() -> usize {
+    8
+}
 
 pub(crate) fn clip_output_frame_count(clip: &Clip, output_fps: f64) -> usize {
     let output_duration = clip

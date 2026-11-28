@@ -5,12 +5,13 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow, bail};
 use hl_editlist::{
-    Clip, ColorSpace, EditList, EncoderKind, FrameSynthesis, OutputTransfer, Source,
-    evaluate_effects, validate_editlist, window_frame_count, window_weights,
+    Clip, Codec, ColorSpace, EditList, EncoderKind, FrameSynthesis, OutputSettings, OutputTransfer,
+    Source, evaluate_effects, validate_editlist, window_frame_count, window_weights,
 };
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
+use crate::amf::{AmfEncoderSettings, AmfH264Encoder, AmfPreset};
 use crate::audio::{AAC_BITRATE, AUDIO_CHANNELS, AUDIO_SAMPLE_RATE, AudioTimeline};
 use crate::blend::{Blender, LutBinding};
 use crate::color::InputColorimetry;
@@ -28,7 +29,7 @@ pub mod synthetic;
 
 pub(crate) use crate::render_types::clip_output_frame_count;
 pub use crate::render_types::{
-    ParallelRenderReport, RenderOptions, RenderProgressCallback, RenderReport,
+    ParallelRenderReport, RenderOptions, RenderProgressCallback, RenderReport, VideoEncoderBackend,
 };
 
 pub fn render_editlist(
@@ -221,31 +222,29 @@ pub(crate) fn render_inner(
         }
     }
     let audio_timeline = crate::audio::prepare_audio(&edit, &base_dir, expected_duration)?;
-    let mut encoder = Nv12Encoder::new_with_audio_and_color(
+    let video_settings = Nv12EncoderSettings {
+        codec: match output.codec {
+            Codec::H264 => "h264",
+            Codec::Hevc => "hevc",
+        }
+        .into(),
+        width: output.width,
+        height: output.height,
+        fps_num: output.fps.num,
+        fps_den: output.fps.den,
+        bitrate: output.bitrate,
+        use_hardware: output.encoder == EncoderKind::Hardware,
+    };
+    let mut encoder = create_render_encoder(
         &gpu,
         temp_output_path,
-        &Nv12EncoderSettings {
-            codec: match output.codec {
-                hl_editlist::Codec::H264 => "h264",
-                hl_editlist::Codec::Hevc => "hevc",
-            }
-            .into(),
-            width: output.width,
-            height: output.height,
-            fps_num: output.fps.num,
-            fps_den: output.fps.den,
-            bitrate: output.bitrate,
-            use_hardware: output.encoder == EncoderKind::Hardware,
-        },
-        audio_timeline.as_ref().map(|_| AacEncoderSettings {
-            sample_rate: AUDIO_SAMPLE_RATE,
-            channels: AUDIO_CHANNELS,
-            bitrate: AAC_BITRATE,
-        }),
-        output.bit_depth,
-        output.transfer,
+        output,
+        &video_settings,
+        options,
+        audio_timeline.is_some(),
+        &mut warnings,
     )?;
-    let encoder_name = encoder.encoder_name.clone();
+    let encoder_name = encoder.encoder_name();
     let mut total_frames = 0usize;
     let project_lut = match &edit.project.lut {
         Some(lut) => Some(load_lut_binding(&gpu, &base_dir, lut)?),
@@ -298,7 +297,7 @@ pub(crate) fn render_inner(
         bail!("rendered {total_frames} frames, expected {expected_frames}");
     }
 
-    encoder.finalize().context("finalize encoder")?;
+    let amf_stats = encoder.finalize().context("finalize encoder")?;
     validate_encoded_output(
         temp_output_path,
         total_frames,
@@ -322,6 +321,7 @@ pub(crate) fn render_inner(
         height: output.height,
         fps: output_fps,
         encoder_name,
+        amf_stats,
         warnings,
         parallel: None,
         smart_render: smart_evaluation,
@@ -341,6 +341,270 @@ pub(crate) fn load_lut_binding(
     })
 }
 
+fn amf_unsupported_reason(output: &OutputSettings) -> Option<String> {
+    if output.codec != Codec::H264 {
+        return Some(format!(
+            "{:?} output is not supported by the direct H.264 AMF encoder",
+            output.codec
+        ));
+    }
+    if output.bit_depth != 8 || output.transfer != OutputTransfer::Sdr {
+        return Some(
+            "10-bit/HDR output is not supported by the direct H.264 AMF encoder".to_string(),
+        );
+    }
+    if output.encoder != EncoderKind::Hardware {
+        return Some(
+            "software encoder output cannot use the direct AMF hardware encoder".to_string(),
+        );
+    }
+    None
+}
+
+fn mf_render_encoder(
+    gpu: &Gpu,
+    output_path: &Path,
+    output: &OutputSettings,
+    video_settings: &Nv12EncoderSettings,
+    has_audio: bool,
+) -> Result<RenderVideoEncoder> {
+    Ok(RenderVideoEncoder::Mf(
+        Nv12Encoder::new_with_audio_and_color(
+            gpu,
+            output_path,
+            video_settings,
+            has_audio.then_some(AacEncoderSettings {
+                sample_rate: AUDIO_SAMPLE_RATE,
+                channels: AUDIO_CHANNELS,
+                bitrate: AAC_BITRATE,
+            }),
+            output.bit_depth,
+            output.transfer,
+        )?,
+    ))
+}
+
+fn amf_render_encoder(
+    gpu: &Gpu,
+    output_path: &Path,
+    output: &OutputSettings,
+    options: &RenderOptions,
+    has_audio: bool,
+) -> Result<RenderVideoEncoder> {
+    if options.amf_force_init_failure {
+        bail!("forced AMF encoder initialization failure");
+    }
+    let video = AmfH264Encoder::new(
+        gpu,
+        output_path,
+        AmfEncoderSettings {
+            width: output.width,
+            height: output.height,
+            fps_num: output.fps.num,
+            fps_den: output.fps.den,
+            bitrate: output.bitrate,
+            preset: options.amf_preset,
+            queue_depth: options.amf_queue_depth,
+        },
+    )?;
+    let audio_path = amf_auxiliary_path(output_path, "amf-audio");
+    let audio = if has_audio {
+        Some(crate::encoder::AacEncoder::new(
+            &audio_path,
+            AacEncoderSettings {
+                sample_rate: AUDIO_SAMPLE_RATE,
+                channels: AUDIO_CHANNELS,
+                bitrate: AAC_BITRATE,
+            },
+        )?)
+    } else {
+        None
+    };
+    Ok(RenderVideoEncoder::Amf(Box::new(AmfRenderEncoder {
+        video,
+        preset: options.amf_preset,
+        audio,
+        output_path: output_path.to_path_buf(),
+        audio_path,
+    })))
+}
+
+fn create_render_encoder(
+    gpu: &Gpu,
+    output_path: &Path,
+    output: &OutputSettings,
+    video_settings: &Nv12EncoderSettings,
+    options: &RenderOptions,
+    has_audio: bool,
+    warnings: &mut Vec<String>,
+) -> Result<RenderVideoEncoder> {
+    match options.video_encoder_backend {
+        VideoEncoderBackend::Mf => {
+            mf_render_encoder(gpu, output_path, output, video_settings, has_audio)
+        }
+        VideoEncoderBackend::Amf => {
+            if let Some(reason) = amf_unsupported_reason(output) {
+                bail!("direct AMF encoder cannot be used: {reason}");
+            }
+            amf_render_encoder(gpu, output_path, output, options, has_audio)
+        }
+        VideoEncoderBackend::Auto => {
+            if let Some(reason) = amf_unsupported_reason(output) {
+                warnings.push(format!(
+                    "AMF direct encoder skipped ({reason}); using Media Foundation video encoding"
+                ));
+                return mf_render_encoder(gpu, output_path, output, video_settings, has_audio);
+            }
+            match amf_render_encoder(gpu, output_path, output, options, has_audio) {
+                Ok(encoder) => Ok(encoder),
+                Err(error) => {
+                    warnings.push(format!(
+                        "AMF direct encoder initialization failed; using Media Foundation video encoding: {error:#}"
+                    ));
+                    let _ = std::fs::remove_file(output_path);
+                    let _ = std::fs::remove_file(amf_auxiliary_path(output_path, "amf-audio"));
+                    mf_render_encoder(gpu, output_path, output, video_settings, has_audio)
+                }
+            }
+        }
+    }
+}
+
+fn amf_auxiliary_path(output_path: &Path, suffix: &str) -> PathBuf {
+    let stem = output_path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("render");
+    output_path.with_file_name(format!("{stem}.{suffix}.mp4"))
+}
+
+struct AmfRenderEncoder {
+    video: AmfH264Encoder,
+    preset: AmfPreset,
+    audio: Option<crate::encoder::AacEncoder>,
+    output_path: PathBuf,
+    audio_path: PathBuf,
+}
+
+impl AmfRenderEncoder {
+    fn finalize(self) -> Result<(usize, crate::amf::AmfEncoderStats)> {
+        let Self {
+            video,
+            audio,
+            output_path,
+            audio_path,
+            ..
+        } = self;
+        let result = video.finalize()?;
+        if let Some(audio) = audio {
+            audio
+                .finalize()
+                .context("finalize AMF companion AAC stream")?;
+            mux_amf_video_and_audio(&output_path, &audio_path)?;
+        }
+        Ok(result)
+    }
+}
+
+fn mux_amf_video_and_audio(video_path: &Path, audio_path: &Path) -> Result<()> {
+    use crate::packetmux::{
+        PacketAudioCopySegment, PacketCopySegment, PacketMuxInput, mux_copy_segments_with_audio,
+    };
+
+    let donor_path = amf_auxiliary_path(video_path, "amf-video-donor");
+    if donor_path.exists() {
+        std::fs::remove_file(&donor_path)
+            .with_context(|| format!("remove stale AMF donor {}", donor_path.display()))?;
+    }
+    std::fs::rename(video_path, &donor_path).with_context(|| {
+        format!(
+            "move AMF video {} aside as {}",
+            video_path.display(),
+            donor_path.display()
+        )
+    })?;
+    let result = (|| {
+        let video_input = PacketMuxInput::open(&donor_path)?;
+        let audio_input = PacketMuxInput::open(audio_path)?;
+        let video_count = video_input.video_track().sample_count();
+        let audio_count = audio_input
+            .audio_track()
+            .ok_or_else(|| anyhow!("AMF companion AAC output has no audio track"))?
+            .sample_count();
+        let video_segments = vec![PacketCopySegment {
+            input: 0,
+            video_first: 0,
+            video_count,
+            video_indices: None,
+            audio_first: None,
+            audio_count: 0,
+            inject_video_parameter_sets: false,
+        }];
+        let audio_segments = vec![PacketAudioCopySegment {
+            input: 1,
+            audio_first: 0,
+            audio_count,
+            presentation_start_ticks: 0,
+            presentation_duration_ticks: 0,
+        }];
+        mux_copy_segments_with_audio(
+            &[video_input, audio_input],
+            &video_segments,
+            &audio_segments,
+            video_path,
+            true,
+        )?;
+        Ok::<(), anyhow::Error>(())
+    })();
+    let _ = std::fs::remove_file(&donor_path);
+    let _ = std::fs::remove_file(audio_path);
+    result
+}
+
+enum RenderVideoEncoder {
+    Mf(Nv12Encoder),
+    Amf(Box<AmfRenderEncoder>),
+}
+
+impl RenderVideoEncoder {
+    fn encoder_name(&self) -> String {
+        match self {
+            Self::Mf(encoder) => encoder.encoder_name.clone(),
+            Self::Amf(encoder) => encoder.preset.label().to_string(),
+        }
+    }
+
+    fn write_frame(&mut self, texture: &ID3D11Texture2D) -> Result<()> {
+        match self {
+            Self::Mf(encoder) => encoder.write_frame(texture),
+            Self::Amf(encoder) => encoder.video.write_frame(texture),
+        }
+    }
+
+    fn write_audio_pcm(&mut self, samples: &[i16]) -> Result<()> {
+        match self {
+            Self::Mf(encoder) => encoder.write_audio_pcm(samples),
+            Self::Amf(encoder) => {
+                let audio = encoder
+                    .audio
+                    .as_mut()
+                    .ok_or_else(|| anyhow!("AMF render has no companion AAC encoder"))?;
+                audio.write_pcm(samples)
+            }
+        }
+    }
+
+    fn finalize(self) -> Result<Option<crate::amf::AmfEncoderStats>> {
+        match self {
+            Self::Mf(encoder) => {
+                encoder.finalize()?;
+                Ok(None)
+            }
+            Self::Amf(encoder) => encoder.finalize().map(|(_, stats)| Some(stats)),
+        }
+    }
+}
+
 struct AudioFeeder<'a> {
     timeline: &'a AudioTimeline,
     next_frame: usize,
@@ -354,7 +618,7 @@ impl<'a> AudioFeeder<'a> {
         }
     }
 
-    fn write_until(&mut self, encoder: &mut Nv12Encoder, output_time: f64) -> Result<()> {
+    fn write_until(&mut self, encoder: &mut RenderVideoEncoder, output_time: f64) -> Result<()> {
         let total = self.timeline.frame_count();
         let target = ((output_time * self.timeline.sample_rate as f64) + 1e-6)
             .floor()
@@ -368,7 +632,7 @@ impl<'a> AudioFeeder<'a> {
         Ok(())
     }
 
-    fn finish(&mut self, encoder: &mut Nv12Encoder) -> Result<()> {
+    fn finish(&mut self, encoder: &mut RenderVideoEncoder) -> Result<()> {
         let total = self.timeline.frame_count();
         if self.next_frame < total {
             let start = self.next_frame;
@@ -380,7 +644,7 @@ impl<'a> AudioFeeder<'a> {
 
     fn write_range(
         &self,
-        encoder: &mut Nv12Encoder,
+        encoder: &mut RenderVideoEncoder,
         start_frame: usize,
         end_frame: usize,
     ) -> Result<()> {
@@ -396,7 +660,7 @@ struct ClipRenderContext<'a> {
     input: &'a VideoInput,
     output_fps: f64,
     output_size: (u32, u32),
-    encoder: &'a mut Nv12Encoder,
+    encoder: &'a mut RenderVideoEncoder,
     options: &'a RenderOptions,
     total_frames: &'a mut usize,
     progress: &'a Option<RenderProgressCallback>,

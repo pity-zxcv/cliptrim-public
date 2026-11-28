@@ -428,6 +428,7 @@ fn smart_render_inner(request: &SmartRenderRequest<'_>, work_dir: &Path) -> Resu
         } else {
             "smart-copy".to_string()
         },
+        amf_stats: None,
         warnings,
         parallel: None,
         smart_render: Some(evaluation.clone()),

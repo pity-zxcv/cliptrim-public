@@ -6,7 +6,7 @@ use hl_editlist::{
     Project, RationalRate, RationalTime, Source, SourceType, TimeMap, TimeRange, Track, TrackKind,
 };
 use hl_render::input::VideoInput;
-use hl_render::render::{RenderOptions, render_editlist};
+use hl_render::render::{RenderOptions, RenderReport, render_editlist};
 use hl_render::synthetic::write_synthetic_video;
 
 fn gpu_test_lock() -> &'static Mutex<()> {
@@ -82,11 +82,11 @@ fn editlist(source_path: &Path, codec: Codec) -> EditList {
     }
 }
 
-fn render(edit: &EditList, dir: &Path, name: &str) -> PathBuf {
+fn render(edit: &EditList, dir: &Path, name: &str) -> (PathBuf, RenderReport) {
     let edit_path = dir.join(format!("{name}.json"));
     std::fs::write(&edit_path, serde_json::to_string_pretty(edit).unwrap()).unwrap();
     let output = dir.join(format!("{name}.mp4"));
-    render_editlist(
+    let report = render_editlist(
         &edit_path,
         &output,
         &RenderOptions {
@@ -95,7 +95,7 @@ fn render(edit: &EditList, dir: &Path, name: &str) -> PathBuf {
         },
     )
     .unwrap();
-    output
+    (output, report)
 }
 
 #[test]
@@ -106,8 +106,17 @@ fn hevc_hardware_output_is_main_8bit_bt709_limited_and_rate_controlled() {
     let dir = test_dir("hevc-color");
     let input = dir.join("input.mp4");
     write_synthetic_video(&input, 320, 192, 60, 120).unwrap();
-    let output = render(&editlist(&input, Codec::Hevc), &dir, "out-hevc");
+    let (output, report) = render(&editlist(&input, Codec::Hevc), &dir, "out-hevc");
 
+    assert!(report.amf_stats.is_none());
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("AMF direct encoder skipped")),
+        "warnings: {:?}",
+        report.warnings
+    );
     let probe = VideoInput::open(&output).unwrap();
     assert_eq!(probe.codec().name(), "hevc");
     assert_eq!(probe.codec().bit_depth(), 8);
@@ -130,7 +139,7 @@ fn h264_output_carries_the_same_bt709_limited_color_tag() {
     let dir = test_dir("h264-color");
     let input = dir.join("input.mp4");
     write_synthetic_video(&input, 320, 192, 60, 120).unwrap();
-    let output = render(&editlist(&input, Codec::H264), &dir, "out-h264");
+    let (output, _) = render(&editlist(&input, Codec::H264), &dir, "out-h264");
     let probe = VideoInput::open(&output).unwrap();
     assert_eq!(probe.codec().name(), "h264");
     assert_eq!(probe.color_space(), Some(ColorSpace::Bt709Limited));

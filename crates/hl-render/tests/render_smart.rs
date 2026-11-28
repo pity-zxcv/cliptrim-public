@@ -10,7 +10,7 @@ use hl_editlist::{
 };
 use hl_render::input::VideoInput;
 use hl_render::packetmux::{PacketMuxInput, mux_whole_files};
-use hl_render::render::{RenderOptions, render_editlist};
+use hl_render::render::{RenderOptions, VideoEncoderBackend, render_editlist};
 use hl_render::synthetic::{
     write_synthetic_av_video, write_synthetic_hevc_video_with_offset, write_synthetic_video,
     write_synthetic_video_with_offset,
@@ -32,6 +32,17 @@ fn test_dir(name: &str) -> PathBuf {
     ));
     std::fs::create_dir_all(&dir).unwrap();
     dir
+}
+
+// 入力素材は MF (Nv12Encoder) で書き出している。コピー系の検証は sample table を
+// 読めること（単一 sample description）を前提にするので、再エンコード側も MF に固定する。
+// 既定の auto では AMF になり、パラメータ集合の違いで複数 sample description になり、
+// cliptrim-media の sample table リーダーが fail-closed で読めなくなる。
+fn mf_options() -> RenderOptions {
+    RenderOptions {
+        video_encoder_backend: VideoEncoderBackend::Mf,
+        ..RenderOptions::default()
+    }
 }
 
 fn clip(id: &str, start: i64, duration: i64, synthesis: FrameSynthesis) -> Clip {
@@ -163,7 +174,7 @@ fn smart_render_copies_keyframe_aligned_unprocessed_clips_byte_for_byte() {
         &output,
         &RenderOptions {
             output_size_override: Some((320, 192)),
-            ..RenderOptions::default()
+            ..mf_options()
         },
     )
     .unwrap();
@@ -214,7 +225,7 @@ fn smart_render_full_range_copy_preserves_audio_packets_byte_for_byte() {
         &output,
         &RenderOptions {
             output_size_override: Some((320, 192)),
-            ..RenderOptions::default()
+            ..mf_options()
         },
     )
     .unwrap();
@@ -255,7 +266,7 @@ fn smart_render_mixes_compatible_copy_and_reencoded_segments() {
     );
     let edit_path = write_edit(&edit, &dir);
     let output = dir.join("mixed.mp4");
-    let report = render_editlist(&edit_path, &output, &RenderOptions::default()).unwrap();
+    let report = render_editlist(&edit_path, &output, &mf_options()).unwrap();
     assert_eq!(report.encoder_name, "smart-copy+reencode");
     let evaluation = report.smart_render.unwrap();
     assert_eq!(evaluation.copy_clips, 1);
@@ -299,7 +310,7 @@ fn fps_mismatched_240fps_material_is_correctly_not_copied() {
         &output,
         &RenderOptions {
             output_size_override: Some((320, 192)),
-            ..RenderOptions::default()
+            ..mf_options()
         },
     )
     .unwrap();
@@ -361,7 +372,7 @@ fn mixed_render_uses_multiple_sample_descriptions_when_reencoded_sps_pps_differ(
     );
     let edit_path = write_edit(&edit, &dir);
     let output = dir.join("fallback.mp4");
-    let report = render_editlist(&edit_path, &output, &RenderOptions::default()).unwrap();
+    let report = render_editlist(&edit_path, &output, &mf_options()).unwrap();
     // Different independently encoded parameter sets are represented as
     // multiple sample descriptions and re-injected at segment boundaries, so
     // this is no longer a reason to discard the copyable half of the clip.
@@ -634,7 +645,7 @@ fn assert_open_gop_bframe_bridge(dir_name: &str, hevc: bool) {
         &output,
         &RenderOptions {
             output_size_override: Some((320, 192)),
-            ..RenderOptions::default()
+            ..mf_options()
         },
     )
     .unwrap();
@@ -738,7 +749,7 @@ fn assert_open_gop_bframe_bridge(dir_name: &str, hevc: bool) {
         &copy_only_output,
         &RenderOptions {
             output_size_override: Some((320, 192)),
-            ..RenderOptions::default()
+            ..mf_options()
         },
     )
     .unwrap();
@@ -824,7 +835,7 @@ fn smart_render_gop_bridge_reencodes_only_partial_edge_gops() {
         &output,
         &RenderOptions {
             output_size_override: Some((320, 192)),
-            ..RenderOptions::default()
+            ..mf_options()
         },
     )
     .unwrap();
@@ -935,7 +946,7 @@ fn smart_render_gop_bridge_keeps_continuous_aac_audio() {
         &output,
         &RenderOptions {
             output_size_override: Some((320, 192)),
-            ..RenderOptions::default()
+            ..mf_options()
         },
     )
     .unwrap();
@@ -1024,7 +1035,7 @@ fn smart_render_gop_bridge_supports_hevc_packets() {
         &output,
         &RenderOptions {
             output_size_override: Some((320, 192)),
-            ..RenderOptions::default()
+            ..mf_options()
         },
     )
     .unwrap();
@@ -1079,7 +1090,7 @@ fn smart_render_gop_bridge_supports_mf_software_h264() {
         &output,
         &RenderOptions {
             output_size_override: Some((320, 192)),
-            ..RenderOptions::default()
+            ..mf_options()
         },
     )
     .unwrap();

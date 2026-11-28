@@ -118,6 +118,48 @@ fps は A/D が入力 frame/sec、B/C が出力 frame/sec。実時間倍率も A
 - レート制御は未完成ではないが不正確だった。H.264 は 36Mbps 指定に対し約 72Mbps、HEVC は 24Mbps 指定に対し 0.2–0.4Mbps になった。Phase 0 のスループット判定には影響しないが、継続する場合は encoder property を調べる必要がある
 
 
+
+## AMF 直結（実験）
+
+当初は `crates/hl-render` に実験用の直接 AMF H.264 encoder を追加し、MF SinkWriter を既定のまま `--encoder-backend amf` で差し替えられるようにした。AMF 初期化には crates.io の `amffi 0.1.0`（MIT）を使い、同じ D3D11 device 上の NV12 texture を `AMFSurface` として投入する。CPU で画素に触れず読み戻さない。出力は Annex B の圧縮データとして受け取り、ffmpeg は elementary stream を donor MP4 に変換する用途だけに使い、最終 MP4 は既存 packet mux が packet copy で書く。測定時点は音声なし条件で、AAC 経路は未実装だった。
+
+### 既定化（2026-11-28）
+
+利用者の判断で 1440p60 2.496x を十分として撤退を取り消し、AMF 直結を採用した。`hl-render` の映像 encoder 既定は `auto` で、8-bit SDR H.264 の hardware encoder 出力では AMF `TRANSCODING+SPEED`・queue depth 8 を使う。`amfrt64.dll` が無い、AMF 初期化に失敗する、HEVC・10bit/HDR・software encoder など AMF 非対応の出力では、従来の Media Foundation encoder へ fail-open で切り替わり、`RenderReport.warnings` に理由を残す。CLI は `--encoder mf|amf|auto`（既定 `auto`、旧 `--encoder-backend` も別名として受理）を持つ。
+
+音声つき H.264 では、映像を AMF、AAC を既存の Media Foundation AAC encoder で別ファイルに書き、両方の圧縮 packet を既存 packet mux で結合する。smart render の bridge/reencode と parallel encode の子プロセスは同じ `RenderOptions` を引き継ぐので同じ選択に揃う。parallel encode が意図的に作る software encoder segment は AMF 非対応として MF software を使う。AMF の elementary stream はメモリにためず temporary `.h264` へ逐次書き、finalize 後に donor MP4 経由で packet copy する。
+
+AMF 側の実効設定は readback で確認した。`usage=Transcoding`、`quality=Speed`、CBR、target/peak bitrate 36.0 Mbps、VBV 36.0 Mbit、PreAnalysis false、preencode 0、B picture/pattern 0、参照 1、profile Baseline、level 4.2/5.2、IDR period 1,000,000。MF 出力も 60 秒中の keyframe が先頭だけなので、実効 GOP は同じである。出力は両者とも 3,600 frame・60 秒・BT.709 limited・音声なし・実 bitrate 36.02〜36.08 Mbps だった。
+
+### エンコード単体（600 frame、合成 NV12 texture、36 Mbps CBR）
+
+| 解像度 | encoder | q2 fps (x) | q4 fps (x) | q8 fps (x) | q16 fps (x) |
+|---|---|---:|---:|---:|---:|
+| 1080p60 | MF | — | — | 265.2 (4.42x) | — |
+| 1080p60 | AMF transcoding+balanced | 472.4 (7.87x) | 571.1 (9.52x) | 573.5 (9.56x) | 576.1 (9.60x) |
+| 1080p60 | AMF transcoding+speed | 465.3 (7.76x) | 561.2 (9.35x) | 569.3 (9.49x) | 571.9 (9.53x) |
+| 1080p60 | AMF lowlatency+speed | 473.0 (7.88x) | 566.8 (9.45x) | 574.0 (9.57x) | 456.9 (7.61x) |
+| 1440p60 | MF | — | — | 174.3 (2.91x) | — |
+| 1440p60 | AMF transcoding+balanced | 357.3 (5.95x) | 364.7 (6.08x) | 343.4 (5.72x) | 330.3 (5.51x) |
+| 1440p60 | AMF transcoding+speed | 350.0 (5.83x) | 367.4 (6.12x) | 366.7 (6.11x) | 365.2 (6.09x) |
+| 1440p60 | AMF lowlatency+speed | 352.9 (5.88x) | 367.4 (6.12x) | 364.9 (6.08x) | 365.4 (6.09x) |
+
+アプリ側の bounded queue があるため `AMF_INPUT_FULL` は全条件で 0 回だった。q2 は遅く、q4 でほぼ頭打ち。1440p の balanced q8/q16 と 1080p の lowlatency q16 にだけ再現性不明の低下が見えた。エンコード単体では AMF は必要な 180 fps を大きく上回る。
+
+### 書き出し全体（同じ 60 秒窓、process 開始から MP4 finalize まで、各 3 回）
+
+| 解像度 | encoder | wall seconds | 実時間倍率 | 平均倍率 |
+|---|---|---|---:|---:|
+| 1080p60 | MF | 24.623 / 24.315 / 24.207 | 2.44 / 2.47 / 2.48 | **2.461x** |
+| 1080p60 | AMF transcoding+speed q8 | 21.108 / 20.647 / 20.723 | 2.84 / 2.91 / 2.90 | **2.881x** |
+| 1440p60 | MF | 30.985 / 30.301 / 29.628 | 1.94 / 1.98 / 2.03 | **1.981x** |
+| 1440p60 | AMF transcoding+speed q8 | 24.049 / 24.008 / 24.045 | 2.49 / 2.50 / 2.50 | **2.496x** |
+
+**判定: 不合格。** 1080p60 は MF より約 17% 速いが 3.0x に届かず、20.0 秒を切れなかった。1440p60 は MF より約 26% 速い 2.496x。正式 run の PDH では video codec unified が MF 1080p 86.96%、AMF 1080p 87.13%、MF 1440p 88.18%、AMF 1440p 87.82%（平均。ピーク 95〜100%）だった。3D は 3〜5%、copy は 1% 未満。AMF の app queue blocked は 1080p で約 14.1〜14.3 秒、1440pで約 18.4〜18.5 秒あり、encoder 投入側は unified VCN の処理待ちで止まっている。残りのボトルネックは AMF API や mux ではなく、240 fps HEVC decode と 60 fps H.264 encode が同じ VCN を分け合う点である。
+
+画質は MF 出力と AMF 出力の同じ frame を PNG で比較した。frame 600/1200 の PSNR は 1080pで 39.33/39.52 dB、1440pで 38.79/39.06 dB、SSIM はそれぞれ 0.981822/0.985211、0.978386/0.982719。目視でも色ずれ・帯域化・顕著な block 差はない。比較 PNG と metric は `%LOCALAPPDATA%\ClipTrim-dev-artifactsmf-direct\quality`、raw report は `...mf-direct
+un2mf-bench-report.json` と `...mf-directinalmf-bench-report.json` にある。
+
 ## 追測定（60 秒窓・レート制御修正・CPU encode・Vegas 比較）
 
 ### 測り方

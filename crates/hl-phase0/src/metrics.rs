@@ -30,8 +30,11 @@ pub struct GpuSampler {
 
 impl GpuSampler {
     pub fn start(luid_fragment: String) -> Self {
+        Self::start_for_process(std::process::id(), luid_fragment)
+    }
+
+    pub fn start_for_process(pid: u32, luid_fragment: String) -> Self {
         let (tx, rx) = mpsc::channel();
-        let pid = std::process::id();
         let join = std::thread::spawn(move || sampler_loop(rx, pid, luid_fragment));
         Self {
             stop: tx,
