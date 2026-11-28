@@ -7,6 +7,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use hl_render::synthetic::{write_synthetic_av_video, write_synthetic_video_with_offset};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::time::timeout;
@@ -74,7 +75,7 @@ impl McpChild {
         })
     }
 
-    async fn request(&mut self, method: &str, params: Value) -> Result<Value> {
+    async fn request_raw(&mut self, method: &str, params: Value) -> Result<Value> {
         let id = self.next_id;
         self.next_id += 1;
         let message = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
@@ -84,11 +85,15 @@ impl McpChild {
         self.stdin.write_all(b"\n").await?;
         self.stdin.flush().await?;
         let mut line = String::new();
-        timeout(Duration::from_secs(60), self.stdout.read_line(&mut line)).await??;
+        timeout(Duration::from_secs(90), self.stdout.read_line(&mut line)).await??;
         if line.trim().is_empty() {
             bail!("empty MCP response for {method}");
         }
-        let response: Value = serde_json::from_str(&line)?;
+        Ok(serde_json::from_str(&line)?)
+    }
+
+    async fn request(&mut self, method: &str, params: Value) -> Result<Value> {
+        let response = self.request_raw(method, params).await?;
         if let Some(error) = response.get("error") {
             bail!("MCP error for {method}: {error}");
         }
@@ -165,10 +170,16 @@ async fn stdio_server_runs_required_tool_flow() -> Result<()> {
         "get_rendered_frames",
         "list_styles",
         "apply_style",
+        "analyze_media_batch",
+        "get_analysis_batch_status",
+        "scaffold_editlist",
+        "create_clip_from_kill_event",
+        "import_beat_markers",
+        "align_clip_to_beat",
     ] {
         assert!(names.contains(&expected), "missing {expected} in {names:?}");
     }
-    assert_eq!(names.len(), 9, "unexpected tools: {names:?}");
+    assert_eq!(names.len(), 15, "unexpected tools: {names:?}");
 
     let analysis = mcp.call_tool("analyze_media", json!({
         "path": video.to_string_lossy(), "maxDurationSeconds": 1.0, "sampleFps": 2.0, "sampleWidth": 160
@@ -264,12 +275,14 @@ async fn stdio_server_runs_required_tool_flow() -> Result<()> {
         .call_tool(
             "render_proxy_segment",
             json!({
-                "editlistPath": "editlist.json", "start": 0.0, "end": 0.6,
+                "editlistPath": "editlist.json",
                 "width": 640, "height": 360, "fps": 10.0
             }),
         )
         .await?;
     assert_eq!(rendered["rendered"], true, "{rendered}");
+    assert_eq!(rendered["wholeTimeline"], true, "{rendered}");
+    assert!(rendered["end"].as_f64().unwrap() > 1.5, "{rendered}");
     let rendered_path = rendered["outputPath"].as_str().unwrap().to_string();
     assert!(Path::new(&rendered_path).exists());
 
@@ -389,6 +402,238 @@ async fn proxy_segment_rebases_media_paths_and_preserves_existing_artifacts() ->
         .canonicalize()?;
     assert_eq!(resolved, correct_video.canonicalize()?);
     assert_ne!(resolved, decoy_video.canonicalize()?);
+
+    mcp.child.kill().await.ok();
+    Ok(())
+}
+
+fn stable_analysis_event_id(index: usize, kind: &str, time: f64, confidence: f64) -> String {
+    let hash = Sha256::digest(format!("{index}:{kind}:{time:.6}:{confidence:.6}").as_bytes());
+    let short = hash
+        .iter()
+        .take(8)
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    format!("event-{index:04}-{}", &short[..8])
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn analysis_batch_scaffold_kill_clip_beats_and_structured_errors() -> Result<()> {
+    if ci_skip::should_skip_gpu() {
+        return Ok(());
+    }
+    let _gpu_guard = GPU_TEST_LOCK.lock().await;
+    let workspace = workspace();
+    let video_a = workspace.join("batch-a.mp4");
+    let video_b = workspace.join("batch-b.mp4");
+    write_synthetic_av_video(&video_a, 320, 192, 30, 60)?;
+    std::fs::copy(&video_a, &video_b)?;
+
+    let mut mcp = McpChild::spawn(&workspace).await?;
+    mcp.request(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "hl-mcp-ai-flow-test", "version": "0.1"}
+        }),
+    )
+    .await?;
+    mcp.notify("notifications/initialized").await?;
+
+    let batch = mcp
+        .call_tool(
+            "analyze_media_batch",
+            json!({
+                "items": [
+                    {"path": video_a.to_string_lossy(), "maxDurationSeconds": 1.2, "sampleFps": 1.0, "sampleWidth": 160},
+                    {"path": video_b.to_string_lossy(), "maxDurationSeconds": 1.2, "sampleFps": 1.0, "sampleWidth": 160}
+                ],
+                "maxConcurrency": 8,
+                "wait": true
+            }),
+        )
+        .await?;
+    assert_eq!(batch["progress"]["total"], 2, "{batch}");
+    assert_eq!(batch["progress"]["completed"], 2, "{batch}");
+    assert!(batch["concurrency"].as_u64().unwrap() <= 4, "{batch}");
+    let job_id = batch["jobId"].as_str().unwrap().to_string();
+    let first_output = batch["items"][0]["outputPath"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(Path::new(&first_output).exists());
+
+    let status = mcp
+        .call_tool(
+            "get_analysis_batch_status",
+            json!({"jobId": job_id, "includeAnalyses": false}),
+        )
+        .await?;
+    assert_eq!(status["status"], "completed", "{status}");
+    assert_eq!(status["progress"]["finished"], 2, "{status}");
+    assert!(status["items"][0].get("analysis").is_none(), "{status}");
+
+    let mut analysis_json: Value = serde_json::from_slice(&std::fs::read(&first_output)?)?;
+    analysis_json["events"] = json!([{
+        "time": 0.8,
+        "type": "ownKillCandidate",
+        "confidence": 0.9,
+        "details": {"test": true}
+    }]);
+    analysis_json["audio"] = json!({
+        "sampleRate": 48000,
+        "channels": 2,
+        "durationSeconds": 4.0,
+        "envelope": {"hopSeconds": 0.01, "rms": [], "peak": []},
+        "onsetStrength": {"hopSeconds": 0.01, "values": []},
+        "onsets": [],
+        "tempo": {"bpm": 120.0, "confidence": 1.0},
+        "beats": [
+            {"time": 0.5, "strength": 1.0, "beatIndex": 0},
+            {"time": 1.0, "strength": 1.5, "beatIndex": 1}
+        ],
+        "downbeats": [{"time": 1.0, "strength": 1.5, "beatIndex": 1}]
+    });
+    std::fs::write(&first_output, serde_json::to_vec_pretty(&analysis_json)?)?;
+
+    let scaffold = mcp
+        .call_tool(
+            "scaffold_editlist",
+            json!({
+                "analyses": [{"analysisPath": &first_output}],
+                "path": "kill-edit.json",
+                "outputWidth": 1920,
+                "outputHeight": 1080,
+                "outputFps": 30.0
+            }),
+        )
+        .await?;
+    assert_eq!(scaffold["written"], true, "{scaffold}");
+    assert_eq!(
+        scaffold["editlist"]["sources"][0]["width"], 320,
+        "{scaffold}"
+    );
+    assert_eq!(
+        scaffold["editlist"]["sources"][0]["height"], 192,
+        "{scaffold}"
+    );
+    assert_eq!(
+        scaffold["editlist"]["sources"][0]["sourceType"], "replayPov",
+        "{scaffold}"
+    );
+
+    let event_id = stable_analysis_event_id(0, "ownKillCandidate", 0.8, 0.9);
+    let bad = mcp
+        .request_raw(
+            "tools/call",
+            json!({
+                "name": "create_clip_from_kill_event",
+                "arguments": {
+                    "editlistPath": "kill-edit.json",
+                    "analysisPath": &first_output,
+                    "eventId": "not-an-event"
+                }
+            }),
+        )
+        .await?;
+    let bad_text = bad.to_string();
+    assert!(bad_text.contains("unknown_event_id"), "{bad}");
+    assert!(bad_text.contains("eventId"), "{bad}");
+    assert!(bad_text.contains("Copy an id"), "{bad}");
+
+    let created = mcp
+        .call_tool(
+            "create_clip_from_kill_event",
+            json!({
+                "editlistPath": "kill-edit.json",
+                "analysisPath": &first_output,
+                "eventId": &event_id,
+                "preSeconds": 0.2,
+                "postSeconds": 0.8
+            }),
+        )
+        .await?;
+    assert_eq!(created["written"], true, "{created}");
+    assert_eq!(created["clip"]["created_clip"], true, "{created}");
+    let clip_id = created["clip"]["clip_id"].as_str().unwrap().to_string();
+
+    let reused = mcp
+        .call_tool(
+            "create_clip_from_kill_event",
+            json!({
+                "editlistPath": "kill-edit.json",
+                "analysisPath": &first_output,
+                "eventId": &event_id,
+                "preSeconds": 0.2,
+                "postSeconds": 0.8,
+                "reuseExisting": true
+            }),
+        )
+        .await?;
+    assert_eq!(reused["clip"]["created_clip"], false, "{reused}");
+    assert_eq!(reused["clip"]["clip_id"], clip_id, "{reused}");
+
+    let inspected = mcp
+        .call_tool("inspect_editlist", json!({"path": "kill-edit.json"}))
+        .await?;
+    let mut with_audio = inspected["editlist"].clone();
+    with_audio["audioTracks"] = json!([{
+        "id": "music",
+        "path": video_a.to_string_lossy(),
+        "start": {"value": 0, "rate": 1000000},
+        "sourceStart": {"value": 0, "rate": 1000000},
+        "volume": 1.0
+    }]);
+    let set = mcp
+        .call_tool(
+            "set_editlist",
+            json!({"path": "kill-edit.json", "editlist": with_audio}),
+        )
+        .await?;
+    assert_eq!(set["written"], true, "{set}");
+
+    let imported = mcp
+        .call_tool(
+            "import_beat_markers",
+            json!({
+                "editlistPath": "kill-edit.json",
+                "analysisPath": &first_output,
+                "audioTrackId": "music"
+            }),
+        )
+        .await?;
+    assert_eq!(imported["written"], true, "{imported}");
+    assert!(imported["imported"].as_u64().unwrap() >= 2, "{imported}");
+    assert!(
+        imported["markerIds"].as_array().unwrap().len() >= 2,
+        "{imported}"
+    );
+
+    let aligned = mcp
+        .call_tool(
+            "align_clip_to_beat",
+            json!({
+                "editlistPath": "kill-edit.json",
+                "clipId": clip_id,
+                "analysisPath": &first_output,
+                "eventId": &event_id
+            }),
+        )
+        .await?;
+    assert_eq!(aligned["written"], true, "{aligned}");
+    assert!(
+        aligned["alignment"]["after_deviation_ms"]
+            .as_f64()
+            .unwrap()
+            .abs()
+            < 1.0,
+        "{aligned}"
+    );
+    assert!(
+        aligned["alignment"]["target_output_time"].as_f64().unwrap() > 0.0,
+        "{aligned}"
+    );
 
     mcp.child.kill().await.ok();
     Ok(())

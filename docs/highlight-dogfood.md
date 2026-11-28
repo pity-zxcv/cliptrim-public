@@ -70,6 +70,8 @@ GUI Edit は 4 sources / 6 clips / 1 BGM track / 119 markers / project LUT（war
 - render proxy は segment 指定が必要で、「全体を低品質で確認」する既定がない
 - tool error は文言だけで、次に何を直せばよいかの構造化情報が少ない
 
+2026-11-30 追記（hl-u9）: 上記 6 件は MCP に batch/progress・scaffold・kill event clip・beat import/align・whole-timeline proxy・構造化 error として入った。実装と試験は `docs/highlight-phase5-results.md` の「MCP の AI 操作性（hl-u9）」を参照。hl-app 側の重複実装を共有実装へ寄せる作業だけは u7 完了後に残る。
+
 ## 今回直したもの
 
 1. **解析対象 source の focus 順**  

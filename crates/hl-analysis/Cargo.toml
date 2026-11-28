@@ -8,6 +8,7 @@ description = "Audio/video analysis for highlight editing"
 [dependencies]
 anyhow = { workspace = true }
 cliptrim-media = { workspace = true }
+hl-editlist = { workspace = true }
 hl-render = { workspace = true }
 png = "0.18.0"
 rustfft = "6.4.1"

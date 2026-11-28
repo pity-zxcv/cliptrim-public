@@ -1,4 +1,5 @@
 mod audio;
+mod beatmap;
 mod cache;
 mod eval;
 mod killfeed;
@@ -15,6 +16,7 @@ use hl_render::audio::decode_audio_file;
 use hl_render::input::VideoInput;
 
 pub use audio::{analyze_pcm, analyze_pcm_with_cancel};
+pub use beatmap::{audio_track_marker_beats, audio_track_output_beats};
 pub use cache::{
     CachedAnalysis, analyze_cached, analyze_cached_with_cancel, cache_file_path, cache_key,
     cache_path_text, default_cache_dir, is_kill_event, normalized_path,
