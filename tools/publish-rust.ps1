@@ -55,6 +55,7 @@ if (-not $env:CARGO_TARGET_DIR) {
 # Serialize all entry points that share the target dir (see toolsshared-target-lock.ps1).
 . (Join-Path $PSScriptRoot "shared-target-lock.ps1")
 Enter-SharedTargetLock -Purpose "publish-rust"
+Sync-SharedTargetCheckout -RepoRoot (Split-Path $PSScriptRoot -Parent) -TargetDir $env:CARGO_TARGET_DIR
 $releaseDir = Join-Path $env:CARGO_TARGET_DIR 'release'
 
 function Resolve-Tool([string]$ExplicitPath, [string]$Name, [string]$PinnedFilter) {

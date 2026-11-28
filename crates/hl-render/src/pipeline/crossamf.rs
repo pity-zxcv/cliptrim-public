@@ -222,15 +222,10 @@ impl CrossAmfEncoder {
         // Do not overwrite a slot while AMF may still hold its local texture.
         // Inputs are submitted in presentation order and this H.264 configuration
         // emits them in the same order, so ring-depth credits are sufficient.
-        while self
-            .encoder
+        self.encoder
             .as_ref()
             .ok_or_else(|| anyhow!("cross AMF encoder already finalized"))?
-            .in_flight()
-            >= self.slots.len()
-        {
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
+            .wait_for_in_flight_below(self.slots.len())?;
         let slot_index = self.next_slot % self.slots.len();
         self.next_slot += 1;
         let slot = &self.slots[slot_index];

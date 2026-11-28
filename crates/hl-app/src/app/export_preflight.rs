@@ -80,17 +80,6 @@ fn summarize_paths(base: &Path, raws: &[String], noun: &str) -> (String, Preflig
     }
 }
 
-fn executable_on_path_in(path_value: &str, name: &str) -> bool {
-    std::env::split_paths(path_value).any(|dir| {
-        let direct = dir.join(name);
-        direct.is_file() || dir.join(format!("{name}.exe")).is_file()
-    })
-}
-
-fn executable_on_path(name: &str) -> bool {
-    std::env::var("PATH").is_ok_and(|paths| executable_on_path_in(&paths, name))
-}
-
 /// Export preflight shown before the user confirms rendering. It intentionally
 /// uses cheap filesystem/static encoder checks only; the authoritative encoder
 /// route remains the RenderReport produced by the actual render.
@@ -134,7 +123,10 @@ pub(super) fn build_export_preflight(model: &EditorModel, output: &Path) -> Expo
     let output_item = if output.exists() {
         item(
             "出力",
-            format!("既存ファイルを上書きしません・{}", output.display()),
+            format!(
+                "既存ファイルがあります・上書きはできません・{}",
+                output.display()
+            ),
             PreflightSeverity::Error,
         )
     } else if output
@@ -161,7 +153,6 @@ pub(super) fn build_export_preflight(model: &EditorModel, output: &Path) -> Expo
         && settings.transfer == OutputTransfer::Sdr
         && settings.encoder == EncoderKind::Hardware;
     let amf_runtime = hl_render::render::amf_runtime_available();
-    let ffmpeg = executable_on_path("ffmpeg");
     let (amf_text, severity) = if !amf_shape {
         (
             "対象外（形式またはソフトウェア指定）".to_string(),
@@ -172,11 +163,6 @@ pub(super) fn build_export_preflight(model: &EditorModel, output: &Path) -> Expo
             " AMF runtime なし・Auto は MF へ fallback"
                 .trim()
                 .to_string(),
-            PreflightSeverity::Warning,
-        )
-    } else if !ffmpeg {
-        (
-            "AMF は候補だが donor 用 ffmpeg なし・MF を推奨".to_string(),
             PreflightSeverity::Warning,
         )
     } else {
@@ -243,17 +229,5 @@ mod tests {
                 .iter()
                 .any(|item| item.label == "出力" && item.severity == PreflightSeverity::Error)
         );
-    }
-
-    #[test]
-    fn executable_lookup_uses_path_entries() {
-        let dir = unique_dir("path");
-        std::fs::write(dir.join("ffmpeg.exe"), b"x").unwrap();
-        let value = std::env::join_paths([dir.as_path()]).unwrap();
-        assert!(executable_on_path_in(value.to_str().unwrap(), "ffmpeg"));
-        assert!(!executable_on_path_in(
-            value.to_str().unwrap(),
-            "missing-tool"
-        ));
     }
 }

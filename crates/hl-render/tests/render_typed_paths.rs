@@ -124,6 +124,8 @@ fn typed_and_file_entries_resolve_the_same_relative_video_audio_and_lut() {
     std::fs::write(dir.join("luts/identity.cube"), lut.to_cube_text()).unwrap();
 
     let edit = relative_editlist();
+    let predictable_temp = dir.join("typed.tmp.mp4");
+    std::fs::write(&predictable_temp, b"not owned by this render job").unwrap();
     let edit_path = dir.join("edit.json");
     std::fs::write(&edit_path, serde_json::to_string_pretty(&edit).unwrap()).unwrap();
     let options = RenderOptions {
@@ -169,5 +171,18 @@ fn typed_and_file_entries_resolve_the_same_relative_video_audio_and_lut() {
     drop(stages);
     assert!(dir.join("typed.mp4").is_file());
     assert!(dir.join("file.mp4").is_file());
+    assert_eq!(
+        std::fs::read(&predictable_temp).unwrap(),
+        b"not owned by this render job",
+        "typed rendering must use an exclusive job directory rather than the old predictable temp path"
+    );
+    assert!(
+        !std::fs::read_dir(&dir).unwrap().any(|entry| entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".hl-render-job-")),
+        "exclusive render job directories are removed when rendering finishes"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

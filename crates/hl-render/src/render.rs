@@ -75,11 +75,11 @@ pub fn render_typed_editlist_with_progress(
             output_path.display()
         );
     }
-    let temp_path = temporary_output_path(output_path);
-    if temp_path.exists() {
-        std::fs::remove_file(&temp_path)
-            .with_context(|| format!("remove stale temporary file {}", temp_path.display()))?;
-    }
+    let output_parent = output_path.parent().unwrap_or_else(|| Path::new("."));
+    let job_temp =
+        crate::pipeline::jobtemp::ExclusiveTempDir::create(output_parent, "hl-render-job")
+            .context("allocate render job temporary directory")?;
+    let temp_path = job_temp.path().join("output.mp4");
     let result = render_typed_inner(
         editlist,
         base_dir,
@@ -109,11 +109,11 @@ pub fn render_editlist_with_progress(
             output_path.display()
         );
     }
-    let temp_path = temporary_output_path(output_path);
-    if temp_path.exists() {
-        std::fs::remove_file(&temp_path)
-            .with_context(|| format!("remove stale temporary file {}", temp_path.display()))?;
-    }
+    let output_parent = output_path.parent().unwrap_or_else(|| Path::new("."));
+    let job_temp =
+        crate::pipeline::jobtemp::ExclusiveTempDir::create(output_parent, "hl-render-job")
+            .context("allocate render job temporary directory")?;
+    let temp_path = job_temp.path().join("output.mp4");
     let result = render_inner(editlist_path, &temp_path, output_path, options, progress);
     finish_atomic_render_result(
         result,
@@ -131,30 +131,22 @@ fn finish_atomic_render_result(
 ) -> Result<RenderReport> {
     match result {
         Ok(report) => {
-            let color_result = crate::input::mp4color::ensure_output_colr(temp_path, transfer)
-                .with_context(|| {
-                    format!(
-                        "write deterministic output color metadata to {}",
-                        temp_path.display()
-                    )
-                });
-            if let Err(error) = color_result {
-                let _ = std::fs::remove_file(temp_path);
-                return Err(error);
-            }
-            std::fs::rename(temp_path, output_path).with_context(|| {
+            crate::input::mp4color::ensure_output_colr(temp_path, transfer).with_context(|| {
                 format!(
-                    "rename completed temporary output {} to {}",
+                    "write deterministic output color metadata to {}",
+                    temp_path.display()
+                )
+            })?;
+            rename_no_overwrite(temp_path, output_path).with_context(|| {
+                format!(
+                    "commit completed temporary output {} to {} without overwriting",
                     temp_path.display(),
                     output_path.display()
                 )
             })?;
             Ok(report)
         }
-        Err(error) => {
-            let _ = std::fs::remove_file(temp_path);
-            Err(error)
-        }
+        Err(error) => Err(error),
     }
 }
 
@@ -347,17 +339,11 @@ fn render_serial_inner(
     let smart_evaluation = if edit.smart_render == Some(hl_editlist::SmartRender::Auto)
         && !output_needs_full_color_render
     {
-        let probe_dir = temp_output_path
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .join(format!(".encoder-profile-probe-{}", std::process::id()));
-        if probe_dir.exists() {
-            std::fs::remove_dir_all(&probe_dir)?;
-        }
-        std::fs::create_dir_all(&probe_dir)?;
-        let profile = crate::smartrender::probe_output_profile(&gpu, &edit, &probe_dir);
-        let _ = std::fs::remove_dir_all(&probe_dir);
-        let profile = profile?;
+        let probe_dir = crate::pipeline::jobtemp::ExclusiveTempDir::create(
+            temp_output_path.parent().unwrap_or_else(|| Path::new(".")),
+            "encoder-profile-probe",
+        )?;
+        let profile = crate::smartrender::probe_output_profile(&gpu, &edit, probe_dir.path())?;
         Some(crate::smartrender::evaluate_sources(
             &edit,
             &inputs,
@@ -1342,12 +1328,35 @@ pub(crate) fn validate_encoded_output(
     Ok(())
 }
 
-fn temporary_output_path(output: &Path) -> PathBuf {
-    let stem = output
-        .file_stem()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_else(|| "render".to_string());
-    output.with_file_name(format!("{stem}.tmp.mp4"))
+#[cfg(windows)]
+fn rename_no_overwrite(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
+
+    let from_wide: Vec<u16> = from
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let to_wide: Vec<u16> = to
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        MoveFileExW(
+            windows::core::PCWSTR::from_raw(from_wide.as_ptr()),
+            windows::core::PCWSTR::from_raw(to_wide.as_ptr()),
+            MOVEFILE_WRITE_THROUGH,
+        )
+    }
+    .map_err(|error| std::io::Error::from_raw_os_error(error.code().0))
+}
+
+#[cfg(not(windows))]
+fn rename_no_overwrite(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::hard_link(from, to)?;
+    std::fs::remove_file(from)
 }
 
 /// One composited preview frame in BGRA byte order.
@@ -1627,6 +1636,77 @@ mod tests {
         assert_eq!(taps[1].0, 5);
         assert!((taps[0].1 - 0.75).abs() < 1e-12);
         assert!((taps[1].1 - 0.25).abs() < 1e-12);
+    }
+
+    fn commit_test_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "hl-render-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn no_overwrite_commit_moves_output() {
+        let dir = commit_test_dir("commit-success");
+        let source = dir.join("source.mp4");
+        let dest = dir.join("dest.mp4");
+        std::fs::write(&source, b"completed").unwrap();
+        rename_no_overwrite(&source, &dest).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"completed");
+        assert!(!source.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn no_overwrite_commit_preserves_existing_destination_and_source() {
+        let dir = commit_test_dir("commit-no-overwrite");
+        let source = dir.join("source.mp4");
+        let dest = dir.join("dest.mp4");
+        std::fs::write(&source, b"new").unwrap();
+        std::fs::write(&dest, b"existing").unwrap();
+        assert!(rename_no_overwrite(&source, &dest).is_err());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"existing");
+        assert_eq!(std::fs::read(&source).unwrap(), b"new");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_no_overwrite_commits_have_exactly_one_winner() {
+        let dir = commit_test_dir("commit-race");
+        for round in 0..32 {
+            let first = dir.join(format!("first-{round}.mp4"));
+            let second = dir.join(format!("second-{round}.mp4"));
+            let dest = dir.join(format!("dest-{round}.mp4"));
+            std::fs::write(&first, format!("first-{round}")).unwrap();
+            std::fs::write(&second, format!("second-{round}")).unwrap();
+            let first_dest = dest.clone();
+            let second_dest = dest.clone();
+            let a = std::thread::spawn(move || rename_no_overwrite(&first, &first_dest).is_ok());
+            let b = std::thread::spawn(move || rename_no_overwrite(&second, &second_dest).is_ok());
+            let wins = usize::from(a.join().unwrap()) + usize::from(b.join().unwrap());
+            assert_eq!(wins, 1, "round {round}");
+            assert!(dest.exists());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn no_overwrite_commit_fails_when_destination_is_unusable() {
+        let dir = commit_test_dir("commit-denied");
+        let source = dir.join("source.mp4");
+        let dest = dir.join("dest.mp4");
+        std::fs::write(&source, b"new").unwrap();
+        std::fs::create_dir(&dest).unwrap();
+        assert!(rename_no_overwrite(&source, &dest).is_err());
+        assert!(dest.is_dir());
+        assert_eq!(std::fs::read(&source).unwrap(), b"new");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
