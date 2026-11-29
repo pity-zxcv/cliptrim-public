@@ -1,4 +1,5 @@
 use crate::app::*;
+use crate::util::{draft_clip_detail, draft_source_label};
 
 impl HlAppView {
     pub(in crate::app) fn render_auto_draft_section(
@@ -130,20 +131,17 @@ impl HlAppView {
                 .find(|style| style.id == clip.style_id)
                 .map(|style| style.name.clone())
                 .unwrap_or_else(|| clip.style_id.clone());
-            let detail = format!(
-                "{}・{}・{}{}",
-                format_time(clip.hero_source_time, true),
-                style_name,
-                if clip.cluster_size >= 2 {
-                    format!("{} 連・", clip.cluster_size)
-                } else {
-                    String::new()
-                },
-                if clip.density_thinned {
-                    "演出を間引き"
-                } else {
-                    "ずれ 0.0ms"
-                }
+            let source_label = self
+                .model
+                .source_path_by_id(&clip.source_id)
+                .map(draft_source_label)
+                .unwrap_or_else(|| clip.source_id.clone());
+            let detail = draft_clip_detail(
+                &source_label,
+                &format_time(clip.hero_source_time, true),
+                &style_name,
+                clip.cluster_size,
+                clip.density_thinned,
             );
             let exclude_key = cluster_key.clone();
             let style_key = cluster_key.clone();
