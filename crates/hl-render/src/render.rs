@@ -412,6 +412,7 @@ fn render_serial_inner(
     let mut audio_feeder = audio_timeline.as_ref().map(AudioFeeder::new);
 
     emit_stage(&stage, RenderStage::Synthesis);
+    let mut clip_pipeline = None;
     for (clip_index, clip) in edit.tracks[0].clips.iter().enumerate() {
         let input = inputs
             .get(&clip.source_id)
@@ -448,6 +449,7 @@ fn render_serial_inner(
             clip,
             clip_index,
             audio_feeder.as_mut(),
+            &mut clip_pipeline,
         )?;
     }
     if let Some(feeder) = audio_feeder.as_mut() {
@@ -922,11 +924,83 @@ struct ClipRenderContext<'a> {
     output_bit_depth: u8,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ClipPipelineKey {
+    input_width: u32,
+    input_height: u32,
+    input_format: YuvPixelFormat,
+    input_color: InputColorimetry,
+    output_size: (u32, u32),
+    output_bit_depth: u8,
+    output_transfer: OutputTransfer,
+    clip_lut: Option<(String, u64)>,
+}
+
+struct ClipPipeline {
+    key: ClipPipelineKey,
+    store: FrameStore,
+    blender: Blender,
+    converter: Nv12Converter,
+    stream: ClipFrameStream<'static>,
+}
+
+impl ClipPipeline {
+    fn new(
+        gpu: &Gpu,
+        input: &VideoInput,
+        key: ClipPipelineKey,
+        cache_slots: usize,
+        decode_start: usize,
+        clip_lut: Option<LutBinding>,
+        project_lut: Option<LutBinding>,
+    ) -> Result<Self> {
+        let store = FrameStore::new_with_format(
+            gpu,
+            input.width,
+            input.height,
+            cache_slots.max(1) as u32,
+            key.input_format,
+        )?;
+        let blender = Blender::new_with_color(
+            gpu,
+            input.width,
+            input.height,
+            key.input_color,
+            key.output_transfer,
+            clip_lut,
+            project_lut,
+        )?;
+        let converter = Nv12Converter::new_with_format(
+            gpu,
+            &blender.float_texture(),
+            (input.width, input.height),
+            key.output_size,
+            YuvPixelFormat::for_bit_depth(key.output_bit_depth),
+            key.output_transfer,
+        )?;
+        let stream = ClipFrameStream::new_owned(gpu, input.clone(), decode_start)?;
+        Ok(Self {
+            key,
+            store,
+            blender,
+            converter,
+            stream,
+        })
+    }
+}
+
+fn clip_lut_key(clip: &Clip) -> Option<(String, u64)> {
+    clip.lut
+        .as_ref()
+        .map(|lut| (lut.path.clone(), lut.intensity.to_bits()))
+}
+
 fn render_clip(
     context: &mut ClipRenderContext<'_>,
     clip: &Clip,
     clip_index: usize,
     audio_feeder: Option<&mut AudioFeeder<'_>>,
+    pipeline_slot: &mut Option<ClipPipeline>,
 ) -> Result<()> {
     let gpu = context.gpu;
     let input = context.input;
@@ -975,30 +1049,6 @@ fn render_clip(
         end_frame,
         input.max_reorder_ahead(),
     )?;
-    let mut store = FrameStore::new_with_format(
-        gpu,
-        input.width,
-        input.height,
-        cache_slots as u32,
-        YuvPixelFormat::for_bit_depth(input.codec().bit_depth()),
-    )?;
-    let blender = Blender::new_with_color(
-        gpu,
-        input.width,
-        input.height,
-        context.input_color,
-        context.output_transfer,
-        clip_lut,
-        context.project_lut.clone(),
-    )?;
-    let mut converter = Nv12Converter::new_with_format(
-        gpu,
-        &blender.float_texture(),
-        (input.width, input.height),
-        output_size,
-        YuvPixelFormat::for_bit_depth(context.output_bit_depth),
-        context.output_transfer,
-    )?;
     let has_parallel_tap_bounds = context
         .options
         .parallel_tap_source_ranges
@@ -1014,7 +1064,44 @@ fn render_clip(
     } else {
         start_frame
     };
-    let mut stream = ClipFrameStream::new(gpu, input, decode_start)?;
+    let key = ClipPipelineKey {
+        input_width: input.width,
+        input_height: input.height,
+        input_format: YuvPixelFormat::for_bit_depth(input.codec().bit_depth()),
+        input_color: context.input_color,
+        output_size,
+        output_bit_depth: context.output_bit_depth,
+        output_transfer: context.output_transfer,
+        clip_lut: clip_lut_key(clip),
+    };
+    let reusable = pipeline_slot.as_ref().is_some_and(|pipeline| {
+        pipeline.key == key && pipeline.store.slot_count as usize >= cache_slots
+    });
+    if reusable {
+        let pipeline = pipeline_slot.as_mut().expect("checked pipeline");
+        if pipeline.stream.can_continue_with(input, decode_start) {
+            pipeline.stream.continue_from(decode_start);
+            pipeline
+                .stream
+                .release_below(&mut pipeline.store, decode_start);
+        } else {
+            pipeline.store.reset();
+            pipeline.stream = ClipFrameStream::new_owned(gpu, input.clone(), decode_start)?;
+        }
+    } else {
+        *pipeline_slot = Some(ClipPipeline::new(
+            gpu,
+            input,
+            key,
+            cache_slots,
+            decode_start,
+            clip_lut,
+            context.project_lut.clone(),
+        )?);
+    }
+    let pipeline = pipeline_slot
+        .as_mut()
+        .ok_or_else(|| anyhow!("clip pipeline was not initialized"))?;
     let mut audio_feeder = audio_feeder;
 
     for local_output_frame in 0..clip_frames {
@@ -1033,15 +1120,17 @@ fn render_clip(
             tap_end_frame,
         )?;
         let indices: Vec<usize> = wanted.iter().map(|(index, _)| *index).collect();
-        let slots = stream.slots(gpu, &mut store, &indices)?;
+        let slots = pipeline.stream.slots(gpu, &mut pipeline.store, &indices)?;
         let taps: Vec<(u32, f64)> = slots
             .iter()
             .copied()
             .zip(wanted.iter().map(|(_, weight)| *weight))
             .collect();
         let transforms = tap_transforms(clip, &wanted, input_fps, output_fps);
-        blender.blend(gpu, &store, &taps, &transforms)?;
-        let nv12 = converter.convert(gpu)?;
+        pipeline
+            .blender
+            .blend(gpu, &pipeline.store, &taps, &transforms)?;
+        let nv12 = pipeline.converter.convert(gpu)?;
         if let Some(dir) = &options.frames_png_dir
             && options.png_every > 0
             && (*context.total_frames).is_multiple_of(options.png_every)
@@ -1058,7 +1147,7 @@ fn render_clip(
             feeder.write_until(context.encoder, *context.total_frames as f64 / output_fps)?;
         }
         let minimum = indices.iter().copied().min().unwrap_or(start_frame);
-        stream.release_below(&mut store, minimum);
+        pipeline.stream.release_below(&mut pipeline.store, minimum);
     }
     Ok(())
 }

@@ -80,7 +80,7 @@ impl CodecConfig {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct VideoInput {
     path: PathBuf,
     pub track: Arc<Mp4SampleTrack>,

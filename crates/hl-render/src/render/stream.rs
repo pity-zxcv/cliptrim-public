@@ -109,6 +109,20 @@ impl<'a> ClipFrameStream<'a> {
         create_stream(gpu, StreamInput::Owned(Box::new(input)), start_presentation)
     }
 
+    pub fn can_continue_with(&self, input: &VideoInput, start_presentation: usize) -> bool {
+        let same_input = match &self.input {
+            StreamInput::Borrowed(existing) => std::ptr::eq(*existing, input),
+            StreamInput::Owned(existing) => existing.path() == input.path(),
+        };
+        same_input
+            && (self.cache.contains_key(&start_presentation)
+                || input.presentation_to_decode(start_presentation) >= self.next_decode)
+    }
+
+    pub fn continue_from(&mut self, start_presentation: usize) {
+        self.drop_before = self.drop_before.max(start_presentation);
+    }
+
     pub fn ensure(&mut self, gpu: &Gpu, store: &mut FrameStore, presentation: usize) -> Result<()> {
         let mut guard = 0usize;
         while !self.cache.contains_key(&presentation) {

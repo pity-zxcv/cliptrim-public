@@ -199,6 +199,10 @@ impl FrameStore {
         }
     }
 
+    pub fn reset(&mut self) {
+        self.free_slots = (0..self.slot_count).rev().collect();
+    }
+
     pub fn allocated_bytes(&self) -> u64 {
         self.atlases
             .iter()

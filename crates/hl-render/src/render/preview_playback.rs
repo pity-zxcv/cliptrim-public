@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
 
 use anyhow::{Context, Result, anyhow, bail};
-use hl_editlist::{AudioPolicy, Clip, EditList, validate_editlist};
+use hl_editlist::{AudioPolicy, Clip, EditList, OutputTransfer, validate_editlist};
 use windows::Win32::Graphics::Direct3D::D3D_SRV_DIMENSION_TEXTURE2D;
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D11::*;
@@ -19,11 +19,11 @@ use windows::core::PCSTR;
 use super::stream::ClipFrameStream;
 use crate::audio::AudioTimeline;
 use crate::blend::{Blender, LutBinding, MAX_TAPS};
-use crate::framestore::FrameStore;
+use crate::framestore::{FrameStore, YuvPixelFormat};
 use crate::gpu::Gpu;
 use crate::input::VideoInput;
 use crate::render::{
-    PreviewFrame, clip_output_frame_count, effective_color_space, load_lut_binding,
+    PreviewFrame, clip_output_frame_count, effective_colorimetry, load_lut_binding,
     playback_cache_plan, resolve_source_path, tap_indices, tap_transforms,
 };
 
@@ -757,7 +757,7 @@ fn build_clip_playback(
         .map(|(index, _)| *index)
         .min()
         .unwrap_or(start_frame);
-    let source_color_space = effective_color_space(source, &input, None);
+    let input_color = effective_colorimetry(source, &input, None);
     let (planned_slots, decode_ahead_input_frames) = playback_cache_plan(
         &clip,
         clip_frames,
@@ -769,19 +769,27 @@ fn build_clip_playback(
         input.max_reorder_ahead(),
     )?;
     let cache_slots = planned_slots as u32;
+    let input_bit_depth = input.codec().bit_depth();
     let stream = ClipFrameStream::new_owned(gpu, input, decode_start)?;
-    let store = FrameStore::new(gpu, input_width, input_height, cache_slots)?;
+    let store = FrameStore::new_with_format(
+        gpu,
+        input_width,
+        input_height,
+        cache_slots,
+        YuvPixelFormat::for_bit_depth(input_bit_depth),
+    )?;
     let clip_lut = match &clip.lut {
         Some(lut) => Some(load_lut_binding(gpu, base_dir, lut)?),
         None => None,
     };
     let blend_width = scaled_dimension(input_width, quality.resolution_denominator);
     let blend_height = scaled_dimension(input_height, quality.resolution_denominator);
-    let blender = Blender::new(
+    let blender = Blender::new_with_color(
         gpu,
         blend_width,
         blend_height,
-        source_color_space,
+        input_color,
+        OutputTransfer::Sdr,
         clip_lut,
         project_lut.cloned(),
     )?;
