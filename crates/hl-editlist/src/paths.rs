@@ -9,7 +9,7 @@ use crate::EditList;
 
 /// `raw` を EditList の基準ディレクトリから解決する。絶対パスはそのまま返す。
 pub fn resolve_editlist_path(base_dir: &Path, raw: &str) -> PathBuf {
-    let path = PathBuf::from(raw);
+    let path = PathBuf::from(normalize_editlist_path_text(raw));
     if path.is_absolute() {
         path
     } else {
@@ -21,10 +21,13 @@ pub fn resolve_editlist_path(base_dir: &Path, raw: &str) -> PathBuf {
 /// レンダラー内部で別ディレクトリへ一時的に写す経路でも解決基準がずれないようにする。
 pub fn absolutize_editlist_paths(edit: &mut EditList, base_dir: &Path) -> usize {
     rewrite_editlist_paths(edit, |raw| {
-        if raw.trim().is_empty() || PathBuf::from(raw).is_absolute() {
-            return raw.to_string();
+        let normalized = normalize_editlist_path_text(raw);
+        if normalized.trim().is_empty() || PathBuf::from(&normalized).is_absolute() {
+            return normalized;
         }
-        slash_path(&normalize_lexical(&absolute_lexical(&base_dir.join(raw))))
+        slash_path(&normalize_lexical(&absolute_lexical(
+            &base_dir.join(&normalized),
+        )))
     })
 }
 
@@ -34,10 +37,11 @@ pub fn rebase_editlist_paths(edit: &mut EditList, old_base: &Path, new_base: &Pa
     let old_base = absolute_lexical(old_base);
     let new_base = absolute_lexical(new_base);
     rewrite_editlist_paths(edit, |raw| {
-        if raw.trim().is_empty() || PathBuf::from(raw).is_absolute() {
-            return raw.to_string();
+        let normalized = normalize_editlist_path_text(raw);
+        if normalized.trim().is_empty() || PathBuf::from(&normalized).is_absolute() {
+            return normalized;
         }
-        let target = normalize_lexical(&absolute_lexical(&old_base.join(raw)));
+        let target = normalize_lexical(&absolute_lexical(&old_base.join(&normalized)));
         if let Some(relative) = relative_path(&new_base, &target) {
             slash_path(&relative)
         } else {
@@ -81,6 +85,21 @@ fn rewrite_path(path: &mut String, rewrite: &mut impl FnMut(&str) -> String) -> 
 
 fn slash_path(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
+}
+
+/// EditList / renderer / MCP が共有するパス表記。Windows の canonical path が
+/// verbatim (`//?/C:/...`) になっても、Media Foundation とファイル dialog が
+/// 受け取る通常表記 (`C:/...`) へそろえる。比較用に小文字化はしない。
+pub fn normalize_editlist_path_text(raw: &str) -> String {
+    let text = raw.replace('\\', "/");
+    if let Some(rest) = text.strip_prefix("//?/UNC/") {
+        return format!("//{rest}");
+    }
+    text.strip_prefix("//?/").unwrap_or(&text).to_string()
+}
+
+pub fn editlist_path_text(path: &Path) -> String {
+    normalize_editlist_path_text(&path.to_string_lossy())
 }
 
 fn absolute_lexical(path: &Path) -> PathBuf {
@@ -321,6 +340,30 @@ mod tests {
         assert_eq!(
             normalized(&PathBuf::from(&edit.sources[0].path)),
             normalized(&base.join("media/input.mp4"))
+        );
+    }
+
+    #[test]
+    fn editlist_path_text_removes_windows_verbatim_prefixes() {
+        assert_eq!(
+            normalize_editlist_path_text(r"\\?\C:\media\clip.mp4"),
+            "C:/media/clip.mp4"
+        );
+        assert_eq!(
+            normalize_editlist_path_text("//?/C:/media/clip.mp4"),
+            "C:/media/clip.mp4"
+        );
+        assert_eq!(
+            normalize_editlist_path_text(r"\\?\UNC\server\share\clip.mp4"),
+            "//server/share/clip.mp4"
+        );
+        assert_eq!(
+            normalize_editlist_path_text(r"D:\obs\clip.mp4"),
+            "D:/obs/clip.mp4"
+        );
+        assert_eq!(
+            resolve_editlist_path(Path::new("edits"), "//?/D:/obs/clip.mp4"),
+            PathBuf::from("D:/obs/clip.mp4")
         );
     }
 }

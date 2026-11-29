@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use hl_app::kill_review::{KillReviewStatus, KillReviewStore, contiguous_cluster};
-use hl_app::model::{ClipEdge, DragUndoRecorder, EditorModel, SourceMeta};
+use hl_app::model::{ClipEdge, DragUndoRecorder, EditorModel, LutTarget, SourceMeta};
 use hl_editlist::{Ease, validate_editlist};
 
 fn meta() -> SourceMeta {
@@ -202,6 +202,18 @@ fn save_is_json_round_trip_and_cleans_dirty_flag() {
     assert_eq!(opened.source_count(), 1);
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_dir(&dir);
+}
+
+#[test]
+fn windows_verbatim_media_and_lut_paths_are_normalized_at_model_boundary() {
+    let mut model = model_with_clip();
+    let audio = model.add_audio_track("//?/D:/obs/music.aac", 0.0);
+    assert_eq!(model.audio_tracks()[audio].path, "D:/obs/music.aac");
+    assert!(model.set_lut_path(LutTarget::Project, "//?/D:/obs/look.cube"));
+    assert_eq!(
+        model.lut(LutTarget::Project).expect("lut").path,
+        "D:/obs/look.cube"
+    );
 }
 
 #[test]

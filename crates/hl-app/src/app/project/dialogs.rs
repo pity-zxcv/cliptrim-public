@@ -118,7 +118,13 @@ impl HlAppView {
 
     pub(in crate::app) fn export_dialog(&mut self, cx: &mut Context<Self>) {
         let dir = self.model.base_dir();
-        let rx = cx.prompt_for_new_path(&dir, Some("highlight.mp4"));
+        let default_name = self
+            .model
+            .file_path()
+            .and_then(|path| path.file_stem())
+            .map(|stem| format!("{}-highlight.mp4", stem.to_string_lossy()))
+            .unwrap_or_else(|| "highlight.mp4".to_string());
+        let rx = cx.prompt_for_new_path(&dir, Some(&default_name));
         cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(mut path))) = rx.await else {
                 return;
@@ -191,7 +197,7 @@ impl HlAppView {
                 return;
             };
             let _ = this.update(cx, |v, cx| {
-                let text = path.to_string_lossy().replace('\\', "/");
+                let text = hl_editlist::editlist_path_text(&path);
                 let index = v.model.add_audio_track(&text, 0.0);
                 v.model.set_selected_audio_track(Some(index));
                 v.request_audio_bed(&text);
@@ -218,7 +224,7 @@ impl HlAppView {
                 return;
             };
             let _ = this.update(cx, |v, cx| {
-                let text = path.to_string_lossy().replace('\\', "/");
+                let text = hl_editlist::editlist_path_text(&path);
                 if v.model.set_lut_path(target, &text) {
                     v.notice = "LUT を設定しました".into();
                     v.request_preview();

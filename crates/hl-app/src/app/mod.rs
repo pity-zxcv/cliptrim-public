@@ -56,7 +56,10 @@ mod view;
 use crate::preview_audio::{AudioClockAnchor, PlaybackSyncControl};
 use crate::startup::StartupPerf;
 use analysis::{AnalysisJob, AnalysisQueue};
-use export::{ExportPreflight, PreflightSeverity, build_export_preflight};
+use export::{
+    ExportFormatChoice, ExportJobPlan, ExportPreflight, PreflightSeverity,
+    build_export_preflight_multi, export_button_enabled, plan_export_jobs,
+};
 pub use playback::measure_preview_av_sync;
 use playback::{
     PlaybackFrameRing, PlaybackWorkerParams, ScanoutSyncDispatcher, playback_worker,
@@ -220,15 +223,19 @@ enum WorkEvent {
         generation: u64,
         error: Option<String>,
     },
+    ExportJobStarted {
+        job_index: usize,
+        label: String,
+    },
     ExportProgress {
+        job_index: usize,
         done: usize,
-        total: usize,
     },
     ExportStage {
         stage: RenderStage,
     },
     ExportDone {
-        result: Result<Box<RenderReport>, String>,
+        result: Result<Vec<RenderReport>, String>,
     },
 }
 
@@ -281,13 +288,19 @@ enum Drag {
 struct ExportState {
     done: usize,
     total: usize,
+    frames_per_job: usize,
     status: String,
     running: bool,
     stage: Option<RenderStage>,
+    job_index: usize,
+    job_count: usize,
+    job_label: String,
 }
 
 struct PendingExport {
     output: PathBuf,
+    choice: ExportFormatChoice,
+    jobs: Vec<ExportJobPlan>,
     preflight: ExportPreflight,
 }
 
@@ -378,6 +391,18 @@ fn export_stage_label(stage: Option<RenderStage>) -> &'static str {
         Some(RenderStage::Mux) => "mux",
         Some(RenderStage::Validation) => "検査",
     }
+}
+
+fn export_completion_texts(reports: &[RenderReport]) -> String {
+    if reports.len() == 1 {
+        return export_completion_text(&reports[0]);
+    }
+    let paths = reports
+        .iter()
+        .map(|report| report.output_path.as_str())
+        .collect::<Vec<_>>()
+        .join(" / ");
+    format!("書き出し完了・{} 件・{}", reports.len(), paths)
 }
 
 fn export_completion_text(report: &RenderReport) -> String {

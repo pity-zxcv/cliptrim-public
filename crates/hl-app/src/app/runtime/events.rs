@@ -304,10 +304,16 @@ impl HlAppView {
                     self.request_preview();
                 }
             }
-            WorkEvent::ExportProgress { done, total } => {
+            WorkEvent::ExportJobStarted { job_index, label } => {
                 if let Some(export) = &mut self.export {
-                    export.done = done;
-                    export.total = total;
+                    export.job_index = job_index;
+                    export.job_label = label;
+                    export.stage = Some(RenderStage::Preparation);
+                }
+            }
+            WorkEvent::ExportProgress { job_index, done } => {
+                if let Some(export) = &mut self.export {
+                    export.done = (job_index * export.frames_per_job + done).min(export.total);
                 }
             }
             WorkEvent::ExportStage { stage } => {
@@ -319,7 +325,7 @@ impl HlAppView {
                 if let Some(export) = &mut self.export {
                     export.running = false;
                     export.status = match result {
-                        Ok(report) => export_completion_text(&report),
+                        Ok(reports) => export_completion_texts(&reports),
                         Err(e) => format!("書き出し失敗・{e}"),
                     };
                 }

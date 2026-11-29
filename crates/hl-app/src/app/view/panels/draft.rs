@@ -226,25 +226,8 @@ impl HlAppView {
                     .into_any_element(),
             );
         }
-        let mut skipped_candidates = plan
-            .candidates
-            .iter()
-            .filter(|candidate| {
-                !matches!(
-                    candidate.status,
-                    hl_editlist::AutoDraftCandidateStatus::AdoptedHero
-                        | hl_editlist::AutoDraftCandidateStatus::AdoptedCluster
-                        | hl_editlist::AutoDraftCandidateStatus::SkippedNotKill
-                )
-            })
-            .collect::<Vec<_>>();
-        skipped_candidates.sort_by(|a, b| {
-            b.confidence
-                .total_cmp(&a.confidence)
-                .then_with(|| a.source_time.total_cmp(&b.source_time))
-        });
-        let skipped_total = skipped_candidates.len();
-        for (index, candidate) in skipped_candidates.into_iter().take(3).enumerate() {
+        let skipped_candidates = sorted_skipped_auto_draft_candidates(&plan.candidates);
+        for (index, candidate) in skipped_candidates.into_iter().enumerate() {
             let status = match candidate.status {
                 hl_editlist::AutoDraftCandidateStatus::SkippedNotOwn => "自分以外",
                 hl_editlist::AutoDraftCandidateStatus::SkippedLowConfidence => "低確度",
@@ -285,16 +268,16 @@ impl HlAppView {
                     .into_any_element(),
             );
         }
-        if skipped_total > 3 {
-            rows.push(
-                div()
-                    .text_size(theme::T12)
-                    .text_color(p.label_3)
-                    .child(format!("見送り候補はほかに {} 件", skipped_total - 3))
-                    .into_any_element(),
-            );
-        }
-        body = body.child(v_flex().gap(px(4.)).children(rows));
+        body = body.child(
+            div()
+                .id("draft-candidate-list")
+                .role(Role::List)
+                .accessibility_id("hl.draft-candidate-list")
+                .aria_label("自動下書き候補")
+                .max_h(px(280.))
+                .overflow_y_scroll()
+                .child(v_flex().gap(px(4.)).children(rows)),
+        );
         if !plan.warnings.is_empty() {
             body = body.child(
                 div()
@@ -304,5 +287,56 @@ impl HlAppView {
             );
         }
         body.into_any_element()
+    }
+}
+
+fn sorted_skipped_auto_draft_candidates(
+    candidates: &[hl_editlist::AutoDraftCandidate],
+) -> Vec<&hl_editlist::AutoDraftCandidate> {
+    let mut skipped = candidates
+        .iter()
+        .filter(|candidate| {
+            !matches!(
+                candidate.status,
+                hl_editlist::AutoDraftCandidateStatus::AdoptedHero
+                    | hl_editlist::AutoDraftCandidateStatus::AdoptedCluster
+                    | hl_editlist::AutoDraftCandidateStatus::SkippedNotKill
+            )
+        })
+        .collect::<Vec<_>>();
+    skipped.sort_by(|a, b| {
+        b.confidence
+            .total_cmp(&a.confidence)
+            .then_with(|| a.source_time.total_cmp(&b.source_time))
+    });
+    skipped
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sorted_skipped_auto_draft_candidates;
+
+    fn candidate(index: usize, confidence: f64) -> hl_editlist::AutoDraftCandidate {
+        hl_editlist::AutoDraftCandidate {
+            key: format!("event-{index}"),
+            source_id: "source".into(),
+            source_time: index as f64,
+            kind: "ownKillCandidate".into(),
+            confidence,
+            manual: false,
+            status: hl_editlist::AutoDraftCandidateStatus::SkippedLowConfidence,
+            cluster_key: None,
+        }
+    }
+
+    #[test]
+    fn skipped_candidate_list_is_not_truncated_for_large_drafts() {
+        let candidates = (0..16)
+            .map(|index| candidate(index, (16 - index) as f64 / 16.0))
+            .collect::<Vec<_>>();
+        let skipped = sorted_skipped_auto_draft_candidates(&candidates);
+        assert_eq!(skipped.len(), 16);
+        assert_eq!(skipped[0].key, "event-0");
+        assert_eq!(skipped[15].key, "event-15");
     }
 }

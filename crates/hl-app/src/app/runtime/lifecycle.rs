@@ -175,7 +175,8 @@ impl HlAppView {
         if let Some(out) = this.opts.auto_export.clone() {
             // --auto-export is a non-interactive regression/automation path; the
             // interactive export dialog remains behind the preflight confirmation.
-            this.start_export(out);
+            let jobs = plan_export_jobs(&this.model.editlist(), &out, ExportFormatChoice::Current);
+            this.start_export(jobs);
         }
         this
     }

@@ -20,7 +20,7 @@ impl EditorModel {
         self.next_audio += 1;
         self.edit.audio_tracks.push(AudioTrack {
             id,
-            path: path.replace('\\', "/"),
+            path: hl_editlist::normalize_editlist_path_text(path),
             start: rational(start.max(0.0)),
             source_start: RationalTime::ZERO,
             duration: None,

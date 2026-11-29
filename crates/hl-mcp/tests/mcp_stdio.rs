@@ -177,10 +177,13 @@ async fn stdio_server_runs_required_tool_flow() -> Result<()> {
         "import_beat_markers",
         "align_clip_to_beat",
         "draft_edit",
+        "add_audio_track",
+        "set_project_output",
+        "set_lut",
     ] {
         assert!(names.contains(&expected), "missing {expected} in {names:?}");
     }
-    assert_eq!(names.len(), 16, "unexpected tools: {names:?}");
+    assert_eq!(names.len(), 19, "unexpected tools: {names:?}");
 
     let analysis = mcp.call_tool("analyze_media", json!({
         "path": video.to_string_lossy(), "maxDurationSeconds": 1.0, "sampleFps": 2.0, "sampleWidth": 160
@@ -237,6 +240,55 @@ async fn stdio_server_runs_required_tool_flow() -> Result<()> {
         .call_tool("validate_editlist", json!({"path": "editlist.json"}))
         .await?;
     assert_eq!(validated["validation"]["valid"], true);
+
+    let audio_added = mcp
+        .call_tool(
+            "add_audio_track",
+            json!({
+                "editlistPath": "editlist.json",
+                "path": "synthetic.mp4",
+                "audioTrackId": "music",
+                "start": 0.2,
+                "volume": 0.8
+            }),
+        )
+        .await?;
+    assert_eq!(audio_added["written"], true, "{audio_added}");
+    assert_eq!(audio_added["audioTrackId"], "music");
+    let normalized_audio = audio_added["normalizedPath"].as_str().unwrap();
+    assert!(!normalized_audio.contains("//?/") && !normalized_audio.contains("\\\\?\\"));
+
+    let output_set = mcp
+        .call_tool(
+            "set_project_output",
+            json!({
+                "editlistPath": "editlist.json",
+                "width": 1080,
+                "height": 1920,
+                "fps": 60.0,
+                "deliveryAspect": "9:16"
+            }),
+        )
+        .await?;
+    assert_eq!(output_set["written"], true, "{output_set}");
+    assert_eq!(output_set["output"]["width"], 1080);
+    assert_eq!(output_set["delivery"]["aspect"], "9:16");
+
+    let lut_path = workspace.join("look.cube");
+    std::fs::write(&lut_path, b"TITLE \"test\"\nLUT_3D_SIZE 2\n")?;
+    let lut_set = mcp
+        .call_tool(
+            "set_lut",
+            json!({
+                "editlistPath": "editlist.json",
+                "path": "look.cube",
+                "intensity": 0.5
+            }),
+        )
+        .await?;
+    assert_eq!(lut_set["written"], true, "{lut_set}");
+    assert_eq!(lut_set["target"], "project");
+    assert_eq!(lut_set["lut"]["intensity"], 0.5);
 
     let styles = mcp.call_tool("list_styles", json!({})).await?;
     assert_eq!(styles["styles"].as_array().unwrap().len(), 6);

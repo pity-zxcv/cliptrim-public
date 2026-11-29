@@ -161,7 +161,7 @@ impl EditorModel {
             return false;
         };
         *slot = Some(Lut {
-            path: path.replace('\\', "/"),
+            path: hl_editlist::normalize_editlist_path_text(path),
             intensity,
         });
         self.after_edit_restore();
