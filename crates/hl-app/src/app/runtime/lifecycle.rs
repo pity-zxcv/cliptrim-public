@@ -74,6 +74,7 @@ impl HlAppView {
             analysis_status: HashMap::new(),
             analysis_queue: AnalysisQueue::default(),
             analysis_active_key: None,
+            auto_draft: None,
             selected_kill: None,
             kill_pad_before: 3.0,
             kill_pad_after: 2.0,

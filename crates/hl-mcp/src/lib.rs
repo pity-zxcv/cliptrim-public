@@ -12,13 +12,14 @@ use hl_analysis::{
     write_contact_sheet, write_rgb_png,
 };
 use hl_editlist::{
-    AudioPolicy, Codec, EditList, FrameSynthesis, OutputSettings, Project, RationalRate,
-    RationalTime, Source, SourceType, StyleTarget, Track, TrackKind,
-    align_clip_event_to_output_time, apply_style_to_editlist, builtin_style_library,
-    create_clip_for_event, import_beat_markers as import_beat_markers_shared, load_style_library,
-    nearest_marker_time, rational_time, rebase_editlist_paths, resolve_editlist_path,
-    resolve_style_paths, source_time_to_output, timeline_duration as shared_timeline_duration,
-    validate_editlist, validate_style_library,
+    AudioPolicy, AutoDraftAnalysis, AutoDraftEvent, AutoDraftOptions, Codec, EditList,
+    FrameSynthesis, OutputSettings, Project, RationalRate, RationalTime, Source, SourceType,
+    StyleTarget, Track, TrackKind, align_clip_event_to_output_time, apply_style_to_editlist,
+    build_auto_draft, builtin_style_library, create_clip_for_event,
+    import_beat_markers as import_beat_markers_shared, load_style_library, nearest_marker_time,
+    rational_time, rebase_editlist_paths, resolve_editlist_path, resolve_style_paths,
+    source_time_to_output, timeline_duration as shared_timeline_duration, validate_editlist,
+    validate_style_library,
 };
 use hl_render::input::VideoInput;
 use hl_render::render::{RenderOptions, render_editlist};
@@ -1243,6 +1244,209 @@ impl HlMcpServer {
                 "valid": validation.errors.is_empty(),
                 "errors": validation.errors.iter().map(|e| json!({"path": e.path, "message": e.message})).collect::<Vec<_>>(),
                 "warnings": validation.warnings.iter().map(|e| json!({"path": e.path, "message": e.message})).collect::<Vec<_>>(),
+            }
+        })))
+    }
+
+    #[tool(
+        name = "draft_edit",
+        description = "Generate an explainable one-shot draft EditList from analyzed kills and beats; preview the returned draft, then adopt it with write=true plus previewToken"
+    )]
+    fn draft_edit(
+        &self,
+        Parameters(input): Parameters<DraftEditInput>,
+    ) -> Result<Json<Value>, McpError> {
+        let editlist_path = self.read_path(&input.editlist_path).map_err(err)?;
+        if !editlist_path.starts_with(&self.workspace) {
+            return Err(invalid_input(
+                "editlistPath",
+                "editlistPath must be inside the workspace",
+                "Save the EditList inside the MCP workspace before drafting it",
+                Some(json!({"code": "outside_workspace"})),
+            ));
+        }
+        if input.analysis_paths.is_empty() || input.analysis_paths.len() > ANALYSIS_BATCH_MAX_ITEMS
+        {
+            return Err(invalid_input(
+                "analysisPaths",
+                format!("analysisPaths must contain 1..={ANALYSIS_BATCH_MAX_ITEMS} entries"),
+                "Run analyze_media or analyze_media_batch for the video sources and pass their outputPath values",
+                None,
+            ));
+        }
+        let edit = read_editlist(&editlist_path).map_err(err)?;
+        let editlist_base = editlist_path.parent().unwrap_or_else(|| Path::new("."));
+        let mut analyses = Vec::new();
+        for analysis_input in &input.analysis_paths {
+            let analysis_path = self.read_path(analysis_input).map_err(err)?;
+            let document = read_analysis_document(&analysis_path).map_err(err)?;
+            let media_path = PathBuf::from(&document.media.path);
+            let source = edit
+                .sources
+                .iter()
+                .find(|source| media_path_matches(editlist_base, &source.path, &media_path));
+            let source_id = source.map(|source| source.id.clone());
+            let analysis_ref = analysis_ref_for_editlist(&editlist_path, &analysis_path);
+            analyses.push(AutoDraftAnalysis {
+                source_id,
+                media_path: document.media.path.clone(),
+                analysis_path: Some(analysis_ref),
+                events: document
+                    .events
+                    .iter()
+                    .enumerate()
+                    .map(|(index, event)| AutoDraftEvent {
+                        key: Some(analysis_event_id(index, event)),
+                        time: event.time,
+                        kind: event.kind.clone(),
+                        confidence: event.confidence,
+                        own_kill: event.kind == "ownKillCandidate",
+                        manual: false,
+                        rejected: false,
+                    })
+                    .collect(),
+            });
+        }
+
+        let mut beat_markers = Vec::new();
+        if let Some(music_analysis_input) = &input.music_analysis_path {
+            let music_analysis_path = self.read_path(music_analysis_input).map_err(err)?;
+            let music = read_analysis_document(&music_analysis_path).map_err(err)?;
+            let Some(audio) = &music.audio else {
+                return Err(invalid_input(
+                    "musicAnalysisPath",
+                    "music analysis has no audio beat data",
+                    "Run analyze_media on the music/audio file itself and pass that outputPath",
+                    Some(json!({"code": "missing_audio_analysis"})),
+                ));
+            };
+            let music_media = PathBuf::from(&music.media.path);
+            let track = edit
+                .audio_tracks
+                .iter()
+                .find(|track| media_path_matches(editlist_base, &track.path, &music_media))
+                .or_else(|| edit.audio_tracks.first())
+                .ok_or_else(|| {
+                    invalid_input(
+                        "musicAnalysisPath",
+                        "the EditList has no audio track for the analyzed music bed",
+                        "Add the music bed as an audioTrack first, or import beats with import_beat_markers before draft_edit",
+                        Some(json!({"code": "music_track_not_in_editlist"})),
+                    )
+                })?;
+            beat_markers = audio_track_marker_beats(
+                track,
+                audio,
+                shared_timeline_duration(&edit).max(audio.duration_seconds),
+            );
+        }
+
+        let (library, style_base) = if let Some(path) = &input.style_path {
+            let path = self.read_path(path).map_err(err)?;
+            let base = path.parent().map(Path::to_path_buf);
+            (
+                load_style_library(&path).map_err(|e| err(anyhow::Error::from(e)))?,
+                base,
+            )
+        } else {
+            (builtin_style_library(), None)
+        };
+        let mut library = library;
+        for style in &mut library.styles {
+            *style = resolve_style_paths(style, style_base.as_deref());
+        }
+        let options = input
+            .options
+            .clone()
+            .unwrap_or_else(AutoDraftOptions::default);
+        let plan = build_auto_draft(&edit, &analyses, &beat_markers, &library, &options).map_err(|error| {
+            invalid_input(
+                "analysisPaths",
+                error.to_string(),
+                "Confirm that the analyses contain usable own-kill events and that beat markers exist (pass musicAnalysisPath or import beats first)",
+                Some(json!({"code": "draft_planning_failed"})),
+            )
+        })?;
+        if !plan.validation.errors.is_empty() {
+            return Err(editlist_validation_error("editlistPath", &plan.validation));
+        }
+        let base_hash = hash_json(&edit).map_err(err)?;
+        let draft_hash = hash_json(&plan.edit).map_err(err)?;
+        let preview_token =
+            hash_json(&json!({"baseHash": base_hash, "draftHash": draft_hash})).map_err(err)?;
+        let mut draft_written = false;
+        let mut draft_path_json = Value::Null;
+        if let Some(path) = &input.draft_path {
+            let draft_path = self.write_path(path).map_err(err)?;
+            if draft_path == editlist_path {
+                return Err(invalid_input(
+                    "draftPath",
+                    "draftPath must be different from editlistPath",
+                    "Write the preview draft to a separate file, inspect/render it, then adopt it with write=true and previewToken",
+                    Some(json!({"code": "draft_path_is_editlist"})),
+                ));
+            }
+            let validation = validation_json(&plan.validation);
+            let (_, _, _) = self
+                .write_editlist_transaction(
+                    &draft_path,
+                    &plan.edit,
+                    "draft_edit_preview",
+                    json!({"editlistPath": input.editlist_path, "analysisPaths": input.analysis_paths}),
+                    json!({"previewToken": preview_token}),
+                    validation,
+                )
+                .map_err(err)?;
+            draft_written = true;
+            draft_path_json = json!(draft_path.to_string_lossy());
+        }
+
+        let mut applied = false;
+        let mut transaction_id = Value::Null;
+        let mut receipt_path = Value::Null;
+        if input.write.unwrap_or(false) {
+            let supplied = input.preview_token.as_deref().unwrap_or("");
+            if supplied != preview_token {
+                return Err(invalid_input(
+                    "previewToken",
+                    "previewToken does not match the draft generated from the current EditList",
+                    "Call draft_edit without write, inspect or render the returned draft, then pass its previewToken with write=true before changing the base EditList",
+                    Some(
+                        json!({"code": "preview_token_mismatch", "expectedPreviewToken": preview_token}),
+                    ),
+                ));
+            }
+            let (hash, id, receipt) = self
+                .write_editlist_transaction(
+                    &editlist_path,
+                    &plan.edit,
+                    "draft_edit",
+                    json!({"editlistPath": input.editlist_path, "analysisPaths": input.analysis_paths, "musicAnalysisPath": input.music_analysis_path}),
+                    json!({"previewToken": preview_token, "clipCount": plan.clips.len()}),
+                    validation_json(&plan.validation),
+                )
+                .map_err(err)?;
+            applied = true;
+            transaction_id = json!(id);
+            receipt_path = json!(receipt.to_string_lossy());
+            debug_assert_eq!(hash, draft_hash);
+        }
+
+        Ok(Json(json!({
+            "applied": applied,
+            "written": applied,
+            "transactionId": transaction_id,
+            "path": editlist_path.to_string_lossy(),
+            "editlistHash": if applied { json!(draft_hash) } else { Value::Null },
+            "receiptPath": receipt_path,
+            "previewToken": preview_token,
+            "draftWritten": draft_written,
+            "draftPath": draft_path_json,
+            "draft": plan,
+            "next": if applied {
+                "Draft adopted. Use validate_editlist or render_proxy_segment on editlistPath for final verification."
+            } else {
+                "Preview this draft (draftPath can be passed to render_proxy_segment), then call draft_edit again with write=true and this previewToken to adopt it."
             }
         })))
     }

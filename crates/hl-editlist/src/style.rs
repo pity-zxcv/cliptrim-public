@@ -528,7 +528,7 @@ impl SpeedCurveStyle {
 }
 
 impl ImpactStyle {
-    fn effect_at(&self, at: f64, budget: GradeEffectBudget) -> Effect {
+    pub(crate) fn effect_at(&self, at: f64, budget: GradeEffectBudget) -> Effect {
         let shake = (self.shake * budget.shake).clamp(0.0, 4.0);
         Effect::Impact {
             at: rational(at.max(0.0)),

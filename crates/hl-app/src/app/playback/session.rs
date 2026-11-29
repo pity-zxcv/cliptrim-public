@@ -65,6 +65,9 @@ impl HlAppView {
         self.playback_generation += 1;
         self.playback_started_at = None;
         self.playback_audition = None;
+        if let Some(state) = &mut self.auto_draft {
+            state.previewing = false;
+        }
         if let Some(stop) = self.playback_stop.take() {
             stop.store(true, Ordering::Relaxed);
         }

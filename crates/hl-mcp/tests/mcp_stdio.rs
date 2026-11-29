@@ -176,10 +176,11 @@ async fn stdio_server_runs_required_tool_flow() -> Result<()> {
         "create_clip_from_kill_event",
         "import_beat_markers",
         "align_clip_to_beat",
+        "draft_edit",
     ] {
         assert!(names.contains(&expected), "missing {expected} in {names:?}");
     }
-    assert_eq!(names.len(), 15, "unexpected tools: {names:?}");
+    assert_eq!(names.len(), 16, "unexpected tools: {names:?}");
 
     let analysis = mcp.call_tool("analyze_media", json!({
         "path": video.to_string_lossy(), "maxDurationSeconds": 1.0, "sampleFps": 2.0, "sampleWidth": 160
@@ -636,5 +637,123 @@ async fn analysis_batch_scaffold_kill_clip_beats_and_structured_errors() -> Resu
     );
 
     mcp.child.kill().await.ok();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn draft_edit_requires_preview_token_then_adopts_atomically() -> Result<()> {
+    let workspace = workspace();
+    let video = workspace.join("draft-source.mp4");
+    let video_text = video.to_string_lossy().replace('\\', "/");
+    let markers = (0..=80)
+        .map(|index| {
+            let downbeat = index % 4 == 0;
+            json!({
+                "id": format!("marker-{}", index + 1),
+                "at": {"value": index * 500, "rate": 1000},
+                "kind": if downbeat { "downbeat" } else { "snare" },
+                "weight": if downbeat { 1.2 } else { 0.6 }
+            })
+        })
+        .collect::<Vec<_>>();
+    let edit = json!({
+        "schemaVersion": 1,
+        "project": {
+            "output": {"width": 1920, "height": 1080, "fps": {"num": 60, "den": 1}, "codec": "h264", "bitrate": 24000000, "encoder": "hardware"},
+            "audioPolicy": "mute"
+        },
+        "sources": [{
+            "id": "src", "path": video_text, "fps": 240.0, "width": 1920, "height": 1080,
+            "duration": {"value": 40, "rate": 1}, "colorSpace": "bt709Limited", "sourceType": "replayPov"
+        }],
+        "tracks": [{"id": "v", "kind": "video", "clips": [{
+            "id": "clip-1", "sourceId": "src",
+            "sourceRange": {"start": {"value": 0, "rate": 1}, "duration": {"value": 1, "rate": 1}},
+            "timeMap": {"keyframes": [{"t": {"value": 0, "rate": 1}, "speed": 1.0, "ease": "linear"}]},
+            "frameSynthesis": {"mode": "nearest"}
+        }]}],
+        "markers": markers
+    });
+    let analysis_path = workspace.join("draft.analysis.json");
+    let analysis = json!({
+        "schemaVersion": 1,
+        "media": {"path": video_text, "fileSize": 1, "durationSeconds": 40.0, "container": "mp4"},
+        "events": [
+            {"time": 10.0, "type": "ownKillCandidate", "confidence": 0.8, "details": {}},
+            {"time": 11.2, "type": "ownKillCandidate", "confidence": 0.85, "details": {}},
+            {"time": 25.0, "type": "ownKillCandidate", "confidence": 0.75, "details": {}}
+        ]
+    });
+    std::fs::write(&analysis_path, serde_json::to_string_pretty(&analysis)?)?;
+
+    let mut mcp = McpChild::spawn(&workspace).await?;
+    mcp.request(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "hl-mcp-draft-test", "version": "0.1"}
+        }),
+    )
+    .await?;
+    mcp.notify("notifications/initialized").await?;
+    mcp.call_tool(
+        "set_editlist",
+        json!({"path": "editlist.json", "editlist": edit}),
+    )
+    .await?;
+
+    let draft = mcp
+        .call_tool(
+            "draft_edit",
+            json!({
+                "editlistPath": "editlist.json",
+                "analysisPaths": ["draft.analysis.json"],
+                "draftPath": "draft.editlist.json"
+            }),
+        )
+        .await?;
+    assert_eq!(draft["applied"], false);
+    assert_eq!(draft["draftWritten"], true);
+    assert!(workspace.join("draft.editlist.json").exists());
+    assert_eq!(draft["draft"]["clips"].as_array().unwrap().len(), 2);
+    assert_eq!(draft["draft"]["clips"][0]["clusterSize"], 2);
+    let token = draft["previewToken"].as_str().unwrap().to_string();
+
+    let rejected = mcp
+        .call_tool(
+            "draft_edit",
+            json!({
+                "editlistPath": "editlist.json",
+                "analysisPaths": ["draft.analysis.json"],
+                "write": true
+            }),
+        )
+        .await;
+    assert!(
+        rejected.is_err(),
+        "adoption without previewToken unexpectedly succeeded"
+    );
+
+    let adopted = mcp
+        .call_tool(
+            "draft_edit",
+            json!({
+                "editlistPath": "editlist.json",
+                "analysisPaths": ["draft.analysis.json"],
+                "write": true,
+                "previewToken": token
+            }),
+        )
+        .await?;
+    assert_eq!(adopted["applied"], true);
+    assert!(adopted["transactionId"].as_str().is_some());
+    let inspected = mcp
+        .call_tool("inspect_editlist", json!({"path": "editlist.json"}))
+        .await?;
+    assert_eq!(inspected["summary"]["clips"], 2);
+    assert_eq!(inspected["validation"]["valid"], true);
+
+    mcp.child.kill().await?;
     Ok(())
 }

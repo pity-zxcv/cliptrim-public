@@ -274,6 +274,11 @@ impl HlAppView {
                 self.playback_fps = stats.effective_fps;
                 self.playback_skipped_frames = stats.skipped_frames;
                 self.playback_error = None;
+                if let Some(state) = &mut self.auto_draft
+                    && state.previewing
+                {
+                    state.previewed = true;
+                }
             }
             WorkEvent::PlaybackAudio { generation, result } => {
                 if generation == self.playback_generation {
@@ -290,6 +295,9 @@ impl HlAppView {
                     self.playing = false;
                     self.playback_stop = None;
                     self.playback_audition = None;
+                    if let Some(state) = &mut self.auto_draft {
+                        state.previewing = false;
+                    }
                     if let Some(error) = error {
                         self.playback_error = Some(error);
                     }

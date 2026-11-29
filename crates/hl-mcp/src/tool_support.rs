@@ -5,9 +5,9 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Context, Result, anyhow, bail};
 use hl_analysis::{AnalysisDocument, AnalysisEvent, normalized_path as normalized_media_path};
 use hl_editlist::{
-    AudioPolicy, Codec, ColorSpace, EditList, Effect, KillGrade, RationalTime, SourceType,
-    effect_density, output_clip_durations as shared_output_clip_durations, relative_editlist_path,
-    resolve_editlist_path, validate_editlist,
+    AudioPolicy, AutoDraftOptions, Codec, ColorSpace, EditList, Effect, KillGrade, RationalTime,
+    SourceType, effect_density, output_clip_durations as shared_output_clip_durations,
+    relative_editlist_path, resolve_editlist_path, validate_editlist,
 };
 use rmcp::ErrorData as McpError;
 use serde::{Deserialize, Serialize};
@@ -807,6 +807,23 @@ pub struct GetRenderedFramesInput {
 #[serde(rename_all = "camelCase")]
 pub struct ListStylesInput {
     pub style_path: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DraftEditInput {
+    pub editlist_path: String,
+    /// Video analysis JSON files used as kill-event input.
+    pub analysis_paths: Vec<String>,
+    /// Optional analyzed music bed. Beats are converted exactly like import_beat_markers.
+    pub music_analysis_path: Option<String>,
+    /// Optional draft destination. The draft is written here for proxy rendering even before adoption.
+    pub draft_path: Option<String>,
+    /// Adopt the draft into editlistPath. Requires previewToken from a draft response.
+    pub write: Option<bool>,
+    pub preview_token: Option<String>,
+    pub style_path: Option<String>,
+    pub options: Option<AutoDraftOptions>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
