@@ -447,6 +447,42 @@ pub(crate) fn job_artifact_paths(
     (output, segment)
 }
 
+fn rational_microseconds_floor(seconds: f64) -> i64 {
+    (seconds * 1_000_000.0).floor() as i64
+}
+
+fn rational_microseconds_round(seconds: f64) -> i64 {
+    (seconds * 1_000_000.0).round() as i64
+}
+
+fn segment_source_range(
+    clip: &hl_editlist::Clip,
+    source_duration_seconds: f64,
+    consumed_start: f64,
+    consumed_end: f64,
+) -> hl_editlist::TimeRange {
+    let clip_start_us = rational_microseconds_round(clip.source_range.start.seconds());
+    let clip_end_us =
+        clip_start_us + rational_microseconds_round(clip.source_range.duration.seconds());
+    let source_end_us = rational_microseconds_floor(source_duration_seconds);
+    let hard_end_us = clip_end_us.min(source_end_us).max(clip_start_us);
+    let mut start_us = (clip_start_us + rational_microseconds_round(consumed_start))
+        .clamp(clip_start_us, hard_end_us);
+    let mut end_us = (clip_start_us + rational_microseconds_round(consumed_end))
+        .clamp(clip_start_us, hard_end_us);
+    if end_us <= start_us {
+        let minimum_us = (1_000_000i64 / 240).min(hard_end_us - clip_start_us);
+        if minimum_us > 0 {
+            end_us = (start_us + minimum_us).min(hard_end_us);
+            start_us = (end_us - minimum_us).max(clip_start_us);
+        }
+    }
+    hl_editlist::TimeRange {
+        start: RationalTime::new(start_us, 1_000_000),
+        duration: RationalTime::new((end_us - start_us).max(1), 1_000_000),
+    }
+}
+
 pub(crate) fn segment_editlist(edit: &EditList, start: f64, end: f64) -> Result<EditList> {
     if !(start.is_finite() && end.is_finite() && start >= 0.0 && end > start) {
         bail!("invalid segment range");
@@ -480,12 +516,16 @@ pub(crate) fn segment_editlist(edit: &EditList, start: f64, end: f64) -> Result<
         let local_end = (overlap_end_frame - clip_start_frame) as f64 / output_fps;
         let consumed_start = clip.time_map.map_output_time(local_start);
         let consumed_end = clip.time_map.map_output_time(local_end);
+        let source_duration_seconds = edit
+            .sources
+            .iter()
+            .find(|source| source.id == clip.source_id)
+            .map(|source| source.duration.seconds())
+            .unwrap_or_else(|| clip.source_range.end_seconds());
         let mut next = clip.clone();
         next.id = format!("{}-segment-{index}", clip.id);
-        next.source_range.start =
-            rational_seconds(clip.source_range.start.seconds() + consumed_start);
-        next.source_range.duration =
-            rational_seconds((consumed_end - consumed_start).max(1.0 / 240.0));
+        next.source_range =
+            segment_source_range(clip, source_duration_seconds, consumed_start, consumed_end);
         next.time_map = clip
             .time_map
             .cut(local_start, local_end)

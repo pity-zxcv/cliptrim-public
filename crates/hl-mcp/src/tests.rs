@@ -91,6 +91,57 @@ fn proxy_segment_preserves_speed_curve_frame_by_frame_for_every_ease() {
 }
 
 #[test]
+fn proxy_segment_clamps_frame_rounded_style_consumption_to_source_end() {
+    let mut edit = edit_with_speed_curve(hl_editlist::Ease::Linear);
+    edit.sources[0].duration = rational_time(2.0);
+    let clip = &mut edit.tracks[0].clips[0];
+    clip.source_range.start = RationalTime::ZERO;
+    clip.source_range.duration = rational_time(2.0);
+    clip.time_map = hl_editlist::TimeMap::constant(1.0);
+
+    let style = builtin_style_library()
+        .style("frost-velocity")
+        .expect("style")
+        .clone();
+    apply_style_to_editlist(
+        &mut edit,
+        &style,
+        StyleTarget::Clip {
+            clip_id: "c1".into(),
+            anchor_source_time: 1.0,
+            grade: hl_editlist::KillGrade::Multi,
+        },
+    )
+    .expect("apply style");
+
+    let output_end = shared_timeline_duration(&edit);
+    let output_fps = edit.project.output.fps.fps();
+    let rounded_end_frame = (output_end * output_fps).ceil() as usize;
+    let rounded_end = rounded_end_frame as f64 / output_fps;
+    assert!(rounded_end > output_end + 0.0005);
+    assert!(
+        edit.tracks[0].clips[0]
+            .time_map
+            .map_output_time(rounded_end)
+            > 2.0,
+        "test must reproduce frame-grid consumption past the 2s source"
+    );
+
+    let segment = segment_editlist(&edit, 0.0, output_end).expect("segment");
+    let range = segment.tracks[0].clips[0].source_range;
+    assert!(
+        range.end_seconds() <= 2.0 + 1e-9,
+        "range end {} was not clamped",
+        range.end_seconds()
+    );
+    assert!(
+        validate_editlist(&segment).errors.is_empty(),
+        "segment validation failed: {:?}",
+        validate_editlist(&segment).errors
+    );
+}
+
+#[test]
 fn structured_project_tools_write_empty_scaffold_and_normalize_paths() {
     let root = std::env::temp_dir().join(format!("hl-mcp-tools-test-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&root).unwrap();

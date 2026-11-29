@@ -3878,3 +3878,16 @@ ClipTrim 保存後解析に相当する公開 cache API を、`D:\obs\sample-14.
 ### 検証
 
 `powershell -File tools/rust-check.ps1` を実行し、build / clippy / fmt / deslop / test の結果を確認した（最終ログは報告参照）。
+
+## Highlight: proxy segment の素材末端クランプ（2026-11-30）
+
+### 原因と修正
+
+`apply_style` 後の非線形 timeMap では、クリップの出力長が出力 fps の整数 frame に一致しないことがある。`render_proxy_segment` は segment 範囲を frame 境界へ切り上げるため、frost-velocity 適用済み 2.0s クリップでは出力長 2.114375s が 127 frame（2.116667s）へ広がり、末端速度 1.6 の区間で 2.003667s まで source を消費する segment EditList を作っていた。キル時刻の遅延やクリップ作成時の範囲ではなく、proxy segment 用の frame 丸めが素材長を超える direct cause だった。
+
+segment clip の sourceRange を、元クリップ範囲と素材 duration の両方へクランプするようにした。timeMap の frame 写像は変えず、metadata 上の範囲だけを素材内へ収める。MCP stdio 試験の LUT fixture も、renderer が実際に受理する 17^3 エントリの `.cube` へ直した。
+
+### 回帰試験
+
+- `proxy_segment_clamps_frame_rounded_style_consumption_to_source_end`: frost-velocity 後に frame 境界へ丸めると source 2.0s を超える条件を再現し、segment validation が通り source end が素材内に収まることを固定
+- `stdio_server_runs_required_tool_flow`: 実 MCP tool flow で apply_style → render_proxy_segment → get_rendered_frames を通す

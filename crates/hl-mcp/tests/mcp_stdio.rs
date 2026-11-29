@@ -275,7 +275,8 @@ async fn stdio_server_runs_required_tool_flow() -> Result<()> {
     assert_eq!(output_set["delivery"]["aspect"], "9:16");
 
     let lut_path = workspace.join("look.cube");
-    std::fs::write(&lut_path, b"TITLE \"test\"\nLUT_3D_SIZE 2\n")?;
+    let lut_text = "LUT_3D_SIZE 17\n".to_string() + &"0 0 0\n".repeat(17usize.pow(3));
+    std::fs::write(&lut_path, lut_text)?;
     let lut_set = mcp
         .call_tool(
             "set_lut",
