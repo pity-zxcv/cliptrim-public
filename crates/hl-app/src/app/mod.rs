@@ -140,6 +140,18 @@ struct AutoDraftUiState {
 }
 
 impl AutoDraftUiState {
+    fn plan(&self) -> &AutoDraftPlan {
+        &self.plan
+    }
+
+    fn is_previewing(&self) -> bool {
+        self.previewing_generation.is_some()
+    }
+
+    fn style_overrides(&self) -> &BTreeMap<String, String> {
+        &self.style_overrides
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn new(
         id: u64,
