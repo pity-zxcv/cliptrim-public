@@ -6,8 +6,8 @@
 use thiserror::Error;
 
 use crate::{
-    AnalysisRef, Clip, EditList, FrameSynthesis, Marker, MarkerKind, RationalTime, TimeMap,
-    TimeRange, TrackKind,
+    AnalysisRef, Clip, Ease, EditList, FrameSynthesis, Marker, MarkerKind, RationalTime,
+    SpeedCurveStyle, TimeMap, TimeRange, TrackKind,
 };
 
 pub const TIME_RATE: i64 = 1_000_000;
@@ -340,9 +340,46 @@ pub fn nearest_marker_time(edit: &EditList, output_time: f64) -> Option<f64> {
         })
 }
 
+fn infer_style_speed_curve(time_map: &TimeMap, anchor_output: f64) -> Option<SpeedCurveStyle> {
+    if time_map.output_offset.seconds().abs() > 1.0e-9 || time_map.keyframes.len() != 5 {
+        return None;
+    }
+    let mut keys = time_map.keyframes.clone();
+    keys.sort_by(|a, b| a.t.seconds().total_cmp(&b.t.seconds()));
+    let output = keys
+        .iter()
+        .map(|key| time_map.output_time_for_curve(key.t.seconds()))
+        .collect::<Vec<_>>();
+    if output[0].abs() > 0.006
+        || !(output[1] < output[2] && output[2] < output[3] && output[3] < output[4])
+        || (output[2] - anchor_output).abs() > 0.006
+        || keys[2].ease != Ease::Hold
+        || (keys[0].speed - keys[1].speed).abs() > 1.0e-6
+        || (keys[2].speed - keys[3].speed).abs() > 1.0e-6
+    {
+        return None;
+    }
+    let brake_seconds = output[2] - output[1];
+    let hold_seconds = output[3] - output[2];
+    let release_seconds = output[4] - output[3];
+    if brake_seconds <= 0.0 || hold_seconds <= 0.0 || release_seconds <= 0.0 {
+        return None;
+    }
+    Some(SpeedCurveStyle {
+        approach_speed: keys[0].speed,
+        slow_speed: keys[2].speed,
+        exit_speed: keys[4].speed,
+        brake_seconds,
+        hold_seconds,
+        release_seconds,
+        brake_ease: keys[1].ease,
+        release_ease: keys[3].ease,
+    })
+}
+
 /// クリップ中のソースイベントを指定した出力時刻（多くは最寄りの拍）へ合わせる。
-/// クリップの配置は連結リストなので動かせず、timeMap の全キー速度を同じ比で
-/// スケールする。カーブ形状は保たれるが、クリップ出力長と後続クリップの開始は動く。
+/// 演出の型が作ったカーブでは slow 頂点をイベントへ固定して approach 速度を解き、
+/// それ以外では全キー速度を同じ比でスケールする。クリップ出力長と後続開始は動く。
 pub fn align_clip_event_to_output_time(
     edit: &mut EditList,
     clip_index: usize,
@@ -398,40 +435,78 @@ pub fn align_clip_event_to_output_time(
             "target beat is before the clip start, so timeMap scaling cannot align it".into(),
         ));
     }
-    // At fixed output time the integrated source duration scales with every
-    // key's speed. The inverse map is not proportional on an eased curve.
-    let scale = rel / clip.time_map.map_output_time(desired_pre_output);
-    if !scale.is_finite() || scale <= 0.0 {
-        return Err(EditOperationError::Alignment(
-            "speed scale could not be calculated".into(),
-        ));
-    }
-    let max_speed = clip
-        .time_map
-        .keyframes
-        .iter()
-        .map(|key| key.speed)
-        .fold(0.0_f64, f64::max);
-    let min_speed = clip
-        .time_map
-        .keyframes
-        .iter()
-        .map(|key| key.speed)
-        .fold(f64::INFINITY, f64::min);
-    let allowed_low = MIN_SPEED / min_speed.max(1e-9);
-    let allowed_high = MAX_SPEED / max_speed.max(1e-9);
-    if scale < allowed_low || scale > allowed_high {
-        return Err(EditOperationError::Alignment(format!(
-            "speed would leave the {:.2}x..{:.2}x range",
-            MIN_SPEED, MAX_SPEED
-        )));
+    let original_time_map = clip.time_map.clone();
+    let original_effects = clip.effects.clone();
+    let speed_scale =
+        if let Some(style_curve) = infer_style_speed_curve(&clip.time_map, current_pre_output) {
+            let original_approach = style_curve.approach_speed;
+            let aligned = style_curve
+                .time_map_at_output_anchor(rel, desired_pre_output)
+                .map_err(|error| {
+                    EditOperationError::Alignment(format!(
+                        "style curve cannot be preserved while aligning: {error}"
+                    ))
+                })?;
+            let aligned_approach = aligned
+                .keyframes
+                .first()
+                .map(|key| key.speed)
+                .unwrap_or(original_approach);
+            clip.time_map = aligned;
+            aligned_approach / original_approach.max(1.0e-9)
+        } else {
+            let scale = rel / clip.time_map.map_output_time(desired_pre_output);
+            if !scale.is_finite() || scale <= 0.0 {
+                return Err(EditOperationError::Alignment(
+                    "speed scale could not be calculated".into(),
+                ));
+            }
+            let max_speed = clip
+                .time_map
+                .keyframes
+                .iter()
+                .map(|key| key.speed)
+                .fold(0.0_f64, f64::max);
+            let min_speed = clip
+                .time_map
+                .keyframes
+                .iter()
+                .map(|key| key.speed)
+                .fold(f64::INFINITY, f64::min);
+            let allowed_low = MIN_SPEED / min_speed.max(1e-9);
+            let allowed_high = MAX_SPEED / max_speed.max(1e-9);
+            if scale < allowed_low || scale > allowed_high {
+                return Err(EditOperationError::Alignment(format!(
+                    "speed would leave the {:.2}x..{:.2}x range",
+                    MIN_SPEED, MAX_SPEED
+                )));
+            }
+            for key in &mut clip.time_map.keyframes {
+                key.speed = (key.speed * scale).clamp(MIN_SPEED, MAX_SPEED);
+            }
+            scale
+        };
+    let output_duration = clip_output_duration(&clip);
+    for (effect, original_effect) in clip.effects.iter_mut().zip(original_effects.iter()) {
+        let (
+            crate::Effect::Impact { at, .. },
+            crate::Effect::Impact {
+                at: original_at, ..
+            },
+        ) = (effect, original_effect);
+        let original_output = original_at.seconds();
+        let moved = if (original_output - current_pre_output).abs() <= 0.001 {
+            desired_pre_output
+        } else {
+            let source_position = original_time_map.map_output_time(original_output);
+            clip.time_map.invert(source_position)
+        };
+        if moved.is_finite() {
+            *at = rational_time(moved.clamp(0.0, output_duration));
+        }
     }
     let current_output = clip_start + current_pre_output;
     let before_ms = (current_output - target_output_time) * 1000.0;
-    for key in &mut clip.time_map.keyframes {
-        key.speed = (key.speed * scale).clamp(MIN_SPEED, MAX_SPEED);
-    }
-    let output_duration = clip_output_duration(&clip);
     let after_output = clip_start + clip.time_map.invert(rel);
     let after_deviation_ms = (after_output - target_output_time) * 1000.0;
     if !after_deviation_ms.is_finite() || after_deviation_ms.abs() >= 0.05 {
@@ -443,7 +518,7 @@ pub fn align_clip_event_to_output_time(
     Ok(EventAlignmentResult {
         before_deviation_ms: before_ms,
         after_deviation_ms,
-        speed_scale: scale,
+        speed_scale,
         event_output_time: after_output,
         target_output_time,
         output_duration,
@@ -573,6 +648,17 @@ mod tests {
         let mut edit = edit();
         let created = create_clip_for_event(&mut edit, "src-1", 5.0, 3.0, 2.0, None, true).unwrap();
         import_beat_markers(&mut edit, &[(4.0, MarkerKind::Downbeat, 1.0)]);
+        edit.tracks[0].clips[created.clip_index]
+            .effects
+            .push(crate::Effect::Impact {
+                at: rational_time(3.0),
+                punch: 1.0,
+                punch_kind: crate::PunchKind::Impact,
+                shake: 1.0,
+                shake_params: None,
+                flash: 1.0,
+                intensity: 1.0,
+            });
         let before = source_time_to_output(&edit, created.clip_index, 5.0).unwrap();
         assert!((before - 3.0).abs() < 1e-6);
         let aligned =
@@ -581,5 +667,7 @@ mod tests {
         assert!(aligned.speed_scale < 1.0);
         let after = source_time_to_output(&edit, created.clip_index, 5.0).unwrap();
         assert!((after - 4.0).abs() < 1e-5);
+        let crate::Effect::Impact { at, .. } = &edit.tracks[0].clips[created.clip_index].effects[0];
+        assert!((at.seconds() - 4.0).abs() < 1e-6);
     }
 }

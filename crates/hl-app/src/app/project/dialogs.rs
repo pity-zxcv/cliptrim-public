@@ -327,9 +327,45 @@ impl HlAppView {
         }
     }
 
-    pub(in crate::app) fn save_current(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::app) fn save_current(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.model.file_path().is_none() {
             self.save_dialog(cx);
+            return;
+        }
+        if self.model.external_change_detected() {
+            if self.unsaved_prompt_active {
+                return;
+            }
+            self.unsaved_prompt_active = true;
+            let path = self.model.file_path().map(Path::to_path_buf);
+            let rx = window.prompt(
+                PromptLevel::Warning,
+                "EditList が外部で変更されています",
+                Some("MCP などによる変更があります。上書きすると外部側の変更は失われます"),
+                &["上書きして保存", "外部版を開き直す", "キャンセル"],
+                cx,
+            );
+            cx.spawn(async move |this, cx| {
+                let answer = rx.await.ok();
+                let _ = this.update(cx, |v, cx| {
+                    v.unsaved_prompt_active = false;
+                    match (answer, path.clone()) {
+                        (Some(0), Some(path)) => {
+                            match v.model.save_to_allowing_external_overwrite(&path) {
+                                Ok(()) => {
+                                    write_last_save_dir(&path);
+                                    v.notice = "外部変更を上書きして保存しました".into();
+                                }
+                                Err(e) => v.notice = format!("保存できません: {e:#}"),
+                            }
+                        }
+                        (Some(1), Some(path)) => v.open_editlist(path),
+                        _ => v.notice = "保存を取りやめました".into(),
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
             return;
         }
         match self.model.save() {

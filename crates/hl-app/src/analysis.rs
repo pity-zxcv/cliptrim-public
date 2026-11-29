@@ -246,7 +246,7 @@ mod tests {
             "events": []
         });
         let envelope = serde_json::json!({
-            "cacheVersion": 1,
+            "cacheVersion": 2,
             "key": key,
             "document": document,
         });

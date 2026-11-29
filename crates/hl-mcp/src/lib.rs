@@ -27,7 +27,7 @@ use rmcp::{ErrorData as McpError, ServiceExt, tool, tool_router};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-const ANALYZER_CACHE_VERSION: u32 = 6;
+const ANALYZER_CACHE_VERSION: u32 = 7;
 const ANALYSIS_BATCH_HARD_CONCURRENCY_LIMIT: usize = 4;
 const ANALYSIS_BATCH_MAX_ITEMS: usize = 32;
 
@@ -144,12 +144,14 @@ impl HlMcpServer {
     /// 2 回目をさらに即座に返すための薄い層。
     fn analyze_work_item(&self, item: &AnalysisWorkItem) -> Result<AnalysisRunOutcome> {
         let evidence_dir = item.output.with_extension("evidence");
+        let defaults = AnalyzeOptions::highlight_video();
+        let default_source_type = VideoInput::open(&item.media).ok().and(defaults.source_type);
         let options = AnalyzeOptions {
-            sample_fps: item.sample_fps.unwrap_or(4.0),
-            max_duration_seconds: item.max_duration_seconds,
-            sample_width: item.sample_width.unwrap_or(480),
+            sample_fps: item.sample_fps.unwrap_or(defaults.sample_fps),
+            max_duration_seconds: item.max_duration_seconds.or(defaults.max_duration_seconds),
+            sample_width: item.sample_width.unwrap_or(defaults.sample_width),
             evidence_dir: Some(evidence_dir.clone()),
-            source_type: item.source_type.clone(),
+            source_type: item.source_type.clone().or(default_source_type),
         };
         let cache_key = shared_analysis_cache_key(&item.media, &options)?;
         let expected_shared_cache_path =
@@ -216,11 +218,11 @@ impl HlMcpServer {
                 "cacheBackend": "hl-analysis shared cache + workspace copy",
                 "cacheKey": cache_key,
                 "sharedCachePath": shared_cache_path.as_ref().map(|path| path.to_string_lossy()),
-                "sourceType": item.source_type,
+                "sourceType": options.source_type.clone(),
                 "options": {
-                    "maxDurationSeconds": item.max_duration_seconds,
-                    "sampleFps": item.sample_fps,
-                    "sampleWidth": item.sample_width,
+                    "maxDurationSeconds": options.max_duration_seconds,
+                    "sampleFps": options.sample_fps,
+                    "sampleWidth": options.sample_width,
                 },
             }),
         )?;
@@ -234,7 +236,7 @@ impl HlMcpServer {
             output_path: item.output.clone(),
             evidence_dir,
             shared_cache_path,
-            source_type: item.source_type.clone(),
+            source_type: options.source_type.clone(),
             document,
         })
     }
@@ -1663,7 +1665,7 @@ mod tests {
                 },
                 "events": [{
                     "time": 14.0,
-                    "type": "killConfirmed",
+                    "type": "ownKillCandidate",
                     "confidence": 0.9,
                     "details": {}
                 }]
@@ -1710,6 +1712,14 @@ mod tests {
                         ]
                     },
                     "frameSynthesis": { "mode": "nearest" },
+                    "effects": [{
+                        "kind": "impact",
+                        "at": { "value": 2, "rate": 1 },
+                        "punch": 1.0,
+                        "shake": 1.0,
+                        "flash": 1.0,
+                        "intensity": 1.0
+                    }],
                     "analysisRef": { "path": "analysis.json" }
                 }]
             }],
@@ -1726,6 +1736,7 @@ mod tests {
         let rows = details["beatEventAlignment"].as_array().unwrap();
         assert_eq!(rows.len(), 1, "details: {details:#}");
         let row = &rows[0];
+        assert_eq!(row["eventType"], "ownKillCandidate");
         // speed is linearly ramped 1x -> 3x over output [0,2], so the first
         // 2 output seconds consume exactly 4 source seconds. A source event at
         // 14s in a clip starting at 10s is therefore at output 2.0s, not 4.0s.
@@ -1733,6 +1744,10 @@ mod tests {
         assert!((row["eventOutputTime"].as_f64().unwrap() - 2.0).abs() < 0.001);
         assert!((row["markerMinusEventMs"].as_f64().unwrap() - 20.0).abs() < 0.1);
         assert!((row["markerMinusEventFrames"].as_f64().unwrap() - 1.2).abs() < 0.01);
+        let audio_rows = details["audioAlignment"].as_array().unwrap();
+        assert_eq!(audio_rows.len(), 1, "details: {details:#}");
+        assert!(audio_rows[0]["nearestEventDeltaMs"].as_f64().unwrap() < 1.0);
+        assert!((audio_rows[0]["nearestBeatDeltaMs"].as_f64().unwrap() - 20.0).abs() < 0.1);
         let _ = std::fs::remove_dir_all(root);
     }
 }

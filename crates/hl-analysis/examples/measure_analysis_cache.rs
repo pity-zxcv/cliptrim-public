@@ -6,14 +6,17 @@ use hl_analysis::{AnalyzeOptions, analyze_cached};
 
 fn main() -> Result<()> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
-    if args.len() != 2 {
-        anyhow::bail!("usage: measure_analysis_cache <media> <artifact-dir>");
+    if !(2..=3).contains(&args.len()) {
+        anyhow::bail!("usage: measure_analysis_cache <media> <artifact-dir> [sample-fps]");
     }
     let media = PathBuf::from(&args[0]);
     let artifact = PathBuf::from(&args[1]);
     let cache = artifact.join("cache");
     std::fs::create_dir_all(&cache)?;
-    let options = AnalyzeOptions::highlight_video();
+    let mut options = AnalyzeOptions::highlight_video();
+    if let Some(fps) = args.get(2) {
+        options.sample_fps = fps.parse::<f64>()?;
+    }
 
     let started = Instant::now();
     let cold = analyze_cached(&media, &options, &cache)?;

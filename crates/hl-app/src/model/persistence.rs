@@ -33,6 +33,7 @@ impl EditorModel {
             edit,
             clean_edit,
             file_path: None,
+            file_fingerprint: None,
             dirty: false,
             selected_clip: None,
             selected_source: None,
@@ -52,8 +53,11 @@ impl EditorModel {
     }
 
     pub fn open(path: &Path) -> Result<Self> {
-        let text = std::fs::read_to_string(path)
+        let bytes = std::fs::read(path)
             .with_context(|| format!("EditList を読めません: {}", path.display()))?;
+        let fingerprint = FileFingerprint::of(&bytes);
+        let text = String::from_utf8(bytes)
+            .with_context(|| format!("EditList を解釈できません: {}", path.display()))?;
         let edit: EditList = serde_json::from_str(&text)
             .with_context(|| format!("EditList を解釈できません: {}", path.display()))?;
         let report = validate_editlist(&edit);
@@ -74,6 +78,7 @@ impl EditorModel {
         model.edit = edit;
         model.clean_edit = model.edit.clone();
         model.file_path = Some(path.to_path_buf());
+        model.file_fingerprint = Some(fingerprint);
         model.selected_clip = (!model.edit.tracks[0].clips.is_empty()).then_some(0);
         model.view_len = model.timeline_duration().max(1.0);
         model.clamp_view();
@@ -90,6 +95,28 @@ impl EditorModel {
     }
 
     pub fn save_to(&mut self, path: &Path) -> Result<()> {
+        self.save_to_internal(path, false)
+    }
+
+    pub fn save_to_allowing_external_overwrite(&mut self, path: &Path) -> Result<()> {
+        self.save_to_internal(path, true)
+    }
+
+    pub fn external_change_detected(&self) -> bool {
+        let (Some(path), Some(expected)) = (&self.file_path, self.file_fingerprint) else {
+            return false;
+        };
+        FileFingerprint::read(path).is_none_or(|actual| actual != expected)
+    }
+
+    fn save_to_internal(&mut self, path: &Path, allow_external_overwrite: bool) -> Result<()> {
+        let same_file = self.file_path.as_deref().is_some_and(|current| {
+            current == path
+                || std::fs::canonicalize(current).ok() == std::fs::canonicalize(path).ok()
+        });
+        if same_file && !allow_external_overwrite && self.external_change_detected() {
+            bail!("EditList は外部で変更されています。上書きせず中断しました");
+        }
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("保存先を作れません: {}", parent.display()))?;
@@ -113,6 +140,7 @@ impl EditorModel {
         self.clean_edit = write_edit.clone();
         self.edit = write_edit;
         self.file_path = Some(path.to_path_buf());
+        self.file_fingerprint = Some(FileFingerprint::of(json.as_bytes()));
         self.dirty = false;
         Ok(())
     }
@@ -122,5 +150,69 @@ impl EditorModel {
             .as_ref()
             .and_then(|p| p.parent().map(Path::to_path_buf))
             .unwrap_or_else(|| PathBuf::from("."))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn external_editlist_change_blocks_save_until_explicitly_allowed() {
+        let dir =
+            std::env::temp_dir().join(format!("hl-app-external-change-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("project.editlist.json");
+        let mut model = EditorModel::new();
+        model.save_to(&path).unwrap();
+        assert!(!model.external_change_detected());
+
+        let mut external = model.editlist();
+        external.project.output.width = 1280;
+        std::fs::write(&path, serde_json::to_string_pretty(&external).unwrap()).unwrap();
+        assert!(model.external_change_detected());
+        assert!(model.save().is_err());
+        let after_blocked = std::fs::read_to_string(&path).unwrap();
+        assert!(after_blocked.contains("1280"));
+
+        model.save_to_allowing_external_overwrite(&path).unwrap();
+        assert!(!model.external_change_detected());
+        let overwritten: EditList =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(overwritten.project.output.width, 2560);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn opened_model_detects_mcp_or_other_external_rewrite() {
+        let dir = std::env::temp_dir().join(format!(
+            "hl-app-open-external-change-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("project.editlist.json");
+        let mut writer = EditorModel::new();
+        writer.edit.sources.push(hl_editlist::Source {
+            id: "src-1".into(),
+            path: "source.mp4".into(),
+            fps: 60.0,
+            width: 1920,
+            height: 1080,
+            duration: hl_editlist::rational_time(20.0),
+            color_space: hl_editlist::ColorSpace::Bt709Limited,
+            source_type: hl_editlist::SourceType::ReplayPov,
+        });
+        hl_editlist::create_clip_for_event(&mut writer.edit, "src-1", 5.0, 3.0, 2.0, None, false)
+            .unwrap();
+        writer.clean_edit = writer.edit.clone();
+        writer.dirty = false;
+        writer.save_to(&path).unwrap();
+        let model = EditorModel::open(&path).unwrap();
+        assert!(!model.external_change_detected());
+        std::fs::write(&path, "{}").unwrap();
+        assert!(model.external_change_detected());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

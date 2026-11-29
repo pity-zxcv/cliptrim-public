@@ -552,9 +552,8 @@ pub(crate) fn validation_details(edit: &EditList, base_dir: &Path) -> Value {
                         .events
                         .iter()
                         .filter(|event| {
-                            event.kind.contains("kill")
-                                || event.kind.contains("hit")
-                                || event.kind.contains("fire")
+                            let kind = event.kind.to_ascii_lowercase();
+                            kind.contains("kill") || kind.contains("hit") || kind.contains("fire")
                         })
                         .collect::<Vec<_>>();
                     for event in video_events {
@@ -608,14 +607,27 @@ pub(crate) fn validation_details(edit: &EditList, base_dir: &Path) -> Value {
                         let nearest_event = analysis
                             .events
                             .iter()
-                            .filter(|e| e.kind.contains("kill") || e.kind.contains("hit"))
-                            .map(|e| (e.time - output_time).abs() * 1000.0)
+                            .filter(|event| {
+                                let kind = event.kind.to_ascii_lowercase();
+                                kind.contains("kill")
+                                    || kind.contains("hit")
+                                    || kind.contains("fire")
+                            })
+                            .filter_map(|event| {
+                                let source_offset = event.time - clip.source_range.start.seconds();
+                                if source_offset < 0.0
+                                    || source_offset > clip.source_range.duration.seconds()
+                                {
+                                    return None;
+                                }
+                                let event_output = cursor + clip.time_map.invert(source_offset);
+                                Some((event_output - output_time).abs() * 1000.0)
+                            })
                             .fold(f64::INFINITY, f64::min);
-                        let nearest_beat = analysis.audio.as_ref().map(|audio| {
-                            audio
-                                .beats
+                        let nearest_beat = (!edit.markers.is_empty()).then(|| {
+                            edit.markers
                                 .iter()
-                                .map(|b| (b.time - output_time).abs() * 1000.0)
+                                .map(|marker| (marker.at.seconds() - output_time).abs() * 1000.0)
                                 .fold(f64::INFINITY, f64::min)
                         });
                         alignment.push(json!({

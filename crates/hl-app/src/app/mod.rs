@@ -156,6 +156,7 @@ struct KillCandidateRow {
 }
 
 enum WorkEvent {
+    ExternalWatchTick,
     ScanInventory {
         generation: u64,
         remaining: Vec<PathBuf>,
@@ -336,6 +337,7 @@ pub struct HlAppView {
     drag: Option<Drag>,
     drag_undo: DragUndoRecorder,
     unsaved_prompt_active: bool,
+    external_change_notified: bool,
     speed_focus: bool,
     selected_speed_key: Option<usize>,
     panel_tab: PanelTab,

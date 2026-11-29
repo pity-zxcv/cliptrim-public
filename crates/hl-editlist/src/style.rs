@@ -430,6 +430,50 @@ fn push_key(keys: &mut Vec<SpeedKeyframe>, t: f64, speed: f64, ease: Ease) {
 }
 
 impl SpeedCurveStyle {
+    pub fn time_map_at_output_anchor(
+        &self,
+        source_offset: f64,
+        anchor_output: f64,
+    ) -> Result<TimeMap, String> {
+        if !source_offset.is_finite()
+            || !anchor_output.is_finite()
+            || source_offset <= 0.0
+            || anchor_output <= 0.0
+        {
+            return Err("style anchor and source offset must be positive finite numbers".into());
+        }
+        let anchor = rational(anchor_output).seconds();
+        let consumption = |approach_speed: f64| {
+            let mut curve = *self;
+            curve.approach_speed = approach_speed;
+            curve.time_map_at_anchor(anchor).map_output_time(anchor)
+        };
+        let at_one = consumption(1.0);
+        let at_two = consumption(2.0);
+        let coefficient = at_two - at_one;
+        let constant = at_one - coefficient;
+        if !coefficient.is_finite() || coefficient <= 1.0e-9 {
+            return Err("style curve has no adjustable approach section".into());
+        }
+        let approach_speed = (source_offset - constant) / coefficient;
+        if !approach_speed.is_finite() || !(0.05..=10.0).contains(&approach_speed) {
+            return Err(format!(
+                "approach speed would be {approach_speed:.3}x, outside the 0.05x..10.0x range"
+            ));
+        }
+        let mut curve = *self;
+        curve.approach_speed = approach_speed;
+        let map = curve.time_map_at_anchor(anchor);
+        let consumed = map.map_output_time(anchor);
+        if (consumed - source_offset).abs() > 2.0e-5 {
+            return Err(format!(
+                "style anchor is still {:.1}ms away from the event",
+                (consumed - source_offset) * 1000.0
+            ));
+        }
+        Ok(map)
+    }
+
     pub fn aligned_time_map(&self, source_offset: f64, initial_anchor_output: f64) -> TimeMap {
         if !source_offset.is_finite() || source_offset <= 0.0 {
             return self.time_map_at_anchor(initial_anchor_output.max(0.0));
@@ -546,7 +590,10 @@ fn apply_to_clip(
     }
     let rel = rel.clamp(0.0, clip.source_range.duration.seconds());
     let initial_anchor = clip.time_map.invert(rel);
-    clip.time_map = style.speed_curve.aligned_time_map(rel, initial_anchor);
+    clip.time_map = style
+        .speed_curve
+        .time_map_at_output_anchor(rel, initial_anchor)
+        .map_err(StyleError::Apply)?;
     clip.frame_synthesis = style.frame_synthesis.clone();
     let budget = style.effect_budget.grade(grade);
     clip.lut = style.lut.as_ref().and_then(|lut| {
@@ -829,6 +876,56 @@ mod tests {
         }
         assert_eq!(edit.tracks[0].clips.len(), 1);
         assert_eq!(edit.tracks[0].clips[0].effects.len(), 1);
+    }
+
+    #[test]
+    fn style_application_and_beat_alignment_commute_at_the_kill_instant() {
+        let style = builtin_style_library()
+            .style("frost-velocity")
+            .unwrap()
+            .clone();
+        let target_output = 4.0;
+        let make_target = || StyleTarget::Kill {
+            source_id: "s".into(),
+            source_time: 5.0,
+            pre_seconds: 3.0,
+            post_seconds: 2.0,
+            grade: KillGrade::Normal,
+            create_if_missing: true,
+        };
+
+        let mut style_first = test_edit();
+        apply_style_to_editlist(&mut style_first, &style, make_target()).expect("style first");
+        crate::align_clip_event_to_output_time(&mut style_first, 0, 5.0, target_output)
+            .expect("align after style");
+
+        let mut align_first = test_edit();
+        crate::create_clip_for_event(&mut align_first, "s", 5.0, 3.0, 2.0, None, true)
+            .expect("create");
+        crate::align_clip_event_to_output_time(&mut align_first, 0, 5.0, target_output)
+            .expect("align before style");
+        apply_style_to_editlist(&mut align_first, &style, make_target())
+            .expect("style after align");
+
+        let a = &style_first.tracks[0].clips[0];
+        let b = &align_first.tracks[0].clips[0];
+        assert_eq!(a.time_map, b.time_map);
+        assert_eq!(a.effects, b.effects);
+        let rel = 5.0 - a.source_range.start.seconds();
+        let event_output = a.time_map.invert(rel);
+        assert!((event_output - target_output).abs() < 1e-6);
+        let Effect::Impact { at, .. } = &a.effects[0];
+        assert!((at.seconds() - target_output).abs() < 1e-6);
+        let slow_key = a
+            .time_map
+            .keyframes
+            .iter()
+            .find(|key| (key.speed - style.speed_curve.slow_speed).abs() < 1e-9)
+            .expect("slow key");
+        assert!((slow_key.t.seconds() - target_output).abs() < 1e-6);
+        assert!((slow_key.speed - style.speed_curve.slow_speed).abs() < 1e-9);
+        assert!(crate::validate_editlist(&style_first).errors.is_empty());
+        assert!(crate::validate_editlist(&align_first).errors.is_empty());
     }
 
     #[test]
