@@ -15,6 +15,7 @@
 > 撤退中に未完だった細目: 再生プレビューの AV 同期の最大値（scanout 基準で最大 1.2 frame）、命中音の再現率（P0.63/R0.24）。
 > 実験ブランチ: `pity-zxcv/hl-z3`（iGPU）、`pity-zxcv/hl-z1`（scanout 計測）。
 > 2026-11-29: 演出の型（style JSON）・MCP の型適用・AMF 品質優先を追加。測定と制約は `docs/highlight-phase5-results.md`。
+> 2026-11-30: legacy full-frame キルフィード検出の修正実験は 12 本開発集合で改善したが、未使用 4 本 blind test で旧 detector の rows F1 0.871 に対し 0.860 と上回らず却下した。既定 detector は旧挙動のまま。比較と残件は `docs/highlight-phase5-results.md` hl-w6 節。
 
 ## 背景・目的
 

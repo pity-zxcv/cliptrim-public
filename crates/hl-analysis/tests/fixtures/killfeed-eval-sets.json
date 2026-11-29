@@ -22,6 +22,15 @@
         "sample-09.killfeed-labels.json",
         "sample-17.killfeed-labels.json"
       ]
+    },
+    {
+      "name": "test",
+      "labels": [
+        "sample-03.killfeed-labels.json",
+        "sample-04.killfeed-labels.json",
+        "sample-05.killfeed-labels.json",
+        "sample-06.killfeed-labels.json"
+      ]
     }
   ]
 }

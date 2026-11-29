@@ -299,3 +299,81 @@ validation は w2 の最終値をそのまま再現した。holdout では rows 
 ### ツール追加
 
 `hl_killfeed_eval_set` example を追加し、`killfeed-eval-sets.json` の named set をまとめて評価して per-media JSON と aggregate JSON を書けるようにした。`KillfeedLabel` は後方互換で `certainty` / `note` を受け、`uncertain` 行を truth から外しつつ ±0.5s 内の予測も採点対象から外す。回帰試験は uncertain 行の rows/own 除外、named set 選択、旧 fixture JSON の読み込み互換をカバーする。
+
+## 2026-11-30: legacy キル検出の仕組み修正実験と blind test 却下（hl-w6）
+
+w4 の holdout 過学習を受け、既存 12 本（validation 6 + holdout 6）で legacy full-frame の修正実験を行った。調査は decoder と同じ 480px/4fps frame を cache し、Python replica が baseline と 10-20 のイベント列を完全一致させることを確認してから使った。frame dump example は `hl_dump_killfeed_frames`（開発用・既定経路ではない）。実験 artifact は `%LOCALAPPDATA%/ClipTrim-dev-artifacts/hl-w6-killfeed/`。
+
+最終的に、実験 detector は blind test で旧 detector を上回らなかったため **既定 detector へは採用しなかった**。`crates/hl-analysis/src/killfeed_legacy.rs` は master `c26187b`（w2/w4 時点）の挙動へ戻し、fixture・ラベル修正・評価補助 example・本記録だけを残す。以下の「開発集合の実験値」は採用版ではなく、却下された実験 detector の値である。
+
+### 実験した変更
+
+- 行が複数 sample 見えなかったあと再出現した場合、減衰・平均済み fingerprint だけでなく、最後に直接観測した fingerprint も一致判定に使う。
+- 弱い黄色 vote を拾う vertical-run rescue を track 開始後おおよそ 2 秒だけに限定する。
+- `(left_votes >= 2 && left_votes * 2 >= count) || strong_left_votes >= 4` の時間的な一貫性条件で own attribution を立てる。
+
+試して採らなかった構造変更は、memory frames 変更、同一 lane の連続 visible 必須化、count-based bottom-row 作成、若い上位 lane track の block、cosine fingerprint similarity、全期間の vertical-run/runmass rescue である。いずれも 12 本開発集合で少なくとも 1 録画を悪化させたか、own FP/FN を増やした。
+
+### ラベル修正（残す）
+
+w4/w6 の blind fixture は、評価後の原因確認で得た画素証拠がある行だけを修正した。
+
+| material | 修正 | 根拠 |
+|---|---|---|
+| 2026-10-22-1510 | 120.00 `otherKill` → 121.00 | 4fps exact crop で 120.50 まで行ピクセルが無く、120.75 に初めて完全表示。2fps first-visible 規約では 121.0 |
+| 2026-11-16-2320 | 28.00 `otherKill`、145.50 `otherKill` を追加 | zoom/contact sheet で実在行を確認 |
+| 2026-11-17-1826 | 89.50 `otherKill` を追加 | 84.50 行 expiry と同時で count が変わらず blind scan で漏れたが、実在行を確認 |
+| 2026-11-22-2338 | persistent `otherFeed` を 138.00 → 134.50 | 134.0 death row の下に 134.5 から見え、138.0 まで継続 |
+| 2026-11-29-1038 | 159.50 `ownKill` を追加 | 154.5 行 fade 後に黄色枠の `Cilly -> クローヴ` 行が新規に見える |
+
+### 開発 12 本では効いたが一般化しなかった実験値
+
+w4 baseline は validation rows 100/4/2・own 30/0/0、holdout rows 95/9/4・own 27/3/2 だった。却下した実験 detector の Rust 実装では次のとおりだった（TP/FP/FN）。
+
+| material | rows | own |
+|---|---:|---:|
+| validation aggregate | 100/4/2 | 30/0/0 |
+| holdout aggregate | 101/3/2 | 30/0/0 |
+| **12 本合計** | **201/7/4** | **60/0/0** |
+
+holdout では w4 baseline より rows TP +6・FP -6・FN -2、own TP +3・FP -3・FN -2 で、12 本のどの録画でも悪化しなかった。しかし、この改善は blind test に一般化しなかったため採用しない。
+
+### blind test 集合とラベル手順
+
+調整終了後に、既存 12 本へ一度も入れていない 4 本を録画 inventory から選んだ（内容や detector 出力は選択に使っていない）。
+
+1. `sample-03.mp4`
+2. `sample-04.mp4`
+3. `sample-05.mp4`
+4. `sample-06.mp4`
+
+ラベルは detector を見ず、全時間を 1fps contact sheet（行寿命より短い間隔）で走査し、loose frame/row-change aid が示す区間を 2fps tight crop と拡大 keyframe で目視確認した。aid が見落とし、全時間走査だけで見つかった行は **0 件**だった。fixture 48 行中 40 行は確定、8 行は同時多発区間で exact count/own attribution が残ったため `uncertain` とし、標準 evaluator どおり rows/own の truth から外し、±0.5s 内予測も採点しない。`sample-05.mp4` は全時間走査で行が 0 件で、false positive 耐性だけを検査する素材である。
+
+### test 4 本での新旧比較（1 回評価・調整なし）
+
+新実験 detector の test 評価を 1 回行ったあと、採否比較のため旧 detector（master `c26187b`、w2/w4 時点）も同じ fixture で 1 回評価した。旧評価には w4 時点の `%LOCALAPPDATA%/ClipTrim-dev-artifacts/hl-w4-killfeed/bin/hl_killfeed_eval_set.exe`（2026-11-29 23:59、w6 編集前に shared target から copy 済み）を使った。どちらも既定 `legacy-fullframe`・480px・4fps・±0.5s。この比較を見て detector の再調整はしていない。
+
+| material | rows old TP/FP/FN・P/R/F1 | rows new TP/FP/FN・P/R/F1 | own old TP/FP/FN・P/R/F1 | own new TP/FP/FN・P/R/F1 |
+|---|---:|---:|---:|---:|
+| 2026-11-01-0326 | 13/5/3・0.722/0.812/0.765 | 13/6/3・0.684/0.812/0.743 | 1/2/2・0.333/0.333/0.333 | 1/2/2・0.333/0.333/0.333 |
+| 2026-11-07-1518 | 12/2/0・0.857/1.000/0.923 | 12/2/0・0.857/1.000/0.923 | 2/0/1・1.000/0.667/0.800 | 2/0/1・1.000/0.667/0.800 |
+| 2026-11-10-1354 | 0/0/0 | 0/0/0 | 0/0/0 | 0/0/0 |
+| 2026-11-13-1432 | 12/1/0・0.923/1.000/0.960 | 12/1/0・0.923/1.000/0.960 | 5/0/1・1.000/0.833/0.909 | 5/0/1・1.000/0.833/0.909 |
+| **aggregate** | **37/8/3・0.822/0.925/0.871** | **37/9/3・0.804/0.925/0.860** | **8/2/4・0.800/0.667/0.727** | **8/2/4・0.800/0.667/0.727** |
+
+採用基準は「test 合計で own F1 と rows F1 の両方が旧以上」だった。own F1 は同じ 0.727 だが、rows F1 は旧 0.871 に対し新 0.860 と悪化したため、新実験 detector は却下した。差は 11-01 の rows FP が旧 5・新 6 の 1 件だけで、他の 3 本は新旧一致だった。uncertain 8 行に対応する予測 8 件（うち own 予測 3 件）は evaluator が採点から外した。行ゼロ素材では新旧とも FP 0 だった。
+
+したがって現在の既定 detector は旧来の w2/w4 挙動であり、その blind test 精度は rows P/R/F1 **0.822/0.925/0.871**、own P/R/F1 **0.800/0.667/0.727** である。開発 12 本の w4 baseline（validation rows 100/4/2・own 30/0/0、holdout rows 95/9/4・own 27/3/2）よりも test の own recall は低く、過学習・分布差は解決していない。
+
+### 11-01 での残誤差に関する観察
+
+11-01 の rows TP/FP/FN は旧 13/5/3・新 13/6/3、own は新旧とも 1/2/2 で、test 劣化の中心だった。原因確認は test 評価後の説明用であり、これを見て detector は調整していない。
+
+- 解像度・fps・色空間は開発素材と同じ 2560x1440・240fps・BT.709 で、解像度差ではない。
+- 行は通常の cyan/red で、色覚設定による enemy/team 色置き換えは見えない。行の大きさと右寄せ位置も大きく変わらず、HUD scale 差が主因とは見えない。
+- 168 秒付近の full frame では、killfeed の下の方の行が `Client FPS` / `Network RTT` / `Shooting Error` の性能 telemetry に重なっている。長い player name を含む行が横に長く、5 行同時表示で縦にも広がるため、telemetry が行右端と黄色枠を遮る。
+- detector event は 165.75/166.0/166.75/167.0/169.75/170.75 に過剰分割・遅延しており、truth の 166.0/167.0x2 周辺で fragment/duplicate が起きている。own attribution は新旧とも 166.75/170.75/172.25 に出て、後ろ 2 件が FP になった。truth 3.0 の行も pred 3.75 で ±0.5s を外れ、出現アニメーション/HUD 重なりの影響が残る。
+- pink smoke/flash の背景で行内部の team 色コントラストが落ちる区間もある。11-01 と比較した dev 素材はいずれも Split の minimap/景観に見え、性能 telemetry も両方で有効なので、マップや telemetry 設定そのものの差ではない。minimap の向き・見え方は異なるが detector が見る killfeed 行 geometry は同じで、直接原因は dense cascade・長い名前・telemetry 重なりと考える。
+- 11-01 には uncertain 行がないため、この劣化はラベル除外の影響ではない。
+
+残件は、密集同時行の exact count/tracking、性能 telemetry との重なり、長い player name による行幅変化、出現アニメーション中の ±0.5s timing、そして own attribution の recall である。次に直す場合は test の数値で逐次調整せず、新しい開発集合と独立 test を用意し直す必要がある。
