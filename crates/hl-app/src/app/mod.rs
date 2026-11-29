@@ -148,8 +148,66 @@ impl AutoDraftUiState {
         self.previewing_generation.is_some()
     }
 
-    fn style_overrides(&self) -> &BTreeMap<String, String> {
-        &self.style_overrides
+    fn clip_count(&self) -> usize {
+        self.plan.clips.len()
+    }
+
+    fn draft_edit(&self) -> &hl_editlist::EditList {
+        &self.plan.edit
+    }
+
+    /// The style currently used by a cluster, falling back to a pending override.
+    fn cluster_style(&self, cluster_key: &str) -> Option<String> {
+        self.plan
+            .clips
+            .iter()
+            .find(|clip| clip.cluster_key == cluster_key)
+            .map(|clip| clip.style_id.clone())
+            .or_else(|| self.style_overrides.get(cluster_key).cloned())
+    }
+
+    fn cluster_hero(&self, cluster_key: &str) -> Option<String> {
+        self.plan
+            .clips
+            .iter()
+            .find(|clip| clip.cluster_key == cluster_key)
+            .map(|clip| clip.hero_event_key.clone())
+    }
+
+    /// Adopted event keys of a cluster, ordered by source time.
+    fn cluster_hero_choices(&self, cluster_key: &str) -> Vec<String> {
+        let mut events = self
+            .plan
+            .candidates
+            .iter()
+            .filter(|candidate| {
+                candidate.cluster_key.as_deref() == Some(cluster_key)
+                    && matches!(
+                        candidate.status,
+                        hl_editlist::AutoDraftCandidateStatus::AdoptedHero
+                            | hl_editlist::AutoDraftCandidateStatus::AdoptedCluster
+                    )
+            })
+            .collect::<Vec<_>>();
+        events.sort_by(|a, b| a.source_time.total_cmp(&b.source_time));
+        events
+            .into_iter()
+            .map(|candidate| candidate.key.clone())
+            .collect()
+    }
+
+    fn style_overrides_with(
+        &self,
+        cluster_key: String,
+        style_id: String,
+    ) -> BTreeMap<String, String> {
+        let mut overrides = self.style_overrides.clone();
+        overrides.insert(cluster_key, style_id);
+        overrides
+    }
+
+    fn style_overrides_snapshot(&self) -> BTreeMap<String, String> {
+        self.style_overrides.clone()
     }
 
     #[allow(clippy::too_many_arguments)]
