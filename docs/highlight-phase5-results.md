@@ -230,3 +230,35 @@ crop は 2560x1440 における ROI `x=0.66,y=0.06,w=0.34,h=0.22` の整数近�
 
 sparse extraction の実測では、11/29 10:34 の 180 秒素材で 4 点 sparse target が 0.855 秒、4fps dense target が 46.629 秒（54.6x）だった。sparse で再シークした presentation index と dense 連続デコードの同 index は full-frame/ROI とも画素 hash が一致し、`sparseMatchesDenseDecode=true` だった。評価解析自体は 0.25 秒間隔の dense target なので、この再シーク経路は今回の P/R 差の原因ではない。結果は `%LOCALAPPDATA%\ClipTrim-dev-artifacts\hl-v6-killfeed\frame-extraction-1034\frame-extraction-measurement.json`。
 >>>>>>> pity-zxcv/hl-v6
+
+## 2026-11-29: 既定 legacy tracker の残件修正（hl-w2）
+
+対象は v6 時点で残っていた 0335 の短間隔同時行と 0720 の複数行同時入れ替わり。既定の 480px full-frame legacy 経路だけを変え、ROI/v6 の opt-in 経路は変えていない。調査には decoder 出力と同じ 480px/4fps フレームを `%LOCALAPPDATA%\ClipTrim-dev-artifacts\hl-w2-killfeed\exact-frames\` に保存し、まず Python replica が既存 baseline を素材別に完全一致させることを確認してから使った。正式な採用判定は Rust 側 `hl_killfeed_eval` の media decode 実行である。
+
+### 採用した変更
+
+- track identity に 8 秒の上限を付けた。通常の確認済み行は 4fps でおおよそ 20 sample（5 秒）で終わる一方、0335 の問題 track は upward lane shift をたどって 39 sample まで延び、152.75 の同時行を吸収していた。8 秒を超えた track には以後の行を一致させず、期限切れ identity は上行シフト断片の duplicate suppression にも使わない。0335 では 152.50 に新しい自分キル行、152.75 に同時の相手キル行が別イベントとして立つ。
+- 最下段 lane で最初に検出された自分キルについて、行イベントの時刻は変えず、黄色枠による own attribution の時刻だけを、行が下 2 lane を抜けて lane 3 以上へ進んだ最初の時刻へ遅らせる。0720 の 124.5/125.75 に見える最下段の行は性能 HUD と重なっており、126.0 の重複自分キル 2 件の attribution が片方に潰れていた。行検出そのものの時刻は変えない。
+
+回帰試験は `killfeed_legacy::tests` に 4 件追加した（期限切れ track の DP matching 禁止、期限切れ track を fragment suppression から外すこと、最下段 own attribution の遅延、非最下段では従来時刻を使うこと）。
+
+### 6 本 validation（既定 legacy-fullframe）
+
+| material | rows TP/FP/FN before → after | own TP/FP/FN before → after |
+|---|---:|---:|
+| 2026-11-23-0335 | 21/0/1 → **22/0/0** | 7/0/1 → **8/0/0** |
+| 2026-11-23-2135 | 16/0/0 → **16/0/0** | 3/0/0 → **3/0/0** |
+| 2026-11-25-0624 | 15/0/0 → **15/0/0** | 5/0/0 → **5/0/0** |
+| 2026-11-25-0720 | 18/4/2 → **18/4/2** | 6/1/1 → **7/0/0** |
+| 2026-11-26-2051 | 14/0/0 → **14/0/0** | 6/0/0 → **6/0/0** |
+| 2026-11-29-1034 | 15/0/0 → **15/0/0** | 1/0/0 → **1/0/0** |
+| aggregate | 99/4/3 → **100/4/2** | 28/1/2 → **30/0/0** |
+
+集計の P/R/F1 は rows が 0.961/0.971/0.966 から **0.962/0.980/0.971**、own kills が 0.966/0.933/0.949 から **1.000/1.000/1.000** になった。rows の FP は 4 のままで増えていない。正式結果 JSON は `%LOCALAPPDATA%\ClipTrim-dev-artifacts\hl-w2-killfeed\official-final\` にある。
+
+### 試して採らなかったもの
+
+- track identity 上限を 7.0–7.5 秒相当（28/30 frame）へ短くすると、0335 の 151.5/152.0 に早すぎる replacement が出て、6 本集計で rows 99/5/3・own 28/2/2 と FP が増えた。31–33 frame は同じ結果で、中央の 32 frame（8 秒）を採用した。
+- row event 自体を下位 lane から上位 lane へ進む時刻へ遅らせる実験では、0720 は改善する一方、0624 の 150.0 行が 151.25 へ遅れて rows 15/0/0 → 14/1/1、own 5/0/0 → 4/1/1 に悪化した。行イベントの遅延は採用せず、own attribution だけの遅延に限定した。
+
+0720 の rows 側には引き続き 123.50/155.50/159.00/170.00 の FP と、126.00 duplicate row・158.00 otherFeed の FN が残っている。own kills は全 6 本で FP/FN 0 になったが、複数行同時入れ替わりの row 検出自体は未解決である。2026-11-29-1038 は既存 fixture が無く、今回は評価集合へ追加していない。
