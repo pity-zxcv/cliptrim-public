@@ -283,7 +283,9 @@ impl Ledger {
         let mut was_deleted = false;
         for r in next.iter().filter(|r| same_path(&r.source_path, &path)) {
             prev = prev.max(r.generation);
-            was_deleted |= r.deleted;
+            was_deleted |= r.deleted
+                && r.size == record.size
+                && r.last_write_utc_ticks == record.last_write_utc_ticks;
         }
         record.generation = record.generation.max(prev + 1);
         record.deleted |= was_deleted;
@@ -408,6 +410,27 @@ mod tests {
         assert_eq!(written.generation, 2);
         assert!(ledger.get_by_path(path).unwrap().deleted);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn upsert_after_delete_with_different_entity_key_starts_undeleted() {
+        for (tag, size, last_write) in [("size", 101, 7), ("mtime", 100, 8)] {
+            let (dir, paths) = temp_paths(tag);
+            let ledger = Ledger::open(&paths);
+            let path = Path::new(r"D:\obs\a.mp4");
+            ledger.upsert(record(r"D:\obs\a.mp4")).unwrap();
+            ledger.update(path, |r| r.deleted = true).unwrap();
+
+            let mut replacement = record(r"D:\obs\a.mp4");
+            replacement.plan_id = format!("replacement-{tag}");
+            replacement.size = size;
+            replacement.last_write_utc_ticks = last_write;
+            let written = ledger.upsert(replacement).unwrap();
+
+            assert!(!written.deleted, "別実体へ削除済みを引き継がない");
+            assert!(!ledger.get_by_path(path).unwrap().deleted);
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     #[test]

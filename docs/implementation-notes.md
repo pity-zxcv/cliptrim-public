@@ -3934,4 +3934,6 @@ segment clip の sourceRange を、元クリップ範囲と素材 duration の�
 
 ### 検証
 
-`powershell -File tools/rust-check.ps1` 完走: build / clippy / fmt / deslop / test all passed。cliptrim-app 124 件と real_backend 5 件を含む workspace test は 0 failed で、C# 差分試験 `export_verify_fixture_report_matches` / `export_verify_real_sample_report_matches` / `learn_eval_同じ学習データでcsと一致` / `learn_train_同じ学習データでcsと一致` も通った
+`powershell -File tools/rust-check.ps1` 完走: build / clippy / fmt / deslop / test all passed。cliptrim-app 125 件と real_backend 5 件を含む workspace test は 0 failed で、C# 差分試験 `export_verify_fixture_report_matches` / `export_verify_real_sample_report_matches` / `learn_eval_同じ学習データでcsと一致` / `learn_train_同じ学習データでcsと一致` も通った
+
+追加修正（同日）: `deleted` の引き継ぎは path 一致ではなく、サイズと更新時刻も一致する同一実体の再保存だけに限定した。削除後に同じ path へ別実体が置かれた場合は新しい控えとして `deleted=false` から始める。`upsert_after_delete_with_different_entity_key_starts_undeleted` がサイズ違いと更新時刻違いの両方を固定する。この修正後の `powershell -File tools/rust-check.ps1` も末尾 `OK: build / clippy / fmt / deslop / test all passed` で完走した
