@@ -162,6 +162,30 @@ pub(in crate::app) fn write_av_sync_log(
     let _ = std::fs::write(path, text);
 }
 
+/// Drop one rung on the playback-quality ladder after repeated deadline
+/// misses. Taps are thinned before resolution is reduced; decode positions
+/// are preserved, so degradation never resynchronizes A/V. The threshold
+/// scales with each step so a brief impact spike does not cascade to the
+/// lowest quality in one pass.
+fn degrade_quality_after_skips(
+    renderer: &mut TimelinePreviewRenderer,
+    skipped_frames: usize,
+    next_threshold: &mut usize,
+) {
+    if skipped_frames < *next_threshold {
+        return;
+    }
+    if let Some(degraded) = renderer.quality().degraded()
+        && renderer.set_quality(degraded).is_ok()
+    {
+        eprintln!(
+            "playback preview degraded quality to denominator {} / {} taps after {skipped_frames} skipped frames",
+            degraded.resolution_denominator, degraded.max_taps
+        );
+    }
+    *next_threshold = skipped_frames + 30;
+}
+
 pub(crate) fn run_playback_worker(params: &PlaybackWorkerParams) -> anyhow::Result<()> {
     let PlaybackWorkerParams {
         edit_json,
@@ -223,6 +247,7 @@ pub(crate) fn run_playback_worker(params: &PlaybackWorkerParams) -> anyhow::Resu
     let mut audio_sync_priming_seconds = 0.0;
 
     let mut skipped_frames = 0usize;
+    let mut degrade_threshold = 12usize;
     let mut produced_times = std::collections::VecDeque::new();
     let mut av_sync_samples: Vec<(f64, f64, f64, f64, f64)> = Vec::new();
     // Keep the completed-frame ring shallow. Two frames of forward lookahead
@@ -482,6 +507,11 @@ pub(crate) fn run_playback_worker(params: &PlaybackWorkerParams) -> anyhow::Resu
             match renderer.skip_next()? {
                 Some(_) => {
                     skipped_frames += 1;
+                    degrade_quality_after_skips(
+                        &mut renderer,
+                        skipped_frames,
+                        &mut degrade_threshold,
+                    );
                     ring.set_rates(fps, skipped_frames);
                 }
                 None => return Ok(()),
@@ -502,6 +532,7 @@ pub(crate) fn run_playback_worker(params: &PlaybackWorkerParams) -> anyhow::Resu
             let current_target = start_frame + (current_elapsed * fps + 0.5).floor() as usize;
             if frame.timeline_frame < start_frame.max(current_target.saturating_sub(1)) {
                 skipped_frames += 1;
+                degrade_quality_after_skips(&mut renderer, skipped_frames, &mut degrade_threshold);
                 ring.set_rates(fps, skipped_frames);
                 continue;
             }

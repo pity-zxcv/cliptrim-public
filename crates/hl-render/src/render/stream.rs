@@ -189,8 +189,11 @@ impl<'a> ClipFrameStream<'a> {
             if guard > 20_000 {
                 bail!("decoder made no progress while waiting for frame {max}");
             }
+            // Release before feeding: with a cache exactly as large as the
+            // temporal window, allocating the next frame before releasing the
+            // retired one overflows the atlas by a single slot.
+            self.release_below(store, min_keep);
             if self.feed_one(gpu, store, max)? {
-                self.release_below(store, min_keep);
                 continue;
             }
             self.finish_drain(gpu, store, max)?;

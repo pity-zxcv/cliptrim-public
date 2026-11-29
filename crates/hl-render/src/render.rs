@@ -1295,8 +1295,25 @@ fn render_composited_timeline(
                 second_mix.unwrap_or(0.0),
             )
         });
-        let _composed = compositor.composite(gpu, first, second)?;
-        let nv12 = converter.convert(gpu)?;
+        let nv12 = if active.len() == 1
+            && edit.delivery.is_none()
+            && first_state.pipeline.key.input_width as u64 * output.height as u64
+                == output.width as u64 * first_state.pipeline.key.input_height as u64
+        {
+            // Outside overlap regions the compositor is an aspect-preserving
+            // identity for matching aspect ratios. Use the clip's direct NV12
+            // converter so the common non-overlap path does not pay an extra
+            // full-frame FP16 pass.
+            active[0]
+                .pipeline
+                .converter
+                .as_mut()
+                .ok_or_else(|| anyhow!("active clip has no direct NV12 converter"))?
+                .convert(gpu)?
+        } else {
+            let _composed = compositor.composite(gpu, first, second)?;
+            converter.convert(gpu)?
+        };
         if let Some(dir) = &options.frames_png_dir
             && options.png_every > 0
             && (*total_frames).is_multiple_of(options.png_every)
@@ -1394,7 +1411,7 @@ fn open_active_clip(
         start_frame,
         clip_lut,
         project_lut,
-        false,
+        edit.delivery.is_none(),
     )?;
     Ok(ActiveClipRender {
         pipeline,
@@ -1430,10 +1447,12 @@ fn render_active_clip_frame(
         state.end_frame,
     )?;
     let indices: Vec<usize> = wanted.iter().map(|(index, _)| *index).collect();
-    let slots = state
-        .pipeline
-        .stream
-        .slots(gpu, &mut state.pipeline.store, &indices)?;
+    let minimum = indices.iter().copied().min().unwrap_or(state.start_frame);
+    let slots =
+        state
+            .pipeline
+            .stream
+            .slots_releasing(gpu, &mut state.pipeline.store, &indices, minimum)?;
     let taps: Vec<(u32, f64)> = slots
         .iter()
         .copied()
@@ -1449,7 +1468,6 @@ fn render_active_clip_frame(
         .pipeline
         .blender
         .blend(gpu, &state.pipeline.store, &taps, &transforms)?;
-    let minimum = indices.iter().copied().min().unwrap_or(state.start_frame);
     state
         .pipeline
         .stream

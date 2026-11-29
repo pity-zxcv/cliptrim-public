@@ -200,7 +200,7 @@ fn record_scanout_sync_measurement(
 pub fn measure_preview_av_sync(root: &Path) -> anyhow::Result<String> {
     use hl_editlist::{
         Codec, ColorSpace, FrameSynthesis, OutputSettings, Project, RationalRate, RationalTime,
-        Source, SourceType, TimeMap, TimeRange, Track, TrackKind,
+        Source, SourceType, TimeMap, TimeRange, Track, TrackKind, TransitionEdge,
     };
 
     std::fs::create_dir_all(root)?;
@@ -271,23 +271,39 @@ pub fn measure_preview_av_sync(root: &Path) -> anyhow::Result<String> {
         tracks: vec![Track {
             id: "video".into(),
             kind: TrackKind::Video,
-            clips: vec![hl_editlist::Clip {
-                id: "clip".into(),
-                source_id: "src".into(),
-                source_range: TimeRange {
-                    start: RationalTime::ZERO,
-                    duration: RationalTime::new(4, 1),
+            clips: vec![
+                hl_editlist::Clip {
+                    id: "clip-a".into(),
+                    source_id: "src".into(),
+                    source_range: TimeRange {
+                        start: RationalTime::ZERO,
+                        duration: RationalTime::new(11, 5),
+                    },
+                    time_map: TimeMap::constant(1.0),
+                    frame_synthesis: FrameSynthesis::Nearest,
+                    effects: Vec::new(),
+                    interpolate: None,
+                    lut: None,
+                    analysis_ref: None,
                 },
-                time_map: TimeMap::constant(1.0),
-                frame_synthesis: FrameSynthesis::Nearest,
-                effects: Vec::new(),
-                interpolate: None,
-                lut: None,
-                analysis_ref: None,
-            }],
+                hl_editlist::Clip {
+                    id: "clip-b".into(),
+                    source_id: "src".into(),
+                    source_range: TimeRange {
+                        start: RationalTime::new(9, 5),
+                        duration: RationalTime::new(11, 5),
+                    },
+                    time_map: TimeMap::constant(1.0),
+                    frame_synthesis: FrameSynthesis::Nearest,
+                    effects: Vec::new(),
+                    interpolate: None,
+                    lut: None,
+                    analysis_ref: None,
+                },
+            ],
         }],
         audio_tracks: Vec::new(),
-        transitions: Vec::new(),
+        transitions: vec![TransitionEdge::crossfade("clip-a", RationalTime::new(2, 5))],
         sfx_events: Vec::new(),
         delivery: None,
         smart_render: None,
