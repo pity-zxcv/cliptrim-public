@@ -2,8 +2,10 @@ use crate::app::*;
 
 impl HlAppView {
     pub(in crate::app) fn preview_request_key(&self) -> Option<PreviewKey> {
-        let (clip, _, local, _) = self.model.clip_at_time(self.model.playhead())?;
-        let frame = (local * self.model.output_fps()).round().max(0.0) as u64;
+        let (clip, _, _, _) = self.model.clip_at_time(self.model.playhead())?;
+        let frame = (self.model.playhead() * self.model.output_fps())
+            .round()
+            .max(0.0) as u64;
         Some(PreviewKey {
             project_generation: self.project_generation,
             clip,
@@ -47,10 +49,9 @@ impl HlAppView {
                 serde_json::from_str::<hl_editlist::EditList>(&edit_json)
                     .map_err(|e| format!("EditList を解釈できません: {e}"))
                     .and_then(|edit| {
-                        render_preview_frame(
+                        render_timeline_preview_frame(
                             &edit,
                             &base,
-                            key.clip,
                             key.frame as f64 / edit.project.output.fps.fps(),
                         )
                         .map_err(|e| format!("{e:#}"))

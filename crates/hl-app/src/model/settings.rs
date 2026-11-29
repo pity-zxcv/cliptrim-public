@@ -1,6 +1,14 @@
 use super::*;
 
 impl EditorModel {
+    pub fn delivery_mode(&self) -> Option<DeliveryMode> {
+        self.edit.delivery.as_ref().map(|delivery| delivery.mode)
+    }
+
+    pub fn delivery_aspect(&self) -> Option<DeliveryAspect> {
+        self.edit.delivery.as_ref().map(|delivery| delivery.aspect)
+    }
+
     pub fn output_settings(&self) -> &OutputSettings {
         &self.edit.project.output
     }
@@ -10,12 +18,31 @@ impl EditorModel {
     }
 
     pub fn set_output_resolution(&mut self, width: u32, height: u32) -> bool {
-        if !matches!((width, height), (1920, 1080) | (2560, 1440)) {
+        self.set_output_layout(width, height, None)
+    }
+
+    pub fn set_output_layout(
+        &mut self,
+        width: u32,
+        height: u32,
+        delivery_mode: Option<DeliveryMode>,
+    ) -> bool {
+        let horizontal = matches!((width, height), (1920, 1080) | (2560, 1440));
+        let vertical = matches!((width, height), (1080, 1920) | (1440, 2560));
+        if (!horizontal && !vertical) || (vertical && delivery_mode.is_none()) {
             return false;
         }
         self.record_undo();
         self.edit.project.output.width = width;
         self.edit.project.output.height = height;
+        self.edit.delivery = if vertical {
+            Some(Delivery {
+                aspect: DeliveryAspect::Vertical9x16,
+                mode: delivery_mode.unwrap_or(DeliveryMode::CropCenter),
+            })
+        } else {
+            None
+        };
         self.after_edit_restore();
         true
     }

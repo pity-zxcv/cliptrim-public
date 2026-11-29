@@ -64,6 +64,8 @@ fn editlist(source_path: &Path, clip: Clip) -> EditList {
             clips: vec![clip],
         }],
         audio_tracks: Vec::new(),
+        transitions: Vec::new(),
+        sfx_events: Vec::new(),
         delivery: None,
         smart_render: None,
     }
@@ -142,6 +144,8 @@ fn impact_at_zero() -> Effect {
         shake_params: None,
         flash: 0.0,
         intensity: 1.0,
+        radial_blur: 0.0,
+        chromatic_aberration: 0.0,
     }
 }
 

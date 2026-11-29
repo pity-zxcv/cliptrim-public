@@ -20,11 +20,10 @@ impl EditorModel {
     }
 
     pub fn clip_start_time(&self, index: usize) -> f64 {
-        self.video_clips()
-            .iter()
-            .take(index)
-            .map(Self::clip_output_duration)
-            .sum()
+        hl_editlist::clip_start_times(&self.edit)
+            .get(index)
+            .copied()
+            .unwrap_or_else(|| hl_editlist::timeline_duration(&self.edit))
     }
 
     pub fn clip_span(&self, index: usize) -> Option<(f64, f64)> {
@@ -36,36 +35,36 @@ impl EditorModel {
     /// 全クリップの開始時刻と尺を 1 回の前方累積で返す。
     /// 描画や可視範囲の計算がクリップごとに先頭から再集計するのを避ける。
     pub fn clip_spans(&self) -> Vec<(f64, f64)> {
-        let mut start = 0.0;
+        let starts = hl_editlist::clip_start_times(&self.edit);
         self.video_clips()
             .iter()
-            .map(|clip| {
-                let duration = Self::clip_output_duration(clip);
-                let span = (start, duration);
-                start += duration;
-                span
+            .enumerate()
+            .map(|(index, clip)| {
+                (
+                    starts.get(index).copied().unwrap_or(0.0),
+                    Self::clip_output_duration(clip),
+                )
             })
             .collect()
     }
 
     pub fn timeline_duration(&self) -> f64 {
-        self.video_clips()
-            .iter()
-            .map(Self::clip_output_duration)
-            .sum::<f64>()
-            .max(0.001)
+        hl_editlist::timeline_duration(&self.edit).max(0.001)
     }
 
     pub fn clip_at_time(&self, time: f64) -> Option<(usize, f64, f64, f64)> {
-        let mut start = 0.0;
+        let starts = hl_editlist::clip_start_times(&self.edit);
+        let mut selected = None;
         for (index, clip) in self.video_clips().iter().enumerate() {
+            let start = starts.get(index).copied()?;
             let duration = Self::clip_output_duration(clip);
-            if time < start + duration || index + 1 == self.video_clips().len() {
-                return Some((index, start, (time - start).clamp(0.0, duration), duration));
+            if time >= start && (time < start + duration || index + 1 == self.video_clips().len()) {
+                // During a transition two clips are active. Select the newer one
+                // for editing while the preview compositor still draws both.
+                selected = Some((index, start, (time - start).clamp(0.0, duration), duration));
             }
-            start += duration;
         }
-        None
+        selected
     }
 
     pub fn seek(&mut self, time: f64) {

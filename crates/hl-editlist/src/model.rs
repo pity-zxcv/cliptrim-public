@@ -23,7 +23,15 @@ pub struct EditList {
     /// game-audio policy and are mixed in the output-time coordinate system.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub audio_tracks: Vec<AudioTrack>,
-    /// Reserved for vertical/horizontal delivery layouts. Phase 1 rejects it.
+    /// Cut-crossing transitions keyed by the clip after which they start.
+    /// A transition overlaps the end of that clip with the start of the next.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub transitions: Vec<TransitionEdge>,
+    /// Lightweight synthesized one-shot sound effects on the output timeline.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sfx_events: Vec<SfxEvent>,
+    /// Vertical/horizontal delivery layout. Absent means the legacy horizontal
+    /// full-frame output path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery: Option<Delivery>,
     /// Packet-copy smart rendering mode (`auto` / `off`).
@@ -306,6 +314,12 @@ pub enum Effect {
         shake_params: Option<ShakeParams>,
         flash: f64,
         intensity: f64,
+        /// Radial zoom-blur strength multiplier, evaluated in source pixels.
+        #[serde(default)]
+        radial_blur: f64,
+        /// Chromatic-aberration (RGB split) strength multiplier.
+        #[serde(default)]
+        chromatic_aberration: f64,
     },
 }
 
@@ -409,11 +423,109 @@ pub struct AnalysisRef {
     pub path: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub enum DeliveryAspect {
+    #[serde(rename = "16:9")]
+    Wide16x9,
+    #[serde(rename = "9:16")]
+    Vertical9x16,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum DeliveryMode {
+    /// Scale to cover the delivery frame and crop around the source center.
+    CropCenter,
+    /// Fit the sharp source frame in the center over a blurred cover background.
+    FitOverBlur,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Delivery {
-    pub aspect: String,
-    pub mode: String,
+    pub aspect: DeliveryAspect,
+    pub mode: DeliveryMode,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum TransitionKind {
+    /// Plain crossfade over the overlapping tail/head of adjacent clips.
+    Crossfade,
+    /// Crossfade plus a cut-crossing adjustment impact (flash/zoom/shake and
+    /// optional radial blur / chromatic aberration).
+    Impact,
+}
+
+fn default_transition_intensity() -> f64 {
+    1.0
+}
+
+/// A transition starts at the end of `after_clip_id` and overlaps that clip
+/// with the next clip in the single video track.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct TransitionEdge {
+    pub after_clip_id: String,
+    pub kind: TransitionKind,
+    pub duration: RationalTime,
+    #[serde(default)]
+    pub punch: f64,
+    #[serde(default)]
+    pub shake: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shake_params: Option<ShakeParams>,
+    #[serde(default)]
+    pub flash: f64,
+    #[serde(default = "default_transition_intensity")]
+    pub intensity: f64,
+    #[serde(default)]
+    pub radial_blur: f64,
+    #[serde(default)]
+    pub chromatic_aberration: f64,
+}
+
+impl TransitionEdge {
+    pub fn crossfade(after_clip_id: impl Into<String>, duration: RationalTime) -> Self {
+        Self {
+            after_clip_id: after_clip_id.into(),
+            kind: TransitionKind::Crossfade,
+            duration,
+            punch: 0.0,
+            shake: 0.0,
+            shake_params: None,
+            flash: 0.0,
+            intensity: 1.0,
+            radial_blur: 0.0,
+            chromatic_aberration: 0.0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum SfxKind {
+    BassDrop,
+    Whoosh,
+}
+
+fn default_sfx_gain() -> f64 {
+    0.8
+}
+
+/// A deterministic synthesized one-shot at an output-timeline position.
+/// The renderer generates these locally; no external copyrighted sample is used.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SfxEvent {
+    pub id: String,
+    pub at: RationalTime,
+    pub kind: SfxKind,
+    #[serde(default = "default_sfx_gain")]
+    pub gain: f64,
+    /// Optional duration override. Defaults are chosen per synthesized kind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration: Option<RationalTime>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

@@ -29,6 +29,13 @@ pub fn effect_density(edit: &EditList) -> EffectDensity {
             density.duration_seconds += clip
                 .time_map
                 .output_duration_for_source_duration(clip.source_range.duration.seconds());
+            if let Some(transition) = edit
+                .transitions
+                .iter()
+                .find(|transition| transition.after_clip_id == clip.id)
+            {
+                density.duration_seconds -= transition.duration.seconds();
+            }
             density.impact_count += clip.effects.len();
             for effect in &clip.effects {
                 let Effect::Impact {
@@ -139,6 +146,8 @@ mod tests {
                             shake_params: None,
                             flash: 0.0,
                             intensity: 1.0,
+                            radial_blur: 0.0,
+                            chromatic_aberration: 0.0,
                         },
                         Effect::Impact {
                             at: RationalTime::new(1, 1),
@@ -148,6 +157,8 @@ mod tests {
                             shake_params: None,
                             flash: 0.7,
                             intensity: 1.0,
+                            radial_blur: 0.0,
+                            chromatic_aberration: 0.0,
                         },
                     ],
                     interpolate: None,
@@ -156,6 +167,8 @@ mod tests {
                 }],
             }],
             audio_tracks: Vec::new(),
+            transitions: Vec::new(),
+            sfx_events: Vec::new(),
             delivery: None,
             smart_render: None,
         };

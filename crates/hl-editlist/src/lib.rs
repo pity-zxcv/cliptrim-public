@@ -11,18 +11,20 @@ mod validate;
 mod weights;
 
 pub use density::{EffectDensity, effect_density};
-pub use effects::{TransformSample, evaluate_effect, evaluate_effects};
+pub use effects::{TransformSample, evaluate_effect, evaluate_effects, evaluate_transition};
 pub use model::{
-    AnalysisRef, AudioPolicy, AudioTrack, Clip, Codec, ColorSpace, Delivery, DuckingRegion,
-    EditList, Effect, EncoderKind, EncoderQuality, FrameSynthesis, Interpolate, Lut, Marker,
-    MarkerKind, OutputSettings, OutputTransfer, Project, PunchKind, SCHEMA_VERSION, ShakeParams,
-    SmartRender, Source, SourceType, TimeRange, Track, TrackKind,
+    AnalysisRef, AudioPolicy, AudioTrack, Clip, Codec, ColorSpace, Delivery, DeliveryAspect,
+    DeliveryMode, DuckingRegion, EditList, Effect, EncoderKind, EncoderQuality, FrameSynthesis,
+    Interpolate, Lut, Marker, MarkerKind, OutputSettings, OutputTransfer, Project, PunchKind,
+    SCHEMA_VERSION, SfxEvent, SfxKind, ShakeParams, SmartRender, Source, SourceType, TimeRange,
+    Track, TrackKind, TransitionEdge, TransitionKind,
 };
 pub use operations::{
     BeatImportResult, EditOperationError, EventAlignmentResult, EventClipPlacement, MAX_SPEED,
-    MIN_SPEED, TIME_RATE, align_clip_event_to_output_time, clip_output_duration, clip_start_times,
-    create_clip_for_event, import_beat_markers, nearest_marker_time, output_clip_durations,
-    rational_time, source_time_to_output, timeline_duration,
+    MIN_SPEED, TIME_RATE, TimelineFrameLayout, align_clip_event_to_output_time,
+    clip_output_duration, clip_start_times, create_clip_for_event, import_beat_markers,
+    nearest_marker_time, output_clip_durations, rational_time, source_time_to_output,
+    timeline_duration, timeline_frame_layout, transition_after_clip,
 };
 pub use paths::{
     absolutize_editlist_paths, rebase_editlist_paths, relative_editlist_path, resolve_editlist_path,
@@ -34,9 +36,10 @@ pub use smart::{
 };
 pub use style::{
     EffectBudget, GradeEffectBudget, HighlightStyle, HighlightStyleLibrary, ImpactStyle, KillGrade,
-    STYLE_SCHEMA_VERSION, SpeedCurveStyle, StyleApplication, StyleError, StyleTarget,
-    apply_style_to_editlist, builtin_style_library, load_style_library, parse_style_library,
-    resolve_style_paths, save_style_library, serialize_style_library, validate_style_library,
+    STYLE_SCHEMA_VERSION, SpeedCurveStyle, StyleApplication, StyleError, StyleSfx, StyleTarget,
+    StyleTransition, apply_style_to_editlist, builtin_style_library, load_style_library,
+    parse_style_library, resolve_style_paths, save_style_library, serialize_style_library,
+    validate_style_library,
 };
 pub use timemap::{Ease, SpeedKeyframe, TimeMap};
 pub use validate::{ValidationIssue, ValidationReport, validate_editlist};

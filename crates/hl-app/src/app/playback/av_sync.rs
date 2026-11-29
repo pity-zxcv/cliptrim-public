@@ -287,6 +287,8 @@ pub fn measure_preview_av_sync(root: &Path) -> anyhow::Result<String> {
             }],
         }],
         audio_tracks: Vec::new(),
+        transitions: Vec::new(),
+        sfx_events: Vec::new(),
         delivery: None,
         smart_render: None,
     };

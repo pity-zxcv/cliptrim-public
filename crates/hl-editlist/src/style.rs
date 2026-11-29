@@ -7,7 +7,8 @@ use thiserror::Error;
 
 use crate::density::{EffectDensity, effect_density};
 use crate::model::{
-    Clip, EditList, Effect, FrameSynthesis, Lut, PunchKind, ShakeParams, TimeRange,
+    Clip, EditList, Effect, FrameSynthesis, Lut, PunchKind, SfxEvent, SfxKind, ShakeParams,
+    TimeRange, TransitionEdge, TransitionKind,
 };
 use crate::rational::RationalTime;
 use crate::timemap::{Ease, SpeedKeyframe, TimeMap};
@@ -55,6 +56,12 @@ pub struct HighlightStyle {
     pub impact: ImpactStyle,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lut: Option<Lut>,
+    /// Optional transition stamped after the styled clip.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transition_out: Option<StyleTransition>,
+    /// Optional synthesized one-shot placed at the styled event time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sfx: Option<StyleSfx>,
     pub effect_budget: EffectBudget,
 }
 
@@ -88,6 +95,51 @@ pub struct ImpactStyle {
     pub shake_params: Option<ShakeParams>,
     pub flash: f64,
     pub intensity: f64,
+    #[serde(default)]
+    pub radial_blur: f64,
+    #[serde(default)]
+    pub chromatic_aberration: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct StyleTransition {
+    pub kind: TransitionKind,
+    pub duration: RationalTime,
+    #[serde(default)]
+    pub punch: f64,
+    #[serde(default)]
+    pub shake: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shake_params: Option<ShakeParams>,
+    #[serde(default)]
+    pub flash: f64,
+    #[serde(default = "default_style_transition_intensity")]
+    pub intensity: f64,
+    #[serde(default)]
+    pub radial_blur: f64,
+    #[serde(default)]
+    pub chromatic_aberration: f64,
+}
+
+fn default_style_transition_intensity() -> f64 {
+    1.0
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct StyleSfx {
+    pub kind: SfxKind,
+    #[serde(default)]
+    pub offset_seconds: f64,
+    #[serde(default = "default_style_sfx_gain")]
+    pub gain: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration: Option<RationalTime>,
+}
+
+fn default_style_sfx_gain() -> f64 {
+    0.8
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -98,6 +150,14 @@ pub struct GradeEffectBudget {
     pub flash: f64,
     pub intensity: f64,
     pub lut: f64,
+    #[serde(default = "default_grade_multiplier")]
+    pub radial_blur: f64,
+    #[serde(default = "default_grade_multiplier")]
+    pub chromatic_aberration: f64,
+}
+
+fn default_grade_multiplier() -> f64 {
+    1.0
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -231,6 +291,8 @@ fn check_grade(grade: &GradeEffectBudget, path: &str, errors: &mut Vec<Validatio
         ("flash", grade.flash),
         ("intensity", grade.intensity),
         ("lut", grade.lut),
+        ("radialBlur", grade.radial_blur),
+        ("chromaticAberration", grade.chromatic_aberration),
     ] {
         check_range(
             errors,
@@ -325,6 +387,8 @@ pub fn validate_style_library(library: &HighlightStyleLibrary) -> ValidationRepo
             ("punch", style.impact.punch),
             ("shake", style.impact.shake),
             ("flash", style.impact.flash),
+            ("radialBlur", style.impact.radial_blur),
+            ("chromaticAberration", style.impact.chromatic_aberration),
         ] {
             check_range(
                 &mut errors,
@@ -348,6 +412,67 @@ pub fn validate_style_library(library: &HighlightStyleLibrary) -> ValidationRepo
                 format!("{base}.impact.punchKind"),
                 "trackPunch is reserved",
             ));
+        }
+        if let Some(transition) = &style.transition_out {
+            if !transition.duration.is_valid()
+                || !transition.duration.is_positive()
+                || transition.duration.seconds() > 1.5
+            {
+                errors.push(issue(
+                    format!("{base}.transitionOut.duration"),
+                    "transition duration must be positive and no longer than 1.5 seconds",
+                ));
+            }
+            for (field, value) in [
+                ("punch", transition.punch),
+                ("shake", transition.shake),
+                ("flash", transition.flash),
+                ("radialBlur", transition.radial_blur),
+                ("chromaticAberration", transition.chromatic_aberration),
+            ] {
+                check_range(
+                    &mut errors,
+                    format!("{base}.transitionOut.{field}"),
+                    value,
+                    0.0,
+                    4.0,
+                    "transition strengths must be finite and in the range 0.0..=4.0",
+                );
+            }
+            check_range(
+                &mut errors,
+                format!("{base}.transitionOut.intensity"),
+                transition.intensity,
+                0.0,
+                1.0,
+                "transition intensity must be finite and in the range 0.0..=1.0",
+            );
+        }
+        if let Some(sfx) = &style.sfx {
+            check_range(
+                &mut errors,
+                format!("{base}.sfx.offsetSeconds"),
+                sfx.offset_seconds.abs(),
+                0.0,
+                2.0,
+                "SFX offset magnitude must be finite and no larger than 2 seconds",
+            );
+            check_range(
+                &mut errors,
+                format!("{base}.sfx.gain"),
+                sfx.gain,
+                0.0,
+                2.0,
+                "SFX gain must be finite and in the range 0.0..=2.0",
+            );
+            if let Some(duration) = sfx.duration
+                && (!duration.is_valid() || !(0.03..=3.0).contains(&duration.seconds()))
+            {
+                errors.push(issue(
+                    format!("{base}.sfx.duration"),
+                    "SFX duration must be in the range 0.03..=3.0 seconds",
+                ));
+            }
         }
         if let Some(lut) = &style.lut {
             if lut.path.trim().is_empty() {
@@ -538,6 +663,9 @@ impl ImpactStyle {
             shake_params: (shake > 0.0).then_some(self.shake_params.unwrap_or_default()),
             flash: (self.flash * budget.flash).clamp(0.0, 4.0),
             intensity: (self.intensity * budget.intensity).clamp(0.0, 1.0),
+            radial_blur: (self.radial_blur * budget.radial_blur).clamp(0.0, 4.0),
+            chromatic_aberration: (self.chromatic_aberration * budget.chromatic_aberration)
+                .clamp(0.0, 4.0),
         }
     }
 }
@@ -567,6 +695,10 @@ pub struct StyleApplication {
     pub grade: KillGrade,
     pub event_output_time: f64,
     pub created_clip: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sfx_event_id: Option<String>,
+    #[serde(default)]
+    pub transition_written: bool,
     pub density: EffectDensity,
 }
 
@@ -637,6 +769,49 @@ fn unique_clip_id(clips: &[Clip]) -> String {
         }
         index += 1;
     }
+}
+
+fn stable_style_event_id(style_id: &str, clip_id: &str, source_time: f64) -> String {
+    let sanitize = |value: &str| {
+        value
+            .chars()
+            .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '-' })
+            .collect::<String>()
+    };
+    format!(
+        "sfx-{}-{}-{}",
+        sanitize(style_id),
+        sanitize(clip_id),
+        (source_time * 1000.0).round() as i64
+    )
+}
+
+fn upsert_style_transition(edit: &mut EditList, style: &HighlightStyle, clip_id: &str) -> bool {
+    let Some(template) = &style.transition_out else {
+        return false;
+    };
+    let edge = TransitionEdge {
+        after_clip_id: clip_id.to_string(),
+        kind: template.kind,
+        duration: template.duration,
+        punch: template.punch,
+        shake: template.shake,
+        shake_params: template.shake_params,
+        flash: template.flash,
+        intensity: template.intensity,
+        radial_blur: template.radial_blur,
+        chromatic_aberration: template.chromatic_aberration,
+    };
+    if let Some(existing) = edit
+        .transitions
+        .iter_mut()
+        .find(|transition| transition.after_clip_id == clip_id)
+    {
+        *existing = edge;
+    } else {
+        edit.transitions.push(edge);
+    }
+    true
 }
 
 pub fn apply_style_to_editlist(
@@ -728,6 +903,40 @@ pub fn apply_style_to_editlist(
         .ok_or_else(|| StyleError::Apply("clip index disappeared".into()))?;
     let clip_id = clip.id.clone();
     let (effect_index, event_output_time) = apply_to_clip(clip, style, source_time, grade)?;
+    let transition_written = upsert_style_transition(edit, style, &clip_id);
+    let sfx_event_id = style.sfx.map(|sfx| {
+        let mut clip_start = 0.0;
+        for (index, prior_clip) in edit.tracks[0].clips.iter().enumerate() {
+            if index >= clip_index {
+                break;
+            }
+            clip_start += prior_clip
+                .time_map
+                .output_duration_for_source_duration(prior_clip.source_range.duration.seconds());
+            if let Some(transition) = edit
+                .transitions
+                .iter()
+                .find(|transition| transition.after_clip_id == prior_clip.id)
+            {
+                clip_start -= transition.duration.seconds();
+            }
+        }
+        let id = stable_style_event_id(&style.id, &clip_id, source_time);
+        let at = (clip_start + event_output_time + sfx.offset_seconds).max(0.0);
+        let event = SfxEvent {
+            id: id.clone(),
+            at: RationalTime::new((at * 1_000_000.0).round() as i64, 1_000_000),
+            kind: sfx.kind,
+            gain: sfx.gain,
+            duration: sfx.duration,
+        };
+        if let Some(existing) = edit.sfx_events.iter_mut().find(|event| event.id == id) {
+            *existing = event;
+        } else {
+            edit.sfx_events.push(event);
+        }
+        id
+    });
     let density = effect_density(edit);
     Ok(StyleApplication {
         clip_id,
@@ -736,6 +945,8 @@ pub fn apply_style_to_editlist(
         grade,
         event_output_time,
         created_clip,
+        sfx_event_id,
+        transition_written,
         density,
     })
 }
@@ -781,21 +992,25 @@ mod tests {
                 clips: vec![],
             }],
             audio_tracks: Vec::new(),
+            transitions: Vec::new(),
+            sfx_events: Vec::new(),
             delivery: None,
             smart_render: None,
         }
     }
 
     #[test]
-    fn builtin_library_has_four_valid_styles() {
+    fn builtin_library_has_six_valid_styles() {
         let library = builtin_style_library();
-        assert_eq!(library.styles.len(), 4);
+        assert_eq!(library.styles.len(), 6);
         assert!(validate_style_library(&library).errors.is_empty());
         for id in [
             "clean-impact",
             "frost-velocity",
             "cinematic-push",
             "final-flash",
+            "radial-drop",
+            "cross-impact",
         ] {
             assert!(library.style(id).is_some(), "missing {id}");
         }

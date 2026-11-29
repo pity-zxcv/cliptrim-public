@@ -524,6 +524,8 @@ mod tests {
                 }],
             }],
             audio_tracks: vec![],
+            transitions: Vec::new(),
+            sfx_events: Vec::new(),
             delivery: None,
             smart_render: None,
         };
@@ -594,6 +596,8 @@ mod tests {
                 }],
             }],
             audio_tracks: vec![],
+            transitions: Vec::new(),
+            sfx_events: Vec::new(),
             delivery: None,
             smart_render: None,
         };

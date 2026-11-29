@@ -22,7 +22,7 @@ use hl_editlist::{
 };
 use hl_render::preview_playback::PlaybackPreviewQuality;
 use hl_render::render::{
-    RenderOptions, RenderReport, RenderStage, render_preview_frame,
+    RenderOptions, RenderReport, RenderStage, render_timeline_preview_frame,
     render_typed_editlist_with_progress,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};

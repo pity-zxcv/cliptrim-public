@@ -672,6 +672,8 @@ impl HlMcpServer {
             }],
             markers: Vec::new(),
             audio_tracks: Vec::new(),
+            transitions: Vec::new(),
+            sfx_events: Vec::new(),
             delivery: None,
             smart_render: None,
         };
@@ -1234,7 +1236,7 @@ impl HlMcpServer {
         let validation = validate_style_library(&library);
         let styles = library.styles.iter().map(|style| {
             let resolved = resolve_style_paths(style, base_dir.as_deref());
-            json!({"id": resolved.id, "name": resolved.name, "description": resolved.description, "speedCurve": resolved.speed_curve, "frameSynthesis": resolved.frame_synthesis, "impact": resolved.impact, "lut": resolved.lut, "effectBudget": resolved.effect_budget})
+            json!({"id": resolved.id, "name": resolved.name, "description": resolved.description, "speedCurve": resolved.speed_curve, "frameSynthesis": resolved.frame_synthesis, "impact": resolved.impact, "lut": resolved.lut, "transitionOut": resolved.transition_out, "sfx": resolved.sfx, "effectBudget": resolved.effect_budget})
         }).collect::<Vec<_>>();
         Ok(Json(json!({
             "source": source,
@@ -1340,10 +1342,10 @@ impl HlMcpServer {
                 json!({"transactionId": Value::Null, "written": false, "validation": validation_json(&validation)}),
             ));
         }
-        let event_output_time = output_clip_durations(&edit)
-            .iter()
-            .take(application.clip_index)
-            .sum::<f64>()
+        let event_output_time = hl_editlist::clip_start_times(&edit)
+            .get(application.clip_index)
+            .copied()
+            .unwrap_or(0.0)
             + application.event_output_time;
         let mut application_json = serde_json::to_value(&application).map_err(|e| err(e.into()))?;
         application_json["eventOutputTime"] = json!(event_output_time);

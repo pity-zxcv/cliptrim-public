@@ -1,7 +1,8 @@
 use std::collections::HashSet;
 
 use crate::model::{
-    Clip, EditList, Effect, FrameSynthesis, Lut, PunchKind, SCHEMA_VERSION, TrackKind,
+    Clip, DeliveryAspect, EditList, Effect, FrameSynthesis, Lut, PunchKind, SCHEMA_VERSION,
+    TrackKind, TransitionKind,
 };
 use crate::weights::Weighting;
 
@@ -55,7 +56,9 @@ pub fn validate_editlist(edit: &EditList) -> ValidationReport {
     validate_sources(edit, &mut report);
     validate_markers(edit, &mut report);
     validate_audio_tracks(edit, &mut report);
+    validate_sfx_events(edit, &mut report);
     validate_tracks(edit, &mut report);
+    validate_transitions(edit, &mut report);
     report
 }
 
@@ -72,14 +75,33 @@ fn validate_output(edit: &EditList, report: &mut ValidationReport) {
             "output fps must be in the range 24..=240",
         );
     }
-    let supported = matches!((output.width, output.height), (1920, 1080) | (2560, 1440));
+    let vertical = matches!(
+        edit.delivery.as_ref().map(|delivery| delivery.aspect),
+        Some(DeliveryAspect::Vertical9x16)
+    );
+    let supported = if vertical {
+        matches!((output.width, output.height), (1080, 1920) | (1440, 2560))
+    } else {
+        matches!((output.width, output.height), (1920, 1080) | (2560, 1440))
+    };
     if !supported {
+        let expected = if vertical {
+            "1080x1920 or 1440x2560 for 9:16 delivery"
+        } else {
+            "1920x1080 or 2560x1440 for horizontal output"
+        };
         report.error(
             "project.output",
             format!(
-                "Phase 1 supports 1920x1080 or 2560x1440 output, got {}x{}",
+                "supported output is {expected}, got {}x{}",
                 output.width, output.height
             ),
+        );
+    }
+    if output.width < output.height && edit.delivery.is_none() {
+        report.error(
+            "delivery",
+            "vertical output requires delivery.aspect '9:16'",
         );
     }
     if !(1_000_000..=200_000_000).contains(&output.bitrate) {
@@ -219,11 +241,55 @@ fn validate_audio_tracks(edit: &EditList, report: &mut ValidationReport) {
 }
 
 fn validate_reserved_root(edit: &EditList, report: &mut ValidationReport) {
-    if edit.delivery.is_some() {
-        report.error(
-            "delivery",
-            "delivery layouts are reserved but not supported in Phase 1",
-        );
+    if let Some(delivery) = &edit.delivery {
+        let horizontal = edit.project.output.width >= edit.project.output.height;
+        match delivery.aspect {
+            DeliveryAspect::Wide16x9 if !horizontal => report.error(
+                "delivery.aspect",
+                "delivery aspect 16:9 does not match vertical output dimensions",
+            ),
+            DeliveryAspect::Vertical9x16 if horizontal => report.error(
+                "delivery.aspect",
+                "delivery aspect 9:16 does not match horizontal output dimensions",
+            ),
+            _ => {}
+        }
+    }
+}
+
+fn validate_sfx_events(edit: &EditList, report: &mut ValidationReport) {
+    let mut ids = HashSet::new();
+    for (index, event) in edit.sfx_events.iter().enumerate() {
+        let path = format!("sfxEvents[{index}]");
+        if event.id.is_empty() {
+            report.error(format!("{path}.id"), "SFX event id must not be empty");
+        }
+        if !ids.insert(event.id.as_str()) {
+            report.error(
+                format!("{path}.id"),
+                format!("duplicate SFX event id '{}'", event.id),
+            );
+        }
+        if !event.at.is_valid() || event.at.is_negative() {
+            report.error(
+                format!("{path}.at"),
+                "SFX time must be a non-negative rational time",
+            );
+        }
+        if !event.gain.is_finite() || !(0.0..=2.0).contains(&event.gain) {
+            report.error(
+                format!("{path}.gain"),
+                "SFX gain must be finite and in the range 0.0..=2.0",
+            );
+        }
+        if let Some(duration) = event.duration
+            && (!duration.is_valid() || !(0.03..=3.0).contains(&duration.seconds()))
+        {
+            report.error(
+                format!("{path}.duration"),
+                "SFX duration must be a positive rational time in the range 0.03..=3.0 seconds",
+            );
+        }
     }
 }
 
@@ -460,6 +526,8 @@ fn validate_effects(clip: &Clip, clip_path: &str, report: &mut ValidationReport)
             shake_params,
             flash,
             intensity,
+            radial_blur,
+            chromatic_aberration,
         } = effect;
         if !at.is_valid() || at.is_negative() {
             report.error(
@@ -476,7 +544,13 @@ fn validate_effects(clip: &Clip, clip_path: &str, report: &mut ValidationReport)
                 ),
             );
         }
-        for (field, value) in [("punch", *punch), ("shake", *shake), ("flash", *flash)] {
+        for (field, value) in [
+            ("punch", *punch),
+            ("shake", *shake),
+            ("flash", *flash),
+            ("radialBlur", *radial_blur),
+            ("chromaticAberration", *chromatic_aberration),
+        ] {
             if !value.is_finite() || !(0.0..=4.0).contains(&value) {
                 report.error(
                     format!("{path}.{field}"),
@@ -554,6 +628,151 @@ fn validate_reserved_clip(clip: &Clip, clip_path: &str, report: &mut ValidationR
     }
 }
 
+fn validate_transitions(edit: &EditList, report: &mut ValidationReport) {
+    if edit.transitions.is_empty() {
+        return;
+    }
+    let Some(track) = edit.tracks.first() else {
+        return;
+    };
+    let mut used = HashSet::new();
+    for (index, transition) in edit.transitions.iter().enumerate() {
+        let path = format!("transitions[{index}]");
+        if transition.after_clip_id.is_empty() {
+            report.error(
+                format!("{path}.afterClipId"),
+                "transition afterClipId must not be empty",
+            );
+            continue;
+        }
+        if !used.insert(transition.after_clip_id.as_str()) {
+            report.error(
+                format!("{path}.afterClipId"),
+                format!(
+                    "duplicate transition after clip '{}'",
+                    transition.after_clip_id
+                ),
+            );
+        }
+        let matches = track
+            .clips
+            .iter()
+            .enumerate()
+            .filter(|(_, clip)| clip.id == transition.after_clip_id)
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>();
+        if matches.len() != 1 {
+            report.error(
+                format!("{path}.afterClipId"),
+                format!(
+                    "transition afterClipId '{}' must match exactly one clip",
+                    transition.after_clip_id
+                ),
+            );
+            continue;
+        }
+        let clip_index = matches[0];
+        if clip_index + 1 >= track.clips.len() {
+            report.error(
+                format!("{path}.afterClipId"),
+                "a transition cannot follow the last clip",
+            );
+            continue;
+        }
+        if !transition.duration.is_valid()
+            || !transition.duration.is_positive()
+            || transition.duration.seconds() > 1.5
+        {
+            report.error(
+                format!("{path}.duration"),
+                "transition duration must be positive and no longer than 1.5 seconds",
+            );
+        }
+        let duration = transition.duration.seconds();
+        let current_duration = track.clips[clip_index]
+            .time_map
+            .output_duration_for_source_duration(
+                track.clips[clip_index].source_range.duration.seconds(),
+            );
+        let next_duration = track.clips[clip_index + 1]
+            .time_map
+            .output_duration_for_source_duration(
+                track.clips[clip_index + 1].source_range.duration.seconds(),
+            );
+        if duration > current_duration.min(next_duration) + 1e-9 {
+            report.error(
+                format!("{path}.duration"),
+                "transition duration must fit inside both adjacent clip output durations",
+            );
+        }
+        for (field, value) in [
+            ("punch", transition.punch),
+            ("shake", transition.shake),
+            ("flash", transition.flash),
+            ("radialBlur", transition.radial_blur),
+            ("chromaticAberration", transition.chromatic_aberration),
+        ] {
+            if !value.is_finite() || !(0.0..=4.0).contains(&value) {
+                report.error(
+                    format!("{path}.{field}"),
+                    "transition effect strengths must be finite and in the range 0.0..=4.0",
+                );
+            }
+        }
+        if !transition.intensity.is_finite() || !(0.0..=1.0).contains(&transition.intensity) {
+            report.error(
+                format!("{path}.intensity"),
+                "transition intensity must be finite and in the range 0.0..=1.0",
+            );
+        }
+        if transition.kind == TransitionKind::Crossfade
+            && (transition.punch > 0.0
+                || transition.shake > 0.0
+                || transition.flash > 0.0
+                || transition.radial_blur > 0.0
+                || transition.chromatic_aberration > 0.0)
+        {
+            report.warning(
+                path.clone(),
+                "crossfade transition ignores impact effect strengths",
+            );
+        }
+    }
+
+    // At most two clips may be active at once. If a middle clip is consumed by
+    // both its incoming and outgoing overlaps, three-way overlaps would require
+    // a general compositor; keep the authored transition graph inside the
+    // intentionally small two-layer model.
+    for (clip_index, clip) in track.clips.iter().enumerate() {
+        let incoming = edit
+            .transitions
+            .iter()
+            .find(|transition| {
+                clip_index > 0 && transition.after_clip_id == track.clips[clip_index - 1].id
+            })
+            .map(|transition| transition.duration.seconds())
+            .unwrap_or(0.0);
+        let outgoing = edit
+            .transitions
+            .iter()
+            .find(|transition| transition.after_clip_id == clip.id)
+            .map(|transition| transition.duration.seconds())
+            .unwrap_or(0.0);
+        if incoming + outgoing <= 0.0 {
+            continue;
+        }
+        let duration = clip
+            .time_map
+            .output_duration_for_source_duration(clip.source_range.duration.seconds());
+        if incoming + outgoing > duration + 1e-9 {
+            report.error(
+                format!("tracks[0].clips[{clip_index}].id"),
+                "incoming plus outgoing transition durations must fit inside the middle clip",
+            );
+        }
+    }
+}
+
 fn validate_effective_fps(
     edit: &EditList,
     clip: &Clip,
@@ -594,9 +813,9 @@ fn validate_effective_fps(
 mod tests {
     use super::*;
     use crate::{
-        AudioPolicy, Clip, Codec, ColorSpace, Ease, EditList, EncoderKind, FrameSynthesis,
-        OutputSettings, Project, RationalRate, RationalTime, Source, SourceType, SpeedKeyframe,
-        TimeMap, TimeRange, Track, TrackKind,
+        AudioPolicy, Clip, Codec, ColorSpace, Delivery, DeliveryMode, Ease, EditList, EncoderKind,
+        FrameSynthesis, OutputSettings, Project, RationalRate, RationalTime, SfxEvent, SfxKind,
+        Source, SourceType, SpeedKeyframe, TimeMap, TimeRange, Track, TrackKind, TransitionEdge,
     };
 
     fn valid_edit() -> EditList {
@@ -645,9 +864,62 @@ mod tests {
                 }],
             }],
             audio_tracks: Vec::new(),
+            transitions: Vec::new(),
+            sfx_events: Vec::new(),
             delivery: None,
             smart_render: None,
         }
+    }
+
+    #[test]
+    fn vertical_delivery_accepts_vertical_output_and_rejects_horizontal() {
+        let mut edit = valid_edit();
+        edit.project.output.width = 1080;
+        edit.project.output.height = 1920;
+        edit.delivery = Some(Delivery {
+            aspect: DeliveryAspect::Vertical9x16,
+            mode: DeliveryMode::FitOverBlur,
+        });
+        assert!(validate_editlist(&edit).errors.is_empty());
+
+        edit.project.output.width = 1920;
+        edit.project.output.height = 1080;
+        let errors = validate_editlist(&edit).errors;
+        assert!(errors.iter().any(|error| error.path == "delivery.aspect"));
+    }
+
+    #[test]
+    fn transition_and_sfx_ranges_are_validated() {
+        let mut edit = valid_edit();
+        let mut next = edit.tracks[0].clips[0].clone();
+        next.id = "c2".into();
+        next.source_range.start = RationalTime::new(2, 1);
+        edit.tracks[0].clips.push(next);
+        edit.transitions.push(TransitionEdge {
+            after_clip_id: "c".into(),
+            kind: TransitionKind::Impact,
+            duration: RationalTime::new(1, 4),
+            punch: 0.4,
+            shake: 0.2,
+            shake_params: None,
+            flash: 0.3,
+            intensity: 0.8,
+            radial_blur: 0.5,
+            chromatic_aberration: 0.4,
+        });
+        edit.sfx_events.push(SfxEvent {
+            id: "drop".into(),
+            at: RationalTime::new(1, 2),
+            kind: SfxKind::BassDrop,
+            gain: 0.5,
+            duration: Some(RationalTime::new(1, 2)),
+        });
+        assert!(validate_editlist(&edit).errors.is_empty());
+        edit.transitions[0].punch = 9.0;
+        edit.sfx_events[0].gain = 3.0;
+        let errors = validate_editlist(&edit).errors;
+        assert!(errors.iter().any(|error| error.path.contains("punch")));
+        assert!(errors.iter().any(|error| error.path.contains("gain")));
     }
 
     #[test]
@@ -793,6 +1065,8 @@ mod tests {
             shake_params: None,
             flash: 0.0,
             intensity: 1.0,
+            radial_blur: 0.0,
+            chromatic_aberration: 0.0,
         });
         let report = validate_editlist(&edit);
         assert!(report.errors.is_empty(), "{:?}", report.errors);
@@ -901,6 +1175,8 @@ mod tests {
             }),
             flash: 0.5,
             intensity: 1.0,
+            radial_blur: 0.0,
+            chromatic_aberration: 0.0,
         });
         let json = serde_json::to_string_pretty(&edit).unwrap();
         for name in [

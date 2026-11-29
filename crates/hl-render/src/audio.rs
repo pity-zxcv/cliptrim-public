@@ -3,7 +3,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow, bail};
-use hl_editlist::{AudioPolicy, AudioTrack, EditList, Effect};
+use hl_editlist::{
+    AudioPolicy, AudioTrack, EditList, Effect, SfxEvent, SfxKind, clip_start_times,
+    transition_after_clip,
+};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
@@ -505,6 +508,8 @@ struct ClipAudioRange<'a> {
     clip: &'a hl_editlist::Clip,
     output_start: f64,
     output_end: f64,
+    transition_in: f64,
+    transition_out: f64,
 }
 
 struct GameOneShot {
@@ -600,17 +605,29 @@ fn build_audio_timeline_impl<G: PcmSource, M: PcmSource>(
     let frame_count = (output_duration * AUDIO_SAMPLE_RATE as f64).round() as usize;
     let mut mix = vec![0.0f32; frame_count * AUDIO_CHANNELS as usize];
     let mut ranges = Vec::new();
-    let mut output_start = 0.0;
-    for clip in &edit.tracks[0].clips {
+    let starts = clip_start_times(edit);
+    for (clip_index, clip) in edit.tracks[0].clips.iter().enumerate() {
         let duration = clip
             .time_map
             .output_duration_for_source_duration(clip.source_range.duration.seconds());
+        let output_start = starts.get(clip_index).copied().unwrap_or(0.0);
+        let transition_in = if clip_index > 0 {
+            transition_after_clip(edit, &edit.tracks[0].clips[clip_index - 1].id)
+                .map(|transition| transition.duration.seconds())
+                .unwrap_or(0.0)
+        } else {
+            0.0
+        };
+        let transition_out = transition_after_clip(edit, &clip.id)
+            .map(|transition| transition.duration.seconds())
+            .unwrap_or(0.0);
         ranges.push(ClipAudioRange {
             clip,
             output_start,
             output_end: output_start + duration,
+            transition_in,
+            transition_out,
         });
-        output_start += duration;
     }
 
     if edit.project.audio_policy == AudioPolicy::Keep {
@@ -619,59 +636,60 @@ fn build_audio_timeline_impl<G: PcmSource, M: PcmSource>(
             .map(kill_oneshots_for_range)
             .collect::<Vec<_>>();
         let mut gain_states = vec![0.0f64; ranges.len()];
-        let mut range_index = 0usize;
         let fade_step = 1.0 / (GAME_AUDIO_FADE_SECONDS * AUDIO_SAMPLE_RATE as f64);
         for frame in 0..frame_count {
             let t = frame as f64 / AUDIO_SAMPLE_RATE as f64;
-            while range_index + 1 < ranges.len() && t >= ranges[range_index].output_end {
-                range_index += 1;
-            }
-            let Some(range) = ranges.get(range_index) else {
-                break;
-            };
-            if t >= range.output_end {
-                continue;
-            }
-            let clip_time = t - range.output_start;
-            let speed = range.clip.time_map.speed_at(clip_time);
-            let oneshot = oneshots[range_index]
-                .iter()
-                .find(|oneshot| t >= oneshot.output_start && t < oneshot.output_end);
-            let speed_keeps_audio = speed_keeps_game_audio(speed);
-            let target = if speed_keeps_audio || oneshot.is_some() {
-                1.0
-            } else {
-                0.0
-            };
-            let state = &mut gain_states[range_index];
-            if target > *state {
-                *state = (*state + fade_step).min(target);
-            } else {
-                *state = (*state - fade_step).max(target);
-            }
-            let clip_edge_gain = (clip_time / GAME_AUDIO_FADE_SECONDS)
-                .min((range.output_end - t) / GAME_AUDIO_FADE_SECONDS)
-                .clamp(0.0, 1.0);
-            let mut gain = *state * clip_edge_gain;
-            let source_time = if let Some(oneshot) = oneshot {
-                gain *= ((t - oneshot.output_start) / GAME_AUDIO_FADE_SECONDS)
-                    .min((oneshot.output_end - t) / GAME_AUDIO_FADE_SECONDS)
+            let out = frame * AUDIO_CHANNELS as usize;
+            for (range_index, range) in ranges.iter().enumerate() {
+                if t < range.output_start || t >= range.output_end {
+                    continue;
+                }
+                let clip_time = t - range.output_start;
+                let speed = range.clip.time_map.speed_at(clip_time);
+                let oneshot = oneshots[range_index]
+                    .iter()
+                    .find(|oneshot| t >= oneshot.output_start && t < oneshot.output_end);
+                let speed_keeps_audio = speed_keeps_game_audio(speed);
+                let target = if speed_keeps_audio || oneshot.is_some() {
+                    1.0
+                } else {
+                    0.0
+                };
+                let state = &mut gain_states[range_index];
+                if target > *state {
+                    *state = (*state + fade_step).min(target);
+                } else {
+                    *state = (*state - fade_step).max(target);
+                }
+                let clip_edge_gain = (clip_time / GAME_AUDIO_FADE_SECONDS)
+                    .min((range.output_end - t) / GAME_AUDIO_FADE_SECONDS)
                     .clamp(0.0, 1.0);
-                oneshot.source_start + (t - oneshot.output_start)
-            } else {
-                let mapped = range.clip.time_map.map_output_time(clip_time);
-                range.clip.source_range.start.seconds() + mapped
-            };
-            if gain <= 0.0 {
-                continue;
-            }
-            let Some(pcm) = game_audio.get(&range.clip.source_id) else {
-                continue;
-            };
-            if let Some((left, right)) = pcm_frame_linear(pcm, source_time) {
-                let out = frame * AUDIO_CHANNELS as usize;
-                mix[out] += left * gain as f32;
-                mix[out + 1] += right * gain as f32;
+                let mut gain = *state * clip_edge_gain;
+                if range.transition_in > 0.0 && t < range.output_start + range.transition_in {
+                    gain *= ((t - range.output_start) / range.transition_in).clamp(0.0, 1.0);
+                }
+                if range.transition_out > 0.0 && t > range.output_end - range.transition_out {
+                    gain *= ((range.output_end - t) / range.transition_out).clamp(0.0, 1.0);
+                }
+                let source_time = if let Some(oneshot) = oneshot {
+                    gain *= ((t - oneshot.output_start) / GAME_AUDIO_FADE_SECONDS)
+                        .min((oneshot.output_end - t) / GAME_AUDIO_FADE_SECONDS)
+                        .clamp(0.0, 1.0);
+                    oneshot.source_start + (t - oneshot.output_start)
+                } else {
+                    let mapped = range.clip.time_map.map_output_time(clip_time);
+                    range.clip.source_range.start.seconds() + mapped
+                };
+                if gain <= 0.0 {
+                    continue;
+                }
+                let Some(pcm) = game_audio.get(&range.clip.source_id) else {
+                    continue;
+                };
+                if let Some((left, right)) = pcm_frame_linear(pcm, source_time) {
+                    mix[out] += left * gain as f32;
+                    mix[out + 1] += right * gain as f32;
+                }
             }
         }
     }
@@ -681,6 +699,9 @@ fn build_audio_timeline_impl<G: PcmSource, M: PcmSource>(
             continue;
         };
         mix_music_track(track, pcm, output_duration, &mut mix);
+    }
+    for event in &edit.sfx_events {
+        mix_sfx_event(event, output_duration, &mut mix);
     }
 
     let mut samples = vec![0i16; mix.len()];
@@ -746,6 +767,87 @@ fn mix_music_track<P: PcmSource + ?Sized>(
         let out = frame * AUDIO_CHANNELS as usize;
         mix[out] += left * gain as f32;
         mix[out + 1] += right * gain as f32;
+    }
+}
+
+fn sfx_default_duration(kind: SfxKind) -> f64 {
+    match kind {
+        SfxKind::BassDrop => 0.55,
+        SfxKind::Whoosh => 0.38,
+    }
+}
+
+fn sfx_noise(index: usize, channel: u64) -> f64 {
+    let mut z = (index as u64)
+        .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        .wrapping_add(channel.wrapping_mul(0xbf58_476d_1ce4_e5b9));
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^= z >> 31;
+    ((z >> 11) as f64 / ((1u64 << 53) as f64)) * 2.0 - 1.0
+}
+
+fn synth_sfx_frame(kind: SfxKind, t: f64, duration: f64, index: usize) -> (f64, f64) {
+    if t < 0.0 || t >= duration {
+        return (0.0, 0.0);
+    }
+    match kind {
+        SfxKind::BassDrop => {
+            // Exponential sweep from a small transient-rich low thump into the
+            // sub region. The phase is the analytic integral of the sweep so
+            // the oscillator is click-free apart from the intentional impact.
+            let end_freq = 42.0;
+            let sweep_start = 130.0 - end_freq;
+            let rate = 5.0 / duration;
+            let phase = std::f64::consts::TAU
+                * (end_freq * t + sweep_start * (1.0 - (-rate * t).exp()) / rate);
+            let attack = smoothstep01(t / 0.012);
+            let release = (1.0 - t / duration).powf(1.45);
+            let click = (std::f64::consts::TAU * 1050.0 * t).sin() * (-t * 95.0).exp() * 0.22;
+            let body = phase.sin() + 0.35 * (phase * 2.0).sin();
+            let value = (body * 0.82 + click).tanh() * attack * release;
+            (value, value)
+        }
+        SfxKind::Whoosh => {
+            // Deterministic stereo noise burst with a swept amplitude contour.
+            // High-pass differentiation keeps it light instead of turning into
+            // a rumble; the two channels use independent hashes for width.
+            let envelope = (std::f64::consts::PI * t / duration).sin().powf(1.35);
+            let sweep = 0.45 + 0.55 * (t / duration);
+            let left_noise = sfx_noise(index, 0) - sfx_noise(index.saturating_sub(1), 0) * 0.72;
+            let right_noise = sfx_noise(index, 1) - sfx_noise(index.saturating_sub(1), 1) * 0.72;
+            let shimmer = (std::f64::consts::TAU * (550.0 + 1600.0 * sweep) * t).sin() * 0.12;
+            (
+                (left_noise * 0.34 + shimmer) * envelope,
+                (right_noise * 0.34 + shimmer * 0.8) * envelope,
+            )
+        }
+    }
+}
+
+fn mix_sfx_event(event: &SfxEvent, output_duration: f64, mix: &mut [f32]) {
+    let start_seconds = event.at.seconds();
+    let duration = event
+        .duration
+        .map(|duration| duration.seconds())
+        .unwrap_or_else(|| sfx_default_duration(event.kind));
+    if duration <= 0.0 || start_seconds >= output_duration || event.gain <= 0.0 {
+        return;
+    }
+    let end_seconds = (start_seconds + duration).min(output_duration);
+    let frame_count = mix.len() / AUDIO_CHANNELS as usize;
+    let first = (start_seconds * AUDIO_SAMPLE_RATE as f64).ceil().max(0.0) as usize;
+    let last = (end_seconds * AUDIO_SAMPLE_RATE as f64)
+        .ceil()
+        .min(frame_count as f64) as usize;
+    for frame in first..last {
+        let t = frame as f64 / AUDIO_SAMPLE_RATE as f64 - start_seconds;
+        let local_index = frame.saturating_sub(first);
+        let (left, right) = synth_sfx_frame(event.kind, t, duration, local_index);
+        let gain = event.gain as f32;
+        let out = frame * AUDIO_CHANNELS as usize;
+        mix[out] += left as f32 * gain;
+        mix[out + 1] += right as f32 * gain;
     }
 }
 
@@ -821,7 +923,10 @@ pub(crate) fn prepare_audio(
     base_dir: &Path,
     output_duration: f64,
 ) -> Result<Option<AudioTimeline>> {
-    if edit.project.audio_policy != AudioPolicy::Keep && edit.audio_tracks.is_empty() {
+    if edit.project.audio_policy != AudioPolicy::Keep
+        && edit.audio_tracks.is_empty()
+        && edit.sfx_events.is_empty()
+    {
         return Ok(None);
     }
 
@@ -1009,9 +1114,31 @@ mod tests {
                 }],
             }],
             audio_tracks: Vec::new(),
+            transitions: Vec::new(),
+            sfx_events: Vec::new(),
             delivery: None,
             smart_render: None,
         }
+    }
+
+    #[test]
+    fn synthesized_sfx_is_deterministic_and_placed_on_output_timeline() {
+        let mut edit = base_edit(1.0);
+        edit.sfx_events.push(SfxEvent {
+            id: "drop".into(),
+            at: RationalTime::new(1, 4),
+            kind: SfxKind::BassDrop,
+            gain: 0.8,
+            duration: Some(RationalTime::new(2, 5)),
+        });
+        let game = HashMap::new();
+        let music = HashMap::new();
+        let a = build_audio_timeline(&edit, &game, &music, 1.0).unwrap();
+        let b = build_audio_timeline(&edit, &game, &music, 1.0).unwrap();
+        assert_eq!(a.samples, b.samples);
+        let before = &a.samples[..AUDIO_SAMPLE_RATE as usize / 4];
+        assert!(before.iter().all(|sample| *sample == 0));
+        assert!(a.samples.iter().any(|sample| sample.abs() > 1_000));
     }
 
     #[test]
@@ -1060,6 +1187,8 @@ mod tests {
             shake_params: None,
             flash: 0.0,
             intensity: 1.0,
+            radial_blur: 0.0,
+            chromatic_aberration: 0.0,
         });
         let mut game = HashMap::new();
         game.insert(
