@@ -2,10 +2,12 @@
 //! undo/redo だけを持つ。画面はこのモデルを描き、操作をここへ送る。
 
 use crate::util::atomic_replace::replace_file_overwrite;
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
 use anyhow::{Context, Result, anyhow, bail};
 use hl_editlist::{
@@ -113,6 +115,53 @@ impl FileFingerprint {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified_nanos: i128,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FileWatchState {
+    Present(FileStamp),
+    Missing,
+}
+
+impl FileWatchState {
+    fn read(path: &Path) -> Self {
+        let Ok(metadata) = std::fs::metadata(path) else {
+            return Self::Missing;
+        };
+        let modified_nanos = metadata
+            .modified()
+            .map(system_time_nanos)
+            .unwrap_or(i128::MIN);
+        Self::Present(FileStamp {
+            len: metadata.len(),
+            modified_nanos,
+        })
+    }
+}
+
+fn system_time_nanos(time: std::time::SystemTime) -> i128 {
+    const NANOS_PER_SECOND: i128 = 1_000_000_000;
+    match time.duration_since(UNIX_EPOCH) {
+        Ok(duration) => {
+            duration.as_secs() as i128 * NANOS_PER_SECOND + i128::from(duration.subsec_nanos())
+        }
+        Err(error) => {
+            let duration = error.duration();
+            -(duration.as_secs() as i128 * NANOS_PER_SECOND + i128::from(duration.subsec_nanos()))
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ExternalChangeCheck {
+    changed: bool,
+    read_contents: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct SourceMeta {
     pub path: PathBuf,
@@ -129,6 +178,8 @@ pub struct EditorModel {
     clean_edit: EditList,
     file_path: Option<PathBuf>,
     file_fingerprint: Option<FileFingerprint>,
+    file_watch_state: Cell<Option<FileWatchState>>,
+    external_file_changed: Cell<bool>,
     dirty: bool,
     selected_clip: Option<usize>,
     selected_source: Option<usize>,
@@ -229,7 +280,7 @@ impl EditorModel {
         self.view_len
     }
 
-    pub fn set_view_start(&mut self, start: f64) {
+    pub fn scroll_view_to(&mut self, start: f64) {
         self.view_start = start;
         self.clamp_view();
     }

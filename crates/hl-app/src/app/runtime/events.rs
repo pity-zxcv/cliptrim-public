@@ -5,13 +5,15 @@ impl HlAppView {
         match ev {
             WorkEvent::ExternalWatchTick => {
                 let external = self.model.external_change_detected();
-                if external && !self.external_change_notified {
+                if external == self.external_change_notified {
+                    return;
+                }
+                if external {
                     self.notice = "EditList が外部で変更されています・保存時に確認します".into();
                 }
-                if external != self.external_change_notified {
-                    self.external_change_notified = external;
-                    cx.notify();
-                }
+                self.external_change_notified = external;
+                cx.notify();
+                return;
             }
             WorkEvent::ScanInventory {
                 generation,
@@ -270,22 +272,24 @@ impl HlAppView {
                     if self.playback_audition.is_none() {
                         self.model.seek(position);
                     }
+                    if let Some(state) = &mut self.auto_draft {
+                        state.note_preview_frame(generation);
+                    }
                 }
                 self.playback_fps = stats.effective_fps;
                 self.playback_skipped_frames = stats.skipped_frames;
                 self.playback_error = None;
-                if let Some(state) = &mut self.auto_draft
-                    && state.previewing
-                {
-                    state.previewed = true;
-                }
             }
             WorkEvent::PlaybackAudio { generation, result } => {
                 if generation == self.playback_generation {
                     self.playback_audio_error = result.err();
                 }
             }
-            WorkEvent::PlaybackFinished { generation, error } => {
+            WorkEvent::PlaybackFinished {
+                generation,
+                error,
+                completed,
+            } => {
                 // 停止操作で playback_generation が先に進んでいても、イベントが今の ring の
                 // ものなら遅れて届いた最後の frame までここで外す。試聴ループの停止もこの経路。
                 if generation == self.playback_ring_generation {
@@ -295,8 +299,9 @@ impl HlAppView {
                     self.playing = false;
                     self.playback_stop = None;
                     self.playback_audition = None;
+                    let succeeded = error.is_none();
                     if let Some(state) = &mut self.auto_draft {
-                        state.previewing = false;
+                        state.finish_preview(generation, completed, succeeded);
                     }
                     if let Some(error) = error {
                         self.playback_error = Some(error);
@@ -313,7 +318,8 @@ impl HlAppView {
             }
             WorkEvent::ExportProgress { job_index, done } => {
                 if let Some(export) = &mut self.export {
-                    export.done = (job_index * export.frames_per_job + done).min(export.total);
+                    let before: usize = export.frame_counts.iter().take(job_index).sum();
+                    export.done = (before + done).min(export.total);
                 }
             }
             WorkEvent::ExportStage { stage } => {
@@ -321,13 +327,11 @@ impl HlAppView {
                     export.stage = Some(stage);
                 }
             }
-            WorkEvent::ExportDone { result } => {
+            WorkEvent::ExportDone { outcomes } => {
                 if let Some(export) = &mut self.export {
                     export.running = false;
-                    export.status = match result {
-                        Ok(reports) => export_completion_texts(&reports),
-                        Err(e) => format!("書き出し失敗・{e}"),
-                    };
+                    export.retry_jobs = failed_export_retry_jobs(&export.attempt_jobs, &outcomes);
+                    export.status = export_outcome_summary(&outcomes);
                 }
             }
         }

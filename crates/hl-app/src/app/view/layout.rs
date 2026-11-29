@@ -300,6 +300,11 @@ impl HlAppView {
             ""
         };
         let export_running = self.export.as_ref().is_some_and(|e| e.running);
+        let export_retry_count = self
+            .export
+            .as_ref()
+            .filter(|export| !export.running)
+            .map_or(0, |export| export.retry_jobs.len());
         let export_text = self.export.as_ref().map(|e| {
             if e.running {
                 let pct = if e.total > 0 {
@@ -393,6 +398,20 @@ impl HlAppView {
                             .child(text),
                     )
                     .into_any_element()
+            }))
+            .children((export_retry_count > 0).then(|| {
+                self.button(
+                    "export-retry-failed",
+                    format!("失敗分を再試行・{export_retry_count} 件"),
+                    false,
+                    true,
+                    cx,
+                    |this, _, cx| {
+                        this.retry_failed_export();
+                        cx.notify();
+                    },
+                )
+                .into_any_element()
             }))
             .child(self.button(
                 "export",

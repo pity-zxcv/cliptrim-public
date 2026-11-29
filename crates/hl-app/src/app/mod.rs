@@ -117,15 +117,119 @@ struct AnalysisStatus {
     error: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AutoDraftConfirmation {
+    draft_id: u64,
+    project_generation: u64,
+    edit_revision: u64,
+}
+
 #[derive(Clone, Debug)]
 struct AutoDraftUiState {
+    id: u64,
+    base_project_generation: u64,
+    base_edit_revision: u64,
     plan: AutoDraftPlan,
-    previewed: bool,
-    previewing: bool,
+    confirmation: Option<AutoDraftConfirmation>,
+    previewing_generation: Option<u64>,
+    preview_frame_seen: bool,
     excluded_cluster_keys: BTreeSet<String>,
     force_event_keys: BTreeSet<String>,
     style_overrides: BTreeMap<String, String>,
     hero_overrides: BTreeMap<String, String>,
+}
+
+impl AutoDraftUiState {
+    fn new(
+        id: u64,
+        project_generation: u64,
+        edit_revision: u64,
+        plan: AutoDraftPlan,
+        excluded_cluster_keys: BTreeSet<String>,
+        force_event_keys: BTreeSet<String>,
+        style_overrides: BTreeMap<String, String>,
+        hero_overrides: BTreeMap<String, String>,
+    ) -> Self {
+        Self {
+            id,
+            base_project_generation: project_generation,
+            base_edit_revision: edit_revision,
+            plan,
+            confirmation: None,
+            previewing_generation: None,
+            preview_frame_seen: false,
+            excluded_cluster_keys,
+            force_event_keys,
+            style_overrides,
+            hero_overrides,
+        }
+    }
+
+    fn begin_preview(&mut self, playback_generation: u64) {
+        self.confirmation = None;
+        self.previewing_generation = Some(playback_generation);
+        self.preview_frame_seen = false;
+    }
+
+    fn cancel_preview(&mut self) {
+        self.previewing_generation = None;
+        self.preview_frame_seen = false;
+    }
+
+    fn note_preview_frame(&mut self, playback_generation: u64) {
+        if self.previewing_generation == Some(playback_generation) {
+            self.preview_frame_seen = true;
+        }
+    }
+
+    fn finish_preview(
+        &mut self,
+        playback_generation: u64,
+        completed: bool,
+        succeeded: bool,
+    ) -> bool {
+        if self.previewing_generation != Some(playback_generation) {
+            return false;
+        }
+        self.previewing_generation = None;
+        if !(completed && succeeded && self.preview_frame_seen) {
+            return false;
+        }
+        self.confirmation = Some(AutoDraftConfirmation {
+            draft_id: self.id,
+            project_generation: self.base_project_generation,
+            edit_revision: self.base_edit_revision,
+        });
+        true
+    }
+
+    fn matches_edit_generation(&self, project_generation: u64, edit_revision: u64) -> bool {
+        self.base_project_generation == project_generation
+            && self.base_edit_revision == edit_revision
+    }
+
+    fn previewed_for(&self, project_generation: u64, edit_revision: u64) -> bool {
+        self.confirmation.is_some_and(|confirmation| {
+            confirmation.draft_id == self.id
+                && confirmation.project_generation == project_generation
+                && confirmation.edit_revision == edit_revision
+        })
+    }
+
+    fn replace_mods(
+        &mut self,
+        excluded_cluster_keys: BTreeSet<String>,
+        force_event_keys: BTreeSet<String>,
+        style_overrides: BTreeMap<String, String>,
+        hero_overrides: BTreeMap<String, String>,
+    ) {
+        self.excluded_cluster_keys = excluded_cluster_keys;
+        self.force_event_keys = force_event_keys;
+        self.style_overrides = style_overrides;
+        self.hero_overrides = hero_overrides;
+        self.confirmation = None;
+        self.cancel_preview();
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -222,6 +326,7 @@ enum WorkEvent {
     PlaybackFinished {
         generation: u64,
         error: Option<String>,
+        completed: bool,
     },
     ExportJobStarted {
         job_index: usize,
@@ -235,8 +340,14 @@ enum WorkEvent {
         stage: RenderStage,
     },
     ExportDone {
-        result: Result<Vec<RenderReport>, String>,
+        outcomes: Vec<ExportJobOutcome>,
     },
+}
+
+#[derive(Clone, Debug)]
+struct ExportJobOutcome {
+    label: String,
+    result: Result<RenderReport, String>,
 }
 
 #[derive(Clone, Copy)]
@@ -288,13 +399,15 @@ enum Drag {
 struct ExportState {
     done: usize,
     total: usize,
-    frames_per_job: usize,
+    frame_counts: Vec<usize>,
     status: String,
     running: bool,
     stage: Option<RenderStage>,
     job_index: usize,
     job_count: usize,
     job_label: String,
+    attempt_jobs: Vec<ExportJobPlan>,
+    retry_jobs: Vec<ExportJobPlan>,
 }
 
 struct PendingExport {
@@ -326,6 +439,7 @@ pub struct HlAppView {
     analysis_queue: AnalysisQueue,
     analysis_active_key: Option<String>,
     auto_draft: Option<AutoDraftUiState>,
+    next_auto_draft_id: u64,
     selected_kill: Option<KillCandidateRow>,
     kill_pad_before: f64,
     kill_pad_after: f64,
@@ -390,6 +504,58 @@ fn export_stage_label(stage: Option<RenderStage>) -> &'static str {
         Some(RenderStage::Encoding) => "エンコード",
         Some(RenderStage::Mux) => "mux",
         Some(RenderStage::Validation) => "検査",
+    }
+}
+
+fn failed_export_retry_jobs(
+    attempt_jobs: &[ExportJobPlan],
+    outcomes: &[ExportJobOutcome],
+) -> Vec<ExportJobPlan> {
+    outcomes
+        .iter()
+        .filter(|outcome| outcome.result.is_err())
+        .filter_map(|outcome| {
+            attempt_jobs
+                .iter()
+                .find(|job| job.label == outcome.label)
+                .cloned()
+        })
+        .collect()
+}
+
+fn export_outcome_summary(outcomes: &[ExportJobOutcome]) -> String {
+    let reports = outcomes
+        .iter()
+        .filter_map(|outcome| outcome.result.as_ref().ok())
+        .collect::<Vec<_>>();
+    let failures = outcomes
+        .iter()
+        .filter_map(|outcome| {
+            outcome
+                .result
+                .as_ref()
+                .err()
+                .map(|error| format!("{}・{}", outcome.label, error))
+        })
+        .collect::<Vec<_>>();
+    if reports.is_empty() {
+        return format!("書き出し失敗・{}", failures.join(" / "));
+    }
+    let success_text = export_completion_texts(
+        &reports
+            .iter()
+            .map(|report| (*report).clone())
+            .collect::<Vec<_>>(),
+    );
+    if failures.is_empty() {
+        success_text
+    } else {
+        format!(
+            "{}・失敗 {} 件・{}",
+            success_text,
+            failures.len(),
+            failures.join(" / ")
+        )
     }
 }
 
@@ -481,3 +647,6 @@ fn same_path(a: &Path, b: &Path) -> bool {
         .replace('\\', "/")
         .eq_ignore_ascii_case(&b.to_string_lossy().replace('\\', "/"))
 }
+
+#[cfg(test)]
+mod tests;
