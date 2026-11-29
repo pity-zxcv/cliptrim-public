@@ -87,6 +87,30 @@ pub enum LutTarget {
 
 pub use hl_editlist::EventAlignmentResult;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileFingerprint {
+    len: u64,
+    hash: u64,
+}
+
+impl FileFingerprint {
+    fn of(bytes: &[u8]) -> Self {
+        let mut hash = 0xcbf29ce484222325u64;
+        for byte in bytes {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        Self {
+            len: bytes.len() as u64,
+            hash,
+        }
+    }
+
+    fn read(path: &Path) -> Option<Self> {
+        std::fs::read(path).ok().map(|bytes| Self::of(&bytes))
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct SourceMeta {
     pub path: PathBuf,
@@ -102,6 +126,7 @@ pub struct EditorModel {
     /// 最後に開いた/保存した EditList。undo がここへ戻ったときは dirty を立てない。
     clean_edit: EditList,
     file_path: Option<PathBuf>,
+    file_fingerprint: Option<FileFingerprint>,
     dirty: bool,
     selected_clip: Option<usize>,
     selected_source: Option<usize>,

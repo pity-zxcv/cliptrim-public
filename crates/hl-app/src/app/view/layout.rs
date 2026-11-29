@@ -208,9 +208,11 @@ impl HlAppView {
                     this.confirm_unsaved_then(PendingProjectAction::Open, window, cx)
                 }),
             )
-            .child(self.button("save", "保存", false, true, cx, |this, _, cx| {
-                this.save_current(cx)
-            }))
+            .child(
+                self.button("save", "保存", false, true, cx, |this, window, cx| {
+                    this.save_current(window, cx)
+                }),
+            )
             .child(
                 div()
                     .ml(px(8.))

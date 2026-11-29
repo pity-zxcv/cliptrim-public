@@ -9,9 +9,10 @@ use anyhow::{Context, Result, bail};
 use cliptrim_media::CancelToken;
 use serde::{Deserialize, Serialize};
 
+use crate::video::{extract_video_frames, write_rgb_png};
 use crate::{AnalysisDocument, AnalyzeOptions, analyze_media_with_cancel_and_progress};
 
-const CACHE_VERSION: u32 = 1;
+const CACHE_VERSION: u32 = 2;
 
 #[derive(Clone, Debug)]
 pub struct CachedAnalysis {
@@ -36,10 +37,7 @@ pub fn default_cache_dir() -> PathBuf {
     let local = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
-    local
-        .join("ClipTrim-dev-artifacts")
-        .join("gui-analysis")
-        .join("cache")
+    local.join("ClipTrim").join("cache").join("analysis")
 }
 
 pub fn normalized_path(path: &Path) -> String {
@@ -136,7 +134,7 @@ fn write_cache(path: &Path, key: &str, document: &AnalysisDocument) -> Result<()
     let envelope = CacheEnvelope {
         cache_version: CACHE_VERSION,
         key: key.into(),
-        document: document.clone(),
+        document: without_evidence_paths(document),
     };
     let json = serde_json::to_string_pretty(&envelope)?;
     let tmp = path.with_file_name(format!(
@@ -166,6 +164,114 @@ fn write_cache(path: &Path, key: &str, document: &AnalysisDocument) -> Result<()
             }
         }
     }
+}
+
+fn without_evidence_paths(document: &AnalysisDocument) -> AnalysisDocument {
+    let mut document = document.clone();
+    for event in &mut document.events {
+        event.evidence_frame_path = None;
+    }
+    document
+}
+
+fn evidence_prefix(kind: &str) -> &'static str {
+    match kind {
+        "sceneChange" => "scene",
+        "ownKillCandidate" => "ownkill",
+        "killFeedLineCandidate" | "killConfirmed" => "killfeed",
+        _ => "audio-event",
+    }
+}
+
+fn evidence_is_missing(event: &crate::AnalysisEvent) -> bool {
+    event
+        .evidence_frame_path
+        .as_deref()
+        .is_none_or(|path| !Path::new(path).is_file())
+}
+
+fn materialize_missing_evidence(
+    media_path: &Path,
+    options: &AnalyzeOptions,
+    document: AnalysisDocument,
+) -> AnalysisDocument {
+    let Some(dir) = options.evidence_dir.as_deref() else {
+        return document;
+    };
+    let missing_times = document
+        .events
+        .iter()
+        .filter(|event| evidence_is_missing(event))
+        .map(|event| event.time)
+        .collect::<Vec<_>>();
+    if missing_times.is_empty() {
+        return document;
+    }
+    let Ok(frames) = extract_video_frames(media_path, &missing_times, options.sample_width) else {
+        return document;
+    };
+    if frames.is_empty() {
+        return document;
+    }
+    let mut document = document;
+    for event in &mut document.events {
+        if !evidence_is_missing(event) {
+            continue;
+        }
+        let Some(sample) = frames.iter().min_by(|a, b| {
+            (a.time - event.time)
+                .abs()
+                .partial_cmp(&(b.time - event.time).abs())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        }) else {
+            continue;
+        };
+        let filename = format!(
+            "cache-{}-{:.3}-f{}.png",
+            evidence_prefix(&event.kind),
+            sample.time,
+            sample.frame_index
+        )
+        .replace([':', '\\', '/'], "-");
+        let path = dir.join(filename);
+        if write_rgb_png(&sample.frame, &path).is_ok() {
+            event.evidence_frame_path = Some(path.to_string_lossy().to_string());
+        }
+    }
+    let visual_evidence = document
+        .events
+        .iter()
+        .filter(|event| {
+            matches!(
+                event.kind.as_str(),
+                "killFeedLineCandidate" | "ownKillCandidate"
+            )
+        })
+        .filter_map(|event| {
+            event
+                .evidence_frame_path
+                .as_ref()
+                .map(|path| (event.time, path.clone()))
+        })
+        .collect::<Vec<_>>();
+    for event in &mut document.events {
+        if event.kind != "killConfirmed" || event.evidence_frame_path.is_some() {
+            continue;
+        }
+        if let Some((_, path)) = visual_evidence
+            .iter()
+            .min_by(|a, b| {
+                (a.0 - event.time)
+                    .abs()
+                    .partial_cmp(&(b.0 - event.time).abs())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .filter(|(time, _)| (*time - event.time).abs() <= 0.5)
+        {
+            event.evidence_frame_path = Some(path.clone());
+        }
+    }
+    document
 }
 
 /// キャッシュ命中なら解析を走らせず、外れたときだけ解析を呼ぶ。
@@ -206,13 +312,14 @@ pub fn analyze_cached_with_cancel_and_progress(
             progress(1.0);
         }
         return Ok(CachedAnalysis {
-            document,
+            document: materialize_missing_evidence(path, options, document),
             cache_path,
             from_cache: true,
         });
     }
     let document = analyze_media_with_cancel_and_progress(path, options, cancel, progress)?;
-    let write_ok = write_cache(&cache_path, &key, &document).is_ok();
+    let canonical = without_evidence_paths(&document);
+    let write_ok = write_cache(&cache_path, &key, &canonical).is_ok();
     let cache_path = if write_ok { cache_path } else { PathBuf::new() };
     Ok(CachedAnalysis {
         document,
@@ -272,6 +379,11 @@ mod tests {
             ..AnalyzeOptions::default()
         };
         assert_ne!(first, cache_key(&path, &altered).unwrap());
+        let with_evidence = AnalyzeOptions {
+            evidence_dir: Some(dir.join("evidence")),
+            ..AnalyzeOptions::default()
+        };
+        assert_eq!(first, cache_key(&path, &with_evidence).unwrap());
         let missing = dir.join("missing.mp4");
         assert!(cache_key(&missing, &options).is_err());
         let _ = std::fs::remove_dir_all(&dir);
@@ -292,6 +404,30 @@ mod tests {
         assert!(cached.from_cache);
         assert_eq!(cached.document, document);
         assert_eq!(cached.cache_path, cache_path);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cached_document_drops_evidence_paths_but_keeps_analysis_events() {
+        let dir = test_dir("evidence-canonical");
+        let path = dir.join("clip.mp4");
+        std::fs::write(&path, b"not a real mp4").unwrap();
+        let options = AnalyzeOptions::default();
+        let key = cache_key(&path, &options).unwrap();
+        let cache_path = cache_file_path(&dir, &key);
+        let mut document = document(&path);
+        document.events.push(crate::AnalysisEvent {
+            time: 1.25,
+            kind: "ownKillCandidate".into(),
+            confidence: 0.9,
+            evidence_frame_path: Some("missing/evidence.png".into()),
+            details: serde_json::Map::new(),
+        });
+        write_cache(&cache_path, &key, &document).unwrap();
+        let cached = read_cache(&cache_path, &key).unwrap();
+        assert_eq!(cached.events.len(), 1);
+        assert_eq!(cached.events[0].kind, "ownKillCandidate");
+        assert!(cached.events[0].evidence_frame_path.is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

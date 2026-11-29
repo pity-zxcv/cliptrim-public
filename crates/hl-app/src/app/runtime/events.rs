@@ -3,6 +3,16 @@ use crate::app::*;
 impl HlAppView {
     pub(in crate::app) fn handle_work_event(&mut self, ev: WorkEvent, cx: &mut Context<Self>) {
         match ev {
+            WorkEvent::ExternalWatchTick => {
+                let external = self.model.external_change_detected();
+                if external && !self.external_change_notified {
+                    self.notice = "EditList が外部で変更されています・保存時に確認します".into();
+                }
+                if external != self.external_change_notified {
+                    self.external_change_notified = external;
+                    cx.notify();
+                }
+            }
             WorkEvent::ScanInventory {
                 generation,
                 remaining,

@@ -490,7 +490,7 @@ impl HlAppView {
         }
         if k.modifiers.control {
             match k.key.as_str() {
-                "s" => self.save_current(cx),
+                "s" => self.save_current(window, cx),
                 "z" if !k.modifiers.shift => {
                     self.model.undo();
                     self.synchronize_bin_with_model();

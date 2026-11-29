@@ -111,6 +111,7 @@ impl HlAppView {
             drag: None,
             drag_undo: DragUndoRecorder::default(),
             unsaved_prompt_active: false,
+            external_change_notified: false,
             speed_focus: false,
             selected_speed_key: None,
             panel_tab: initial_panel,
@@ -134,6 +135,18 @@ impl HlAppView {
             this.focus.focus(window, cx);
         }
         this.start_listening(wake_rx, cx);
+        let external_watch_tx = this.wake_tx.clone();
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                if external_watch_tx
+                    .send_blocking(WorkEvent::ExternalWatchTick)
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
         for i in 0..this.model.source_count() {
             if let Some(path) = this.model.source_path(i).map(str::to_owned) {
                 let duration = this
