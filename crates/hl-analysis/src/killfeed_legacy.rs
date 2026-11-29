@@ -41,7 +41,6 @@ struct LaneObservation {
     yellow_concentration: f64,
     yellow_local_count: usize,
     yellow_relative_x: f64,
-    yellow_vertical_run: usize,
     yellow_edge: bool,
     yellow_left: bool,
     fingerprint: Vec<f32>,
@@ -57,7 +56,6 @@ struct RowTrack {
     last_index: usize,
     fingerprint: Vec<f32>,
     best_fingerprint: Vec<f32>,
-    last_observation_fingerprint: Vec<f32>,
     best_team_score: usize,
     count: usize,
     left_votes: usize,
@@ -66,7 +64,6 @@ struct RowTrack {
     strong_right_votes: usize,
     first: LaneObservation,
     own_kill_time: Option<f64>,
-    rescue_window_frames: usize,
 }
 
 fn is_fragmented_duplicate(
@@ -83,23 +80,8 @@ fn is_fragmented_duplicate(
         && fingerprint_difference(&track.best_fingerprint, &earlier.best_fingerprint) < 1.15
 }
 
-fn yellow_border_edge(row: &LaneObservation, allow_vertical_run_rescue: bool) -> bool {
-    row.yellow_edge
-        || (allow_vertical_run_rescue
-            && row.yellow_count >= 10
-            && row.yellow_local_count >= 5
-            && row.yellow_vertical_run >= 3)
-}
-
 impl RowTrack {
-    fn new(
-        id: usize,
-        lane: usize,
-        row: &LaneObservation,
-        time: f64,
-        index: usize,
-        rescue_window_frames: usize,
-    ) -> Self {
+    fn new(id: usize, lane: usize, row: &LaneObservation, time: f64, index: usize) -> Self {
         Self {
             id,
             first_time: time,
@@ -109,26 +91,24 @@ impl RowTrack {
             last_index: index,
             fingerprint: row.fingerprint.clone(),
             best_fingerprint: row.fingerprint.clone(),
-            last_observation_fingerprint: row.fingerprint.clone(),
             best_team_score: row.green + row.red,
             count: 1,
-            left_votes: usize::from(yellow_border_edge(row, true) && row.yellow_left),
-            right_votes: usize::from(yellow_border_edge(row, true) && !row.yellow_left),
+            left_votes: usize::from(row.yellow_edge && row.yellow_left),
+            right_votes: usize::from(row.yellow_edge && !row.yellow_left),
             strong_left_votes: usize::from(
-                yellow_border_edge(row, true)
+                row.yellow_edge
                     && row.yellow_left
                     && ((row.yellow_peak >= 5 && row.yellow_count >= 10)
                         || row.yellow_local_count >= 8),
             ),
             strong_right_votes: usize::from(
-                yellow_border_edge(row, true)
+                row.yellow_edge
                     && !row.yellow_left
                     && ((row.yellow_peak >= 5 && row.yellow_count >= 10)
                         || row.yellow_local_count >= 8),
             ),
             first: row.clone(),
             own_kill_time: (lane + 1 < LANES.len()).then_some(time),
-            rescue_window_frames,
         }
     }
 
@@ -147,32 +127,28 @@ impl RowTrack {
         self.last_index = index;
         self.lane = lane;
         self.count += 1;
-        let allow_rescue = index.saturating_sub(self.first_index) < self.rescue_window_frames;
-        let yellow_edge = yellow_border_edge(row, allow_rescue);
-        if yellow_edge && row.yellow_left {
+        if row.yellow_edge && row.yellow_left {
             self.left_votes += 1;
         }
-        if yellow_edge && !row.yellow_left {
+        if row.yellow_edge && !row.yellow_left {
             self.right_votes += 1;
         }
-        if yellow_edge
+        if row.yellow_edge
             && row.yellow_left
             && ((row.yellow_peak >= 5 && row.yellow_count >= 10) || row.yellow_local_count >= 8)
         {
             self.strong_left_votes += 1;
         }
-        if yellow_edge
+        if row.yellow_edge
             && !row.yellow_left
             && ((row.yellow_peak >= 5 && row.yellow_count >= 10) || row.yellow_local_count >= 8)
         {
             self.strong_right_votes += 1;
         }
-        self.last_observation_fingerprint = row.fingerprint.clone();
     }
 
     fn is_own_kill(&self) -> bool {
-        ((self.left_votes >= 2 && self.left_votes * 2 >= self.count) || self.strong_left_votes >= 4)
-            && self.left_votes > self.right_votes
+        (self.left_votes >= 2 || self.strong_left_votes >= 1) && self.left_votes > self.right_votes
     }
 }
 
@@ -201,14 +177,7 @@ pub fn detect_killfeed(frames: &[KillfeedFrame<'_>]) -> Vec<AnalysisEvent> {
     let memory_frames = (1.5 / frame_delta).ceil().max(1.0) as usize;
     let confirm_frames = (0.75 / frame_delta).ceil().max(2.0) as usize;
     let max_track_age_frames = (8.0 / frame_delta).ceil().max(1.0) as usize;
-    let rescue_window_frames = (2.0 / frame_delta).ceil().max(1.0) as usize;
-    let tracks = track_rows(
-        frames,
-        &observations,
-        memory_frames,
-        max_track_age_frames,
-        rescue_window_frames,
-    );
+    let tracks = track_rows(frames, &observations, memory_frames, max_track_age_frames);
     let confirmed = tracks
         .iter()
         .filter(|track| track.count >= confirm_frames)
@@ -311,7 +280,6 @@ fn track_rows(
     observations: &[Vec<LaneObservation>],
     memory_frames: usize,
     max_track_age_frames: usize,
-    rescue_window_frames: usize,
 ) -> Vec<RowTrack> {
     let mut tracks: Vec<RowTrack> = Vec::new();
     let mut next_id = 0usize;
@@ -350,14 +318,7 @@ fn track_rows(
                 continue;
             }
             let (lane, row) = rows[row_position];
-            tracks.push(RowTrack::new(
-                next_id,
-                lane,
-                row,
-                frames[index].time,
-                index,
-                rescue_window_frames,
-            ));
+            tracks.push(RowTrack::new(next_id, lane, row, frames[index].time, index));
             next_id += 1;
         }
     }
@@ -386,12 +347,6 @@ fn align_tracks(
             );
             let row_lane = rows[row_index].0;
             if row_lane > track.lane {
-                continue;
-            }
-            if index.saturating_sub(track.last_index) >= 3
-                && fingerprint_difference(&track.last_observation_fingerprint, &row.fingerprint)
-                    >= MATCH_THRESHOLD
-            {
                 continue;
             }
             let threshold = if track.count <= 3 {
@@ -478,23 +433,14 @@ fn observe_lane(
     let mut class_bins = vec![[0usize; 4]; FP_BINS];
     let mut team_projection = vec![0usize; width];
     let mut yellow_projection = vec![0usize; width];
-    let mut current_yellow_run = vec![0usize; width];
-    let mut max_yellow_run = vec![0usize; width];
     for y in y0..y1 {
         for x in x0..x1 {
             let pixel = frame.pixel(x, y);
             let class = classify(pixel);
-            let relative_x = x - x0;
-            if class == 3 {
-                current_yellow_run[relative_x] += 1;
-                max_yellow_run[relative_x] =
-                    max_yellow_run[relative_x].max(current_yellow_run[relative_x]);
-            } else {
-                current_yellow_run[relative_x] = 0;
-            }
             if class == 0 {
                 continue;
             }
+            let relative_x = x - x0;
             let bin = (relative_x * FP_BINS / width).min(FP_BINS - 1);
             class_bins[bin][class - 1] += 1;
             match class {
@@ -578,8 +524,6 @@ fn observe_lane(
     let local_yellow = scale_count(local_yellow, area_scale);
     let yellow_concentration = (local_yellow as f64) / (yellow_count.max(1) as f64);
     let yellow_relative_x = (yellow_peak_col as f64 + 0.5) / width as f64;
-    let yellow_vertical_run =
-        scale_count(max_yellow_run.iter().copied().max().unwrap_or(0), y_scale);
     let yellow_edge = yellow_count >= 6 && local_yellow >= 5 && yellow_concentration >= 0.45;
     let yellow_left = yellow_relative_x < 0.65;
 
@@ -604,7 +548,6 @@ fn observe_lane(
         yellow_concentration,
         yellow_local_count: local_yellow,
         yellow_relative_x,
-        yellow_vertical_run,
         yellow_edge,
         yellow_left,
         fingerprint,
@@ -646,7 +589,6 @@ fn empty_observation() -> LaneObservation {
         yellow_concentration: 0.0,
         yellow_local_count: 0,
         yellow_relative_x: 0.0,
-        yellow_vertical_run: 0,
         yellow_edge: false,
         yellow_left: false,
         fingerprint: vec![0.0; FP_BINS * 4],
@@ -737,17 +679,16 @@ mod tests {
             yellow_concentration: 0.8,
             yellow_local_count: 8,
             yellow_relative_x: 0.3,
-            yellow_vertical_run: 0,
             yellow_edge: true,
             yellow_left: true,
-            fingerprint: vec![fingerprint_value; FP_BINS * 4],
+            fingerprint: vec![fingerprint_value; FP_BINS],
         }
     }
 
     #[test]
     fn expired_track_is_not_aligned_to_a_similar_row() {
         let row = observation(0.4);
-        let track = RowTrack::new(0, 0, &row, 0.0, 0, 8);
+        let track = RowTrack::new(0, 0, &row, 0.0, 0);
         let tracks = [(0usize, &track)];
         let rows = [(0usize, &row)];
 
@@ -758,9 +699,9 @@ mod tests {
     #[test]
     fn expired_track_does_not_suppress_a_replacement_as_fragmented_duplicate() {
         let row = observation(0.4);
-        let mut earlier = RowTrack::new(0, 1, &row, 0.0, 0, 8);
+        let mut earlier = RowTrack::new(0, 1, &row, 0.0, 0);
         earlier.last_index = 32;
-        let replacement = RowTrack::new(1, 0, &row, 8.0, 32, 8);
+        let replacement = RowTrack::new(1, 0, &row, 8.0, 32);
 
         assert!(!is_fragmented_duplicate(&replacement, &earlier, 32));
         assert!(is_fragmented_duplicate(&replacement, &earlier, 33));
@@ -769,12 +710,11 @@ mod tests {
     #[test]
     fn bottom_lane_own_attribution_waits_until_row_clears_the_bottom_two_lanes() {
         let row = observation(0.4);
-        let mut track = RowTrack::new(0, 4, &row, 10.0, 0, 8);
-        assert!(!track.is_own_kill());
+        let mut track = RowTrack::new(0, 4, &row, 10.0, 0);
+        assert!(track.is_own_kill());
         assert_eq!(track.own_kill_event().time, 10.0);
 
         track.update(3, &row, 1, 10.25);
-        assert!(track.is_own_kill());
         assert_eq!(track.own_kill_event().time, 10.0);
 
         track.update(2, &row, 2, 10.5);
@@ -782,73 +722,9 @@ mod tests {
     }
 
     #[test]
-    fn vertical_run_rescue_counts_only_near_row_appearance() {
-        let mut plain = observation(0.4);
-        plain.yellow_count = 0;
-        plain.yellow_peak = 0;
-        plain.yellow_concentration = 0.0;
-        plain.yellow_local_count = 0;
-        plain.yellow_edge = false;
-        let mut track = RowTrack::new(0, 0, &plain, 0.0, 0, 8);
-        for index in 1..8 {
-            track.update(0, &plain, index, index as f64 * 0.25);
-        }
-
-        let mut diffuse = plain.clone();
-        diffuse.yellow_count = 20;
-        diffuse.yellow_peak = 4;
-        diffuse.yellow_concentration = 0.30;
-        diffuse.yellow_local_count = 6;
-        diffuse.yellow_vertical_run = 4;
-        for index in 8..12 {
-            track.update(0, &diffuse, index, index as f64 * 0.25);
-        }
-        assert!(!track.is_own_kill());
-
-        let mut early = RowTrack::new(1, 0, &diffuse, 0.0, 0, 8);
-        for index in 1..4 {
-            early.update(0, &diffuse, index, index as f64 * 0.25);
-        }
-        assert!(early.is_own_kill());
-    }
-
-    #[test]
-    fn multi_frame_gap_requires_direct_fingerprint_continuity() {
-        let old = observation(0.0);
-        let mut track = RowTrack::new(0, 0, &old, 0.0, 0, 8);
-        track.count = 2;
-        let incoming = observation(1.0);
-        let tracks = [(0usize, &track)];
-        let rows = [(0usize, &incoming)];
-
-        assert_eq!(align_tracks(&tracks, &rows, 2, 32).len(), 1);
-        assert!(align_tracks(&tracks, &rows, 3, 32).is_empty());
-    }
-
-    #[test]
-    fn sparse_yellow_votes_do_not_attributize_a_long_track() {
-        let mut row = observation(0.4);
-        row.yellow_vertical_run = 0;
-        let mut plain = row.clone();
-        plain.yellow_edge = false;
-        plain.yellow_count = 0;
-        plain.yellow_peak = 0;
-        plain.yellow_concentration = 0.0;
-        plain.yellow_local_count = 0;
-        let mut track = RowTrack::new(0, 0, &row, 0.0, 0, 8);
-        track.update(0, &row, 1, 0.25);
-        for index in 2..5 {
-            track.update(0, &plain, index, index as f64 * 0.25);
-        }
-
-        assert_eq!(track.left_votes, 2);
-        assert!(!track.is_own_kill());
-    }
-
-    #[test]
     fn own_attribution_outside_the_bottom_lane_keeps_the_row_start_time() {
         let row = observation(0.4);
-        let track = RowTrack::new(0, 3, &row, 10.0, 0, 8);
+        let track = RowTrack::new(0, 3, &row, 10.0, 0);
 
         assert_eq!(track.own_kill_event().time, 10.0);
     }
