@@ -198,7 +198,17 @@ fn windowed_uniform_frames_do_not_bleed_across_atlas_slot_edges() {
     let dir = test_dir("atlas-edge");
     let input = dir.join("alternating60.mp4");
     write_alternating_solid_video(&input, 36);
-    let mut edit = editlist(&input, vec![clip(Vec::new())]);
+    let mut effect = impact_at_zero();
+    let Effect::Impact {
+        punch,
+        shake,
+        intensity,
+        ..
+    } = &mut effect;
+    *punch = 0.0;
+    *shake = 1.0;
+    *intensity = 1.0;
+    let mut edit = editlist(&input, vec![clip(vec![effect])]);
     edit.sources[0].fps = 60.0;
     let edit_path = dir.join("uniform-windowed.json");
     std::fs::write(&edit_path, serde_json::to_string_pretty(&edit).unwrap()).unwrap();
