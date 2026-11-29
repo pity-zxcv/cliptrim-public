@@ -87,6 +87,13 @@ impl HlAppView {
         style_overrides: BTreeMap<String, String>,
         hero_overrides: BTreeMap<String, String>,
     ) {
+        let restart_preview = self
+            .auto_draft
+            .as_ref()
+            .is_some_and(|state| state.previewing_generation.is_some());
+        if restart_preview && self.playing {
+            self.stop_playback();
+        }
         let analyses = self.auto_draft_analyses();
         let beats = self.auto_draft_beats();
         let options = hl_editlist::AutoDraftOptions {
@@ -98,6 +105,8 @@ impl HlAppView {
             hero_overrides: hero_overrides.clone(),
             ..Default::default()
         };
+        let base_project_generation = self.project_generation;
+        let base_edit_revision = self.model.revision();
         match hl_editlist::build_auto_draft(
             &self.model.editlist(),
             &analyses,
@@ -118,21 +127,35 @@ impl HlAppView {
                         )
                     })
                     .count();
-                self.auto_draft = Some(AutoDraftUiState {
+                let draft_id = self.next_auto_draft_id;
+                self.next_auto_draft_id = self.next_auto_draft_id.wrapping_add(1);
+                self.auto_draft = Some(AutoDraftUiState::new(
+                    draft_id,
+                    base_project_generation,
+                    base_edit_revision,
                     plan,
-                    previewed: false,
-                    previewing: false,
                     excluded_cluster_keys,
                     force_event_keys,
                     style_overrides,
                     hero_overrides,
-                });
+                ));
                 self.notice = format!(
                     "下書き {clip_count} クリップ・見送り {skipped} 件・プレビューで確認してください"
                 );
+                if restart_preview {
+                    self.preview_auto_draft();
+                }
             }
             Err(error) => {
-                self.notice = format!("下書きを作れません: {error}");
+                if let Some(state) = &mut self.auto_draft {
+                    state.replace_mods(
+                        excluded_cluster_keys,
+                        force_event_keys,
+                        style_overrides,
+                        hero_overrides,
+                    );
+                }
+                self.notice = format!("下書きを作れません: {error}・条件を戻すと作り直せます");
             }
         }
     }
@@ -160,18 +183,24 @@ impl HlAppView {
             self.notice = "先に下書きを作ってください".into();
             return;
         };
+        let playback_generation = self.start_playback_session(edit_json, 0.0, None, None);
         if let Some(state) = &mut self.auto_draft {
-            state.previewing = true;
+            state.begin_preview(playback_generation);
         }
-        self.start_playback_session(edit_json, 0.0, None, None);
     }
 
     pub(in crate::app) fn adopt_auto_draft(&mut self) {
         let Some(state) = self.auto_draft.as_ref() else {
             return;
         };
-        if !state.previewed {
-            self.notice = "採用前にプレビューを確認してください".into();
+        let project_generation = self.project_generation;
+        let edit_revision = self.model.revision();
+        if !state.matches_edit_generation(project_generation, edit_revision) {
+            self.notice = "下書きの元の編集が変わっています・作り直してください".into();
+            return;
+        }
+        if !state.previewed_for(project_generation, edit_revision) {
+            self.notice = "採用前に最後までプレビューを確認してください".into();
             return;
         }
         let plan = state.plan.clone();

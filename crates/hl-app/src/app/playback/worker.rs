@@ -33,9 +33,11 @@ pub(crate) struct PlaybackWorkerParams {
 pub(in crate::app) fn playback_worker(params: PlaybackWorkerParams) {
     let result = run_playback_worker(&params);
     let error = result.err().map(|e| format!("{e:#}"));
+    let completed = error.is_none() && !params.stop.load(Ordering::Relaxed);
     let _ = params.tx.send_blocking(WorkEvent::PlaybackFinished {
         generation: params.generation,
         error,
+        completed,
     });
 }
 

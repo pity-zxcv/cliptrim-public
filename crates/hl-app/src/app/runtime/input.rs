@@ -124,7 +124,7 @@ impl HlAppView {
                 self.model.view_len() / 2.0
             };
             self.drag = Some(Drag::ScrollTimeline { grab_offset: grab });
-            self.model.set_view_start(abs - grab);
+            self.model.scroll_view_to(abs - grab);
             self.model.clamp_view();
         } else if let Some(row) = self.hit_analysis_kill(x, y, w) {
             if let Some(output) = row.output_time {
@@ -224,7 +224,7 @@ impl HlAppView {
                 let w = f32::from(b.size.width).max(1.0) as f64;
                 let x = f32::from(pos.x - b.origin.x) as f64;
                 let abs = x / w * self.model.timeline_duration();
-                self.model.set_view_start(abs - grab_offset);
+                self.model.scroll_view_to(abs - grab_offset);
                 self.model.clamp_view();
             }
             Drag::Trim {
