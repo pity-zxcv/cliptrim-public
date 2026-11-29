@@ -140,8 +140,8 @@ struct AutoDraftUiState {
 }
 
 impl AutoDraftUiState {
-    fn plan(&self) -> &AutoDraftPlan {
-        &self.plan
+    fn plan(&self) -> AutoDraftPlan {
+        self.plan.clone()
     }
 
     fn is_previewing(&self) -> bool {
