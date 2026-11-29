@@ -14,7 +14,6 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use cliptrim_media::CancelToken;
-use cliptrim_media::native::NativeProbe;
 use hl_render::audio::decode_audio_file;
 use hl_render::input::VideoInput;
 
@@ -52,6 +51,33 @@ pub(crate) fn check_cancel(cancel: &CancelToken) -> Result<()> {
     Ok(())
 }
 
+struct AnalysisThreadPriority {
+    thread: windows_sys::Win32::Foundation::HANDLE,
+    previous: i32,
+}
+
+impl AnalysisThreadPriority {
+    fn enter() -> Option<Self> {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+        };
+        unsafe {
+            let thread = GetCurrentThread();
+            let previous = GetThreadPriority(thread);
+            (SetThreadPriority(thread, THREAD_PRIORITY_BELOW_NORMAL) != 0)
+                .then_some(Self { thread, previous })
+        }
+    }
+}
+
+impl Drop for AnalysisThreadPriority {
+    fn drop(&mut self) {
+        unsafe {
+            windows_sys::Win32::System::Threading::SetThreadPriority(self.thread, self.previous);
+        }
+    }
+}
+
 pub fn analyze_media(path: &Path, options: &AnalyzeOptions) -> Result<AnalysisDocument> {
     analyze_media_with_cancel(path, options, CancelToken::none())
 }
@@ -70,6 +96,10 @@ pub fn analyze_media_with_cancel_and_progress(
     cancel: &CancelToken,
     progress: Option<&dyn Fn(f64)>,
 ) -> Result<AnalysisDocument> {
+    // Analysis is background work. Keep both halves below normal priority so
+    // interactive editing, preview, and export threads win the CPU when the
+    // user is actively working; the original priority is restored on return.
+    let _foreground_yield = AnalysisThreadPriority::enter();
     if let Some(progress) = progress {
         progress(0.02);
     }
@@ -89,87 +119,90 @@ pub fn analyze_media_with_cancel_and_progress(
     if let Some(progress) = progress {
         progress(0.08);
     }
-    let pcm = decode_audio_file(&mf_path).ok().map(|mut pcm| {
-        if let Some(max_duration) = options.max_duration_seconds {
-            let frames = (max_duration * pcm.sample_rate as f64).round() as usize;
-            let samples = frames
-                .saturating_mul(pcm.channels as usize)
-                .min(pcm.samples.len());
-            pcm.samples.truncate(samples);
-        }
-        pcm
-    });
-    check_cancel(cancel)?;
-    let audio_analysis = match pcm.as_ref() {
-        Some(pcm_audio) => Some(analyze_pcm_with_cancel(pcm_audio, cancel)?),
-        None => None,
-    };
-    if let Some(progress) = progress {
-        progress(0.25);
-    }
-    check_cancel(cancel)?;
-    let probe = NativeProbe::new()
-        .probe_document(&path.to_string_lossy())
-        .ok();
-    let video_stream = probe
-        .as_ref()
-        .and_then(|outcome| outcome.document.primary_video().cloned());
-    let audio_stream = probe
-        .as_ref()
-        .and_then(|outcome| outcome.document.audio_streams().first().copied().cloned());
+    // Audio decoding/analysis is CPU+MF work while visual frame extraction is
+    // mostly VCN/GPU work. Run them side by side inside one scoped thread, but
+    // keep the caller's progress callback on the original thread because it is
+    // not required to be Sync. Both sides share the already opened VideoInput.
+    let (pcm, audio_analysis, mut events, video_analysis, video_frames) =
+        std::thread::scope(|scope| -> Result<_> {
+            let audio_worker = scope.spawn(|| -> Result<_> {
+                let _foreground_yield = AnalysisThreadPriority::enter();
+                let pcm = decode_audio_file(&mf_path).ok().map(|mut pcm| {
+                    if let Some(max_duration) = options.max_duration_seconds {
+                        let frames = (max_duration * pcm.sample_rate as f64).round() as usize;
+                        let samples = frames
+                            .saturating_mul(pcm.channels as usize)
+                            .min(pcm.samples.len());
+                        pcm.samples.truncate(samples);
+                    }
+                    pcm
+                });
+                check_cancel(cancel)?;
+                let audio_analysis = match pcm.as_ref() {
+                    Some(pcm_audio) => Some(analyze_pcm_with_cancel(pcm_audio, cancel)?),
+                    None => None,
+                };
+                Ok((pcm, audio_analysis))
+            });
 
-    let mut events = Vec::new();
-    let mut video_analysis = None;
-    let mut video_frames = Vec::new();
-    if let Some(input) = &video_input {
-        let duration = options
-            .max_duration_seconds
-            .unwrap_or(input.duration_seconds)
-            .min(input.duration_seconds);
-        let sample_fps = options.sample_fps.clamp(0.25, 12.0);
-        let count = (duration * sample_fps).floor().max(1.0) as usize;
-        let times = (0..count)
-            .map(|index| (index as f64 / sample_fps).min(input.duration_seconds - 1e-6))
-            .collect::<Vec<_>>();
-        check_cancel(cancel)?;
-        let frames = if let Some(progress) = progress {
-            crate::video::extract_analysis_frames_with_cancel_progress_and_roi(
-                &path,
-                &times,
-                options.sample_width,
-                cancel,
-                Some(&|fraction| progress(0.25 + fraction.clamp(0.0, 1.0) * 0.55)),
-                options.killfeed_mode.uses_roi(),
-            )?
-        } else {
-            crate::video::extract_analysis_frames_with_cancel_progress_and_roi(
-                &path,
-                &times,
-                options.sample_width,
-                cancel,
-                None,
-                options.killfeed_mode.uses_roi(),
-            )?
-        };
-        if let Some(progress) = progress {
-            progress(0.82);
-        }
-        check_cancel(cancel)?;
-        let (analysis, visual_events) = analyze_video_samples(
-            &frames,
-            sample_fps,
-            options.source_type.as_deref(),
-            options.evidence_dir.as_deref(),
-            options.killfeed_mode,
-        )?;
-        check_cancel(cancel)?;
-        video_analysis = Some(analysis);
-        events.extend(visual_events);
-        video_frames = frames;
-        if let Some(progress) = progress {
-            progress(0.9);
-        }
-    }
+            let mut events = Vec::new();
+            let mut video_analysis = None;
+            let mut video_frames = Vec::new();
+            if let Some(input) = &video_input {
+                let duration = options
+                    .max_duration_seconds
+                    .unwrap_or(input.duration_seconds)
+                    .min(input.duration_seconds);
+                let sample_fps = options.sample_fps.clamp(0.25, 12.0);
+                let count = (duration * sample_fps).floor().max(1.0) as usize;
+                let times = (0..count)
+                    .map(|index| (index as f64 / sample_fps).min(input.duration_seconds - 1e-6))
+                    .collect::<Vec<_>>();
+                check_cancel(cancel)?;
+                let frames = if let Some(progress) = progress {
+                    crate::video::extract_analysis_frames_with_cancel_progress_roi_and_input(
+                        input,
+                        &times,
+                        options.sample_width,
+                        cancel,
+                        Some(&|fraction| progress(0.08 + fraction.clamp(0.0, 1.0) * 0.74)),
+                        options.killfeed_mode.uses_roi(),
+                    )?
+                } else {
+                    crate::video::extract_analysis_frames_with_cancel_progress_roi_and_input(
+                        input,
+                        &times,
+                        options.sample_width,
+                        cancel,
+                        None,
+                        options.killfeed_mode.uses_roi(),
+                    )?
+                };
+                if let Some(progress) = progress {
+                    progress(0.82);
+                }
+                check_cancel(cancel)?;
+                let (analysis, visual_events) = analyze_video_samples(
+                    &frames,
+                    sample_fps,
+                    options.source_type.as_deref(),
+                    options.evidence_dir.as_deref(),
+                    options.killfeed_mode,
+                )?;
+                check_cancel(cancel)?;
+                video_analysis = Some(analysis);
+                events.extend(visual_events);
+                video_frames = frames;
+                if let Some(progress) = progress {
+                    progress(0.9);
+                }
+            }
+
+            let (pcm, audio_analysis) = audio_worker
+                .join()
+                .map_err(|_| anyhow::anyhow!("audio analysis worker panicked"))??;
+            Ok((pcm, audio_analysis, events, video_analysis, video_frames))
+        })?;
 
     if let (Some(audio), Some(pcm_audio)) = (&audio_analysis, pcm.as_ref()) {
         check_cancel(cancel)?;
@@ -312,33 +345,17 @@ pub fn analyze_media_with_cancel_and_progress(
             bitrate_mbps: input.bitrate_mbps,
             gop_mean_frames: input.gop_mean_frames,
             gop_max_frames: input.gop_max_frames,
-            color_space: video_stream
-                .as_ref()
-                .map(|s| s.color_space.clone())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "unknown".into()),
-            color_transfer: video_stream
-                .as_ref()
-                .map(|s| s.color_transfer.clone())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "unknown".into()),
-            color_primaries: video_stream
-                .as_ref()
-                .map(|s| s.color_primaries.clone())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "unknown".into()),
-            color_range: video_stream
-                .as_ref()
-                .map(|s| s.color_range.clone())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "unknown".into()),
+            color_space: input.stream_metadata().color_space.clone(),
+            color_transfer: input.stream_metadata().color_transfer.clone(),
+            color_primaries: input.stream_metadata().color_primaries.clone(),
+            color_range: input.stream_metadata().color_range.clone(),
         }
     });
     let audio_media = audio_analysis.as_ref().map(|audio| AudioMediaInfo {
-        codec: audio_stream
+        codec: video_input
             .as_ref()
-            .map(|s| s.codec_name.clone())
-            .filter(|s| !s.is_empty())
+            .and_then(|input| input.stream_metadata().audio_codec_name.clone())
+            .filter(|codec| !codec.is_empty())
             .unwrap_or_else(|| {
                 if path
                     .extension()

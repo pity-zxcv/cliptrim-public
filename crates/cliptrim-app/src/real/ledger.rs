@@ -10,6 +10,7 @@
 //! - 元の録画が変わった（大きさ・更新時刻が違う）控えは無いものとして扱う
 //! - 読めない控え・未知の版は読み取り専用として扱い、元のバイト列を残す（上書きしない）
 
+use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -82,11 +83,42 @@ struct LedgerFile {
     records: Vec<SavedRecord>,
 }
 
+struct LedgerState {
+    records: Vec<SavedRecord>,
+    by_path: HashMap<String, usize>,
+}
+
+impl LedgerState {
+    fn new(records: Vec<SavedRecord>) -> Self {
+        let by_path = path_index(&records);
+        Self { records, by_path }
+    }
+
+    fn replace_records(&mut self, records: Vec<SavedRecord>) {
+        self.by_path = path_index(&records);
+        self.records = records;
+    }
+}
+
+fn path_key(path: &Path) -> String {
+    path.to_string_lossy().to_ascii_lowercase()
+}
+
+fn path_index(records: &[SavedRecord]) -> HashMap<String, usize> {
+    let mut index = HashMap::with_capacity(records.len());
+    for (position, record) in records.iter().enumerate() {
+        index
+            .entry(record.source_path.to_ascii_lowercase())
+            .or_insert(position);
+    }
+    index
+}
+
 /// 控えの読み書き。書き込みは原子的（一時ファイル → 置き換え）。
 pub struct Ledger {
     file: PathBuf,
     plans: PathBuf,
-    records: Mutex<Vec<SavedRecord>>,
+    records: Mutex<LedgerState>,
     load_problem: Option<String>,
 }
 
@@ -144,7 +176,7 @@ impl Ledger {
         Self {
             file,
             plans: dir.join("plans"),
-            records: Mutex::new(records),
+            records: Mutex::new(LedgerState::new(records)),
             load_problem,
         }
     }
@@ -179,39 +211,36 @@ impl Ledger {
 
     /// その録画の控え（元の録画が同じ大きさ・更新時刻のものだけ）。
     pub fn get(&self, path: &Path, size: i64, last_write_utc_ticks: i64) -> Option<SavedRecord> {
-        self.records
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|r| {
-                same_path(&r.source_path, path)
-                    && r.size == size
-                    && r.last_write_utc_ticks == last_write_utc_ticks
-            })
-            .cloned()
+        let state = self.records.lock().unwrap();
+        let record = state
+            .by_path
+            .get(&path_key(path))
+            .and_then(|index| state.records.get(*index))?;
+        (record.size == size && record.last_write_utc_ticks == last_write_utc_ticks)
+            .then(|| record.clone())
     }
 
     /// パスだけで探す（削除済みの確認など）。
     pub fn get_by_path(&self, path: &Path) -> Option<SavedRecord> {
-        self.records
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|r| same_path(&r.source_path, path))
+        let state = self.records.lock().unwrap();
+        state
+            .by_path
+            .get(&path_key(path))
+            .and_then(|index| state.records.get(*index))
             .cloned()
     }
 
     #[cfg(test)]
     pub fn all(&self) -> Vec<SavedRecord> {
-        self.records.lock().unwrap().clone()
+        self.records.lock().unwrap().records.clone()
     }
 
     /// 控えを足す・置き換える（同じ録画の古い控えは消す）。世代は前の控えより必ず進める。
     /// 書き込めたときだけメモリへ反映する（画面と再起動後の履歴が食い違わないように）。
     pub fn upsert(&self, mut record: SavedRecord) -> io::Result<SavedRecord> {
         self.ensure_writable()?;
-        let mut records = self.records.lock().unwrap();
-        let mut next = records.clone();
+        let mut state = self.records.lock().unwrap();
+        let mut next = state.records.clone();
         let path = PathBuf::from(&record.source_path);
         let prev = next
             .iter()
@@ -223,7 +252,7 @@ impl Ledger {
         next.retain(|r| !same_path(&r.source_path, &path));
         next.push(record.clone());
         self.save(&next)?;
-        *records = next;
+        state.replace_records(next);
         Ok(record)
     }
 
@@ -235,15 +264,15 @@ impl Ledger {
         f: impl FnOnce(&mut SavedRecord),
     ) -> io::Result<Option<SavedRecord>> {
         self.ensure_writable()?;
-        let mut records = self.records.lock().unwrap();
-        let mut next = records.clone();
+        let mut state = self.records.lock().unwrap();
+        let mut next = state.records.clone();
         let Some(r) = next.iter_mut().find(|r| same_path(&r.source_path, path)) else {
             return Ok(None);
         };
         f(r);
         let out = r.clone();
         self.save(&next)?;
-        *records = next;
+        state.replace_records(next);
         Ok(Some(out))
     }
 }
@@ -390,5 +419,17 @@ mod tests {
         assert_eq!(reopened.all().len(), 1, "再起動時も書けた分だけを表示する");
         assert!(reopened.get_by_path(Path::new(r"D:\obs\b.mp4")).is_none());
         let _ = std::fs::remove_dir_all(dir);
+    }
+    #[test]
+    fn path_index_preserves_first_match_order_and_ascii_case_folding() {
+        let first = record(r"D:\obs\Same.mp4");
+        let mut second = record(r"D:\OBS\same.mp4");
+        second.plan_id = "second".into();
+        let index = path_index(&[first, second]);
+        assert_eq!(index.len(), 1);
+        assert_eq!(
+            index[r"d:\obs\same.mp4"], 0,
+            "線形 find と同じく先に入った方を返す"
+        );
     }
 }

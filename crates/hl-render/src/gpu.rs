@@ -9,11 +9,10 @@ use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIAdapter, IDXGIAdapter1, IDXGIDevice,
     IDXGIFactory1,
 };
-use windows::Win32::Media::MediaFoundation::{
-    IMFDXGIDeviceManager, MF_VERSION, MFCreateDXGIDeviceManager, MFStartup,
-};
-use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+use windows::Win32::Media::MediaFoundation::{IMFDXGIDeviceManager, MFCreateDXGIDeviceManager};
 use windows::core::Interface;
+
+use crate::mf::MediaFoundationLease;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum AdapterSelection {
@@ -37,6 +36,7 @@ pub struct Gpu {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     manager: IMFDXGIDeviceManager,
+    _media_foundation: MediaFoundationLease,
     pub adapter_name: String,
     pub adapter_luid: LUID,
     pub _dedicated_video_memory: u64,
@@ -120,9 +120,8 @@ impl Gpu {
     }
 
     pub fn create_with_adapter(selection: AdapterSelection) -> Result<Self> {
+        let media_foundation = MediaFoundationLease::acquire()?;
         unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            MFStartup(MF_VERSION, 0).context("MFStartup failed")?;
             let adapter1 = select_adapter(selection)?;
             let adapter = adapter1
                 .as_ref()
@@ -187,6 +186,7 @@ impl Gpu {
                 device,
                 context,
                 manager,
+                _media_foundation: media_foundation,
                 adapter_name,
                 adapter_luid: desc.AdapterLuid,
                 _dedicated_video_memory: desc.DedicatedVideoMemory as u64,

@@ -3911,3 +3911,10 @@ segment clip の sourceRange を、元クリップ範囲と素材 duration の�
 ### 検証
 
 `powershell -File tools/rust-check.ps1` 完走: build / clippy / fmt / deslop / test all passed。MCP 操作証跡と `hl_killfeed_labels count/promote/export-crops` 証跡は `%LOCALAPPDATA%/ClipTrim-dev-artifacts/hl-x2-kill-review/` に保存した。
+
+## Rust Ledger のパス索引化（2026-11-30）
+
+- `Ledger.records` を `LedgerState { records, by_path }` にし、ASCII 大小文字を畳んだパスから先頭レコード位置への `HashMap` を持つ。`get` / `get_by_path` は件数比例の線形走査ではなく索引で候補を 1 件に絞り、`get` は従来どおりサイズと更新時刻を検査する
+- `upsert` / `update` は従来どおり全体を原子的に保存できたときだけメモリへ反映し、その後に索引を作り直す。保存失敗時にメモリとファイルがずれない不変条件は変えていない
+- 追加試験: 大文字小文字だけが違う重複レコードで、従来の線形 `find` と同じく先頭レコードが選ばれることを固定した。既存の upsert/reload/unknown-version/failed-write 試験もそのまま通す
+- 計測上の計算量は 1 件参照あたりレコード数比例からほぼ定数へ変わる。永続化は原子性を優先して従来どおり全体書き換えなので、書込みコストは変えていない

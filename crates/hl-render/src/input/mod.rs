@@ -80,6 +80,18 @@ impl CodecConfig {
     }
 }
 
+/// ffprobe-shaped stream metadata already available while the MP4 header is
+/// being decoded for playback. Analysis consumes this instead of probing the
+/// same moov a second time.
+#[derive(Clone, Debug)]
+pub struct InputStreamMetadata {
+    pub color_range: String,
+    pub color_space: String,
+    pub color_transfer: String,
+    pub color_primaries: String,
+    pub audio_codec_name: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct VideoInput {
     path: PathBuf,
@@ -96,6 +108,7 @@ pub struct VideoInput {
     pub audio_track_count: usize,
     /// Explicit nclx color metadata when the MP4 carries it.
     color: Option<InputColorimetry>,
+    stream_metadata: InputStreamMetadata,
     pub _file_size: u64,
     presentation_to_decode: Vec<usize>,
     decode_to_presentation: Vec<usize>,
@@ -126,7 +139,7 @@ impl VideoInput {
             }
         }
         let codec = codec.ok_or_else(|| anyhow!("no video sample entry: {}", path.display()))?;
-        let color = header
+        let nclx = header
             .moov
             .trak_boxes
             .iter()
@@ -138,13 +151,45 @@ impl VideoInput {
                     .stsd_box
                     .entries
                     .first()
-                    .and_then(sample_entry_color)
-            })
+                    .and_then(sample_entry_nclx)
+            });
+        let color = nclx
+            .and_then(nclx_colorimetry)
             .map(|(space, transfer)| InputColorimetry {
                 space,
                 transfer,
                 bit_depth: codec.bit_depth(),
             });
+        let audio_codec_name = header
+            .moov
+            .trak_boxes
+            .iter()
+            .filter(|trak| fourcc(handler_type(trak)) == "soun")
+            .find_map(
+                |trak| match trak.mdia_box.minf_box.stbl_box.stsd_box.entries.first() {
+                    Some(SampleEntry::Mp4a(_)) => Some("aac".to_string()),
+                    _ => None,
+                },
+            );
+        let stream_metadata = InputStreamMetadata {
+            color_range: nclx
+                .map(|c| if c.full_range { "pc" } else { "tv" })
+                .unwrap_or("unknown")
+                .to_string(),
+            color_space: nclx
+                .map(|c| color_space_name(c.matrix))
+                .unwrap_or("unknown")
+                .to_string(),
+            color_transfer: nclx
+                .map(|c| color_transfer_name(c.transfer))
+                .unwrap_or("unknown")
+                .to_string(),
+            color_primaries: nclx
+                .map(|c| color_primaries_name(c.primaries))
+                .unwrap_or("unknown")
+                .to_string(),
+            audio_codec_name,
+        };
         let (width, height) = codec_dimensions(&codec)?;
         let frame_count = track.sample_count();
         if frame_count == 0 {
@@ -194,6 +239,7 @@ impl VideoInput {
             gop_max_frames,
             audio_track_count: table.audio_tracks().len(),
             color,
+            stream_metadata,
             _file_size: file_size,
             presentation_to_decode,
             decode_to_presentation,
@@ -210,6 +256,10 @@ impl VideoInput {
 
     pub fn colorimetry(&self) -> Option<InputColorimetry> {
         self.color
+    }
+
+    pub fn stream_metadata(&self) -> &InputStreamMetadata {
+        &self.stream_metadata
     }
 
     pub fn codec(&self) -> CodecConfig {
@@ -297,7 +347,15 @@ impl VideoInput {
     }
 }
 
-fn sample_entry_color(entry: &SampleEntry) -> Option<(ColorSpace, OutputTransfer)> {
+#[derive(Clone, Copy)]
+struct NclxColor {
+    primaries: u16,
+    transfer: u16,
+    matrix: u16,
+    full_range: bool,
+}
+
+fn sample_entry_nclx(entry: &SampleEntry) -> Option<NclxColor> {
     let unknowns: &[shiguredo_mp4::boxes::UnknownBox] = match entry {
         SampleEntry::Avc1(b) => &b.unknown_boxes,
         SampleEntry::Hev1(b) => &b.unknown_boxes,
@@ -316,27 +374,76 @@ fn sample_entry_color(entry: &SampleEntry) -> Option<(ColorSpace, OutputTransfer
         {
             continue;
         }
-        let primaries = u16::from_be_bytes([payload[4], payload[5]]);
-        let transfer = u16::from_be_bytes([payload[6], payload[7]]);
-        let matrix = u16::from_be_bytes([payload[8], payload[9]]);
-        let full_range = payload[10] & 0x80 != 0;
-        let space = match (primaries, matrix, full_range) {
-            (1, 1, false) => ColorSpace::Bt709Limited,
-            (1, 1, true) => ColorSpace::Bt709Full,
-            (9, 9, false) => ColorSpace::Bt2020Limited,
-            (9, 9, true) => ColorSpace::Bt2020Full,
-            _ => return None,
-        };
-        let transfer = match transfer {
-            // BT.709 and BT.2020 SDR share the same transfer curve for this pipeline.
-            1 | 13 | 14 => OutputTransfer::Sdr,
-            16 => OutputTransfer::Pq,
-            18 => OutputTransfer::Hlg,
-            _ => return None,
-        };
-        return Some((space, transfer));
+        return Some(NclxColor {
+            primaries: u16::from_be_bytes([payload[4], payload[5]]),
+            transfer: u16::from_be_bytes([payload[6], payload[7]]),
+            matrix: u16::from_be_bytes([payload[8], payload[9]]),
+            full_range: payload[10] & 0x80 != 0,
+        });
     }
     None
+}
+
+fn nclx_colorimetry(color: NclxColor) -> Option<(ColorSpace, OutputTransfer)> {
+    let space = match (color.primaries, color.matrix, color.full_range) {
+        (1, 1, false) => ColorSpace::Bt709Limited,
+        (1, 1, true) => ColorSpace::Bt709Full,
+        (9, 9, false) => ColorSpace::Bt2020Limited,
+        (9, 9, true) => ColorSpace::Bt2020Full,
+        _ => return None,
+    };
+    let transfer = match color.transfer {
+        // BT.709 and BT.2020 SDR share the same transfer curve for this pipeline.
+        1 | 13 | 14 => OutputTransfer::Sdr,
+        16 => OutputTransfer::Pq,
+        18 => OutputTransfer::Hlg,
+        _ => return None,
+    };
+    Some((space, transfer))
+}
+
+fn color_space_name(matrix: u16) -> &'static str {
+    match matrix {
+        0 => "gbr",
+        1 => "bt709",
+        5 => "bt470bg",
+        6 => "smpte170m",
+        7 => "smpte240m",
+        9 => "bt2020nc",
+        10 => "bt2020c",
+        _ => "unknown",
+    }
+}
+
+fn color_transfer_name(transfer: u16) -> &'static str {
+    match transfer {
+        1 => "bt709",
+        6 => "smpte170m",
+        7 => "smpte240m",
+        8 => "linear",
+        13 => "iec61966-2-1",
+        16 => "smpte2084",
+        17 => "smpte428",
+        18 => "arib-std-b67",
+        _ => "unknown",
+    }
+}
+
+fn color_primaries_name(primaries: u16) -> &'static str {
+    match primaries {
+        1 => "bt709",
+        4 => "bt470m",
+        5 => "bt470bg",
+        6 => "smpte170m",
+        7 => "smpte240m",
+        8 => "film",
+        9 => "bt2020",
+        10 => "smpte428",
+        11 => "smpte431",
+        12 => "smpte432",
+        22 => "ebu3213",
+        _ => "unknown",
+    }
 }
 
 fn parse_codec(entry: &SampleEntry) -> Result<CodecConfig> {

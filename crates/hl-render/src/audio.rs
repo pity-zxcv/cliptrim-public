@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{Context, Result, anyhow, bail};
 use hl_editlist::{
@@ -9,8 +9,9 @@ use hl_editlist::{
 };
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
-use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 use windows::core::Interface;
+
+use crate::mf::MediaFoundationLease;
 
 pub const AUDIO_SAMPLE_RATE: u32 = 48_000;
 pub const AUDIO_CHANNELS: u32 = 2;
@@ -160,16 +161,7 @@ impl AudioTimeline {
     }
 }
 
-fn ensure_media_foundation() -> Result<()> {
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        MFStartup(MF_VERSION, 0).context("MFStartup for audio decoding")?;
-    }
-    Ok(())
-}
-
 fn open_pcm_reader(path: &Path) -> Result<IMFSourceReader> {
-    ensure_media_foundation()?;
     unsafe {
         let wide: Vec<u16> = path
             .to_string_lossy()
@@ -255,6 +247,7 @@ fn timestamp_to_frame(timestamp: i64) -> usize {
 /// source reader. The reader inserts the platform AAC decoder and conversion
 /// transforms needed to produce 48 kHz stereo PCM16.
 pub fn decode_audio_file(path: &Path) -> Result<PcmAudio> {
+    let _media_foundation = MediaFoundationLease::acquire()?;
     let reader = open_pcm_reader(path)?;
     unsafe {
         let mut samples = Vec::new();
@@ -321,94 +314,234 @@ pub fn decode_audio_file(path: &Path) -> Result<PcmAudio> {
 /// priming at stream starts. Output sample zero is the 48 kHz frame nearest to
 /// `start_seconds`, so callers can use absolute source-frame indices without
 /// allocating or decoding the unused head of a long recording.
+/// Reusable source reader for progressive waveform/range decoding.
+///
+/// Keep the MF lease and reader together. `SetCurrentPosition` flushes the
+/// decoder chain for every range, so a file owner can decode many small chunks
+/// without paying MFStartup and source-reader construction each time.
+pub struct AudioRangeReader {
+    reader: IMFSourceReader,
+    path: PathBuf,
+    // Interleaved PCM after the first valid output frame of the current
+    // continuous decode. Keeping the small overlap tail lets adjacent waveform
+    // chunks continue forward instead of paying a backward MF seek per chunk.
+    history_start: usize,
+    history: Vec<i16>,
+    reader_position: usize,
+    continuous: bool,
+    _media_foundation: MediaFoundationLease,
+}
+
+// SAFETY: shared waveform access is serialized by the mutex around this
+// reader. MF source readers are not concurrently callable, but they may be
+// consumed on another thread when ownership is transferred and no concurrent
+// use is possible.
+unsafe impl Send for AudioRangeReader {}
+
+impl AudioRangeReader {
+    pub fn open(path: &Path) -> Result<Self> {
+        let media_foundation = MediaFoundationLease::acquire()?;
+        let reader = open_pcm_reader(path)?;
+        Ok(Self {
+            reader,
+            path: path.to_path_buf(),
+            history_start: 0,
+            history: Vec::new(),
+            reader_position: 0,
+            continuous: false,
+            _media_foundation: media_foundation,
+        })
+    }
+
+    fn history_frames(&self) -> usize {
+        self.history.len() / AUDIO_CHANNELS as usize
+    }
+
+    fn clear_history(&mut self) {
+        self.history.clear();
+        self.history_start = 0;
+        self.reader_position = 0;
+        self.continuous = false;
+    }
+
+    fn append_history(&mut self, sample_first: usize, decoded: &[i16], valid_first: usize) {
+        self.continuous = true;
+        let channels = AUDIO_CHANNELS as usize;
+        let decoded_frames = decoded.len() / channels;
+        let sample_end = sample_first + decoded_frames;
+        let mut begin = sample_first.max(valid_first);
+        if begin >= sample_end {
+            self.reader_position = self.reader_position.max(sample_end);
+            return;
+        }
+        if self.history.is_empty() {
+            self.history_start = begin;
+        } else {
+            let history_end = self.history_start + self.history_frames();
+            if begin < history_end {
+                begin = history_end;
+            }
+            if begin != history_end {
+                self.history.clear();
+                self.history_start = 0;
+                self.continuous = false;
+                self.reader_position = self.reader_position.max(sample_end);
+                return;
+            }
+        }
+        let first_sample = (begin - sample_first) * channels;
+        self.history.extend_from_slice(&decoded[first_sample..]);
+        self.reader_position = self.reader_position.max(sample_end);
+        let max_history_frames = AUDIO_SAMPLE_RATE as usize * 4;
+        let extra_frames = self.history_frames().saturating_sub(max_history_frames);
+        if extra_frames > 0 {
+            let extra_samples = extra_frames * channels;
+            self.history.drain(..extra_samples);
+            self.history_start += extra_frames;
+        }
+    }
+
+    fn copy_history(
+        &self,
+        first_frame: usize,
+        end_frame: usize,
+        output: &mut [i16],
+        output_first: usize,
+    ) {
+        let channels = AUDIO_CHANNELS as usize;
+        let copy_end = end_frame.min(self.history_start + self.history_frames());
+        if first_frame < self.history_start || first_frame >= copy_end {
+            return;
+        }
+        for frame in first_frame..copy_end {
+            let src = (frame - self.history_start) * channels;
+            let dst = (frame - output_first) * channels;
+            output[dst..dst + channels].copy_from_slice(&self.history[src..src + channels]);
+        }
+    }
+
+    pub fn decode_range(&mut self, start_seconds: f64, end_seconds: f64) -> Result<PcmAudio> {
+        if !start_seconds.is_finite()
+            || !end_seconds.is_finite()
+            || start_seconds < 0.0
+            || end_seconds <= start_seconds
+        {
+            bail!(
+                "invalid audio decode range {start_seconds}..{end_seconds} for {}",
+                self.path.display()
+            );
+        }
+        let first_frame = (start_seconds * AUDIO_SAMPLE_RATE as f64).round() as usize;
+        let end_frame = (end_seconds * AUDIO_SAMPLE_RATE as f64)
+            .round()
+            .max(first_frame as f64 + 1.0) as usize;
+        let output_frames = end_frame - first_frame;
+        let channels = AUDIO_CHANNELS as usize;
+        let mut samples = vec![0i16; output_frames * channels];
+
+        let max_continuous_gap = AUDIO_SAMPLE_RATE as usize * 2;
+        let can_continue = self.continuous
+            && ((first_frame >= self.reader_position
+                && first_frame - self.reader_position <= max_continuous_gap)
+                || (first_frame < self.reader_position && first_frame >= self.history_start));
+        if can_continue {
+            self.copy_history(first_frame, end_frame, &mut samples, first_frame);
+        } else {
+            let decode_start = (start_seconds - AAC_DECODE_PREROLL_SECONDS).max(0.0);
+            let position_100ns = (decode_start * 10_000_000.0).round() as i64;
+            let position = PROPVARIANT::from(position_100ns);
+            unsafe {
+                self.reader
+                    .SetCurrentPosition(&windows::core::GUID::zeroed(), &position)
+                    .context("seek audio source reader to range preroll")?;
+            }
+            self.clear_history();
+        }
+
+        if !can_continue || end_frame > self.reader_position {
+            unsafe {
+                loop {
+                    let mut flags = 0u32;
+                    let mut timestamp = 0i64;
+                    let mut sample = None;
+                    self.reader
+                        .ReadSample(
+                            MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32,
+                            0,
+                            None,
+                            Some(&mut flags),
+                            Some(&mut timestamp),
+                            Some(&mut sample),
+                        )
+                        .context("read ranged decoded audio sample")?;
+                    if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
+                        break;
+                    }
+                    if flags & MF_SOURCE_READERF_ERROR.0 as u32 != 0 {
+                        bail!("source reader reported an audio stream error");
+                    }
+                    let Some(sample) = sample else {
+                        continue;
+                    };
+                    let decoded = read_pcm_sample(&sample)?;
+                    let decoded_frames = decoded.len() / channels;
+                    if decoded_frames == 0 {
+                        continue;
+                    }
+                    let sample_first = timestamp_to_frame(timestamp);
+                    let sample_end = sample_first + decoded_frames;
+                    self.append_history(sample_first, &decoded, first_frame);
+                    if sample_end <= first_frame {
+                        continue;
+                    }
+                    if sample_first >= end_frame {
+                        break;
+                    }
+                    let copy_first = sample_first.max(first_frame);
+                    let copy_end = sample_end.min(end_frame);
+                    for frame in copy_first..copy_end {
+                        let src = (frame - sample_first) * channels;
+                        let dst = (frame - first_frame) * channels;
+                        samples[dst..dst + channels].copy_from_slice(&decoded[src..src + channels]);
+                    }
+                    if sample_end >= end_frame {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(PcmAudio {
+            samples,
+            sample_rate: AUDIO_SAMPLE_RATE,
+            channels: AUDIO_CHANNELS,
+        })
+    }
+
+    pub fn decode_peaks_range(
+        &mut self,
+        start_seconds: f64,
+        end_seconds: f64,
+        bucket_seconds: f64,
+    ) -> Result<AudioPeakBatch> {
+        if bucket_seconds <= 0.0 || !bucket_seconds.is_finite() {
+            bail!("invalid waveform bucket seconds {bucket_seconds}");
+        }
+        let pcm = self.decode_range(start_seconds, end_seconds)?;
+        Ok(AudioPeakBatch {
+            start_seconds,
+            end_seconds,
+            bucket_seconds,
+            peaks: peaks_from_pcm(&pcm, bucket_seconds),
+        })
+    }
+}
+
 pub fn decode_audio_file_range(
     path: &Path,
     start_seconds: f64,
     end_seconds: f64,
 ) -> Result<PcmAudio> {
-    if !start_seconds.is_finite()
-        || !end_seconds.is_finite()
-        || start_seconds < 0.0
-        || end_seconds <= start_seconds
-    {
-        bail!(
-            "invalid audio decode range {start_seconds}..{end_seconds} for {}",
-            path.display()
-        );
-    }
-    let reader = open_pcm_reader(path)?;
-    let decode_start = (start_seconds - AAC_DECODE_PREROLL_SECONDS).max(0.0);
-    if decode_start > 0.0 {
-        let position_100ns = (decode_start * 10_000_000.0).round() as i64;
-        let position = PROPVARIANT::from(position_100ns);
-        unsafe {
-            reader
-                .SetCurrentPosition(&windows::core::GUID::zeroed(), &position)
-                .context("seek audio source reader to range preroll")?;
-        }
-    }
-
-    let first_frame = (start_seconds * AUDIO_SAMPLE_RATE as f64).round() as usize;
-    let end_frame = (end_seconds * AUDIO_SAMPLE_RATE as f64)
-        .round()
-        .max(first_frame as f64 + 1.0) as usize;
-    let output_frames = end_frame - first_frame;
-    let channels = AUDIO_CHANNELS as usize;
-    let mut samples = vec![0i16; output_frames * channels];
-    unsafe {
-        loop {
-            let mut flags = 0u32;
-            let mut timestamp = 0i64;
-            let mut sample = None;
-            reader
-                .ReadSample(
-                    MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32,
-                    0,
-                    None,
-                    Some(&mut flags),
-                    Some(&mut timestamp),
-                    Some(&mut sample),
-                )
-                .context("read ranged decoded audio sample")?;
-            if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
-                break;
-            }
-            if flags & MF_SOURCE_READERF_ERROR.0 as u32 != 0 {
-                bail!("source reader reported an audio stream error");
-            }
-            let Some(sample) = sample else {
-                continue;
-            };
-            let decoded = read_pcm_sample(&sample)?;
-            let decoded_frames = decoded.len() / channels;
-            if decoded_frames == 0 {
-                continue;
-            }
-            let sample_first = timestamp_to_frame(timestamp);
-            let sample_end = sample_first + decoded_frames;
-            if sample_end <= first_frame {
-                continue;
-            }
-            if sample_first >= end_frame {
-                break;
-            }
-            let copy_first = sample_first.max(first_frame);
-            let copy_end = sample_end.min(end_frame);
-            for frame in copy_first..copy_end {
-                let src = (frame - sample_first) * channels;
-                let dst = (frame - first_frame) * channels;
-                samples[dst..dst + channels].copy_from_slice(&decoded[src..src + channels]);
-            }
-            if sample_end >= end_frame {
-                break;
-            }
-        }
-    }
-    Ok(PcmAudio {
-        samples,
-        sample_rate: AUDIO_SAMPLE_RATE,
-        channels: AUDIO_CHANNELS,
-    })
+    AudioRangeReader::open(path)?.decode_range(start_seconds, end_seconds)
 }
 
 /// Peak amplitudes decoded from one source-time range. Buckets are relative to
@@ -442,9 +575,36 @@ fn peaks_from_pcm(pcm: &PcmAudio, bucket_seconds: f64) -> Vec<f32> {
     peaks
 }
 
+type SharedPeakReader = Arc<Mutex<AudioRangeReader>>;
+
+fn shared_peak_readers() -> &'static Mutex<HashMap<PathBuf, SharedPeakReader>> {
+    static READERS: OnceLock<Mutex<HashMap<PathBuf, SharedPeakReader>>> = OnceLock::new();
+    READERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn shared_peak_reader(path: &Path) -> Result<SharedPeakReader> {
+    let key = path.to_path_buf();
+    let mut readers = shared_peak_readers().lock().unwrap();
+    if let Some(reader) = readers.get(&key) {
+        return Ok(Arc::clone(reader));
+    }
+    // The waveform path is deliberately per-file serial: one owner reuses one
+    // source reader instead of parallel chunk workers reopening the same MF
+    // chain. Keep only a small working set so browsing many files cannot grow
+    // the cache without bound.
+    if readers.len() >= 4 {
+        readers.clear();
+    }
+    let reader = Arc::new(Mutex::new(AudioRangeReader::open(path)?));
+    readers.insert(key, Arc::clone(&reader));
+    Ok(reader)
+}
+
 /// Decode only a source-time range and fold it directly into display peaks.
 /// Waveform callers use this so the cost of opening a long recording follows
-/// the visible source range instead of the file length.
+/// the visible source range instead of the file length. Repeated calls for one
+/// file share a bounded, serialized source reader rather than reopening the MF
+/// decoder chain for every chunk.
 pub fn decode_audio_peaks_range(
     path: &Path,
     start_seconds: f64,
@@ -454,20 +614,18 @@ pub fn decode_audio_peaks_range(
     if bucket_seconds <= 0.0 || !bucket_seconds.is_finite() {
         bail!("invalid waveform bucket seconds {bucket_seconds}");
     }
-    let pcm = decode_audio_file_range(path, start_seconds, end_seconds)?;
-    Ok(AudioPeakBatch {
-        start_seconds,
-        end_seconds,
-        bucket_seconds,
-        peaks: peaks_from_pcm(&pcm, bucket_seconds),
-    })
+    let reader = shared_peak_reader(path)?;
+    reader
+        .lock()
+        .unwrap()
+        .decode_peaks_range(start_seconds, end_seconds, bucket_seconds)
 }
 
 /// Read the media duration without decoding the stream. This is used to size
 /// progressive waveform caches for audio-only files whose duration is not in
 /// the video probe metadata.
 pub fn probe_audio_duration_seconds(path: &Path) -> Result<f64> {
-    ensure_media_foundation()?;
+    let _media_foundation = MediaFoundationLease::acquire()?;
     unsafe {
         let wide: Vec<u16> = path
             .to_string_lossy()
