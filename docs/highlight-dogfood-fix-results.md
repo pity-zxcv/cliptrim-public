@@ -62,3 +62,11 @@ GUI と MCP が呼ぶ `hl-editlist` の共有処理では、目標出力時間�
 Narrator 確認は未実施（検証中にユーザーが PC を使用中だったため、音の出る支援技術の起動を見送った）。読み上げに必要な名前・役割・状態は UIA tree 上ですべて確認できている。
 
 最終 `powershell -File tools/rust-check.ps1` は build / clippy / fmt / deslop / test すべて成功（末尾 `OK: build / clippy / fmt / deslop / test all passed`）。
+
+## dogfood 2 追加修正（2026-11-29）
+
+自動下書きレビュー行に source 名を追加した。4 本程度の同尺 replay を使うと、行表示が `0:34.250・frost velocity` だけではどの素材のキルか判別できず、除外や主キル差し替えを映像プレビュー頼みで判断することになった。`draft_source_label` が source path の file stem を作り、行の detail は `source・時刻・型・...` の順にする。Windows path と forward slash path、`.mp4` / `.mov`、連キル表示を単体試験で固定した。
+
+dogfood 2 本体は `docs/highlight-dogfood-2.md`。GUI は 13 clip の自動下書きから 8 clip / 39.7 秒の Edit を作り、16:9 と 9:16 を書き出した。MCP でも 13 clip から 7 clip の draft を採用し、両形式を書き出した。
+
+なお初回 GUI pass は音声ファイルダイアログへ replay 複数選択が入り、audio track が replay になったため破棄した。corrected pass では BGM 90.0 秒を確認してから素材を追加し、保存 JSONで audio path / 179 markers / 8 clips を確認した。preview 中にもう一度 preview を押すと停止だけになり corrected preview が開始されず採用が無効のまま残る状態も確認した。これは提案として記録した。
