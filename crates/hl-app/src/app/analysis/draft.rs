@@ -305,8 +305,8 @@ impl HlAppView {
         let Some(state) = self.auto_draft.as_ref() else {
             return;
         };
-        let mut events = state
-            .plan()
+        let plan = state.plan();
+        let mut events = plan
             .candidates
             .iter()
             .filter(|candidate| {
@@ -322,8 +322,7 @@ impl HlAppView {
         if events.len() < 2 {
             return;
         }
-        let current = state
-            .plan()
+        let current = plan
             .clips
             .iter()
             .find(|clip| clip.cluster_key == cluster_key)

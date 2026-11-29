@@ -166,16 +166,16 @@ impl AutoDraftUiState {
         }
     }
 
-    pub(in crate::app) fn plan(&self) -> &AutoDraftPlan {
-        &self.plan
+    pub(in crate::app) fn plan(&self) -> AutoDraftPlan {
+        self.plan.clone()
     }
 
     pub(in crate::app) fn is_previewing(&self) -> bool {
         self.previewing_generation.is_some()
     }
 
-    pub(in crate::app) fn style_overrides(&self) -> &BTreeMap<String, String> {
-        &self.style_overrides
+    pub(in crate::app) fn style_overrides(&self) -> BTreeMap<String, String> {
+        self.style_overrides.clone()
     }
 
     fn begin_preview(&mut self, playback_generation: u64) {
