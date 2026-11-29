@@ -34,6 +34,7 @@ cbuffer BlendParams : register(b0) {
     float4 origins_y[16];
     float4 transform_a[64]; // scale, translate x px, translate y px, rotation radians
     float4 transform_b[64]; // exposure, center x normalized, center y normalized, unused
+    float4 transform_c[64]; // radial blur px, chromatic aberration px, unused, unused
 };
 
 Texture2D y_plane : register(t0);
@@ -138,6 +139,34 @@ float3 sample_rgb(float2 origin, float2 p) {
     return yuv_to_rgb(y, uv);
 }
 
+float3 sample_post_effects_rgb(uint tap, float2 origin, float2 p, float2 dimensions) {
+    float radial_px = min(max(transform_c[tap].x, 0.0), 64.0);
+    float chroma_px = min(max(transform_c[tap].y, 0.0), 16.0);
+    if (radial_px < 0.01 && chroma_px < 0.01) {
+        return sample_rgb(origin, p);
+    }
+    float2 center = transform_b[tap].yz;
+    float2 delta_px = (p - center) * dimensions;
+    float distance_px = max(length(delta_px), 0.001);
+    float2 direction = (delta_px / distance_px) / dimensions;
+    if (radial_px < 0.01) {
+        float r = sample_rgb(origin, p + direction * chroma_px).r;
+        float g = sample_rgb(origin, p).g;
+        float b = sample_rgb(origin, p - direction * chroma_px).b;
+        return float3(r, g, b);
+    }
+    float3 acc = float3(0.0, 0.0, 0.0);
+    [unroll]
+    for (int sample_index = 0; sample_index < 3; sample_index++) {
+        float offset = (float(sample_index) - 1.0) * 0.5 * radial_px;
+        float2 base = p + direction * offset;
+        acc.r += sample_rgb(origin, base + direction * chroma_px).r;
+        acc.g += sample_rgb(origin, base).g;
+        acc.b += sample_rgb(origin, base - direction * chroma_px).b;
+    }
+    return acc / 3.0;
+}
+
 float2 transformed_point(uint tap, float2 pixel, float2 dimensions) {
     float4 a = transform_a[tap];
     float4 b = transform_b[tap];
@@ -172,7 +201,7 @@ void main(uint3 id : SV_DispatchThreadID) {
         float2 origin = float2(origins_x[vector_index][component], origins_y[vector_index][component]);
         float weight = weights[vector_index][component];
         float2 p = lut_params1.z > 0.5 ? transformed_point(i, pixel, dimensions) : pixel / dimensions;
-        acc += weight * sample_rgb(origin, p) * transform_b[i].x;
+        acc += weight * sample_post_effects_rgb(i, origin, p, dimensions) * transform_b[i].x;
     }
     if (pass_control.x > 0.5) {
         acc += dst[id.xy].rgb;
@@ -211,6 +240,7 @@ struct BlendConstants {
     origins_y: [[f32; 4]; 16],
     transform_a: [[f32; 4]; MAX_TAPS_PER_PASS],
     transform_b: [[f32; 4]; MAX_TAPS_PER_PASS],
+    transform_c: [[f32; 4]; MAX_TAPS_PER_PASS],
 }
 
 #[derive(Clone)]
@@ -455,6 +485,7 @@ impl Blender {
             origins_y: [[0.0; 4]; 16],
             transform_a: [[0.0; 4]; MAX_TAPS_PER_PASS],
             transform_b: [[0.0; 4]; MAX_TAPS_PER_PASS],
+            transform_c: [[0.0; 4]; MAX_TAPS_PER_PASS],
         };
         for (index, tap) in taps.iter().enumerate() {
             constants.weights[index / 4][index % 4] = tap.weight as f32;
@@ -470,6 +501,12 @@ impl Blender {
                 tap.transform.exposure as f32,
                 tap.transform.center_x as f32,
                 tap.transform.center_y as f32,
+                0.0,
+            ];
+            constants.transform_c[index] = [
+                tap.transform.radial_blur_px as f32,
+                tap.transform.chromatic_aberration_px as f32,
+                0.0,
                 0.0,
             ];
         }

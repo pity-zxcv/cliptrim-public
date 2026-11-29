@@ -102,19 +102,109 @@ pub fn clip_output_duration(clip: &Clip) -> f64 {
         .output_duration_for_source_duration(clip.source_range.duration.seconds())
 }
 
+pub fn transition_after_clip<'a>(
+    edit: &'a EditList,
+    clip_id: &str,
+) -> Option<&'a crate::TransitionEdge> {
+    edit.transitions
+        .iter()
+        .find(|transition| transition.after_clip_id == clip_id)
+}
+
 pub fn timeline_duration(edit: &EditList) -> f64 {
-    output_clip_durations(edit).iter().sum()
+    let Some(track) = edit
+        .tracks
+        .iter()
+        .find(|track| track.kind == TrackKind::Video)
+    else {
+        return 0.0;
+    };
+    let mut total = 0.0;
+    for clip in &track.clips {
+        total += clip_output_duration(clip);
+        if let Some(transition) = transition_after_clip(edit, &clip.id) {
+            total -= transition.duration.seconds();
+        }
+    }
+    total.max(0.0)
 }
 
 pub fn clip_start_times(edit: &EditList) -> Vec<f64> {
     let durations = output_clip_durations(edit);
+    let Some(track) = edit
+        .tracks
+        .iter()
+        .find(|track| track.kind == TrackKind::Video)
+    else {
+        return Vec::new();
+    };
     let mut starts = Vec::with_capacity(durations.len());
     let mut cursor = 0.0;
-    for duration in durations {
+    for (clip, duration) in track.clips.iter().zip(durations) {
         starts.push(cursor);
         cursor += duration;
+        if let Some(transition) = transition_after_clip(edit, &clip.id) {
+            cursor -= transition.duration.seconds();
+        }
     }
     starts
+}
+
+/// Frame-exact output layout used by the final renderer and playback preview.
+/// Adjacent clips overlap by the transition after the earlier clip; without a
+/// transition the layout is the legacy concatenation.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TimelineFrameLayout {
+    pub clip_starts: Vec<usize>,
+    pub clip_frames: Vec<usize>,
+    /// Overlap after clip `i`; empty when there is no following clip.
+    pub overlap_frames: Vec<usize>,
+    pub total_frames: usize,
+}
+
+pub fn timeline_frame_layout(edit: &EditList) -> TimelineFrameLayout {
+    let output_fps = edit.project.output.fps.fps();
+    let Some(track) = edit
+        .tracks
+        .iter()
+        .find(|track| track.kind == TrackKind::Video)
+    else {
+        return TimelineFrameLayout::default();
+    };
+    let clip_frames = track
+        .clips
+        .iter()
+        .map(|clip| (clip_output_duration(clip) * output_fps).round().max(1.0) as usize)
+        .collect::<Vec<_>>();
+    let mut overlap_frames = Vec::with_capacity(clip_frames.len().saturating_sub(1));
+    for index in 0..clip_frames.len().saturating_sub(1) {
+        let overlap = transition_after_clip(edit, &track.clips[index].id)
+            .map(|transition| {
+                (transition.duration.seconds() * output_fps)
+                    .round()
+                    .max(1.0) as usize
+            })
+            .unwrap_or(0)
+            .min(clip_frames[index].min(clip_frames[index + 1]));
+        overlap_frames.push(overlap);
+    }
+    let mut clip_starts = Vec::with_capacity(clip_frames.len());
+    let mut cursor = 0usize;
+    for (index, frames) in clip_frames.iter().copied().enumerate() {
+        clip_starts.push(cursor);
+        cursor = cursor + frames - overlap_frames.get(index).copied().unwrap_or(0);
+    }
+    let total_frames = clip_starts
+        .last()
+        .zip(clip_frames.last())
+        .map(|(start, frames)| start + frames)
+        .unwrap_or(0);
+    TimelineFrameLayout {
+        clip_starts,
+        clip_frames,
+        overlap_frames,
+        total_frames,
+    }
 }
 
 /// ソース時刻がこのクリップ内で出力タイムラインのどこへ出るかを返す。
@@ -132,10 +222,7 @@ pub fn source_time_to_output(edit: &EditList, clip_index: usize, source_time: f6
         return None;
     }
     let local_output = clip.time_map.invert(rel.max(0.0));
-    let clip_start: f64 = track.clips[..clip_index]
-        .iter()
-        .map(clip_output_duration)
-        .sum();
+    let clip_start = clip_start_times(edit).get(clip_index).copied()?;
     Some(clip_start + local_output)
 }
 
@@ -568,9 +655,30 @@ mod tests {
             }],
             markers: Vec::new(),
             audio_tracks: Vec::new(),
+            transitions: Vec::new(),
+            sfx_events: Vec::new(),
             delivery: None,
             smart_render: None,
         }
+    }
+
+    #[test]
+    fn transition_overlap_shortens_starts_and_frame_layout() {
+        let mut edit = edit();
+        create_clip_for_event(&mut edit, "src-1", 4.0, 0.0, 2.0, None, false).unwrap();
+        create_clip_for_event(&mut edit, "src-1", 8.0, 0.0, 2.0, None, false).unwrap();
+        edit.transitions.push(crate::TransitionEdge::crossfade(
+            edit.tracks[0].clips[0].id.clone(),
+            rational_time(0.5),
+        ));
+        assert!((timeline_duration(&edit) - 3.5).abs() < 1e-6);
+        let starts = clip_start_times(&edit);
+        assert!((starts[1] - 1.5).abs() < 1e-6);
+        let layout = timeline_frame_layout(&edit);
+        assert_eq!(layout.clip_frames, vec![120, 120]);
+        assert_eq!(layout.overlap_frames, vec![30]);
+        assert_eq!(layout.clip_starts, vec![0, 90]);
+        assert_eq!(layout.total_frames, 210);
     }
 
     #[test]
@@ -658,6 +766,8 @@ mod tests {
                 shake_params: None,
                 flash: 1.0,
                 intensity: 1.0,
+                radial_blur: 0.0,
+                chromatic_aberration: 0.0,
             });
         let before = source_time_to_output(&edit, created.clip_index, 5.0).unwrap();
         assert!((before - 3.0).abs() < 1e-6);

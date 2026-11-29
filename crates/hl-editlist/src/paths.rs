@@ -226,6 +226,8 @@ mod tests {
                 fade_out: RationalTime::ZERO,
                 ducking: Vec::new(),
             }],
+            transitions: Vec::new(),
+            sfx_events: Vec::new(),
             delivery: None,
             smart_render: None,
         }

@@ -9,25 +9,42 @@ impl HlAppView {
         let fps = output.fps.fps();
         let mbps = output.bitrate as f64 / 1_000_000.0;
 
-        let resolution_buttons = [(1920, 1080, "1920×1080"), (2560, 1440, "2560×1440")]
-            .into_iter()
-            .enumerate()
-            .map(|(i, (w, h, label))| {
-                self.choice_button(
-                    ("out-resolution", i),
-                    label,
-                    output.width == w && output.height == h,
-                    true,
-                    cx,
-                    move |this, _, cx| {
-                        this.model.set_output_resolution(w, h);
-                        this.request_preview();
-                        cx.notify();
-                    },
-                )
-                .into_any_element()
-            })
-            .collect::<Vec<_>>();
+        let delivery_mode = self.model.delivery_mode();
+        let resolution_buttons = [
+            (1920, 1080, "1920×1080", None),
+            (2560, 1440, "2560×1440", None),
+            (
+                1080,
+                1920,
+                "1080×1920 中央",
+                Some(hl_editlist::DeliveryMode::CropCenter),
+            ),
+            (
+                1080,
+                1920,
+                "1080×1920 ぼかし",
+                Some(hl_editlist::DeliveryMode::FitOverBlur),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, (w, h, label, mode))| {
+            let selected = output.width == w && output.height == h && delivery_mode == mode;
+            self.choice_button(
+                ("out-resolution", i),
+                label,
+                selected,
+                true,
+                cx,
+                move |this, _, cx| {
+                    this.model.set_output_layout(w, h, mode);
+                    this.request_preview();
+                    cx.notify();
+                },
+            )
+            .into_any_element()
+        })
+        .collect::<Vec<_>>();
         let fps_buttons = [30.0, 60.0, 120.0]
             .into_iter()
             .enumerate()

@@ -1,4 +1,4 @@
-use crate::model::{Effect, PunchKind, ShakeParams};
+use crate::model::{Effect, PunchKind, ShakeParams, TransitionEdge, TransitionKind};
 
 /// Post-transform evaluated for one temporal sample of one output frame.
 ///
@@ -15,6 +15,10 @@ pub struct TransformSample {
     pub exposure: f64,
     pub center_x: f64,
     pub center_y: f64,
+    /// Radial zoom-blur amplitude in source pixels.
+    pub radial_blur_px: f64,
+    /// Chromatic-aberration amplitude in source pixels.
+    pub chromatic_aberration_px: f64,
 }
 
 impl TransformSample {
@@ -26,6 +30,8 @@ impl TransformSample {
         exposure: 1.0,
         center_x: 0.5,
         center_y: 0.5,
+        radial_blur_px: 0.0,
+        chromatic_aberration_px: 0.0,
     };
 
     pub fn is_identity(self) -> bool {
@@ -34,9 +40,11 @@ impl TransformSample {
             && self.scale == 1.0
             && self.rotation_radians == 0.0
             && self.exposure == 1.0
+            && self.radial_blur_px == 0.0
+            && self.chromatic_aberration_px == 0.0
     }
 
-    fn add(&mut self, other: Self) {
+    pub fn add(&mut self, other: Self) {
         self.x_px += other.x_px;
         self.y_px += other.y_px;
         self.scale *= other.scale;
@@ -44,6 +52,8 @@ impl TransformSample {
         self.exposure *= other.exposure;
         self.center_x = other.center_x;
         self.center_y = other.center_y;
+        self.radial_blur_px += other.radial_blur_px;
+        self.chromatic_aberration_px += other.chromatic_aberration_px;
     }
 }
 
@@ -70,6 +80,8 @@ pub fn evaluate_effect(effect: &Effect, t: f64, output_fps: f64) -> TransformSam
             shake_params,
             flash,
             intensity,
+            radial_blur,
+            chromatic_aberration,
         } => {
             let mut result = TransformSample::IDENTITY;
             let at = at.seconds();
@@ -85,9 +97,52 @@ pub fn evaluate_effect(effect: &Effect, t: f64, output_fps: f64) -> TransformSam
                 *shake * *intensity,
             ));
             result.exposure *= flash_exposure(t - at, *flash * *intensity, output_fps);
+            result.radial_blur_px +=
+                radial_blur_amount(t - at, *radial_blur * *intensity, output_fps);
+            result.chromatic_aberration_px +=
+                chromatic_aberration_amount(t - at, *chromatic_aberration * *intensity, output_fps);
             result
         }
     }
+}
+
+/// Evaluate a cut-crossing transition as an adjustment transform. `phase` is
+/// normalized over the overlap (0 at its first output frame, 1 at its end).
+/// Impact transitions remain plain crossfades underneath; this transform is
+/// applied identically to both sides before they are mixed.
+pub fn evaluate_transition(
+    transition: &TransitionEdge,
+    phase: f64,
+    output_fps: f64,
+) -> TransformSample {
+    if transition.kind != TransitionKind::Impact {
+        return TransformSample::IDENTITY;
+    }
+    let phase = phase.clamp(0.0, 1.0);
+    let envelope = (std::f64::consts::PI * phase).sin().max(0.0);
+    let intensity = transition.intensity;
+    let mut result = TransformSample {
+        scale: 1.0 + 0.10 * transition.punch * intensity * envelope,
+        exposure: 1.0 + 0.35 * transition.flash * intensity * envelope,
+        radial_blur_px: 14.0 * transition.radial_blur * intensity * envelope,
+        chromatic_aberration_px: 3.0 * transition.chromatic_aberration * intensity * envelope,
+        ..TransformSample::IDENTITY
+    };
+    if transition.shake * intensity > 0.0 {
+        let params = transition.shake_params.unwrap_or_default();
+        let duration = transition.duration.seconds().max(1.0 / output_fps.max(1.0));
+        let elapsed = phase * duration;
+        let amplitude = params.amplitude_px * transition.shake * intensity * envelope;
+        result.x_px +=
+            amplitude * params.x * shake_axis(params.seed, elapsed, params.frequency_hz, 0);
+        result.y_px +=
+            amplitude * params.y * shake_axis(params.seed, elapsed, params.frequency_hz, 1);
+        result.rotation_radians += (amplitude
+            * params.rotation
+            * shake_axis(params.seed, elapsed, params.frequency_hz, 2))
+        .to_radians();
+    }
+    result
 }
 
 fn punch_transform(
@@ -179,6 +234,31 @@ fn splitmix_unit(mut value: u64) -> f64 {
     (z >> 11) as f64 / ((1u64 << 53) as f64)
 }
 
+fn radial_blur_amount(elapsed: f64, strength: f64, output_fps: f64) -> f64 {
+    if elapsed < 0.0 || strength == 0.0 || output_fps <= 0.0 {
+        return 0.0;
+    }
+    let duration = (10.0 / output_fps).max(0.12);
+    if elapsed >= duration {
+        return 0.0;
+    }
+    let progress = elapsed / duration;
+    let attack = smoothstep((elapsed * output_fps).clamp(0.0, 1.0));
+    18.0 * strength * attack * (1.0 - progress) * (1.0 - progress)
+}
+
+fn chromatic_aberration_amount(elapsed: f64, strength: f64, output_fps: f64) -> f64 {
+    if elapsed < 0.0 || strength == 0.0 || output_fps <= 0.0 {
+        return 0.0;
+    }
+    let duration = (8.0 / output_fps).max(0.10);
+    if elapsed >= duration {
+        return 0.0;
+    }
+    let progress = elapsed / duration;
+    3.5 * strength * (1.0 - progress)
+}
+
 fn flash_exposure(elapsed: f64, strength: f64, output_fps: f64) -> f64 {
     if elapsed < 0.0 || strength == 0.0 || output_fps <= 0.0 {
         return 1.0;
@@ -209,6 +289,8 @@ mod tests {
             shake_params: None,
             flash: 0.0,
             intensity: 1.0,
+            radial_blur: 0.0,
+            chromatic_aberration: 0.0,
         }
     }
 

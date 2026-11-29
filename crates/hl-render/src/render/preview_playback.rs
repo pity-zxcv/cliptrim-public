@@ -9,7 +9,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
 
 use anyhow::{Context, Result, anyhow, bail};
-use hl_editlist::{AudioPolicy, Clip, EditList, OutputTransfer, validate_editlist};
+use hl_editlist::{
+    AudioPolicy, Clip, EditList, OutputTransfer, timeline_frame_layout, validate_editlist,
+};
 use windows::Win32::Graphics::Direct3D::D3D_SRV_DIMENSION_TEXTURE2D;
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D11::*;
@@ -456,11 +458,7 @@ impl TimelinePreviewRenderer {
             None => None,
         };
         let output_fps = edit.project.output.fps.fps();
-        let total_frames = edit.tracks[0]
-            .clips
-            .iter()
-            .map(|clip| clip_output_frame_count(clip, output_fps))
-            .sum();
+        let total_frames = timeline_frame_layout(edit).total_frames;
         Ok(Self {
             edit: edit.clone(),
             base_dir: base_dir.to_path_buf(),
@@ -564,15 +562,18 @@ impl TimelinePreviewRenderer {
     }
 
     fn locate_frame(&self, frame: usize) -> Option<(usize, usize, usize)> {
-        let mut start = 0usize;
-        for (index, clip) in self.edit.tracks[0].clips.iter().enumerate() {
-            let frames = clip_output_frame_count(clip, self.output_fps);
-            if frame < start + frames || index + 1 == self.edit.tracks[0].clips.len() {
-                return Some((index, start, frames));
+        let layout = timeline_frame_layout(&self.edit);
+        let mut selected = None;
+        for index in 0..self.edit.tracks[0].clips.len() {
+            let start = layout.clip_starts.get(index).copied()?;
+            let frames = layout.clip_frames.get(index).copied()?;
+            if frame >= start && frame < start + frames {
+                // Overlaps select the newer clip in the incremental playback
+                // path. Still-frame preview uses the exact two-layer compositor.
+                selected = Some((index, start, frames));
             }
-            start += frames;
         }
-        None
+        selected
     }
 
     fn open_clip(&mut self, clip_index: usize, local_frame: usize) -> Result<()> {
@@ -849,11 +850,7 @@ pub fn build_preview_audio_timeline(
         return Ok(None);
     }
     let output_fps = edit.project.output.fps.fps();
-    let expected_frames: usize = edit.tracks[0]
-        .clips
-        .iter()
-        .map(|clip| clip_output_frame_count(clip, output_fps))
-        .sum();
+    let expected_frames = timeline_frame_layout(edit).total_frames;
     let output_duration = expected_frames as f64 / output_fps;
 
     // Use the same ranged decoder as final rendering. In addition to avoiding

@@ -17,6 +17,8 @@ impl EditorModel {
             shake_params: Some(ShakeParams::default()),
             flash: 0.5,
             intensity: 0.85,
+            radial_blur: 0.0,
+            chromatic_aberration: 0.0,
         };
         let pos = clip
             .effects

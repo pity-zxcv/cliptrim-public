@@ -239,7 +239,7 @@ async fn stdio_server_runs_required_tool_flow() -> Result<()> {
     assert_eq!(validated["validation"]["valid"], true);
 
     let styles = mcp.call_tool("list_styles", json!({})).await?;
-    assert_eq!(styles["styles"].as_array().unwrap().len(), 4);
+    assert_eq!(styles["styles"].as_array().unwrap().len(), 6);
     let applied = mcp
         .call_tool(
             "apply_style",

@@ -154,6 +154,8 @@ pub fn evaluate_smart_render(
             || clip.lut.is_some()
             || edit.project.lut.is_some()
             || !edit.audio_tracks.is_empty()
+            || !edit.transitions.is_empty()
+            || edit.delivery.is_some()
         {
             push_block(
                 &mut blocks,
@@ -488,6 +490,8 @@ mod tests {
                 }],
             }],
             audio_tracks: Vec::new(),
+            transitions: Vec::new(),
+            sfx_events: Vec::new(),
             delivery: None,
             smart_render: Some(SmartRender::Auto),
         }

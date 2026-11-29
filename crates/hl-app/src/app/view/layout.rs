@@ -512,6 +512,10 @@ impl HlAppView {
         let scanout_sync = self.scanout_sync.clone();
         let playback_started_at = self.playback_started_at;
         let output_fps = self.model.output_fps();
+        let show_safe_area = matches!(
+            self.model.delivery_aspect(),
+            Some(hl_editlist::DeliveryAspect::Vertical9x16)
+        );
         let video = div()
             .id("preview-video")
             .role(Role::Video)
@@ -579,6 +583,27 @@ impl HlAppView {
                                 0,
                                 false,
                             );
+                            if show_safe_area {
+                                // Platform UI overlays vary, but 5% side and 10%
+                                // top/bottom margins are the practical editing
+                                // safe area for vertical short-form posts.
+                                let color = theme::alpha(theme::hex(0xffffff), 0.42);
+                                let left = x + tw * 0.05;
+                                let right = x + tw * 0.95;
+                                let top = y + th * 0.10;
+                                let bottom = y + th * 0.90;
+                                for (lx, ly, lw, lh) in [
+                                    (left, top, right - left, 1.0),
+                                    (left, bottom, right - left, 1.0),
+                                    (left, top, 1.0, bottom - top),
+                                    (right, top, 1.0, bottom - top),
+                                ] {
+                                    window.paint_quad(fill(
+                                        Bounds::new(point(px(lx), px(ly)), size(px(lw), px(lh))),
+                                        color,
+                                    ));
+                                }
+                            }
                         }
                         if let Some((measurement, selection_qpc)) = scanout_measurement
                             && let Some(hwnd) = raw_hwnd(window)

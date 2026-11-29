@@ -9,11 +9,12 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
 use hl_editlist::{
-    AnalysisRef, AudioPolicy, AudioTrack, Clip, Codec, ColorSpace, DuckingRegion, Ease, EditList,
-    Effect, EncoderKind, EncoderQuality, FrameSynthesis, HighlightStyle, KillGrade, Lut, Marker,
-    MarkerKind, OutputSettings, Project, PunchKind, RationalTime, SCHEMA_VERSION, ShakeParams,
-    Source, SourceType, SpeedKeyframe, StyleApplication, StyleTarget, TimeMap, TimeRange, Track,
-    TrackKind, apply_style_to_editlist, effect_density, rebase_editlist_paths, validate_editlist,
+    AnalysisRef, AudioPolicy, AudioTrack, Clip, Codec, ColorSpace, Delivery, DeliveryAspect,
+    DeliveryMode, DuckingRegion, Ease, EditList, Effect, EncoderKind, EncoderQuality,
+    FrameSynthesis, HighlightStyle, KillGrade, Lut, Marker, MarkerKind, OutputSettings, Project,
+    PunchKind, RationalTime, SCHEMA_VERSION, ShakeParams, Source, SourceType, SpeedKeyframe,
+    StyleApplication, StyleTarget, TimeMap, TimeRange, Track, TrackKind, apply_style_to_editlist,
+    effect_density, rebase_editlist_paths, validate_editlist,
 };
 
 /// JSON に書く時刻の分解能（マイクロ秒）。240fps のフレーム境界を十分に正確に表せる。

@@ -67,6 +67,8 @@ fn editlist(source_path: &Path, clips: Vec<Clip>, audio_policy: AudioPolicy) -> 
             clips,
         }],
         audio_tracks: Vec::new(),
+        transitions: Vec::new(),
+        sfx_events: Vec::new(),
         delivery: None,
         smart_render: None,
     }

@@ -72,3 +72,5 @@ field-leak hl_phase0::gpu::Gpu::device
 field-leak hl_phase0::gpu::Gpu::manager
 field-leak hl_phase0::input::VideoInput::codec
 field-leak hl_phase0::input::VideoInput::path
+wide-directory crates/hl-render/src/
+long-file crates/hl-render/src/render.rs

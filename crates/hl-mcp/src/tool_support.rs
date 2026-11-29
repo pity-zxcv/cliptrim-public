@@ -488,6 +488,8 @@ pub(crate) fn segment_editlist(edit: &EditList, start: f64, end: f64) -> Result<
                     shake_params,
                     flash,
                     intensity,
+                    radial_blur,
+                    chromatic_aberration,
                 } => {
                     let shifted = at.seconds() - local_start;
                     (shifted >= -0.25 && shifted <= local_end - local_start + 0.25).then(|| {
@@ -499,6 +501,8 @@ pub(crate) fn segment_editlist(edit: &EditList, start: f64, end: f64) -> Result<
                             shake_params: *shake_params,
                             flash: *flash,
                             intensity: *intensity,
+                            radial_blur: *radial_blur,
+                            chromatic_aberration: *chromatic_aberration,
                         }
                     })
                 }

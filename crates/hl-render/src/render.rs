@@ -6,8 +6,8 @@ use std::time::Instant;
 use anyhow::{Context, Result, anyhow, bail};
 use hl_editlist::{
     Clip, Codec, ColorSpace, EditList, EncoderKind, EncoderQuality, FrameSynthesis, OutputSettings,
-    OutputTransfer, Source, evaluate_effects, validate_editlist, window_frame_count,
-    window_weights,
+    OutputTransfer, Source, evaluate_effects, evaluate_transition, timeline_frame_layout,
+    transition_after_clip, validate_editlist, window_frame_count, window_weights,
 };
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -16,6 +16,7 @@ use crate::amf::{AmfEncoderSettings, AmfH264Encoder, AmfPreset};
 use crate::audio::{AAC_BITRATE, AUDIO_CHANNELS, AUDIO_SAMPLE_RATE, AudioTimeline};
 use crate::blend::{Blender, LutBinding};
 use crate::color::InputColorimetry;
+use crate::composite::{FrameCompositor, LayerCompositeInput};
 use crate::crossamf::{CrossAmfEncoder, CrossAmfEncoderInit};
 use crate::encoder::{AacEncoderSettings, Nv12Converter, Nv12Encoder, Nv12EncoderSettings};
 use crate::framestore::{FrameStore, YuvPixelFormat};
@@ -165,6 +166,8 @@ fn render_typed_inner(
     if options.parallel_encode
         && options.parallel_segments >= 2
         && edit.smart_render != Some(hl_editlist::SmartRender::Auto)
+        && edit.transitions.is_empty()
+        && edit.delivery.is_none()
     {
         emit_stage(&stage, RenderStage::Preparation);
         // Process-isolated parallel children fundamentally need JSON files. This
@@ -231,6 +234,8 @@ pub(crate) fn render_inner(
     if options.parallel_encode
         && options.parallel_segments >= 2
         && edit.smart_render != Some(hl_editlist::SmartRender::Auto)
+        && edit.transitions.is_empty()
+        && edit.delivery.is_none()
     {
         return crate::parallel::render_parallel_inner(
             editlist_path,
@@ -324,11 +329,7 @@ fn render_serial_inner(
     let gpu = Gpu::create()?;
     let output = &edit.project.output;
     let output_fps = output.fps.fps();
-    let expected_frames: usize = edit.tracks[0]
-        .clips
-        .iter()
-        .map(|clip| clip_output_frame_count(clip, output_fps))
-        .sum();
+    let expected_frames = timeline_frame_layout(&edit).total_frames;
     let expected_duration = expected_frames as f64 / output_fps;
     let output_needs_full_color_render =
         output.bit_depth != 8 || output.transfer != OutputTransfer::Sdr;
@@ -412,8 +413,8 @@ fn render_serial_inner(
     let mut audio_feeder = audio_timeline.as_ref().map(AudioFeeder::new);
 
     emit_stage(&stage, RenderStage::Synthesis);
-    let mut clip_pipeline = None;
-    for (clip_index, clip) in edit.tracks[0].clips.iter().enumerate() {
+    let mut input_colors = Vec::with_capacity(edit.tracks[0].clips.len());
+    for clip in &edit.tracks[0].clips {
         let input = inputs
             .get(&clip.source_id)
             .ok_or_else(|| anyhow!("missing probed source '{}'", clip.source_id))?;
@@ -429,28 +430,53 @@ fn render_serial_inner(
                 clip.id, input_color.transfer
             ));
         }
-        render_clip(
-            &mut ClipRenderContext {
-                gpu: &gpu,
-                input,
-                output_fps,
-                output_size: (output.width, output.height),
-                encoder: &mut encoder,
-                options,
-                total_frames: &mut total_frames,
-                progress: &progress,
-                total_expected_frames: expected_frames,
-                base_dir,
-                project_lut: project_lut.clone(),
-                input_color,
-                output_transfer: output.transfer,
-                output_bit_depth: output.bit_depth,
-            },
-            clip,
-            clip_index,
+        input_colors.push(input_color);
+    }
+    if edit.delivery.is_some() || !edit.transitions.is_empty() {
+        render_composited_timeline(
+            &edit,
+            &inputs,
+            &gpu,
+            output_fps,
+            &mut encoder,
+            options,
+            &mut total_frames,
+            &progress,
+            expected_frames,
+            base_dir,
+            project_lut.clone(),
+            &input_colors,
             audio_feeder.as_mut(),
-            &mut clip_pipeline,
         )?;
+    } else {
+        let mut clip_pipeline = None;
+        for (clip_index, clip) in edit.tracks[0].clips.iter().enumerate() {
+            let input = inputs
+                .get(&clip.source_id)
+                .ok_or_else(|| anyhow!("missing probed source '{}'", clip.source_id))?;
+            render_clip(
+                &mut ClipRenderContext {
+                    gpu: &gpu,
+                    input,
+                    output_fps,
+                    output_size: (output.width, output.height),
+                    encoder: &mut encoder,
+                    options,
+                    total_frames: &mut total_frames,
+                    progress: &progress,
+                    total_expected_frames: expected_frames,
+                    base_dir,
+                    project_lut: project_lut.clone(),
+                    input_color: input_colors[clip_index],
+                    output_transfer: output.transfer,
+                    output_bit_depth: output.bit_depth,
+                },
+                clip,
+                clip_index,
+                audio_feeder.as_mut(),
+                &mut clip_pipeline,
+            )?;
+        }
     }
     if let Some(feeder) = audio_feeder.as_mut() {
         feeder.finish(&mut encoder)?;
@@ -940,11 +966,12 @@ struct ClipPipeline {
     key: ClipPipelineKey,
     store: FrameStore,
     blender: Blender,
-    converter: Nv12Converter,
+    converter: Option<Nv12Converter>,
     stream: ClipFrameStream<'static>,
 }
 
 impl ClipPipeline {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         gpu: &Gpu,
         input: &VideoInput,
@@ -953,6 +980,7 @@ impl ClipPipeline {
         decode_start: usize,
         clip_lut: Option<LutBinding>,
         project_lut: Option<LutBinding>,
+        with_converter: bool,
     ) -> Result<Self> {
         let store = FrameStore::new_with_format(
             gpu,
@@ -970,14 +998,18 @@ impl ClipPipeline {
             clip_lut,
             project_lut,
         )?;
-        let converter = Nv12Converter::new_with_format(
-            gpu,
-            &blender.float_texture(),
-            (input.width, input.height),
-            key.output_size,
-            YuvPixelFormat::for_bit_depth(key.output_bit_depth),
-            key.output_transfer,
-        )?;
+        let converter = if with_converter {
+            Some(Nv12Converter::new_with_format(
+                gpu,
+                &blender.float_texture(),
+                (input.width, input.height),
+                key.output_size,
+                YuvPixelFormat::for_bit_depth(key.output_bit_depth),
+                key.output_transfer,
+            )?)
+        } else {
+            None
+        };
         let stream = ClipFrameStream::new_owned(gpu, input.clone(), decode_start)?;
         Ok(Self {
             key,
@@ -1097,6 +1129,7 @@ fn render_clip(
             decode_start,
             clip_lut,
             context.project_lut.clone(),
+            true,
         )?);
     }
     let pipeline = pipeline_slot
@@ -1130,7 +1163,11 @@ fn render_clip(
         pipeline
             .blender
             .blend(gpu, &pipeline.store, &taps, &transforms)?;
-        let nv12 = pipeline.converter.convert(gpu)?;
+        let nv12 = pipeline
+            .converter
+            .as_mut()
+            .ok_or_else(|| anyhow!("clip pipeline has no NV12 converter"))?
+            .convert(gpu)?;
         if let Some(dir) = &options.frames_png_dir
             && options.png_every > 0
             && (*context.total_frames).is_multiple_of(options.png_every)
@@ -1149,6 +1186,274 @@ fn render_clip(
         let minimum = indices.iter().copied().min().unwrap_or(start_frame);
         pipeline.stream.release_below(&mut pipeline.store, minimum);
     }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
+fn render_composited_timeline(
+    edit: &EditList,
+    inputs: &HashMap<String, VideoInput>,
+    gpu: &Gpu,
+    output_fps: f64,
+    encoder: &mut RenderVideoEncoder,
+    options: &RenderOptions,
+    total_frames: &mut usize,
+    progress: &Option<RenderProgressCallback>,
+    total_expected_frames: usize,
+    base_dir: &Path,
+    project_lut: Option<LutBinding>,
+    input_colors: &[InputColorimetry],
+    mut audio_feeder: Option<&mut AudioFeeder<'_>>,
+) -> Result<()> {
+    let output = &edit.project.output;
+    let output_size = (output.width, output.height);
+    let layout = timeline_frame_layout(edit);
+    let mode = edit
+        .delivery
+        .as_ref()
+        .map(|delivery| delivery.mode)
+        .unwrap_or(hl_editlist::DeliveryMode::CropCenter);
+    let mut compositor = FrameCompositor::new(gpu, output.width, output.height, mode)?;
+    let mut converter = Nv12Converter::new_with_format(
+        gpu,
+        &compositor.output_texture(),
+        output_size,
+        output_size,
+        YuvPixelFormat::for_bit_depth(output.bit_depth),
+        output.transfer,
+    )?;
+    let mut active: Vec<ActiveClipRender> = Vec::new();
+    let clips = &edit.tracks[0].clips;
+    for frame in 0..layout.total_frames {
+        for clip_index in 0..clips.len() {
+            if layout.clip_starts.get(clip_index).copied() != Some(frame) {
+                continue;
+            }
+            let global_end = frame + layout.clip_frames[clip_index];
+            active.push(open_active_clip(
+                gpu,
+                edit,
+                inputs,
+                clip_index,
+                frame,
+                global_end,
+                output_fps,
+                output_size,
+                base_dir,
+                project_lut.clone(),
+                input_colors[clip_index],
+                output.transfer,
+                output.bit_depth,
+            )?);
+        }
+        if active.is_empty() {
+            bail!("timeline frame {frame} has no active clip");
+        }
+        active.sort_by_key(|state| state.clip_index);
+        let mut adjustment = hl_editlist::TransformSample::IDENTITY;
+        let mut second_mix = None;
+        if active.len() >= 2 {
+            let older = &active[0];
+            let younger = &active[1];
+            let overlap = layout
+                .overlap_frames
+                .get(older.clip_index)
+                .copied()
+                .unwrap_or(0)
+                .max(1);
+            let weight = ((frame as f64 + 0.5) - younger.global_start as f64) / overlap as f64;
+            let weight = weight.clamp(0.0, 1.0);
+            if let Some(transition) = transition_after_clip(edit, &clips[older.clip_index].id) {
+                adjustment = evaluate_transition(transition, weight, output_fps);
+            }
+            second_mix = Some(weight);
+        }
+        for state in &mut active {
+            let local_frame = frame.saturating_sub(state.global_start);
+            let clip = &clips[state.clip_index];
+            render_active_clip_frame(state, gpu, clip, local_frame, output_fps, adjustment)?;
+        }
+        let first_state = &active[0];
+        let first_texture = first_state.pipeline.blender.float_texture();
+        let first = LayerCompositeInput {
+            texture: &first_texture,
+            width: first_state.pipeline.key.input_width,
+            height: first_state.pipeline.key.input_height,
+        };
+        let second_texture = if active.len() >= 2 {
+            Some(active[1].pipeline.blender.float_texture())
+        } else {
+            None
+        };
+        let second = second_texture.as_ref().map(|texture| {
+            (
+                LayerCompositeInput {
+                    texture,
+                    width: active[1].pipeline.key.input_width,
+                    height: active[1].pipeline.key.input_height,
+                },
+                second_mix.unwrap_or(0.0),
+            )
+        });
+        let _composed = compositor.composite(gpu, first, second)?;
+        let nv12 = converter.convert(gpu)?;
+        if let Some(dir) = &options.frames_png_dir
+            && options.png_every > 0
+            && (*total_frames).is_multiple_of(options.png_every)
+        {
+            let path = dir.join(format!("frame{:06}.png", *total_frames));
+            save_nv12_png(gpu, &nv12, &path)?;
+        }
+        encoder.write_frame(&nv12)?;
+        *total_frames += 1;
+        if let Some(progress) = progress.as_ref() {
+            progress(*total_frames, total_expected_frames);
+        }
+        if let Some(feeder) = audio_feeder.as_mut() {
+            feeder.write_until(encoder, *total_frames as f64 / output_fps)?;
+        }
+        let next_frame = frame + 1;
+        active.retain(|state| next_frame < state.global_end);
+    }
+    Ok(())
+}
+
+struct ActiveClipRender {
+    pipeline: ClipPipeline,
+    clip_index: usize,
+    input_fps: f64,
+    start_frame: usize,
+    end_frame: usize,
+    global_start: usize,
+    global_end: usize,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn open_active_clip(
+    gpu: &Gpu,
+    edit: &EditList,
+    inputs: &HashMap<String, VideoInput>,
+    clip_index: usize,
+    global_start: usize,
+    global_end: usize,
+    output_fps: f64,
+    output_size: (u32, u32),
+    base_dir: &Path,
+    project_lut: Option<LutBinding>,
+    input_color: InputColorimetry,
+    output_transfer: OutputTransfer,
+    output_bit_depth: u8,
+) -> Result<ActiveClipRender> {
+    let clip = &edit.tracks[0].clips[clip_index];
+    let input = inputs
+        .get(&clip.source_id)
+        .ok_or_else(|| anyhow!("missing probed source '{}'", clip.source_id))?;
+    let input_fps = input.fps;
+    let source_duration = clip.source_range.duration.seconds();
+    let start_frame = (clip.source_range.start.seconds() * input_fps + 1e-7).floor() as usize;
+    let range_frames = (source_duration * input_fps).round().max(1.0) as usize;
+    let end_frame = (start_frame + range_frames - 1).min(input.frame_count.saturating_sub(1));
+    if start_frame >= input.frame_count || end_frame < start_frame {
+        bail!(
+            "clip {} source range resolves to invalid frame span {}..={} of {} frames",
+            clip_index,
+            start_frame,
+            end_frame,
+            input.frame_count
+        );
+    }
+    let clip_lut = match &clip.lut {
+        Some(lut) => Some(load_lut_binding(gpu, base_dir, lut)?),
+        None => None,
+    };
+    let clip_frames = clip_output_frame_count(clip, output_fps);
+    let cache_slots = required_cache_slots(
+        clip,
+        clip_frames,
+        input_fps,
+        output_fps,
+        start_frame,
+        end_frame,
+        input.max_reorder_ahead(),
+    )?;
+    let key = ClipPipelineKey {
+        input_width: input.width,
+        input_height: input.height,
+        input_format: YuvPixelFormat::for_bit_depth(input.codec().bit_depth()),
+        input_color,
+        output_size,
+        output_bit_depth,
+        output_transfer,
+        clip_lut: clip_lut_key(clip),
+    };
+    let pipeline = ClipPipeline::new(
+        gpu,
+        input,
+        key,
+        cache_slots,
+        start_frame,
+        clip_lut,
+        project_lut,
+        false,
+    )?;
+    Ok(ActiveClipRender {
+        pipeline,
+        clip_index,
+        input_fps,
+        start_frame,
+        end_frame,
+        global_start,
+        global_end,
+    })
+}
+
+fn render_active_clip_frame(
+    state: &mut ActiveClipRender,
+    gpu: &Gpu,
+    clip: &Clip,
+    local_frame: usize,
+    output_fps: f64,
+    adjustment: hl_editlist::TransformSample,
+) -> Result<()> {
+    let output_time = local_frame as f64 / output_fps;
+    let mapped_seconds = clip.time_map.map_output_time(output_time);
+    let source_time = clip.source_range.start.seconds() + mapped_seconds;
+    let source_position = source_time * state.input_fps;
+    let speed = clip.time_map.speed_at(output_time);
+    let wanted = tap_indices(
+        &clip.frame_synthesis,
+        source_position,
+        speed,
+        state.input_fps,
+        output_fps,
+        state.start_frame,
+        state.end_frame,
+    )?;
+    let indices: Vec<usize> = wanted.iter().map(|(index, _)| *index).collect();
+    let slots = state
+        .pipeline
+        .stream
+        .slots(gpu, &mut state.pipeline.store, &indices)?;
+    let taps: Vec<(u32, f64)> = slots
+        .iter()
+        .copied()
+        .zip(wanted.iter().map(|(_, weight)| *weight))
+        .collect();
+    let mut transforms = tap_transforms(clip, &wanted, state.input_fps, output_fps);
+    if adjustment != hl_editlist::TransformSample::IDENTITY {
+        for transform in &mut transforms {
+            transform.add(adjustment);
+        }
+    }
+    state
+        .pipeline
+        .blender
+        .blend(gpu, &state.pipeline.store, &taps, &transforms)?;
+    let minimum = indices.iter().copied().min().unwrap_or(state.start_frame);
+    state
+        .pipeline
+        .stream
+        .release_below(&mut state.pipeline.store, minimum);
     Ok(())
 }
 
@@ -1673,6 +1978,134 @@ pub fn render_preview_frame(
         .collect();
     let transforms = tap_transforms(clip, &wanted, input_fps, output_fps);
     blender.blend(&gpu, &store, &taps, &transforms)?;
+    let nv12 = converter.convert(&gpu)?;
+    read_nv12_bgra(&gpu, &nv12)
+}
+
+/// Composite one output-timeline preview frame, including overlapping
+/// transitions and delivery geometry. This is the still-frame counterpart of
+/// final rendering; playback uses the incremental preview renderer.
+pub fn render_timeline_preview_frame(
+    edit: &EditList,
+    base_dir: &Path,
+    output_time: f64,
+) -> Result<PreviewFrame> {
+    let validation = validate_editlist(edit);
+    if !validation.errors.is_empty() {
+        let details = validation
+            .errors
+            .iter()
+            .map(|e| format!("{}: {}", e.path, e.message))
+            .collect::<Vec<_>>()
+            .join("\n");
+        bail!("EditList validation failed:\n{details}");
+    }
+    let gpu = Gpu::create()?;
+    let output = &edit.project.output;
+    let output_fps = output.fps.fps();
+    let layout = timeline_frame_layout(edit);
+    if layout.total_frames == 0 {
+        bail!("timeline has no output frames");
+    }
+    let frame = (output_time.max(0.0) * output_fps).floor() as usize;
+    let frame = frame.min(layout.total_frames - 1);
+    let clips = &edit.tracks[0].clips;
+    let active_indices = clips
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| {
+            let start = layout.clip_starts[*index];
+            frame >= start && frame < start + layout.clip_frames[*index]
+        })
+        .map(|(index, _)| index)
+        .collect::<Vec<_>>();
+    if active_indices.is_empty() {
+        bail!("output time {output_time} has no active clip");
+    }
+    let project_lut = match &edit.project.lut {
+        Some(lut) => Some(load_lut_binding(&gpu, base_dir, lut)?),
+        None => None,
+    };
+    let mut rendered = Vec::new();
+    for clip_index in active_indices.iter().copied().take(2) {
+        let clip = &clips[clip_index];
+        let source = edit
+            .sources
+            .iter()
+            .find(|source| source.id == clip.source_id)
+            .ok_or_else(|| anyhow!("missing source '{}'", clip.source_id))?;
+        let input = VideoInput::open(&resolve_source_path(base_dir, source))?;
+        let mut inputs = HashMap::new();
+        inputs.insert(clip.source_id.clone(), input);
+        let input_color = effective_colorimetry(source, inputs.get(&clip.source_id).unwrap(), None);
+        let global_start = layout.clip_starts[clip_index];
+        let global_end = global_start + layout.clip_frames[clip_index];
+        let mut state = open_active_clip(
+            &gpu,
+            edit,
+            &inputs,
+            clip_index,
+            global_start,
+            global_end,
+            output_fps,
+            (output.width, output.height),
+            base_dir,
+            project_lut.clone(),
+            input_color,
+            OutputTransfer::Sdr,
+            8,
+        )?;
+        let local_frame = frame - global_start;
+        let mut adjustment = hl_editlist::TransformSample::IDENTITY;
+        let mut mix = None;
+        if active_indices.len() >= 2 {
+            let older = active_indices[0];
+            let overlap = layout
+                .overlap_frames
+                .get(older)
+                .copied()
+                .unwrap_or(1)
+                .max(1);
+            let younger_start = layout.clip_starts[active_indices[1]];
+            let weight = ((frame as f64 + 0.5) - younger_start as f64) / overlap as f64;
+            let weight = weight.clamp(0.0, 1.0);
+            if let Some(transition) = transition_after_clip(edit, &clips[older].id) {
+                adjustment = evaluate_transition(transition, weight, output_fps);
+            }
+            mix = Some(weight);
+        }
+        render_active_clip_frame(&mut state, &gpu, clip, local_frame, output_fps, adjustment)?;
+        rendered.push((state, mix));
+    }
+    let mode = edit
+        .delivery
+        .as_ref()
+        .map(|delivery| delivery.mode)
+        .unwrap_or(hl_editlist::DeliveryMode::CropCenter);
+    let mut compositor = FrameCompositor::new(&gpu, output.width, output.height, mode)?;
+    let first_texture = rendered[0].0.pipeline.blender.float_texture();
+    let first = LayerCompositeInput {
+        texture: &first_texture,
+        width: rendered[0].0.pipeline.key.input_width,
+        height: rendered[0].0.pipeline.key.input_height,
+    };
+    let composed = if rendered.len() >= 2 {
+        let texture = rendered[1].0.pipeline.blender.float_texture();
+        let second = LayerCompositeInput {
+            texture: &texture,
+            width: rendered[1].0.pipeline.key.input_width,
+            height: rendered[1].0.pipeline.key.input_height,
+        };
+        compositor.composite(&gpu, first, Some((second, rendered[0].1.unwrap_or(0.0))))?
+    } else {
+        compositor.composite(&gpu, first, None)?
+    };
+    let mut converter = Nv12Converter::new(
+        &gpu,
+        &composed,
+        (output.width, output.height),
+        (output.width, output.height),
+    )?;
     let nv12 = converter.convert(&gpu)?;
     read_nv12_bgra(&gpu, &nv12)
 }

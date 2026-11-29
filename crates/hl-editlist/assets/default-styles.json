@@ -272,6 +272,204 @@
         },
         "targetEffectsPer10Seconds": 1.8
       }
+    },
+    {
+      "id": "radial-drop",
+      "name": "ラジアルドロップ",
+      "description": "ラジアルブラー・色収差・ベースドロップを合わせた現代的な型",
+      "speedCurve": {
+        "approachSpeed": 1.55,
+        "slowSpeed": 0.24,
+        "exitSpeed": 1.65,
+        "brakeSeconds": 0.22,
+        "holdSeconds": 0.44,
+        "releaseSeconds": 0.34,
+        "brakeEase": "smooth",
+        "releaseEase": "easeOut"
+      },
+      "frameSynthesis": {
+        "mode": "windowed",
+        "blurAmount": 1.05,
+        "weighting": {
+          "kind": "gaussianSym"
+        }
+      },
+      "impact": {
+        "punch": 0.9,
+        "punchKind": "impact",
+        "shake": 0.55,
+        "shakeParams": {
+          "seed": 515,
+          "amplitudePx": 15,
+          "frequencyHz": 14,
+          "decaySeconds": 0.42,
+          "x": 1,
+          "y": 0.6,
+          "rotation": 0.16
+        },
+        "flash": 0.25,
+        "intensity": 0.85,
+        "radialBlur": 0.8,
+        "chromaticAberration": 0.65
+      },
+      "sfx": {
+        "kind": "bassDrop",
+        "offsetSeconds": -0.02,
+        "gain": 0.75,
+        "duration": {
+          "value": 550000,
+          "rate": 1000000
+        }
+      },
+      "effectBudget": {
+        "normal": {
+          "punch": 0.6,
+          "shake": 0.4,
+          "flash": 0,
+          "intensity": 0.7,
+          "lut": 0.6,
+          "radialBlur": 0.4,
+          "chromaticAberration": 0.4
+        },
+        "multi": {
+          "punch": 0.85,
+          "shake": 0.7,
+          "flash": 0.35,
+          "intensity": 0.9,
+          "lut": 0.85,
+          "radialBlur": 0.7,
+          "chromaticAberration": 0.7
+        },
+        "clutch": {
+          "punch": 1,
+          "shake": 1,
+          "flash": 0.85,
+          "intensity": 1,
+          "lut": 1,
+          "radialBlur": 1,
+          "chromaticAberration": 1
+        },
+        "final": {
+          "punch": 1.15,
+          "shake": 1.1,
+          "flash": 1,
+          "intensity": 1,
+          "lut": 1,
+          "radialBlur": 1.1,
+          "chromaticAberration": 1.1
+        },
+        "targetEffectsPer10Seconds": 2.2
+      }
+    },
+    {
+      "id": "cross-impact",
+      "name": "カット跨ぎインパクト",
+      "description": "次クリップへのクロスフェードにフラッシュ・ズーム・ウーシュを重ねる型",
+      "speedCurve": {
+        "approachSpeed": 1.7,
+        "slowSpeed": 0.28,
+        "exitSpeed": 1.8,
+        "brakeSeconds": 0.2,
+        "holdSeconds": 0.36,
+        "releaseSeconds": 0.34,
+        "brakeEase": "smooth",
+        "releaseEase": "easeOut"
+      },
+      "frameSynthesis": {
+        "mode": "windowed",
+        "blurAmount": 1.05,
+        "weighting": {
+          "kind": "gaussianSym"
+        }
+      },
+      "impact": {
+        "punch": 0.75,
+        "punchKind": "impact",
+        "shake": 0.45,
+        "shakeParams": {
+          "seed": 515,
+          "amplitudePx": 15,
+          "frequencyHz": 14,
+          "decaySeconds": 0.42,
+          "x": 1,
+          "y": 0.6,
+          "rotation": 0.16
+        },
+        "flash": 0.2,
+        "intensity": 0.78,
+        "radialBlur": 0.55,
+        "chromaticAberration": 0.5
+      },
+      "transitionOut": {
+        "kind": "impact",
+        "duration": {
+          "value": 280000,
+          "rate": 1000000
+        },
+        "punch": 0.7,
+        "shake": 0.45,
+        "shakeParams": {
+          "seed": 515,
+          "amplitudePx": 15,
+          "frequencyHz": 14,
+          "decaySeconds": 0.42,
+          "x": 1,
+          "y": 0.6,
+          "rotation": 0.16
+        },
+        "flash": 0.55,
+        "intensity": 0.85,
+        "radialBlur": 0.75,
+        "chromaticAberration": 0.8
+      },
+      "sfx": {
+        "kind": "whoosh",
+        "offsetSeconds": -0.12,
+        "gain": 0.55,
+        "duration": {
+          "value": 380000,
+          "rate": 1000000
+        }
+      },
+      "effectBudget": {
+        "normal": {
+          "punch": 0.6,
+          "shake": 0.4,
+          "flash": 0,
+          "intensity": 0.7,
+          "lut": 0.6,
+          "radialBlur": 0.4,
+          "chromaticAberration": 0.4
+        },
+        "multi": {
+          "punch": 0.85,
+          "shake": 0.7,
+          "flash": 0.35,
+          "intensity": 0.9,
+          "lut": 0.85,
+          "radialBlur": 0.7,
+          "chromaticAberration": 0.7
+        },
+        "clutch": {
+          "punch": 1,
+          "shake": 1,
+          "flash": 0.85,
+          "intensity": 1,
+          "lut": 1,
+          "radialBlur": 1,
+          "chromaticAberration": 1
+        },
+        "final": {
+          "punch": 1.15,
+          "shake": 1.1,
+          "flash": 1,
+          "intensity": 1,
+          "lut": 1,
+          "radialBlur": 1.1,
+          "chromaticAberration": 1.1
+        },
+        "targetEffectsPer10Seconds": 2.0
+      }
     }
   ]
 }
