@@ -32,7 +32,8 @@ pub use operations::{
     timeline_duration, timeline_frame_layout, transition_after_clip,
 };
 pub use paths::{
-    absolutize_editlist_paths, rebase_editlist_paths, relative_editlist_path, resolve_editlist_path,
+    absolutize_editlist_paths, editlist_path_text, normalize_editlist_path_text,
+    rebase_editlist_paths, relative_editlist_path, resolve_editlist_path,
 };
 pub use rational::{RationalRate, RationalTime};
 pub use smart::{

@@ -42,6 +42,69 @@ impl HlAppView {
         el
     }
 
+    pub(in crate::app) fn choice_button(
+        &self,
+        id: impl Into<ElementId>,
+        label: impl Into<SharedString>,
+        active: bool,
+        enabled: bool,
+        cx: &mut Context<Self>,
+        on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> Stateful<Div> {
+        self.choice_button_with_role(id, label, active, enabled, Role::RadioButton, cx, on_click)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::app) fn choice_button_with_role(
+        &self,
+        id: impl Into<ElementId>,
+        label: impl Into<SharedString>,
+        active: bool,
+        enabled: bool,
+        role: Role,
+        cx: &mut Context<Self>,
+        on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> Stateful<Div> {
+        let p = self.pal;
+        let label = label.into();
+        let element_id = id.into();
+        let automation_id = format!("hl.{}", element_id);
+        let mut el = div()
+            .id(element_id)
+            .role(role)
+            .accessibility_id(automation_id)
+            .aria_label(label.clone())
+            .h(px(24.))
+            .px(px(8.))
+            .rounded(theme::R8)
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(theme::T12)
+            .text_color(if active { p.inv_fg } else { p.label })
+            .bg(if active { p.inv } else { p.fill })
+            .child(label);
+        if role == Role::Tab {
+            el = el.aria_selected(active);
+        } else if role == Role::RadioButton {
+            el = el.aria_toggled(if active {
+                Toggled::True
+            } else {
+                Toggled::False
+            });
+        }
+        if enabled {
+            el = el
+                .focusable()
+                .tab_stop(true)
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)));
+        } else {
+            el = el.opacity(0.4);
+        }
+        el
+    }
+
     pub(in crate::app) fn render_export_confirm(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let Some(pending) = &self.pending_export else {
             return div().into_any_element();
@@ -126,6 +189,72 @@ impl HlAppView {
                                     .child(pending.output.display().to_string()),
                             ),
                     )
+                    .child(
+                        v_flex()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .text_size(theme::T12)
+                                    .text_color(p.label_2)
+                                    .child("形式"),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap(px(4.))
+                                    .child(self.choice_button(
+                                        "export-format-current",
+                                        "現在",
+                                        pending.choice == ExportFormatChoice::Current,
+                                        true,
+                                        cx,
+                                        |this, _, cx| {
+                                            this.set_pending_export_format(
+                                                ExportFormatChoice::Current,
+                                            );
+                                            cx.notify();
+                                        },
+                                    ))
+                                    .child(self.choice_button(
+                                        "export-format-wide",
+                                        "16:9",
+                                        pending.choice == ExportFormatChoice::Wide16x9,
+                                        true,
+                                        cx,
+                                        |this, _, cx| {
+                                            this.set_pending_export_format(
+                                                ExportFormatChoice::Wide16x9,
+                                            );
+                                            cx.notify();
+                                        },
+                                    ))
+                                    .child(self.choice_button(
+                                        "export-format-vertical",
+                                        "9:16",
+                                        pending.choice == ExportFormatChoice::Vertical9x16,
+                                        true,
+                                        cx,
+                                        |this, _, cx| {
+                                            this.set_pending_export_format(
+                                                ExportFormatChoice::Vertical9x16,
+                                            );
+                                            cx.notify();
+                                        },
+                                    ))
+                                    .child(self.choice_button(
+                                        "export-format-both",
+                                        "両方",
+                                        pending.choice == ExportFormatChoice::Both,
+                                        true,
+                                        cx,
+                                        |this, _, cx| {
+                                            this.set_pending_export_format(
+                                                ExportFormatChoice::Both,
+                                            );
+                                            cx.notify();
+                                        },
+                                    )),
+                            ),
+                    )
                     .child(v_flex().gap(px(8.)).children(rows))
                     .child(
                         h_flex()
@@ -170,6 +299,7 @@ impl HlAppView {
         } else {
             ""
         };
+        let export_running = self.export.as_ref().is_some_and(|e| e.running);
         let export_text = self.export.as_ref().map(|e| {
             if e.running {
                 let pct = if e.total > 0 {
@@ -177,7 +307,17 @@ impl HlAppView {
                 } else {
                     0.0
                 };
-                format!("{} {:.0}%", export_stage_label(e.stage), pct)
+                let job = if e.job_count > 1 {
+                    format!("{}/{}・{}・", e.job_index + 1, e.job_count, e.job_label)
+                } else {
+                    String::new()
+                };
+                format!(
+                    "書き出し中・{}{} {:.0}%",
+                    job,
+                    export_stage_label(e.stage),
+                    pct
+                )
             } else {
                 e.status.clone()
             }
@@ -258,7 +398,7 @@ impl HlAppView {
                 "export",
                 "書き出し",
                 true,
-                !self.model.video_clips().is_empty(),
+                export_button_enabled(!self.model.video_clips().is_empty(), export_running),
                 cx,
                 |this, _, cx| this.export_dialog(cx),
             ))

@@ -3,7 +3,7 @@ use super::*;
 impl EditorModel {
     /// 素材を足す。同じパスは二重に足さず、既存の index を返す。
     pub fn add_source(&mut self, meta: SourceMeta) -> usize {
-        let path_text = meta.path.to_string_lossy().replace('\\', "/");
+        let path_text = hl_editlist::editlist_path_text(&meta.path);
         if let Some(index) = self
             .edit
             .sources

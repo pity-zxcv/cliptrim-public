@@ -1,69 +1,6 @@
 use crate::app::*;
 
 impl HlAppView {
-    pub(in crate::app) fn choice_button(
-        &self,
-        id: impl Into<ElementId>,
-        label: impl Into<SharedString>,
-        active: bool,
-        enabled: bool,
-        cx: &mut Context<Self>,
-        on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
-    ) -> Stateful<Div> {
-        self.choice_button_with_role(id, label, active, enabled, Role::RadioButton, cx, on_click)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(in crate::app) fn choice_button_with_role(
-        &self,
-        id: impl Into<ElementId>,
-        label: impl Into<SharedString>,
-        active: bool,
-        enabled: bool,
-        role: Role,
-        cx: &mut Context<Self>,
-        on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
-    ) -> Stateful<Div> {
-        let p = self.pal;
-        let label = label.into();
-        let element_id = id.into();
-        let automation_id = format!("hl.{}", element_id);
-        let mut el = div()
-            .id(element_id)
-            .role(role)
-            .accessibility_id(automation_id)
-            .aria_label(label.clone())
-            .h(px(24.))
-            .px(px(8.))
-            .rounded(theme::R8)
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_size(theme::T12)
-            .text_color(if active { p.inv_fg } else { p.label })
-            .bg(if active { p.inv } else { p.fill })
-            .child(label);
-        if role == Role::Tab {
-            el = el.aria_selected(active);
-        } else if role == Role::RadioButton {
-            el = el.aria_toggled(if active {
-                Toggled::True
-            } else {
-                Toggled::False
-            });
-        }
-        if enabled {
-            el = el
-                .focusable()
-                .tab_stop(true)
-                .cursor_pointer()
-                .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)));
-        } else {
-            el = el.opacity(0.4);
-        }
-        el
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(in crate::app) fn stepper_row(
         &self,

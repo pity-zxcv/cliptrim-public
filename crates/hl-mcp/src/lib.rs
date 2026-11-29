@@ -12,10 +12,11 @@ use hl_analysis::{
     write_contact_sheet, write_rgb_png,
 };
 use hl_editlist::{
-    AudioPolicy, AutoDraftAnalysis, AutoDraftEvent, AutoDraftOptions, Codec, EditList,
-    FrameSynthesis, OutputSettings, Project, RationalRate, RationalTime, Source, SourceType,
-    StyleTarget, Track, TrackKind, align_clip_event_to_output_time, apply_style_to_editlist,
-    build_auto_draft, builtin_style_library, create_clip_for_event,
+    AudioPolicy, AutoDraftAnalysis, AutoDraftEvent, AutoDraftOptions, Codec, Delivery,
+    DeliveryAspect, DeliveryMode, EditList, FrameSynthesis, Lut, OutputSettings, Project,
+    RationalRate, RationalTime, Source, SourceType, StyleTarget, Track, TrackKind,
+    align_clip_event_to_output_time, apply_style_to_editlist, build_auto_draft,
+    builtin_style_library, create_clip_for_event,
     import_beat_markers as import_beat_markers_shared, load_style_library, nearest_marker_time,
     rational_time, rebase_editlist_paths, resolve_editlist_path, resolve_style_paths,
     source_time_to_output, timeline_duration as shared_timeline_duration, validate_editlist,
@@ -243,6 +244,27 @@ impl HlMcpServer {
         })
     }
 
+    fn workspace_editlist_path(&self, input: &str) -> std::result::Result<PathBuf, McpError> {
+        let path = self.read_path(input).map_err(|error| {
+            internal_error_with_context(
+                error,
+                "editlist_path_read_failed",
+                Some("editlistPath"),
+                "Pass a readable EditList path inside the MCP workspace",
+            )
+        })?;
+        if !path.starts_with(&self.workspace) {
+            return Err(invalid_input(
+                "editlistPath",
+                "editlistPath must be inside the workspace",
+                "Save the EditList inside the MCP workspace before editing it",
+                Some(json!({"code": "outside_workspace"})),
+            ));
+        }
+        Ok(path)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn write_editlist_transaction(
         &self,
         path: &Path,
@@ -252,30 +274,10 @@ impl HlMcpServer {
         settings: Value,
         validation: Value,
     ) -> Result<(String, String, PathBuf)> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let hash = hash_json(edit)?;
-        atomic_json::write(path, edit)?;
-        let readback: EditList =
-            atomic_json::read(path)?.ok_or_else(|| anyhow!("EditList readback missing"))?;
-        // Phase 5 で厳密等値を外した typed readback をここでも維持する。
-        // serde の内部表現差ではなく、保存した JSON が型付き EditList として
-        // 読み戻せることを write verification とする。
-        let _ = readback;
-        let transaction_id = Uuid::new_v4().to_string();
-        let receipt = Self::write_receipt(
-            path,
-            &transaction_id,
-            operation,
-            inputs,
-            &hash,
-            settings,
-            validation,
-        )?;
-        Ok((hash, transaction_id, receipt))
+        write_editlist_transaction(path, edit, operation, inputs, settings, validation)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn write_receipt(
         editlist_path: &Path,
         transaction_id: &str,
@@ -285,26 +287,15 @@ impl HlMcpServer {
         settings: Value,
         validation: Value,
     ) -> Result<PathBuf> {
-        let dir = editlist_path.with_extension("receipts");
-        std::fs::create_dir_all(&dir)?;
-        let path = dir.join(format!("{transaction_id}.json"));
-        let receipt = json!({
-            "schemaVersion": 1,
-            "transactionId": transaction_id,
-            "operation": operation,
-            "inputs": inputs,
-            "editlistHash": editlist_hash,
-            "settings": settings,
-            "validation": validation,
-        });
-        atomic_json::write(&path, &receipt)?;
-        let readback: Value =
-            atomic_json::read(&path)?.ok_or_else(|| anyhow!("receipt readback missing"))?;
-        let canonical: Value = serde_json::from_str(&atomic_json::serialize(&receipt))?;
-        if readback != canonical {
-            bail!("receipt readback mismatch");
-        }
-        Ok(path)
+        write_receipt(
+            editlist_path,
+            transaction_id,
+            operation,
+            inputs,
+            editlist_hash,
+            settings,
+            validation,
+        )
     }
 }
 
@@ -595,7 +586,7 @@ impl HlMcpServer {
             }
             sources.push(Source {
                 id,
-                path: document.media.path.replace('\\', "/"),
+                path: hl_editlist::normalize_editlist_path_text(&document.media.path),
                 fps: video.fps,
                 width: video.width,
                 height: video.height,
@@ -1174,6 +1165,201 @@ impl HlMcpServer {
     }
 
     #[tool(
+        name = "add_audio_track",
+        description = "Add a normalized music/audio track to an EditList without hand-editing JSON; intermediate empty scaffolds are allowed"
+    )]
+    fn add_audio_track(
+        &self,
+        Parameters(input): Parameters<AddAudioTrackInput>,
+    ) -> Result<Json<Value>, McpError> {
+        let editlist_path = self.workspace_editlist_path(&input.editlist_path)?;
+        add_audio_track_tool(&self.workspace, &editlist_path, input)
+    }
+
+    #[tool(
+        name = "set_project_output",
+        description = "Set output resolution/fps/codec/bitrate and optional 16:9 or 9:16 delivery without hand-editing project.output JSON"
+    )]
+    fn set_project_output(
+        &self,
+        Parameters(input): Parameters<SetProjectOutputInput>,
+    ) -> Result<Json<Value>, McpError> {
+        if input.width.is_none()
+            && input.height.is_none()
+            && input.fps.is_none()
+            && input.codec.is_none()
+            && input.bitrate.is_none()
+            && input.encoder.is_none()
+            && input.encoder_quality.is_none()
+            && input.bit_depth.is_none()
+            && input.transfer.is_none()
+            && input.delivery_aspect.is_none()
+            && input.delivery_mode.is_none()
+            && !input.clear_delivery.unwrap_or(false)
+        {
+            return Err(invalid_input(
+                "editlistPath",
+                "set_project_output requires at least one output or delivery field",
+                "Pass width/height/fps, codec/bitrate, or deliveryAspect/deliveryMode",
+                Some(json!({"code": "empty_update"})),
+            ));
+        }
+        if input
+            .fps
+            .is_some_and(|fps| !fps.is_finite() || !(24.0..=240.0).contains(&fps))
+        {
+            return Err(invalid_input(
+                "fps",
+                "fps must be in the range 24..=240",
+                "Use the project frame rate such as 60 or 59.94",
+                Some(json!({"code": "invalid_fps"})),
+            ));
+        }
+        let input_json = json!({"editlistPath": input.editlist_path.clone()});
+        let editlist_path = self.workspace_editlist_path(&input.editlist_path)?;
+        mutate_editlist_transaction(
+            &editlist_path,
+            "set_project_output",
+            input_json,
+            json!({
+                "width": input.width, "height": input.height, "fps": input.fps,
+                "codec": input.codec, "bitrate": input.bitrate,
+                "deliveryAspect": input.delivery_aspect, "deliveryMode": input.delivery_mode,
+                "clearDelivery": input.clear_delivery.unwrap_or(false),
+            }),
+            true,
+            move |edit| {
+                let output = &mut edit.project.output;
+                if let Some(width) = input.width {
+                    output.width = width;
+                }
+                if let Some(height) = input.height {
+                    output.height = height;
+                }
+                if let Some(fps) = input.fps {
+                    output.fps = RationalRate::new((fps * 1000.0).round() as u32, 1000);
+                }
+                if let Some(codec) = input.codec {
+                    output.codec = codec;
+                }
+                if let Some(bitrate) = input.bitrate {
+                    output.bitrate = bitrate;
+                }
+                if let Some(encoder) = input.encoder {
+                    output.encoder = encoder;
+                }
+                if let Some(quality) = input.encoder_quality {
+                    output.encoder_quality = quality;
+                }
+                if let Some(bit_depth) = input.bit_depth {
+                    output.bit_depth = bit_depth;
+                }
+                if let Some(transfer) = input.transfer {
+                    output.transfer = transfer;
+                }
+                if input.clear_delivery.unwrap_or(false) {
+                    edit.delivery = None;
+                } else if input.delivery_aspect.is_some() || input.delivery_mode.is_some() {
+                    let current = edit.delivery.clone();
+                    edit.delivery = Some(Delivery {
+                        aspect: input
+                            .delivery_aspect
+                            .or_else(|| current.as_ref().map(|d| d.aspect))
+                            .unwrap_or(DeliveryAspect::Wide16x9),
+                        mode: input
+                            .delivery_mode
+                            .or_else(|| current.as_ref().map(|d| d.mode))
+                            .unwrap_or(DeliveryMode::CropCenter),
+                    });
+                }
+                Ok(json!({
+                    "output": edit.project.output,
+                    "delivery": edit.delivery,
+                }))
+            },
+        )
+    }
+
+    #[tool(
+        name = "set_lut",
+        description = "Set or clear the project LUT, or a clip LUT when clipId is passed, without hand-editing JSON"
+    )]
+    fn set_lut(&self, Parameters(input): Parameters<SetLutInput>) -> Result<Json<Value>, McpError> {
+        let clear = input.clear.unwrap_or(false);
+        if input
+            .intensity
+            .is_some_and(|intensity| !(0.0..=1.0).contains(&intensity))
+        {
+            return Err(invalid_input(
+                "intensity",
+                "intensity must be in the range 0..=1",
+                "Use 0.5 for the default strength, or clear=true to remove the LUT",
+                Some(json!({"code": "invalid_intensity"})),
+            ));
+        }
+        let normalized = if clear {
+            None
+        } else {
+            let Some(raw_path) = input.path.clone() else {
+                return Err(invalid_input(
+                    "path",
+                    "path is required unless clear is true",
+                    "Pass a readable .cube LUT path, or set clear=true",
+                    Some(json!({"code": "missing_lut_path"})),
+                ));
+            };
+            let lut_path = self.read_path(&raw_path).map_err(|error| {
+                internal_error_with_context(
+                    error,
+                    "lut_path_read_failed",
+                    Some("path"),
+                    "Pass a readable .cube LUT path; it may be outside the workspace",
+                )
+            })?;
+            if !lut_path.is_file() {
+                return Err(invalid_input(
+                    "path",
+                    format!("LUT file '{}' does not exist", raw_path),
+                    "Pass an existing .cube LUT path; set_lut does not copy media",
+                    Some(json!({"code": "lut_not_found"})),
+                ));
+            }
+            Some(hl_editlist::editlist_path_text(&lut_path))
+        };
+        let intensity = input.intensity.unwrap_or(0.6);
+        let clip_id = input.clip_id.clone();
+        let editlist_path = self.workspace_editlist_path(&input.editlist_path)?;
+        mutate_editlist_transaction(
+            &editlist_path,
+            "set_lut",
+            json!({"editlistPath": input.editlist_path.clone(), "path": input.path.clone(), "clipId": input.clip_id.clone(), "clear": clear}),
+            json!({"intensity": intensity}),
+            true,
+            move |edit| {
+                if let Some(clip_id) = clip_id {
+                    let Some(clip) = edit.tracks[0]
+                        .clips
+                        .iter_mut()
+                        .find(|clip| clip.id == clip_id)
+                    else {
+                        return Err(invalid_input(
+                            "clipId",
+                            format!("unknown clip id '{clip_id}'"),
+                            "Copy clipId from inspect_editlist tracks[0].clips[].id",
+                            Some(json!({"code": "unknown_clip_id"})),
+                        ));
+                    };
+                    clip.lut = normalized.clone().map(|path| Lut { path, intensity });
+                    Ok(json!({"clipId": clip_id, "lut": clip.lut, "target": "clip"}))
+                } else {
+                    edit.project.lut = normalized.clone().map(|path| Lut { path, intensity });
+                    Ok(json!({"lut": edit.project.lut, "target": "project"}))
+                }
+            },
+        )
+    }
+
+    #[tool(
         name = "validate_editlist",
         description = "Validate an EditList and report effect density, audio-alignment deltas, and effective-fps warnings"
     )]
@@ -1740,221 +1926,4 @@ pub async fn serve_stdio(workspace: impl AsRef<Path>) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn edit_with_speed_curve(ease: hl_editlist::Ease) -> EditList {
-        serde_json::from_value(serde_json::json!({
-            "schemaVersion": 1,
-            "project": {
-                "output": {
-                    "width": 1920,
-                    "height": 1080,
-                    "fps": { "num": 60, "den": 1 },
-                    "codec": "h264",
-                    "bitrate": 12_000_000
-                },
-                "audioPolicy": "mute"
-            },
-            "sources": [{
-                "id": "s1",
-                "path": "source.mp4",
-                "fps": 60.0,
-                "width": 1920,
-                "height": 1080,
-                "duration": { "value": 20, "rate": 1 },
-                "colorSpace": "bt709Limited",
-                "sourceType": "replayPov"
-            }],
-            "tracks": [{
-                "id": "v1",
-                "kind": "video",
-                "clips": [{
-                    "id": "c1",
-                    "sourceId": "s1",
-                    "sourceRange": {
-                        "start": { "value": 10, "rate": 1 },
-                        "duration": { "value": 6, "rate": 1 }
-                    },
-                    "timeMap": {
-                        "keyframes": [
-                            { "t": { "value": 0, "rate": 1 }, "speed": 1.0, "ease": ease },
-                            { "t": { "value": 2, "rate": 1 }, "speed": 3.0, "ease": "linear" }
-                        ]
-                    },
-                    "frameSynthesis": { "mode": "nearest" }
-                }]
-            }]
-        }))
-        .unwrap()
-    }
-
-    #[test]
-    fn proxy_segment_preserves_speed_curve_frame_by_frame_for_every_ease() {
-        for ease in [
-            hl_editlist::Ease::Hold,
-            hl_editlist::Ease::Linear,
-            hl_editlist::Ease::Smooth,
-            hl_editlist::Ease::EaseIn,
-            hl_editlist::Ease::EaseOut,
-        ] {
-            let edit = edit_with_speed_curve(ease);
-            let start = 0.5;
-            let end = 1.5;
-            let segment = segment_editlist(&edit, start, end).expect("segment");
-            let original = &edit.tracks[0].clips[0];
-            let cut = &segment.tracks[0].clips[0];
-            assert!(cut.time_map.output_offset.seconds() > 0.0, "{ease:?}");
-            for frame in 0..=60 {
-                let local = frame as f64 / 60.0;
-                let expected = original.source_range.start.seconds()
-                    + original.time_map.map_output_time(start + local);
-                let actual = cut.source_range.start.seconds() + cut.time_map.map_output_time(local);
-                assert!(
-                    (actual - expected).abs() < 2e-6,
-                    "{ease:?}: source time differs at frame {frame}: {actual} != {expected}"
-                );
-                assert!(
-                    (cut.time_map.speed_at(local) - original.time_map.speed_at(start + local))
-                        .abs()
-                        < 2e-6,
-                    "{ease:?}: speed differs at frame {frame}"
-                );
-            }
-            let consumed = cut.source_range.duration.seconds();
-            assert!(
-                (cut.time_map.output_duration_for_source_duration(consumed) - (end - start)).abs()
-                    < 5e-6,
-                "{ease:?}: segment output length differs"
-            );
-            assert!(
-                validate_editlist(&segment).errors.is_empty(),
-                "{ease:?}: segment validation failed"
-            );
-        }
-    }
-
-    #[test]
-    fn job_artifact_paths_are_transaction_specific() {
-        let requested = Path::new("renders").join("proxy.mp4");
-        let (output, segment) = job_artifact_paths(&requested, "transaction-1");
-        assert_eq!(output, Path::new("renders").join("proxy-transaction-1.mp4"));
-        assert_eq!(
-            segment,
-            Path::new("renders").join("proxy-transaction-1.segment.editlist.json")
-        );
-        assert_ne!(output, requested);
-        assert_ne!(segment, requested.with_extension("segment.editlist.json"));
-
-        let collision_shape = Path::new("project").join("edit");
-        let (_, collision_safe_segment) = job_artifact_paths(&collision_shape, "transaction-1");
-        assert_ne!(
-            collision_safe_segment,
-            Path::new("project").join("edit.segment.editlist.json"),
-            "a source EditList with the old byproduct name must not be overwritten"
-        );
-    }
-
-    #[test]
-    fn beat_event_alignment_uses_timemap_output_time_with_speed_changes() {
-        let root =
-            std::env::temp_dir().join(format!("hl-mcp-timemap-test-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::write(
-            root.join("analysis.json"),
-            serde_json::to_string_pretty(&serde_json::json!({
-                "schemaVersion": 1,
-                "media": {
-                    "path": "source.mp4",
-                    "fileSize": 1,
-                    "durationSeconds": 20.0,
-                    "container": "mp4"
-                },
-                "events": [{
-                    "time": 14.0,
-                    "type": "ownKillCandidate",
-                    "confidence": 0.9,
-                    "details": {}
-                }]
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        let edit: EditList = serde_json::from_value(serde_json::json!({
-            "schemaVersion": 1,
-            "project": {
-                "output": {
-                    "width": 1920,
-                    "height": 1080,
-                    "fps": { "num": 60, "den": 1 },
-                    "codec": "h264",
-                    "bitrate": 12_000_000
-                },
-                "audioPolicy": "mute"
-            },
-            "sources": [{
-                "id": "s1",
-                "path": "source.mp4",
-                "fps": 60.0,
-                "width": 1920,
-                "height": 1080,
-                "duration": { "value": 20, "rate": 1 },
-                "colorSpace": "bt709Limited",
-                "sourceType": "replayPov"
-            }],
-            "tracks": [{
-                "id": "v1",
-                "kind": "video",
-                "clips": [{
-                    "id": "c1",
-                    "sourceId": "s1",
-                    "sourceRange": {
-                        "start": { "value": 10, "rate": 1 },
-                        "duration": { "value": 6, "rate": 1 }
-                    },
-                    "timeMap": {
-                        "keyframes": [
-                            { "t": { "value": 0, "rate": 1 }, "speed": 1.0, "ease": "linear" },
-                            { "t": { "value": 2, "rate": 1 }, "speed": 3.0, "ease": "linear" }
-                        ]
-                    },
-                    "frameSynthesis": { "mode": "nearest" },
-                    "effects": [{
-                        "kind": "impact",
-                        "at": { "value": 2, "rate": 1 },
-                        "punch": 1.0,
-                        "shake": 1.0,
-                        "flash": 1.0,
-                        "intensity": 1.0
-                    }],
-                    "analysisRef": { "path": "analysis.json" }
-                }]
-            }],
-            "markers": [{
-                "id": "beat-1",
-                "at": { "value": 202, "rate": 100 },
-                "kind": "downbeat",
-                "weight": 1.0
-            }]
-        }))
-        .unwrap();
-
-        let details = validation_details(&edit, &root);
-        let rows = details["beatEventAlignment"].as_array().unwrap();
-        assert_eq!(rows.len(), 1, "details: {details:#}");
-        let row = &rows[0];
-        assert_eq!(row["eventType"], "ownKillCandidate");
-        // speed is linearly ramped 1x -> 3x over output [0,2], so the first
-        // 2 output seconds consume exactly 4 source seconds. A source event at
-        // 14s in a clip starting at 10s is therefore at output 2.0s, not 4.0s.
-        assert!((row["eventLocalOutputTime"].as_f64().unwrap() - 2.0).abs() < 0.001);
-        assert!((row["eventOutputTime"].as_f64().unwrap() - 2.0).abs() < 0.001);
-        assert!((row["markerMinusEventMs"].as_f64().unwrap() - 20.0).abs() < 0.1);
-        assert!((row["markerMinusEventFrames"].as_f64().unwrap() - 1.2).abs() < 0.01);
-        let audio_rows = details["audioAlignment"].as_array().unwrap();
-        assert_eq!(audio_rows.len(), 1, "details: {details:#}");
-        assert!(audio_rows[0]["nearestEventDeltaMs"].as_f64().unwrap() < 1.0);
-        assert!((audio_rows[0]["nearestBeatDeltaMs"].as_f64().unwrap() - 20.0).abs() < 0.1);
-        let _ = std::fs::remove_dir_all(root);
-    }
-}
+mod tests;

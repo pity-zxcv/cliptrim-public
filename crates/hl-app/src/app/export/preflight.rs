@@ -83,9 +83,9 @@ fn summarize_paths(base: &Path, raws: &[String], noun: &str) -> (String, Preflig
 /// Export preflight shown before the user confirms rendering. It intentionally
 /// uses cheap filesystem/static encoder checks only; the authoritative encoder
 /// route remains the RenderReport produced by the actual render.
-pub(in crate::app) fn build_export_preflight(
+pub(in crate::app) fn build_export_preflight_multi(
     model: &EditorModel,
-    output: &Path,
+    outputs: &[std::path::PathBuf],
 ) -> ExportPreflight {
     let base = model.base_dir();
     let source_paths: Vec<String> = (0..model.source_count())
@@ -123,28 +123,46 @@ pub(in crate::app) fn build_export_preflight(
         items.push(item("LUT", "なし", PreflightSeverity::Ok));
     }
 
-    let output_item = if output.exists() {
-        item(
-            "出力",
-            format!(
+    let mut output_errors = Vec::new();
+    for output in outputs {
+        if output.exists() {
+            output_errors.push(format!(
                 "既存ファイルがあります・上書きはできません・{}",
                 output.display()
-            ),
-            PreflightSeverity::Error,
-        )
-    } else if output
-        .parent()
-        .is_some_and(|parent| !parent.as_os_str().is_empty() && !parent.is_dir())
-    {
+            ));
+        } else if output
+            .parent()
+            .is_some_and(|parent| !parent.as_os_str().is_empty() && !parent.is_dir())
+        {
+            output_errors.push(format!("出力フォルダーがありません・{}", output.display()));
+        }
+    }
+    let output_item = if !output_errors.is_empty() {
         item(
             "出力",
-            format!("出力フォルダーがありません・{}", output.display()),
+            output_errors
+                .iter()
+                .take(2)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(" / "),
             PreflightSeverity::Error,
+        )
+    } else if outputs.len() == 1 {
+        item(
+            "出力",
+            format!("新規作成・{}", outputs[0].display()),
+            PreflightSeverity::Ok,
         )
     } else {
         item(
             "出力",
-            format!("新規作成・{}", output.display()),
+            format!(
+                "新規作成・{} 件・{} / {}",
+                outputs.len(),
+                outputs[0].display(),
+                outputs[1].display()
+            ),
             PreflightSeverity::Ok,
         )
     };
@@ -218,7 +236,7 @@ mod tests {
         model.save_to(&edit_path).unwrap();
         let output = dir.join("out.mp4");
         std::fs::write(&output, b"existing").unwrap();
-        let preflight = build_export_preflight(&model, &output);
+        let preflight = build_export_preflight_multi(&model, &[output]);
         assert!(!preflight.can_start());
         assert!(
             preflight
@@ -232,5 +250,25 @@ mod tests {
                 .iter()
                 .any(|item| item.label == "出力" && item.severity == PreflightSeverity::Error)
         );
+    }
+
+    #[test]
+    fn multi_output_preflight_rejects_any_variant_collision() {
+        let dir = unique_dir("multi");
+        let edit_path = dir.join("edit.json");
+        let mut model = EditorModel::new();
+        model.save_to(&edit_path).unwrap();
+        let wide = dir.join("highlight-16x9.mp4");
+        let vertical = dir.join("highlight-9x16.mp4");
+        std::fs::write(&vertical, b"existing").unwrap();
+        let preflight = build_export_preflight_multi(&model, &[wide, vertical]);
+        assert!(!preflight.can_start());
+        let output = preflight
+            .items
+            .iter()
+            .find(|item| item.label == "出力")
+            .expect("output item");
+        assert_eq!(output.severity, PreflightSeverity::Error);
+        assert!(output.detail.contains("highlight-9x16.mp4"));
     }
 }

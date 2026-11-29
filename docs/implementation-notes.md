@@ -3854,3 +3854,27 @@ ClipTrim 保存後解析に相当する公開 cache API を、`D:\obs\sample-14.
 
 `powershell -File tools/rust-check.ps1` 完走: build / clippy / fmt / deslop / test all passed
 >>>>>>> pity-zxcv/hl-v1
+
+## Highlight: dogfood 2 の製品側修正（2026-11-30）
+
+1 つの保存済み Edit から横・縦の両方を書き出す導線、書き出し中の状態表示、MCP の構造化 project 編集、proxy segment の transition 写像、パス正規化、自動下書きの候補一覧を整えた。提案はプレビュー経由・学習 fail-open・実体キーなどの不変条件は変えていない。
+
+### 修正
+
+- 書き出し確認に「現在 / 16:9 / 9:16 / 両方」の形式選択を追加した。各形式は保存済み EditList を clone した job 専用 EditList へ出力解像度と delivery を写し、現在の model や保存済み JSON を変更しない。「両方」は `<名前>-16x9.mp4` と `<名前>-9x16.mp4` を順に書き、既存ファイルがある場合は従来どおり preflight で止める。縦出力は 1080x1920 + `delivery.aspect=9:16`、縦から横へは対応する横解像度へ戻す
+- 書き出し中は書き出しボタンを無効化し、段階・全体百分率・複数 job では `1/2・16:9` のような job 位置をツールバーへ表示する。失敗時は失敗した job 名を理由へ含める。自動化用 `--export` は従来どおり非対話で現在設定のみを書き出す
+- MCP に `add_audio_track` / `set_project_output` / `set_lut` を追加した。いずれも既存の transaction receipt・typed readback・構造化エラーへ乗り、`set_editlist` の JSON 手編集なしで音声 track、output 解像度/fps/codec/bitrate/encoder/bitDepth/transfer/delivery、project LUT / clip LUT を変更できる。空 scaffold への音声追加だけは video clip 必須エラーを intermediate document として許し、それ以外の validation error は従来どおり write 前に止める
+- MCP `render_proxy_segment` は segment 用 clip id (`<id>-segment-<n>`) へ transition の `afterClipId` を写し直し、重なり区間と要求区間の交差だけを残す。区間外 transition は落とし、部分重なりでは duration を切り詰める。映像区間は出力 fps の frame 境界へそろえ、audio/SFX/marker も同じ実効区間で切る
+- Windows の canonical verbatim path (`\?\C:\...` / `\?\UNC\...`) を EditList 保存表記では `C:/...` / `//server/share/...` へ正規化する共有関数を `hl-editlist` に置いた。GUI の素材・音声・LUT dialog、model 追加経路、MCP scaffold/構造化 tool、EditList path resolve/rebase/absolutize が同じ表記を使う。大文字小文字は意図的に畳まない
+- 自動下書きの見送り候補は 3 件で切らず全件を list role の縦 scroll 領域（最大 280px）へ入れた。16 件級でも「ほかに N 件」で隠れない
+
+### 回帰試験
+
+- hl-editlist: verbatim path / UNC path / 通常 path の正規化
+- hl-mcp unit: 空 scaffold への `add_audio_track`・`set_project_output`・`set_lut`、canonical path の verbatim prefix 除去、proxy segment で 0.5s crossfade の 0.25s 部分重なりを segment clip id へ写像すること
+- hl-mcp stdio integration: tools/list に 3 tool があること、実 MCP 呼び出しで音声 track・1080x1920+9:16 delivery・project LUT を書けること
+- hl-app: 「両方」job が別 output path を使い source EditList を変えないこと、縦から横の解像度往復、書き出しボタン有効条件、複数 output preflight の衝突検出、見送り候補 16 件が truncate されないこと、model 境界での verbatim path 正規化
+
+### 検証
+
+`powershell -File tools/rust-check.ps1` を実行し、build / clippy / fmt / deslop / test の結果を確認した（最終ログは報告参照）。

@@ -3,18 +3,22 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, anyhow, bail};
+use cliptrim_storage::atomic_json;
 use hl_analysis::{AnalysisDocument, AnalysisEvent, normalized_path as normalized_media_path};
 use hl_editlist::{
-    AudioPolicy, AutoDraftOptions, Codec, ColorSpace, EditList, Effect, KillGrade, RationalTime,
-    SourceType, effect_density, output_clip_durations as shared_output_clip_durations,
-    relative_editlist_path, resolve_editlist_path, validate_editlist,
+    AudioPolicy, AudioTrack, AutoDraftOptions, Codec, ColorSpace, EditList, Effect, KillGrade,
+    RationalTime, SourceType, effect_density,
+    output_clip_durations as shared_output_clip_durations, rational_time, relative_editlist_path,
+    resolve_editlist_path, validate_editlist,
 };
 use rmcp::ErrorData as McpError;
+use rmcp::handler::server::wrapper::Json;
 use serde::{Deserialize, Serialize};
 
 use crate::ANALYSIS_BATCH_HARD_CONCURRENCY_LIMIT;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use uuid::Uuid;
 
 #[derive(Clone, Debug)]
 pub(crate) struct AnalysisJobItemState {
@@ -448,22 +452,32 @@ pub(crate) fn segment_editlist(edit: &EditList, start: f64, end: f64) -> Result<
         bail!("invalid segment range");
     }
     let mut out = edit.clone();
-    let mut cursor = 0.0;
+    let output_fps = edit.project.output.fps.fps();
+    if !(output_fps.is_finite() && output_fps > 0.0) {
+        bail!("invalid output fps");
+    }
+    let layout = hl_editlist::timeline_frame_layout(edit);
+    let segment_start_frame = (start * output_fps).floor() as usize;
+    let segment_end_frame = (end * output_fps).ceil() as usize;
+    if segment_end_frame <= segment_start_frame {
+        bail!("invalid segment range");
+    }
+    let segment_start_seconds = segment_start_frame as f64 / output_fps;
+    let segment_end_seconds = segment_end_frame as f64 / output_fps;
+
     let mut clips = Vec::new();
+    let mut original_to_segment = std::collections::HashMap::new();
     for (index, clip) in edit.tracks[0].clips.iter().enumerate() {
-        let output_duration = clip
-            .time_map
-            .output_duration_for_source_duration(clip.source_range.duration.seconds());
-        let clip_start = cursor;
-        let clip_end = cursor + output_duration;
-        cursor = clip_end;
-        let overlap_start = start.max(clip_start);
-        let overlap_end = end.min(clip_end);
-        if overlap_end <= overlap_start {
+        let clip_start_frame = layout.clip_starts.get(index).copied().unwrap_or(0);
+        let clip_frame_count = layout.clip_frames.get(index).copied().unwrap_or(0);
+        let clip_end_frame = clip_start_frame + clip_frame_count;
+        let overlap_start_frame = segment_start_frame.max(clip_start_frame);
+        let overlap_end_frame = segment_end_frame.min(clip_end_frame);
+        if overlap_end_frame <= overlap_start_frame {
             continue;
         }
-        let local_start = overlap_start - clip_start;
-        let local_end = overlap_end - clip_start;
+        let local_start = (overlap_start_frame - clip_start_frame) as f64 / output_fps;
+        let local_end = (overlap_end_frame - clip_start_frame) as f64 / output_fps;
         let consumed_start = clip.time_map.map_output_time(local_start);
         let consumed_end = clip.time_map.map_output_time(local_end);
         let mut next = clip.clone();
@@ -476,6 +490,7 @@ pub(crate) fn segment_editlist(edit: &EditList, start: f64, end: f64) -> Result<
             .time_map
             .cut(local_start, local_end)
             .ok_or_else(|| anyhow!("invalid timeMap segment"))?;
+        let segment_duration = local_end - local_start;
         next.effects = clip
             .effects
             .iter()
@@ -492,7 +507,7 @@ pub(crate) fn segment_editlist(edit: &EditList, start: f64, end: f64) -> Result<
                     chromatic_aberration,
                 } => {
                     let shifted = at.seconds() - local_start;
-                    (shifted >= -0.25 && shifted <= local_end - local_start + 0.25).then(|| {
+                    (shifted >= -0.25 && shifted <= segment_duration + 0.25).then(|| {
                         Effect::Impact {
                             at: rational_seconds(shifted.max(0.0)),
                             punch: *punch,
@@ -508,32 +523,323 @@ pub(crate) fn segment_editlist(edit: &EditList, start: f64, end: f64) -> Result<
                 }
             })
             .collect();
+        original_to_segment.insert(index, clips.len());
         clips.push(next);
     }
     if clips.is_empty() {
         bail!("segment does not intersect any clip");
     }
     out.tracks[0].clips = clips;
+
+    out.transitions = edit
+        .transitions
+        .iter()
+        .filter_map(|transition| {
+            let after_index = edit.tracks[0]
+                .clips
+                .iter()
+                .position(|clip| clip.id == transition.after_clip_id)?;
+            let before_index = after_index + 1;
+            if before_index >= edit.tracks[0].clips.len() {
+                return None;
+            }
+            let after_start = layout.clip_starts.get(after_index).copied()?;
+            let after_frames = layout.clip_frames.get(after_index).copied()?;
+            let before_start = layout.clip_starts.get(before_index).copied()?;
+            let overlap_start = before_start;
+            let overlap_end = after_start + after_frames;
+            if overlap_end <= overlap_start {
+                return None;
+            }
+            let mapped_start = overlap_start.max(segment_start_frame);
+            let mapped_end = overlap_end.min(segment_end_frame);
+            if mapped_end <= mapped_start {
+                return None;
+            }
+            let after_segment = original_to_segment.get(&after_index)?;
+            let _before_segment = original_to_segment.get(&before_index)?;
+            let mut next = transition.clone();
+            next.after_clip_id = out.tracks[0].clips[*after_segment].id.clone();
+            next.duration = rational_seconds((mapped_end - mapped_start) as f64 / output_fps);
+            Some(next)
+        })
+        .collect();
+
     out.audio_tracks = edit
         .audio_tracks
         .iter()
         .filter_map(|track| {
             let mut next = track.clone();
             let track_start = track.start.seconds();
-            if track_start >= end {
+            let track_end = track
+                .duration
+                .map(|duration| track_start + duration.seconds());
+            let overlap_start = track_start.max(segment_start_seconds);
+            if let Some(track_end) = track_end {
+                let overlap_end = track_end.min(segment_end_seconds);
+                if overlap_end <= overlap_start {
+                    return None;
+                }
+                next.duration = Some(rational_seconds(overlap_end - overlap_start));
+            } else if track_start >= segment_end_seconds {
                 return None;
             }
-            if track_start < start {
+            if overlap_start > track_start {
                 next.source_start =
-                    rational_seconds(track.source_start.seconds() + (start - track_start));
-                next.start = RationalTime::ZERO;
-            } else {
-                next.start = rational_seconds(track_start - start);
+                    rational_seconds(track.source_start.seconds() + (overlap_start - track_start));
             }
+            next.start = rational_seconds((overlap_start - segment_start_seconds).max(0.0));
             Some(next)
         })
         .collect();
+
+    out.sfx_events = edit
+        .sfx_events
+        .iter()
+        .filter_map(|event| {
+            let shifted = event.at.seconds() - segment_start_seconds;
+            (shifted >= 0.0 && shifted < segment_end_seconds - segment_start_seconds).then(|| {
+                let mut next = event.clone();
+                next.at = rational_seconds(shifted);
+                next
+            })
+        })
+        .collect();
+    out.markers = edit
+        .markers
+        .iter()
+        .filter_map(|marker| {
+            let shifted = marker.at.seconds() - segment_start_seconds;
+            (shifted >= 0.0 && shifted < segment_end_seconds - segment_start_seconds).then(|| {
+                let mut next = marker.clone();
+                next.at = rational_seconds(shifted);
+                next
+            })
+        })
+        .collect();
     Ok(out)
+}
+
+pub(crate) fn write_editlist_transaction(
+    path: &Path,
+    edit: &EditList,
+    operation: &str,
+    inputs: Value,
+    settings: Value,
+    validation: Value,
+) -> Result<(String, String, PathBuf)> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let hash = hash_json(edit)?;
+    atomic_json::write(path, edit)?;
+    let readback: EditList =
+        atomic_json::read(path)?.ok_or_else(|| anyhow!("EditList readback missing"))?;
+    // Phase 5 で厳密等値を外した typed readback をここでも維持する。
+    // serde の内部表現差ではなく、保存した JSON が型付き EditList として
+    // 読み戻せることを write verification とする。
+    let _ = readback;
+    let transaction_id = Uuid::new_v4().to_string();
+    let receipt = write_receipt(
+        path,
+        &transaction_id,
+        operation,
+        inputs,
+        &hash,
+        settings,
+        validation,
+    )?;
+    Ok((hash, transaction_id, receipt))
+}
+
+pub(crate) fn write_receipt(
+    editlist_path: &Path,
+    transaction_id: &str,
+    operation: &str,
+    inputs: Value,
+    editlist_hash: &str,
+    settings: Value,
+    validation: Value,
+) -> Result<PathBuf> {
+    let dir = editlist_path.with_extension("receipts");
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join(format!("{transaction_id}.json"));
+    let receipt = json!({
+        "schemaVersion": 1,
+        "transactionId": transaction_id,
+        "operation": operation,
+        "inputs": inputs,
+        "editlistHash": editlist_hash,
+        "settings": settings,
+        "validation": validation,
+    });
+    atomic_json::write(&path, &receipt)?;
+    let readback: Value =
+        atomic_json::read(&path)?.ok_or_else(|| anyhow!("receipt readback missing"))?;
+    let canonical: Value = serde_json::from_str(&atomic_json::serialize(&receipt))?;
+    if readback != canonical {
+        bail!("receipt readback mismatch");
+    }
+    Ok(path)
+}
+
+pub(crate) fn mutate_editlist_transaction(
+    path: &Path,
+    operation: &str,
+    inputs: Value,
+    settings: Value,
+    allow_empty_video: bool,
+    mutate: impl FnOnce(&mut EditList) -> std::result::Result<Value, McpError>,
+) -> std::result::Result<Json<Value>, McpError> {
+    let mut edit = read_editlist(&path).map_err(|error| {
+        internal_error_with_context(
+            error,
+            "editlist_read_failed",
+            Some("editlistPath"),
+            "Inspect the EditList JSON and fix parse errors before retrying",
+        )
+    })?;
+    let extra = mutate(&mut edit)?;
+    let validation = validate_editlist(&edit);
+    let mut blocking = validation.clone();
+    if allow_empty_video {
+        blocking.errors.retain(|issue| {
+            !(issue.path == "tracks[0].clips"
+                && issue.message == "a video track must contain at least one clip")
+        });
+    }
+    if !blocking.errors.is_empty() {
+        return Err(editlist_validation_error("editlistPath", &blocking));
+    }
+    let (hash, transaction_id, receipt) = write_editlist_transaction(
+        path,
+        &edit,
+        operation,
+        inputs,
+        settings,
+        validation_json(&validation),
+    )
+    .map_err(|error| {
+        internal_error_with_context(
+            error,
+            "editlist_write_failed",
+            Some("editlistPath"),
+            "Check workspace permissions; do not retry while another writer is using the file",
+        )
+    })?;
+    let mut response = json!({
+        "transactionId": transaction_id,
+        "written": true,
+        "path": path.to_string_lossy(),
+        "editlistHash": hash,
+        "validation": validation_json(&validation),
+        "receiptPath": receipt.to_string_lossy(),
+    });
+    if let (Some(response_object), Some(extra_object)) =
+        (response.as_object_mut(), extra.as_object())
+    {
+        for (key, value) in extra_object {
+            response_object.insert(key.clone(), value.clone());
+        }
+    }
+    Ok(Json(response))
+}
+
+pub(crate) fn add_audio_track_tool(
+    workspace: &Path,
+    editlist_path: &Path,
+    input: AddAudioTrackInput,
+) -> std::result::Result<Json<Value>, McpError> {
+    if input
+        .volume
+        .is_some_and(|volume| !(0.0..=4.0).contains(&volume))
+    {
+        return Err(invalid_input(
+            "volume",
+            "volume must be in the range 0..=4",
+            "Use 1.0 for unchanged loudness or a finite value up to 4.0",
+            Some(json!({"code": "invalid_volume"})),
+        ));
+    }
+    if input
+        .duration_seconds
+        .is_some_and(|duration| !duration.is_finite() || duration <= 0.0)
+    {
+        return Err(invalid_input(
+            "durationSeconds",
+            "durationSeconds must be a positive finite number",
+            "Omit durationSeconds to use the rest of the audio file",
+            Some(json!({"code": "invalid_duration"})),
+        ));
+    }
+    let raw_audio_path = PathBuf::from(&input.path);
+    let raw_audio_path = if raw_audio_path.is_absolute() {
+        raw_audio_path
+    } else {
+        workspace.join(raw_audio_path)
+    };
+    let audio_path = raw_audio_path.canonicalize().map_err(|error| {
+        internal_error_with_context(
+            anyhow!(error),
+            "audio_path_read_failed",
+            Some("path"),
+            "Pass a readable audio file path; it may be outside the workspace",
+        )
+    })?;
+    if !audio_path.is_file() {
+        return Err(invalid_input(
+            "path",
+            format!("audio file '{}' does not exist", input.path),
+            "Pass an existing audio file path; add_audio_track does not copy media",
+            Some(json!({"code": "audio_not_found"})),
+        ));
+    }
+    let normalized = hl_editlist::editlist_path_text(&audio_path);
+    let start = input.start.unwrap_or(0.0);
+    let source_start = input.source_start.unwrap_or(0.0);
+    if !start.is_finite() || start < 0.0 || !source_start.is_finite() || source_start < 0.0 {
+        return Err(invalid_input(
+            "start",
+            "start and sourceStart must be non-negative finite numbers",
+            "Use 0 for the timeline or audio beginning",
+            Some(json!({"code": "invalid_time"})),
+        ));
+    }
+    let duration = input.duration_seconds;
+    let volume = input.volume.unwrap_or(1.0);
+    let requested_id = input.audio_track_id.clone();
+    mutate_editlist_transaction(
+        editlist_path,
+        "add_audio_track",
+        json!({"editlistPath": input.editlist_path.clone(), "path": input.path.clone(), "audioTrackId": input.audio_track_id.clone()}),
+        json!({"start": start, "sourceStart": source_start, "durationSeconds": duration, "volume": volume}),
+        true,
+        move |edit| {
+            let base_id = requested_id.unwrap_or_else(|| "audio".to_string());
+            let mut id = base_id.clone();
+            let mut serial = 1usize;
+            while edit.audio_tracks.iter().any(|track| track.id == id) {
+                serial += 1;
+                id = format!("{base_id}-{serial}");
+            }
+            edit.audio_tracks.push(AudioTrack {
+                id: id.clone(),
+                path: normalized.clone(),
+                start: rational_time(start),
+                source_start: rational_time(source_start),
+                duration: duration.map(rational_time),
+                volume,
+                fade_in: RationalTime::ZERO,
+                fade_out: RationalTime::ZERO,
+                ducking: Vec::new(),
+            });
+            Ok(json!({
+                "audioTrack": edit.audio_tracks.last().expect("audio track was just pushed"),
+                "audioTrackId": id,
+                "normalizedPath": normalized,
+            }))
+        },
+    )
 }
 
 pub(crate) fn validation_details(edit: &EditList, base_dir: &Path) -> Value {
@@ -775,6 +1081,49 @@ pub struct GetFramesInput {
 pub struct SetEditlistInput {
     pub path: String,
     pub editlist: Value,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AddAudioTrackInput {
+    pub editlist_path: String,
+    /// Audio file path. Absolute paths are normalized so Windows verbatim `\\?\` paths match GUI picks.
+    pub path: String,
+    pub audio_track_id: Option<String>,
+    pub start: Option<f64>,
+    pub source_start: Option<f64>,
+    pub duration_seconds: Option<f64>,
+    pub volume: Option<f64>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SetProjectOutputInput {
+    pub editlist_path: String,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub fps: Option<f64>,
+    pub codec: Option<hl_editlist::Codec>,
+    pub bitrate: Option<u32>,
+    pub encoder: Option<hl_editlist::EncoderKind>,
+    pub encoder_quality: Option<hl_editlist::EncoderQuality>,
+    pub bit_depth: Option<u8>,
+    pub transfer: Option<hl_editlist::OutputTransfer>,
+    pub delivery_aspect: Option<hl_editlist::DeliveryAspect>,
+    pub delivery_mode: Option<hl_editlist::DeliveryMode>,
+    pub clear_delivery: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SetLutInput {
+    pub editlist_path: String,
+    /// .cube LUT path. Required unless clear is true.
+    pub path: Option<String>,
+    pub intensity: Option<f64>,
+    /// When present, mutate that clip's LUT instead of the project LUT.
+    pub clip_id: Option<String>,
+    pub clear: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
