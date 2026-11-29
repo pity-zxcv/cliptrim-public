@@ -1197,6 +1197,8 @@ mod tests {
             }],
             markers: Vec::new(),
             audio_tracks: Vec::new(),
+            transitions: Vec::new(),
+            sfx_events: Vec::new(),
             delivery: None,
             smart_render: None,
         }
