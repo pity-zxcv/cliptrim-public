@@ -14,7 +14,7 @@ impl HlAppView {
         edit_json: String,
         start_time: f64,
         loop_range: Option<(f64, f64)>,
-        audition: Option<(String, f64)>,
+        audition: Option<PlaybackAudition>,
     ) -> u64 {
         self.playback_generation += 1;
         let generation = self.playback_generation;
@@ -37,6 +37,7 @@ impl HlAppView {
         self.playback_fps = 0.0;
         self.playback_skipped_frames = 0;
         self.playback_audition = audition;
+        self.playback_output_position = None;
         self.playback_ring = Arc::new(PlaybackFrameRing::new());
         self.playback_ring_generation = generation;
         reset_present_sync_log();
@@ -66,6 +67,7 @@ impl HlAppView {
         self.playback_generation += 1;
         self.playback_started_at = None;
         self.playback_audition = None;
+        self.playback_output_position = None;
         if let Some(state) = &mut self.auto_draft {
             state.cancel_preview();
         }

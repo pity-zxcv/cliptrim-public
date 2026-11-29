@@ -140,8 +140,8 @@ struct AutoDraftUiState {
 }
 
 impl AutoDraftUiState {
-    fn plan(&self) -> &AutoDraftPlan {
-        &self.plan
+    fn plan(&self) -> AutoDraftPlan {
+        self.plan.clone()
     }
 
     fn is_previewing(&self) -> bool {
@@ -334,6 +334,7 @@ struct KillCandidateRow {
     source_index: usize,
     source_key: String,
     source_time: f64,
+    identity_time: f64,
     kind: String,
     confidence: f64,
     sort_weight: f64,
@@ -343,6 +344,8 @@ struct KillCandidateRow {
     output_time: Option<f64>,
     status: KillReviewStatus,
     manual: bool,
+    evidence_path: Option<String>,
+    contact_strip_path: Option<String>,
 }
 
 enum WorkEvent {
@@ -488,6 +491,30 @@ struct PendingExport {
     preflight: ExportPreflight,
 }
 
+#[derive(Clone, Debug)]
+pub struct PlaybackAudition {
+    pub source_key: String,
+    pub source_time: f64,
+    pub output_start: f64,
+    pub output_end: f64,
+    pub source_start: f64,
+    pub source_end: f64,
+}
+
+impl PlaybackAudition {
+    pub fn source_time_at_output(&self, output_time: f64) -> Option<f64> {
+        if self.source_end - self.source_start < 0.001 {
+            return None;
+        }
+        if !(self.output_start..=self.output_end).contains(&output_time) {
+            return None;
+        }
+        let source = self.source_start + (output_time - self.output_start);
+        (source <= self.source_end + 0.001)
+            .then(|| source.clamp(self.source_start, self.source_end))
+    }
+}
+
 pub struct HlAppView {
     model: EditorModel,
     pal: Palette,
@@ -535,7 +562,8 @@ pub struct HlAppView {
     playback_prefetch: bool,
     playback_fps: f64,
     playback_skipped_frames: usize,
-    playback_audition: Option<(String, f64)>,
+    playback_audition: Option<PlaybackAudition>,
+    playback_output_position: Option<f64>,
     playback_ring: Arc<PlaybackFrameRing>,
     scanout_sync: ScanoutSyncDispatcher,
     window_hwnd: Option<isize>,

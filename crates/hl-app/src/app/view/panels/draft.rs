@@ -10,7 +10,7 @@ impl HlAppView {
         let can_generate = self.auto_draft_available();
         let snapshot = self.auto_draft.as_ref().map(|state| {
             (
-                state.plan().clone(),
+                state.plan(),
                 state.previewed_for(self.project_generation, self.model.revision()),
                 state.is_previewing(),
                 state.excluded_cluster_keys.clone(),

@@ -1,5 +1,5 @@
 use super::{
-    AutoDraftUiState, ExportJobOutcome, ExportJobPlan, export_outcome_summary,
+    AutoDraftUiState, ExportJobOutcome, ExportJobPlan, PlaybackAudition, export_outcome_summary,
     failed_export_retry_jobs,
 };
 use crate::model::EditorModel;
@@ -149,4 +149,32 @@ fn export_outcome_summary_reports_failure_when_nothing_succeeded() {
     }]);
     assert!(summary.starts_with("書き出し失敗"));
     assert!(summary.contains("16:9"));
+}
+
+#[test]
+fn source_audition_maps_output_position_back_to_source_time() {
+    let audition = PlaybackAudition {
+        source_key: "source".into(),
+        source_time: 0.0,
+        output_start: 12.0,
+        output_end: 42.0,
+        source_start: 0.0,
+        source_end: 30.0,
+    };
+    assert_eq!(audition.source_time_at_output(12.0), Some(0.0));
+    assert_eq!(audition.source_time_at_output(24.5), Some(12.5));
+    assert_eq!(audition.source_time_at_output(43.0), None);
+}
+
+#[test]
+fn placed_candidate_audition_does_not_claim_linear_source_mapping() {
+    let audition = PlaybackAudition {
+        source_key: "source".into(),
+        source_time: 10.0,
+        output_start: 4.0,
+        output_end: 8.0,
+        source_start: 10.0,
+        source_end: 10.0,
+    };
+    assert_eq!(audition.source_time_at_output(6.0), None);
 }

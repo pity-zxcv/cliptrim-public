@@ -1,5 +1,6 @@
 use crate::app::analysis::{KillCandidateRowLike, kill_row_label, needs_review_lane};
 use crate::app::*;
+use gpui_kit::prelude::FluentBuilder;
 
 impl HlAppView {
     pub(in crate::app) fn render_analysis_panel(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -69,6 +70,27 @@ impl HlAppView {
                 .child(source_status)
                 .into_any_element(),
         );
+
+        let label_counts =
+            hl_analysis::count_label_candidates(&media_analysis::default_cache_dir());
+        if label_counts.events > 0 {
+            status_lines.push(
+                div()
+                    .id("label-counts")
+                    .text_size(theme::T12)
+                    .text_color(p.label_3)
+                    .accessibility_id("hl.label-counts")
+                    .child(format!(
+                        "正解候補 {} 件・採用 {}・却下 {}・手動 {}・修正 {}",
+                        label_counts.events,
+                        label_counts.confirmed,
+                        label_counts.rejected,
+                        label_counts.manual,
+                        label_counts.corrected
+                    ))
+                    .into_any_element(),
+            );
+        }
 
         rows.sort_by(|a, b| {
             b.sort_weight
@@ -153,6 +175,12 @@ impl HlAppView {
                 row.status.label(),
                 output
             );
+            let evidence_image = row
+                .contact_strip_path
+                .clone()
+                .or_else(|| row.evidence_path.clone())
+                .filter(|path| Path::new(path).is_file())
+                .map(PathBuf::from);
             row_elements.push(
                 div()
                     .id(format!("kill-row-{row_key}"))
@@ -164,7 +192,7 @@ impl HlAppView {
                     .aria_size_of_set(visible_count)
                     .focusable()
                     .tab_stop(true)
-                    .h(px(28.))
+                    .h(px(36.))
                     .px(px(8.))
                     .rounded(theme::R8)
                     .flex()
@@ -186,6 +214,16 @@ impl HlAppView {
                         }
                         cx.notify();
                     }))
+                    .when_some(evidence_image, |row, image| {
+                        row.child(
+                            div()
+                                .w(px(92.))
+                                .h(px(28.))
+                                .rounded(theme::R8)
+                                .overflow_hidden()
+                                .child(img(image).size_full().object_fit(ObjectFit::Cover)),
+                        )
+                    })
                     .child(
                         div()
                             .font_family(theme::MONO)
@@ -265,17 +303,32 @@ impl HlAppView {
                             .font_weight(theme::W500)
                             .child("解析"),
                     )
-                    .child(self.button(
-                        "analysis-run",
-                        "解析",
-                        false,
-                        true,
-                        cx,
-                        |this, _, cx| {
-                            this.analyze_current_source();
-                            cx.notify();
-                        },
-                    )),
+                    .child(
+                        h_flex()
+                            .gap(px(4.))
+                            .child(self.button(
+                                "source-audition",
+                                "素材試聴",
+                                false,
+                                source_index.is_some(),
+                                cx,
+                                |this, _, cx| {
+                                    this.start_source_audition();
+                                    cx.notify();
+                                },
+                            ))
+                            .child(self.button(
+                                "analysis-run",
+                                "解析",
+                                false,
+                                true,
+                                cx,
+                                |this, _, cx| {
+                                    this.analyze_current_source();
+                                    cx.notify();
+                                },
+                            )),
+                    ),
             )
             .children(status_lines)
             .child(self.render_auto_draft_section(cx))
@@ -363,6 +416,28 @@ impl HlAppView {
                         cx,
                         |this, _, cx| {
                             this.set_selected_kill_status(KillReviewStatus::Rejected);
+                            cx.notify();
+                        },
+                    ))
+                    .child(self.mini_button(
+                        "kill-time-minus",
+                        "-1f",
+                        has_kill,
+                        cx,
+                        |this, _, cx| {
+                            let delta = -1.0 / this.model.output_fps();
+                            this.correct_selected_kill_time(delta);
+                            cx.notify();
+                        },
+                    ))
+                    .child(self.mini_button(
+                        "kill-time-plus",
+                        "+1f",
+                        has_kill,
+                        cx,
+                        |this, _, cx| {
+                            let delta = 1.0 / this.model.output_fps();
+                            this.correct_selected_kill_time(delta);
                             cx.notify();
                         },
                     )),
@@ -523,7 +598,7 @@ impl HlAppView {
                     .role(Role::List)
                     .accessibility_id("hl.kill-candidate-list")
                     .aria_label("キル候補")
-                    .h(px(176.))
+                    .h(px(208.))
                     .overflow_y_scroll()
                     .track_scroll(&self.kill_scroll)
                     .child(v_flex().gap(px(4.)).children(row_elements)),

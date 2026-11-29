@@ -4,7 +4,11 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, anyhow, bail};
 use cliptrim_storage::atomic_json;
-use hl_analysis::{AnalysisDocument, AnalysisEvent, normalized_path as normalized_media_path};
+use hl_analysis::{
+    AnalysisDocument, AnalysisEvent, AnalyzeOptions, cache_file_path,
+    cache_key as shared_cache_key, default_cache_dir, load_kill_review,
+    normalized_path as normalized_media_path,
+};
 use hl_editlist::{
     AudioPolicy, AudioTrack, AutoDraftOptions, Codec, ColorSpace, EditList, Effect, KillGrade,
     RationalTime, SourceType, effect_density,
@@ -329,6 +333,65 @@ pub(crate) fn media_path_matches(
     let candidate = canonical_or_lexical(&resolve_editlist_path(editlist_base, raw));
     let wanted = canonical_or_lexical(analysis_media_path);
     normalized_media_path(&candidate) == normalized_media_path(&wanted)
+}
+
+pub(crate) fn shared_cache_path_for_analysis(
+    analysis_path: &Path,
+    document: &AnalysisDocument,
+) -> Option<PathBuf> {
+    let metadata_path = analysis_cache_metadata_path(analysis_path);
+    if let Ok(Some(metadata)) = atomic_json::read::<Value>(&metadata_path) {
+        if let Some(path) = metadata
+            .get("sharedCachePath")
+            .and_then(Value::as_str)
+            .filter(|path| !path.trim().is_empty())
+        {
+            return Some(PathBuf::from(path));
+        }
+        let options_value = metadata.get("options").cloned().unwrap_or(Value::Null);
+        let defaults = AnalyzeOptions::highlight_video();
+        let options = AnalyzeOptions {
+            sample_fps: options_value
+                .get("sampleFps")
+                .and_then(Value::as_f64)
+                .unwrap_or(defaults.sample_fps),
+            max_duration_seconds: options_value
+                .get("maxDurationSeconds")
+                .and_then(Value::as_f64)
+                .or(defaults.max_duration_seconds),
+            sample_width: options_value
+                .get("sampleWidth")
+                .and_then(Value::as_u64)
+                .map(|value| value as u32)
+                .unwrap_or(defaults.sample_width),
+            evidence_dir: None,
+            source_type: metadata
+                .get("sourceType")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .or(defaults.source_type),
+            killfeed_mode: defaults.killfeed_mode,
+        };
+        let media = PathBuf::from(&document.media.path);
+        if let Ok(key) = shared_cache_key(&media, &options) {
+            let path = cache_file_path(&default_cache_dir(), &key);
+            if path.exists() {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn review_for_analysis(
+    analysis_path: &Path,
+    document: &AnalysisDocument,
+) -> (Option<PathBuf>, hl_analysis::KillReviewStore) {
+    let Some(cache_path) = shared_cache_path_for_analysis(analysis_path, document) else {
+        return (None, hl_analysis::KillReviewStore::default());
+    };
+    let store = load_kill_review(&cache_path);
+    (Some(cache_path), store)
 }
 
 pub(crate) fn analysis_ref_for_editlist(editlist_path: &Path, analysis_path: &Path) -> String {
@@ -1200,6 +1263,35 @@ pub struct GetRenderedFramesInput {
 #[serde(rename_all = "camelCase")]
 pub struct ListStylesInput {
     pub style_path: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct GetKillReviewInput {
+    pub analysis_path: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SetKillReviewStatusInput {
+    pub analysis_path: String,
+    /// 検出/追加時の同一性時刻。correctedTime がある場合でも元の時刻を渡す。
+    pub time: f64,
+    pub kind: String,
+    #[serde(default)]
+    pub manual: bool,
+    pub status: Option<String>,
+    /// 人が確認した補正時刻。候補そのものの同一性は time に残る。
+    pub corrected_time: Option<f64>,
+    #[serde(default)]
+    pub confidence: f64,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AddManualKillInput {
+    pub analysis_path: String,
+    pub time: f64,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]

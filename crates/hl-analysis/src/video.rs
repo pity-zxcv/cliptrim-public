@@ -542,6 +542,85 @@ fn write_evidence_frame(
     Ok(path.to_string_lossy().to_string())
 }
 
+pub(crate) fn write_evidence_contact_strip(
+    dir: &Path,
+    prefix: &str,
+    samples: &[TimedRgbFrame],
+    event_time: f64,
+    killfeed: bool,
+) -> Result<String> {
+    if samples.is_empty() {
+        bail!("contact strip needs samples");
+    }
+    let mut nearest = samples
+        .iter()
+        .enumerate()
+        .map(|(index, sample)| (index, (sample.time - event_time).abs()))
+        .collect::<Vec<_>>();
+    nearest.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
+    let mut chosen = nearest
+        .into_iter()
+        .filter(|(_, distance)| *distance <= 0.75)
+        .take(5)
+        .map(|(index, _)| index)
+        .collect::<Vec<_>>();
+    if chosen.is_empty() {
+        chosen.push(
+            samples
+                .iter()
+                .enumerate()
+                .min_by(|(_, a), (_, b)| {
+                    (a.time - event_time)
+                        .abs()
+                        .total_cmp(&(b.time - event_time).abs())
+                })
+                .map(|(index, _)| index)
+                .unwrap_or(0),
+        );
+    }
+    chosen.sort_unstable();
+    let frames = chosen
+        .iter()
+        .map(|index| samples[*index].evidence_image(killfeed))
+        .collect::<Vec<_>>();
+    let width = frames
+        .iter()
+        .map(|frame| frame.width as usize)
+        .sum::<usize>();
+    let height = frames
+        .iter()
+        .map(|frame| frame.height as usize)
+        .max()
+        .unwrap_or(1);
+    if width == 0 || height == 0 || width.checked_mul(height).is_none() {
+        bail!("contact strip dimensions overflow");
+    }
+    let mut rgb = vec![0_u8; width * height * 3];
+    let mut x_offset = 0usize;
+    for frame in frames {
+        for y in 0..frame.height as usize {
+            let dst = (y * width + x_offset) * 3;
+            let src = y * frame.width as usize * 3;
+            rgb[dst..dst + frame.width as usize * 3]
+                .copy_from_slice(&frame.rgb[src..src + frame.width as usize * 3]);
+        }
+        x_offset += frame.width as usize;
+    }
+    std::fs::create_dir_all(dir)
+        .with_context(|| format!("create evidence dir {}", dir.display()))?;
+    let filename = format!("{prefix}-strip-{event_time:.3}.png").replace([':', '\\', '/'], "-");
+    let path = dir.join(filename);
+    write_rgb_png(
+        &RgbFrame {
+            width: width as u32,
+            height: height as u32,
+            rgb,
+        },
+        &path,
+    )?;
+    Ok(path.to_string_lossy().to_string())
+}
+
 pub fn analyze_video_samples(
     samples: &[TimedRgbFrame],
     sample_fps: f64,
@@ -643,6 +722,12 @@ pub fn analyze_video_samples(
                 "killfeed"
             };
             event.evidence_frame_path = Some(write_evidence_frame(dir, prefix, sample, true)?);
+            if let Ok(strip) = write_evidence_contact_strip(dir, prefix, samples, event.time, true)
+            {
+                event
+                    .details
+                    .insert("contactStripPath".into(), strip.into());
+            }
         }
     }
     events.extend(killfeed_events);
@@ -785,5 +870,37 @@ mod tests {
         let targets = [10, 20, 59].into_iter().collect::<BTreeSet<_>>();
         let groups = group_target_indices(&targets, 40);
         assert_eq!(groups, vec![vec![10, 20, 59]]);
+    }
+
+    #[test]
+    fn evidence_contact_strip_joins_nearby_killfeed_crops() {
+        let dir = std::env::temp_dir().join(format!("hl-strip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let samples = [9.5, 9.75, 10.0, 10.25, 10.5]
+            .into_iter()
+            .enumerate()
+            .map(|(index, time)| TimedRgbFrame {
+                time,
+                frame_index: index,
+                frame: RgbFrame {
+                    width: 8,
+                    height: 4,
+                    rgb: vec![index as u8; 8 * 4 * 3],
+                },
+                killfeed_roi: Some(RgbFrame {
+                    width: 3,
+                    height: 2,
+                    rgb: vec![255 - index as u8; 3 * 2 * 3],
+                }),
+            })
+            .collect::<Vec<_>>();
+        let path_text =
+            write_evidence_contact_strip(&dir, "ownkill", &samples, 10.0, true).unwrap();
+        let bytes = std::fs::read(&path_text).unwrap();
+        assert_eq!(&bytes[1..4], b"PNG");
+        let width = u32::from_be_bytes(bytes[16..20].try_into().unwrap());
+        let height = u32::from_be_bytes(bytes[20..24].try_into().unwrap());
+        assert_eq!((width, height), (15, 2));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

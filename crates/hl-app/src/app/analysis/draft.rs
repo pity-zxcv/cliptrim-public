@@ -35,7 +35,11 @@ impl HlAppView {
                         )),
                         time: row.source_time,
                         kind: row.kind,
-                        confidence: row.confidence,
+                        confidence: if row.status == KillReviewStatus::Confirmed {
+                            row.confidence.max(1.0)
+                        } else {
+                            row.confidence
+                        },
                         own_kill: row.own,
                         manual: row.manual,
                         rejected: row.status == KillReviewStatus::Rejected,

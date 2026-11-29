@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use hl_analysis::{AnalysisDocument, AnalyzeOptions};
 
 use crate::kill_review::KillReviewStore;
@@ -57,84 +57,15 @@ pub fn analyze_cached_with_progress(
 /// 候補の確認状態だけを持つ小さな利用者メタ。解析本文を書き換えず、
 /// キャッシュ実体キーごとの sidecar として置く。
 pub fn review_meta_path(cache_path: &Path) -> PathBuf {
-    let stem = cache_path
-        .file_stem()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "analysis".to_string());
-    cache_path.with_file_name(format!("{stem}.user.json"))
+    hl_analysis::review_meta_path(cache_path)
 }
 
 pub fn load_kill_review(cache_path: &Path) -> KillReviewStore {
-    if cache_path.as_os_str().is_empty() {
-        return KillReviewStore::default();
-    }
-    let path = review_meta_path(cache_path);
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default()
-}
-
-#[cfg(windows)]
-fn wide_path(path: &Path) -> Vec<u16> {
-    use std::os::windows::ffi::OsStrExt;
-
-    path.as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect()
-}
-
-#[cfg(windows)]
-fn replace_file_overwrite(source: &Path, destination: &Path) -> std::io::Result<()> {
-    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
-
-    const MOVEFILE_REPLACE_EXISTING: u32 = 0x0000_0001;
-    const MOVEFILE_COPY_ALLOWED: u32 = 0x0000_0002;
-    let source = wide_path(source);
-    let destination = wide_path(destination);
-    let ok = unsafe {
-        MoveFileExW(
-            source.as_ptr(),
-            destination.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED,
-        )
-    };
-    if ok == 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-#[cfg(not(windows))]
-fn replace_file_overwrite(source: &Path, destination: &Path) -> std::io::Result<()> {
-    let _ = std::fs::remove_file(destination);
-    std::fs::rename(source, destination)
+    hl_analysis::load_kill_review(cache_path)
 }
 
 pub fn save_kill_review(cache_path: &Path, store: &KillReviewStore) -> Result<()> {
-    let path = review_meta_path(cache_path);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("候補メタを作れません: {}", parent.display()))?;
-    }
-    let json = serde_json::to_string_pretty(store)?;
-    let tmp = path.with_file_name(format!(
-        "{}.{}.tmp",
-        path.file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "analysis.user.json".into()),
-        uuid::Uuid::new_v4()
-    ));
-    std::fs::write(&tmp, json)
-        .with_context(|| format!("候補メタを書けません: {}", tmp.display()))?;
-    replace_file_overwrite(&tmp, &path).with_context(|| {
-        format!(
-            "候補メタを置けません: {} -> {}",
-            tmp.display(),
-            path.display()
-        )
-    })
+    hl_analysis::save_kill_review(cache_path, store)
 }
 
 pub fn is_kill_event(kind: &str) -> bool {
