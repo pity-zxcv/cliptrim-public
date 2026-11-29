@@ -107,6 +107,7 @@ impl AmfComponentIo for FfiAmfComponent {
 
 struct FfiAmfInputContext {
     context: AMFContext,
+    idr_period_frames: i64,
 }
 
 impl AmfInputContext<ID3D11Texture2D> for FfiAmfInputContext {
@@ -124,6 +125,23 @@ impl AmfInputContext<ID3D11Texture2D> for FfiAmfInputContext {
             .context("wrap NV12 texture as AMFSurface")?;
         surface.set_pts(pts);
         surface.set_duration(duration);
+        if duration > 0 && pts % (duration * self.idr_period_frames.max(1)) == 0 {
+            // FFmpeg's AMF path pairs forced IDRs with sequence headers. Some
+            // AMD drivers otherwise emit a non-random-access I slice despite
+            // accepting ForcePictureType.
+            surface
+                .set_property(AMF_VIDEO_ENCODER_INSERT_SPS, true)
+                .context("force AMF IDR SPS insertion")?;
+            surface
+                .set_property(AMF_VIDEO_ENCODER_INSERT_PPS, true)
+                .context("force AMF IDR PPS insertion")?;
+            surface
+                .set_property(
+                    AMF_VIDEO_ENCODER_FORCE_PICTURE_TYPE,
+                    AMFVideoEncoderPictureType::Idr as i64,
+                )
+                .context("force AMF IDR picture type")?;
+        }
         Ok(FfiInputSurface { inner: surface })
     }
 
@@ -272,6 +290,9 @@ impl AmfH264Encoder {
                 settings.height as i32,
             )
             .context("AMF encoder Init")?;
+        // Keep automatic insertion disabled after Init as well. Usage/Init can
+        // restore the million-frame default; forcing is done per input surface.
+        set_i64(&component, AMF_VIDEO_ENCODER_IDR_PERIOD, 0)?;
 
         let mut readback = BTreeMap::new();
         for (key, name) in [
@@ -327,7 +348,12 @@ impl AmfH264Encoder {
             ..AmfEncoderStats::default()
         };
         let core: ProductionAmfCore = AmfEncoderCore::from_parts(
-            FfiAmfInputContext { context },
+            FfiAmfInputContext {
+                context,
+                idr_period_frames: ((settings.fps_num as f64 / settings.fps_den as f64) * 2.0)
+                    .round()
+                    .max(1.0) as i64,
+            },
             FfiAmfComponent { component },
             Mp4OutputWriter { muxer },
             path.to_path_buf(),
@@ -783,11 +809,12 @@ fn configure(component: &AMFComponent, settings: &AmfEncoderSettings) -> Result<
     }
     set_bool(component, AMF_VIDEO_ENCODER_MOTION_HALF_PIXEL, true)?;
     set_bool(component, AMF_VIDEO_ENCODER_MOTION_QUARTERPIXEL, true)?;
-    // MF's AMD H.264 output in the Phase 0/4 baseline contains only the
-    // initial keyframe in a 60 second export. Use a period far beyond the
-    // benchmark length so both encoders are compared at the same effective
-    // GOP instead of giving AMF a different four-second GOP.
-    set_i64(component, AMF_VIDEO_ENCODER_IDR_PERIOD, 1_000_000)?;
+    // Disable automatic IDR insertion. AMF documents ForcePictureType as the
+    // per-input-surface escape hatch and requires IDRPeriod=0 for it; the
+    // two-second cadence is therefore driven explicitly when each surface is
+    // wrapped below. Merely setting IDRPeriod is unreliable because Usage and
+    // Init can overwrite it.
+    set_i64(component, AMF_VIDEO_ENCODER_IDR_PERIOD, 0)?;
     set_i64(component, AMF_VIDEO_ENCODER_SLICES_PER_FRAME, 1)?;
     set_i64(
         component,

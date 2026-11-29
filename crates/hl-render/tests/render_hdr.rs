@@ -9,6 +9,7 @@ use hl_editlist::{
     Track, TrackKind,
 };
 use hl_render::input::VideoInput;
+use hl_render::preview_playback::{PlaybackPreviewQuality, TimelinePreviewRenderer};
 use hl_render::render::{RenderOptions, render_editlist};
 use hl_render::synthetic::write_synthetic_video;
 
@@ -162,6 +163,25 @@ fn hevc_main10_pq_output_is_tagged_and_p010_input_tone_maps_to_sdr() {
             .any(|warning| warning.contains("tone-mapped to SDR BT.709")),
         "missing HDR tone-map warning: {:?}",
         sdr_report.warnings
+    );
+
+    let mut playback =
+        TimelinePreviewRenderer::new(&sdr_edit, &dir, PlaybackPreviewQuality::full()).unwrap();
+    playback.seek_output_frame(0);
+    let preview = playback
+        .render_next()
+        .unwrap()
+        .expect("P010 playback preview frame");
+    assert!(preview.frame.width > 0 && preview.frame.height > 0);
+    assert!(
+        preview
+            .frame
+            .bgra
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|px| px[..3].iter().any(|channel| *channel > 0)),
+        "P010 playback preview should not be black"
     );
 
     let hlg_edit = editlist(

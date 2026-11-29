@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow, bail};
-use hl_editlist::{AudioPolicy, AudioTrack, EditList};
+use hl_editlist::{AudioPolicy, AudioTrack, EditList, Effect};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
@@ -19,6 +19,13 @@ const AAC_FRAME_SAMPLES: usize = 1024;
 /// wider than the mathematical one-frame minimum so decoder seek rounding and
 /// encoder priming cannot leak into the first presented sample.
 const AAC_DECODE_PREROLL_SECONDS: f64 = 4.0 * AAC_FRAME_SAMPLES as f64 / AUDIO_SAMPLE_RATE as f64;
+const GAME_AUDIO_MIN_RESAMPLE_SPEED: f64 = 0.85;
+const GAME_AUDIO_MAX_RESAMPLE_SPEED: f64 = 1.15;
+const GAME_AUDIO_FADE_SECONDS: f64 = 0.015;
+const KILL_ONESHOT_PRE_SECONDS: f64 = 0.08;
+const KILL_ONESHOT_POST_SECONDS: f64 = 1.20;
+const DUCK_ATTACK_SECONDS: f64 = 0.020;
+const DUCK_RELEASE_SECONDS: f64 = 0.080;
 
 /// Interleaved signed 16-bit stereo PCM at [`AUDIO_SAMPLE_RATE`].
 #[derive(Clone, Debug)]
@@ -500,9 +507,78 @@ struct ClipAudioRange<'a> {
     output_end: f64,
 }
 
-/// Build the output mix in output time. Game audio is sampled only where the
-/// instantaneous timeMap speed is exactly 1.0; all speed-altered portions are
-/// silence. Music beds are then added with fades and simple ducking regions.
+struct GameOneShot {
+    output_start: f64,
+    output_end: f64,
+    source_start: f64,
+}
+
+fn speed_keeps_game_audio(speed: f64) -> bool {
+    (GAME_AUDIO_MIN_RESAMPLE_SPEED..=GAME_AUDIO_MAX_RESAMPLE_SPEED).contains(&speed)
+}
+
+fn kill_oneshots_for_range(range: &ClipAudioRange<'_>) -> Vec<GameOneShot> {
+    let mut result = Vec::new();
+    for effect in &range.clip.effects {
+        let Effect::Impact { at, .. } = effect;
+        let clip_time = at.seconds();
+        if speed_keeps_game_audio(range.clip.time_map.speed_at(clip_time)) {
+            continue;
+        }
+        let output_event = range.output_start + clip_time;
+        let output_start = (output_event - KILL_ONESHOT_PRE_SECONDS).max(range.output_start);
+        let output_end = (output_event + KILL_ONESHOT_POST_SECONDS).min(range.output_end);
+        if output_end <= output_start {
+            continue;
+        }
+        let source_event = range.clip.source_range.start.seconds()
+            + range.clip.time_map.map_output_time(clip_time);
+        result.push(GameOneShot {
+            output_start,
+            output_end,
+            source_start: source_event - (output_event - output_start),
+        });
+    }
+    result
+}
+
+fn pcm_frame_linear<P: PcmSource + ?Sized>(pcm: &P, seconds: f64) -> Option<(f32, f32)> {
+    if !seconds.is_finite() || seconds < 0.0 {
+        return None;
+    }
+    let position = seconds * AUDIO_SAMPLE_RATE as f64;
+    let base = position.floor() as usize;
+    let fraction = (position - base as f64) as f32;
+    let (l0, r0) = pcm.frame(base)?;
+    if fraction <= f32::EPSILON {
+        return Some((l0, r0));
+    }
+    let (l1, r1) = pcm.frame(base + 1).unwrap_or((l0, r0));
+    Some((l0 + (l1 - l0) * fraction, r0 + (r1 - r0) * fraction))
+}
+
+fn smoothstep01(value: f64) -> f64 {
+    let x = value.clamp(0.0, 1.0);
+    x * x * (3.0 - 2.0 * x)
+}
+
+fn smooth_duck_gain(t: f64, start: f64, end: f64, gain: f64) -> f64 {
+    if t < start {
+        return 1.0;
+    }
+    if t < end {
+        let attack = smoothstep01((t - start) / DUCK_ATTACK_SECONDS);
+        return 1.0 + (gain - 1.0) * attack;
+    }
+    let release = 1.0 - smoothstep01((t - end) / DUCK_RELEASE_SECONDS);
+    1.0 + (gain - 1.0) * release
+}
+
+/// Build the output mix in output time. Game audio follows the timeMap by
+/// resampling in the beat-alignment range (0.85x through 1.15x). Strong slow
+/// sections stay silent except for original-speed one-shot windows anchored
+/// at authored impact events, preserving gunshot and kill-sound transients.
+/// Music beds are then added with smooth fades and ducking ramps.
 pub fn build_audio_timeline(
     edit: &EditList,
     game_audio: &HashMap<String, PcmAudio>,
@@ -538,7 +614,13 @@ fn build_audio_timeline_impl<G: PcmSource, M: PcmSource>(
     }
 
     if edit.project.audio_policy == AudioPolicy::Keep {
+        let oneshots = ranges
+            .iter()
+            .map(kill_oneshots_for_range)
+            .collect::<Vec<_>>();
+        let mut gain_states = vec![0.0f64; ranges.len()];
         let mut range_index = 0usize;
+        let fade_step = 1.0 / (GAME_AUDIO_FADE_SECONDS * AUDIO_SAMPLE_RATE as f64);
         for frame in 0..frame_count {
             let t = frame as f64 / AUDIO_SAMPLE_RATE as f64;
             while range_index + 1 < ranges.len() && t >= ranges[range_index].output_end {
@@ -552,19 +634,44 @@ fn build_audio_timeline_impl<G: PcmSource, M: PcmSource>(
             }
             let clip_time = t - range.output_start;
             let speed = range.clip.time_map.speed_at(clip_time);
-            if (speed - 1.0).abs() > 1e-9 {
+            let oneshot = oneshots[range_index]
+                .iter()
+                .find(|oneshot| t >= oneshot.output_start && t < oneshot.output_end);
+            let speed_keeps_audio = speed_keeps_game_audio(speed);
+            let target = if speed_keeps_audio || oneshot.is_some() {
+                1.0
+            } else {
+                0.0
+            };
+            let state = &mut gain_states[range_index];
+            if target > *state {
+                *state = (*state + fade_step).min(target);
+            } else {
+                *state = (*state - fade_step).max(target);
+            }
+            let clip_edge_gain = (clip_time / GAME_AUDIO_FADE_SECONDS)
+                .min((range.output_end - t) / GAME_AUDIO_FADE_SECONDS)
+                .clamp(0.0, 1.0);
+            let mut gain = *state * clip_edge_gain;
+            let source_time = if let Some(oneshot) = oneshot {
+                gain *= ((t - oneshot.output_start) / GAME_AUDIO_FADE_SECONDS)
+                    .min((oneshot.output_end - t) / GAME_AUDIO_FADE_SECONDS)
+                    .clamp(0.0, 1.0);
+                oneshot.source_start + (t - oneshot.output_start)
+            } else {
+                let mapped = range.clip.time_map.map_output_time(clip_time);
+                range.clip.source_range.start.seconds() + mapped
+            };
+            if gain <= 0.0 {
                 continue;
             }
-            let mapped = range.clip.time_map.map_output_time(clip_time);
-            let source_time = range.clip.source_range.start.seconds() + mapped;
             let Some(pcm) = game_audio.get(&range.clip.source_id) else {
                 continue;
             };
-            let source_frame = (source_time * AUDIO_SAMPLE_RATE as f64).round() as usize;
-            if let Some((left, right)) = pcm.frame(source_frame) {
+            if let Some((left, right)) = pcm_frame_linear(pcm, source_time) {
                 let out = frame * AUDIO_CHANNELS as usize;
-                mix[out] += left;
-                mix[out + 1] += right;
+                mix[out] += left * gain as f32;
+                mix[out + 1] += right * gain as f32;
             }
         }
     }
@@ -634,9 +741,7 @@ fn mix_music_track<P: PcmSource + ?Sized>(
         for duck in &track.ducking {
             let start = duck.start.seconds();
             let end = start + duck.duration.seconds();
-            if t >= start && t < end {
-                gain *= duck.gain;
-            }
+            gain *= smooth_duck_gain(t, start, end, duck.gain);
         }
         let out = frame * AUDIO_CHANNELS as usize;
         mix[out] += left * gain as f32;
@@ -726,9 +831,6 @@ pub(crate) fn prepare_audio(
     let mut music_paths = HashMap::new();
     if edit.project.audio_policy == AudioPolicy::Keep {
         for clip in &edit.tracks[0].clips {
-            if !time_map_can_hit_unit_speed(&clip.time_map) {
-                continue;
-            }
             let Some(source) = edit
                 .sources
                 .iter()
@@ -740,8 +842,9 @@ pub(crate) fn prepare_audio(
             let key = path_key(&path);
             source_paths.insert(source.id.clone(), key.clone());
             open_paths.entry(key.clone()).or_insert(path);
-            let start = clip.source_range.start.seconds();
-            let end = start + clip.source_range.duration.seconds();
+            let clip_start = clip.source_range.start.seconds();
+            let start = (clip_start - KILL_ONESHOT_PRE_SECONDS).max(0.0);
+            let end = clip_start + clip.source_range.duration.seconds() + KILL_ONESHOT_POST_SECONDS;
             ranges_by_path.entry(key).or_default().push((start, end));
         }
     }
@@ -829,26 +932,6 @@ fn music_source_range(track: &AudioTrack, output_duration: f64) -> Option<(f64, 
     Some((source_start, source_start + wanted))
 }
 
-fn time_map_can_hit_unit_speed(time_map: &hl_editlist::TimeMap) -> bool {
-    if time_map.keyframes.is_empty() {
-        return true;
-    }
-    let mut keys = time_map.keyframes.clone();
-    keys.sort_by(|a, b| {
-        a.t.seconds()
-            .partial_cmp(&b.t.seconds())
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-    if keys.iter().any(|key| (key.speed - 1.0).abs() <= 1e-9) {
-        return true;
-    }
-    keys.windows(2).any(|pair| {
-        let a = pair[0].speed - 1.0;
-        let b = pair[1].speed - 1.0;
-        a * b <= 0.0
-    })
-}
-
 fn resolve_path(base_dir: &Path, raw: &str) -> PathBuf {
     let path = PathBuf::from(raw);
     if path.is_absolute() {
@@ -932,7 +1015,7 @@ mod tests {
     }
 
     #[test]
-    fn keep_copies_audio_at_unit_speed_and_mutes_other_speeds() {
+    fn keep_copies_unit_speed_audio_and_mutes_unanchored_strong_slow() {
         let mut game = HashMap::new();
         game.insert(
             "src".to_string(),
@@ -942,11 +1025,63 @@ mod tests {
 
         let edit = base_edit(1.0);
         let timeline = build_audio_timeline(&edit, &game, &music, 1.0).unwrap();
-        assert!(timeline.samples.iter().all(|v| *v != 0));
+        let middle = &timeline.samples[AUDIO_SAMPLE_RATE as usize / 2..AUDIO_SAMPLE_RATE as usize];
+        assert!(middle.iter().all(|v| *v != 0));
+        assert_eq!(timeline.samples[0], 0, "clip entry uses a short ramp");
 
         let edit = base_edit(0.5);
         let timeline = build_audio_timeline(&edit, &game, &music, 2.0).unwrap();
         assert!(timeline.samples.iter().all(|v| *v == 0));
+    }
+
+    #[test]
+    fn keep_resamples_moderate_beat_alignment_speed_instead_of_muting() {
+        let mut game = HashMap::new();
+        game.insert(
+            "src".to_string(),
+            pcm_constant(AUDIO_SAMPLE_RATE as usize * 2, 10_000),
+        );
+        let music = HashMap::new();
+        let edit = base_edit(1.03);
+        let output_duration = 1.0 / 1.03;
+        let timeline = build_audio_timeline(&edit, &game, &music, output_duration).unwrap();
+        let middle = (output_duration * 0.5 * AUDIO_SAMPLE_RATE as f64) as usize * 2;
+        assert!(timeline.samples[middle].abs() > 5_000);
+    }
+
+    #[test]
+    fn strong_slow_keeps_original_rate_impact_one_shot() {
+        let mut edit = base_edit(0.25);
+        edit.tracks[0].clips[0].effects.push(Effect::Impact {
+            at: RationalTime::new(1, 1),
+            punch: 1.0,
+            punch_kind: hl_editlist::PunchKind::Impact,
+            shake: 0.0,
+            shake_params: None,
+            flash: 0.0,
+            intensity: 1.0,
+        });
+        let mut game = HashMap::new();
+        game.insert(
+            "src".to_string(),
+            pcm_constant(AUDIO_SAMPLE_RATE as usize * 2, 10_000),
+        );
+        let music = HashMap::new();
+        let timeline = build_audio_timeline(&edit, &game, &music, 4.0).unwrap();
+        let at = |seconds: f64| timeline.samples[(seconds * AUDIO_SAMPLE_RATE as f64) as usize * 2];
+        assert!(at(1.5).abs() > 5_000, "impact one-shot should be audible");
+        assert_eq!(at(3.0), 0, "unanchored strong slow remains silent");
+    }
+
+    #[test]
+    fn ducking_uses_attack_and_release_ramps() {
+        assert_eq!(smooth_duck_gain(0.24, 0.25, 0.5, 0.25), 1.0);
+        let early = smooth_duck_gain(0.255, 0.25, 0.5, 0.25);
+        assert!(early > 0.25 && early < 1.0, "early gain {early}");
+        assert!((smooth_duck_gain(0.4, 0.25, 0.5, 0.25) - 0.25).abs() < 1e-9);
+        let release = smooth_duck_gain(0.54, 0.25, 0.5, 0.25);
+        assert!(release > 0.25 && release < 1.0, "release gain {release}");
+        assert_eq!(smooth_duck_gain(0.59, 0.25, 0.5, 0.25), 1.0);
     }
 
     #[test]
@@ -1008,10 +1143,10 @@ mod tests {
             at(0.2)
         );
         assert!(
-            at(0.3).abs() < at(0.75).abs(),
+            at(0.3).abs() < at(0.9).abs(),
             "ducking should lower gain: {} vs {}",
             at(0.3),
-            at(0.75)
+            at(0.9)
         );
     }
 

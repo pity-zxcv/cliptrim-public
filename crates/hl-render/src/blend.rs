@@ -28,6 +28,7 @@ cbuffer BlendParams : register(b0) {
     float4 gamut2;
     float4 color_control; // input transfer, output transfer, conversion active, unused
     float4 pass_control; // accumulate, final pass, unused, unused
+    float4 edge_texels; // Y half-texel x/y, chroma half-texel x/y in frame-local UV
     float4 weights[16];
     float4 origins_x[16];
     float4 origins_y[16];
@@ -114,10 +115,26 @@ float3 yuv_to_rgb(float y, float2 uv) {
     return saturate(transfer_reference3(max(converted, 0.0), output_transfer));
 }
 
+float mirror01(float value) {
+    value = abs(value);
+    float wrapped = fmod(value, 2.0);
+    return wrapped <= 1.0 ? wrapped : 2.0 - wrapped;
+}
+
+float2 mirror_clamp01(float2 p, float2 half_texel) {
+    float2 mirrored = float2(mirror01(p.x), mirror01(p.y));
+    return clamp(mirrored, half_texel, 1.0 - half_texel);
+}
+
 float3 sample_rgb(float2 origin, float2 p) {
-    float2 atlas_uv = origin + p * frame_scale;
-    float y = y_plane.SampleLevel(linear_sampler, atlas_uv, 0).r;
-    float2 uv = uv_plane.SampleLevel(linear_sampler, atlas_uv, 0).rg;
+    // Mirroring keeps strong shake/rotation from reaching black or the next
+    // atlas slot. Y and chroma have different texel footprints; clamp each
+    // independently after mirroring so bilinear filtering cannot cross a slot
+    // boundary even at the outermost source pixel.
+    float2 p_y = mirror_clamp01(p, edge_texels.xy);
+    float2 p_chroma = mirror_clamp01(p, edge_texels.zw);
+    float y = y_plane.SampleLevel(linear_sampler, origin + p_y * frame_scale, 0).r;
+    float2 uv = uv_plane.SampleLevel(linear_sampler, origin + p_chroma * frame_scale, 0).rg;
     return yuv_to_rgb(y, uv);
 }
 
@@ -188,6 +205,7 @@ struct BlendConstants {
     gamut2: [f32; 4],
     color_control: [f32; 4],
     pass_control: [f32; 4],
+    edge_texels: [f32; 4],
     weights: [[f32; 4]; 16],
     origins_x: [[f32; 4]; 16],
     origins_y: [[f32; 4]; 16],
@@ -212,6 +230,8 @@ pub struct Blender {
     clip_lut_enabled: bool,
     project_lut_enabled: bool,
     color_params: YuvShaderParams,
+    width: u32,
+    height: u32,
 }
 
 struct PreparedTap {
@@ -320,6 +340,8 @@ impl Blender {
                 clip_lut_enabled,
                 project_lut_enabled,
                 color_params: input_yuv_shader_params(input_color, output_transfer),
+                width,
+                height,
             })
         }
     }
@@ -352,7 +374,7 @@ impl Blender {
         for (index, (slot, weight)) in taps.iter().copied().enumerate() {
             prepared.push(PreparedTap {
                 weight,
-                transform: transforms[index],
+                transform: auto_overscan_transform(transforms[index], self.width, self.height),
                 view: store.slot_view(slot)?,
             });
         }
@@ -422,6 +444,12 @@ impl Blender {
                 0.0,
                 0.0,
             ],
+            edge_texels: [
+                0.5 / self.width as f32,
+                0.5 / self.height as f32,
+                1.0 / self.width as f32,
+                1.0 / self.height as f32,
+            ],
             weights: [[0.0; 4]; 16],
             origins_x: [[0.0; 4]; 16],
             origins_y: [[0.0; 4]; 16],
@@ -483,6 +511,63 @@ impl Blender {
     }
 }
 
+/// Increase a spatial zoom just enough that the inverse-mapped destination
+/// corners stay inside the source frame. Translation is not scaled away by
+/// zooming (it is applied after the inverse rotation), so very large shakes
+/// can still exceed the frame; the shader's mirror-clamped edge is the
+/// deterministic fallback for those cases. The 2x cap prevents pathological
+/// translations from turning an impact into an unrecognizable extreme crop.
+pub(crate) fn auto_overscan_transform(
+    mut transform: TransformSample,
+    width: u32,
+    height: u32,
+) -> TransformSample {
+    if width < 2
+        || height < 2
+        || (transform.x_px == 0.0 && transform.y_px == 0.0 && transform.rotation_radians == 0.0)
+    {
+        return transform;
+    }
+    let width = width as f64;
+    let height = height as f64;
+    let center_x = transform.center_x.clamp(0.0, 1.0) * width;
+    let center_y = transform.center_y.clamp(0.0, 1.0) * height;
+    let rotation = transform.rotation_radians.abs();
+    let (sin, cos) = rotation.sin_cos();
+    let half_width = width * 0.5;
+    let half_height = height * 0.5;
+    let extent_x = half_width * cos + half_height * sin;
+    let extent_y = half_width * sin + half_height * cos;
+    // Edge filtering itself is mirror-clamped in the shader, so no additional
+    // half-pixel zoom is needed here. When a room is non-positive the
+    // translation alone has moved the center crop outside the frame and no
+    // finite zoom can fully repair it.
+    let margin = 0.0;
+    let rooms_x = [
+        center_x - transform.x_px - margin,
+        width - center_x + transform.x_px - margin,
+    ];
+    let rooms_y = [
+        center_y - transform.y_px - margin,
+        height - center_y + transform.y_px - margin,
+    ];
+    let mut required = 1.0f64;
+    for room in rooms_x {
+        if room > 0.0 {
+            required = required.max(extent_x / room);
+        }
+    }
+    for room in rooms_y {
+        if room > 0.0 {
+            required = required.max(extent_y / room);
+        }
+    }
+    if required.is_finite() && required > transform.scale {
+        transform.scale = required.min(2.0);
+    }
+    transform
+}
+
 fn texture_desc(width: u32, height: u32) -> D3D11_TEXTURE2D_DESC {
     D3D11_TEXTURE2D_DESC {
         Width: width,
@@ -539,5 +624,59 @@ fn compile_compute_shader(device: &ID3D11Device) -> Result<ID3D11ComputeShader> 
             .CreateComputeShader(bytes, None, Some(&mut shader))
             .context("CreateComputeShader")?;
         shader.ok_or_else(|| anyhow!("CreateComputeShader returned none"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_overscan_leaves_identity_unchanged() {
+        assert_eq!(
+            auto_overscan_transform(TransformSample::IDENTITY, 2560, 1440),
+            TransformSample::IDENTITY
+        );
+    }
+
+    #[test]
+    fn auto_overscan_covers_shake_translation_and_rotation() {
+        let transform = TransformSample {
+            x_px: 18.0,
+            y_px: -10.0,
+            scale: 1.0,
+            rotation_radians: 3.0f64.to_radians(),
+            ..TransformSample::IDENTITY
+        };
+        let adjusted = auto_overscan_transform(transform, 2560, 1440);
+        assert!(
+            adjusted.scale > 1.03,
+            "shake should add overscan: {}",
+            adjusted.scale
+        );
+        assert!(adjusted.scale < 1.2);
+        assert_eq!(adjusted.x_px, transform.x_px);
+        assert_eq!(adjusted.rotation_radians, transform.rotation_radians);
+    }
+
+    #[test]
+    fn auto_overscan_does_not_reduce_authored_punch_scale() {
+        let transform = TransformSample {
+            scale: 1.12,
+            ..TransformSample::IDENTITY
+        };
+        let adjusted = auto_overscan_transform(transform, 2560, 1440);
+        assert_eq!(adjusted.scale, 1.12);
+    }
+
+    #[test]
+    fn auto_overscan_caps_impossible_translation() {
+        let transform = TransformSample {
+            x_px: 100.0,
+            scale: 1.0,
+            ..TransformSample::IDENTITY
+        };
+        let adjusted = auto_overscan_transform(transform, 320, 192);
+        assert_eq!(adjusted.scale, 2.0);
     }
 }

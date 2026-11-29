@@ -8,6 +8,8 @@ use hl_editlist::{
     OutputSettings, Project, PunchKind, RationalRate, RationalTime, Source, SourceType, TimeMap,
     TimeRange, Track, TrackKind, Weighting,
 };
+use hl_render::encoder::{Nv12Encoder, Nv12EncoderSettings};
+use hl_render::gpu::Gpu;
 use hl_render::lut::CubeLut;
 use hl_render::render::{RenderOptions, render_editlist};
 use hl_render::synthetic::{CpuNv12Frame, decode_nv12_frames, write_transform_probe_video};
@@ -157,6 +159,75 @@ fn windowed_impact_punch_transforms_the_composited_frame() {
     assert!(
         punched_x < plain_x - 15.0,
         "punch centroid {punched_x:.2} should move outward left from plain centroid {plain_x:.2}"
+    );
+}
+
+fn write_alternating_solid_video(path: &Path, frames: usize) {
+    let gpu = Gpu::create().unwrap();
+    let mut encoder = Nv12Encoder::new(
+        &gpu,
+        path,
+        &Nv12EncoderSettings {
+            codec: "h264".into(),
+            width: 320,
+            height: 192,
+            fps_num: 60,
+            fps_den: 1,
+            bitrate: 4_000_000,
+            use_hardware: true,
+        },
+    )
+    .unwrap();
+    for frame in 0..frames {
+        let mut nv12 = vec![128u8; 320 * 192 * 3 / 2];
+        let luma = if frame % 2 == 0 { 112 } else { 144 };
+        for v in &mut nv12[..320 * 192] {
+            *v = luma;
+        }
+        encoder.write_nv12_bytes(&nv12).unwrap();
+    }
+    encoder.finalize().unwrap();
+}
+
+#[test]
+fn windowed_uniform_frames_do_not_bleed_across_atlas_slot_edges() {
+    if ci_skip::should_skip_gpu() {
+        return;
+    }
+    let _guard = gpu_test_lock().lock().unwrap();
+    let dir = test_dir("atlas-edge");
+    let input = dir.join("alternating60.mp4");
+    write_alternating_solid_video(&input, 36);
+    let mut edit = editlist(&input, vec![clip(Vec::new())]);
+    edit.sources[0].fps = 60.0;
+    let edit_path = dir.join("uniform-windowed.json");
+    std::fs::write(&edit_path, serde_json::to_string_pretty(&edit).unwrap()).unwrap();
+    let output = dir.join("uniform-windowed.mp4");
+    render_editlist(
+        &edit_path,
+        &output,
+        &RenderOptions {
+            parallel_encode: false,
+            output_size_override: Some((320, 192)),
+            ..RenderOptions::default()
+        },
+    )
+    .unwrap();
+    let frames = decode_nv12_frames(&output, 30).unwrap();
+    let frame = &frames[15];
+    let w = frame.width as usize;
+    let h = frame.height as usize;
+    let mut border_min = u8::MAX;
+    for y in 0..h {
+        for x in 0..w {
+            if x < 2 || y < 2 || x + 2 >= w || y + 2 >= h {
+                border_min = border_min.min(frame.y_at(x, y));
+            }
+        }
+    }
+    assert!(
+        border_min > 80,
+        "mirrored edges must not expose black atlas padding, minimum border luma {border_min}"
     );
 }
 

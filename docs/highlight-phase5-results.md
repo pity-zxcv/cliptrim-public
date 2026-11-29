@@ -115,3 +115,25 @@ GUI/MCP で実素材 4 本から highlight Edit を通し作りした記録を `
 - 下位層の media key/waveform/scan/probe を `media_state.rs` と `scan.rs` に寄せ、project→analysis/runtime、project 内部、view 内部に出た module cycle を依存方向の整理で解消した。`EditorModel` の操作面が元から広いことは公開 API を変えられない今回の範囲では縮められないため、既存 architectural debt として `shallow-module hl_app::model` を lint baseline に記録した（新規の cycle/tangle ではない）。
 - 分割後は `crates/hl-app/src` 12 項目、`app/` 10 項目、`model/` 11 項目で、hl-app 内の最大ファイルは `app/analysis/ops.rs` の 844 行。`media`・`media_key`・`preview_audio` は公開名を保ったまま `src/media/` に集め、目標の 1 ファイル 1200 行以下・1 フォルダー 12 項目以下を満たす。
 - 検証: `powershell -File tools/rust-check.ps1` が build / clippy / fmt / deslop / test まで完走。実アプリを `--demo --background` で起動し、実録画の preview・速度カーブ・3 クリップの timeline・side panel が描画されることを `%LOCALAPPDATA%\ClipTrim-dev-artifacts\hl-app-split\hl-app-after-split.png` で確認した。
+
+## 2026-11-29: 描画・音声・書き出し品質バグ（hl-v2）
+
+対象は review 追加案 #2/#4/#5/#9。変更は `crates/hl-render` に限定した。実験成果物は `%LOCALAPPDATA%\ClipTrim-dev-artifacts\hl-v2-quality\`、比較用の u11 成果物は `%LOCALAPPDATA%\ClipTrim-dev-artifacts\hl-u11-quality\`。
+
+### 実装
+
+- **#2 atlas 境界**: `blend.rs` の Y plane / chroma plane を別々に mirror + half-texel clamp し、双線形サンプルが atlas 内の隣接 slot や黒い余白へ出ないようにした。shake/rotation では逆写像した出力隅が source frame に収まる程度まで zoom を足す自動 overscan（2x cap）を加え、identity transform には何もしない。大きすぎる平行移動は zoom だけでは救えないので、その場合も mirrored edge が deterministic fallback になる。明暗が交互に変わる 320x192 素材で作った before/after/absdiff 証跡は `atlas-proof/atlas-frame010-before-after-diff.png`。before の右端に出た隣接 slot 由来の緑縞は after では消え、残る輝度縞は NV12 conversion 側の 1-2px 誤差に限定された。回帰試験は `windowed_uniform_frames_do_not_bleed_across_atlas_slot_edges`。
+- **#4 音声**: 0.85x–1.15x の beat alignment は無音化せず linear interpolation で game audio を resample する。強 slow/fast は従来どおり無音だが、authored `Impact` の 80ms 前から 1.2s 後までは原速 one-shot として残し、銃声/キル音の transient を保持する。decode range も同じ分だけ余白付きで読む。clip 境界・one-shot 境界・mute 切替は 15ms ramp、music ducking は 20ms attack / 80ms release の smoothstep にした。試験は `keep_resamples_moderate_beat_alignment_speed_instead_of_muting`、`strong_slow_keeps_original_rate_impact_one_shot`、`ducking_uses_attack_and_release_ramps`。
+- **#5 GOP/IDR**: AMF は `IDRPeriod` だけに依存しない。実機では `Usage`/`Init` が million-frame default を復元し、post-Init の readback も期待どおり変わらないことがあった。AMF の per-submission 仕様に合わせて `IDRPeriod=0` にし、2 秒ごとの input surface で `ForcePictureType=IDR`・`InsertSPS`・`InsertPPS` を立てる方式にした。SPS/PPS を伴わない Force だけでは non-random-access I slice になる実機挙動があったため、この組み合わせが必要だった。MF は output media type の `MF_MT_MAX_KEYFRAME_SPACING`、`CODECAPI_AVEncMPVGOPSize`、GOP boundary での `CODECAPI_AVEncVideoForceKeyFrame` を併用する。5 秒 probe では AMF/MF とも 0,2,4s に sync sample、64 秒実素材では両方 0,2,...,62s の 32 keyframes になった。
+- **#9 pipeline reuse**: clip ごとの `FrameStore`/`Blender`/`Nv12Converter` 再構築をやめ、input size/format/colorimetry・output size/bit depth/transfer・clip LUT が同じなら `ClipPipeline` を再利用する。decoder stream も同じ source で次の decode start へ自然に進める場合だけ継続し、backward jump や別 source では store を reset して安全に作り直す。`preview_playback` は input bit depth に応じた 8-bit/P010 frame store を作り、effective colorimetry を Blender へ渡すため、10-bit HDR input を既存の BGRA SDR preview へ tone-map できる。HDR preview regression は `hevc_main10_pq_output_is_tagged_and_p010_input_tone_maps_to_sdr` 内で確認する。
+
+### u11 実素材との比較
+
+条件は u11 と同じく `D:\obs\sample-13.mp4` から 4 シーン 16 秒ずつ、計 64 秒・3840 フレーム、2560x1440p60 H.264 24 Mbps mute。reference は u11 の encoder 直前 NV12 dump。今回の値は final GOP 実装後に測り直した。
+
+| encoder | u11 realtime | v2 realtime | speed変化 | v2 bitrate | v2 VMAF mean / min |
+|---|---:|---:|---:|---:|---:|
+| AMF speed | 1.409x | 1.820x | +29.2% | 24.012 Mbps | TBD |
+| MF SinkWriter | 1.169x | 1.595x | +36.4% | 24.013 Mbps | TBD |
+
+速度改善は decoder/blender/converter/framestore reuse によるものだが、今回は同時に 2 秒 GOP 強制の encoder コストも入っている。つまり単独の reuse 効果ではなく、品質修正込みの end-to-end before/after として読む必要がある。VMAF の min は killfeed の impact/flash 区間に集中する。v2 は意図的に impact へ overscan を足すため、u11 reference と完全に同じ画素ではない点に注意。

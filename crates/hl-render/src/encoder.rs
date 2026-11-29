@@ -400,7 +400,13 @@ fn set_limited_color_attributes(media_type: &IMFMediaType, transfer: OutputTrans
     Ok(())
 }
 
-fn encoder_property_store(bitrate: u32) -> Result<IPropertyStore> {
+fn gop_size_frames(fps_num: u32, fps_den: u32) -> u32 {
+    (((fps_num as f64 / fps_den.max(1) as f64) * 2.0)
+        .round()
+        .max(1.0)) as u32
+}
+
+fn encoder_property_store(bitrate: u32, gop_size: u32) -> Result<IPropertyStore> {
     unsafe {
         let mut raw = std::ptr::null_mut();
         PSCreateMemoryPropertyStore(&IPropertyStore::IID, &mut raw)
@@ -417,6 +423,7 @@ fn encoder_property_store(bitrate: u32) -> Result<IPropertyStore> {
             (CODECAPI_AVEncCommonMeanBitRate, bitrate),
             (CODECAPI_AVEncCommonMaxBitRate, bitrate),
             (CODECAPI_AVEncCommonBufferSize, bitrate / 8),
+            (CODECAPI_AVEncMPVGOPSize, gop_size),
         ] {
             let property_key = PROPERTYKEY { fmtid: key, pid: 0 };
             store
@@ -432,7 +439,8 @@ fn configure_encoder_rate_control(
     stream_index: u32,
     bitrate: u32,
     software_threading: bool,
-) -> Result<(String, String)> {
+    gop_size: u32,
+) -> Result<(String, String, ICodecAPI)> {
     unsafe {
         let ex: IMFSinkWriterEx = writer
             .cast()
@@ -491,6 +499,13 @@ fn configure_encoder_rate_control(
             "BufferSize",
             &mut log,
         );
+        set_codec_u32(
+            &codec_api,
+            &CODECAPI_AVEncMPVGOPSize,
+            gop_size,
+            "GOPSize",
+            &mut log,
+        );
         if software_threading {
             set_codec_bool(
                 &codec_api,
@@ -507,7 +522,7 @@ fn configure_encoder_rate_control(
                 &mut log,
             );
         }
-        Ok((name, log.join("; ")))
+        Ok((name, log.join("; "), codec_api))
     }
 }
 
@@ -586,6 +601,8 @@ pub struct Nv12Encoder {
     fps_num: u32,
     fps_den: u32,
     transfer: OutputTransfer,
+    codec_api: Option<ICodecAPI>,
+    gop_size: u32,
 }
 
 impl Nv12Encoder {
@@ -630,8 +647,9 @@ impl Nv12Encoder {
                 &MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
                 u32::from(use_hardware),
             )?;
-            attrs.SetUINT32(&MF_LOW_LATENCY, u32::from(use_hardware))?;
-            let encoder_store = encoder_property_store(bitrate)?;
+            attrs.SetUINT32(&MF_LOW_LATENCY, 0)?;
+            let gop_size = gop_size_frames(fps_num, fps_den);
+            let encoder_store = encoder_property_store(bitrate, gop_size)?;
             attrs
                 .SetUnknown(&MF_SINK_WRITER_ENCODER_CONFIG, &encoder_store)
                 .context("set sink encoder property store")?;
@@ -669,6 +687,7 @@ impl Nv12Encoder {
                 )?;
             }
             output_type.SetUINT32(&MF_MT_AVG_BITRATE, bitrate)?;
+            output_type.SetUINT32(&MF_MT_MAX_KEYFRAME_SPACING, gop_size)?;
             set_limited_color_attributes(&output_type, transfer)
                 .context("set compressed output color attributes")?;
             let stream_index = writer.AddStream(&output_type).context("sink AddStream")?;
@@ -700,6 +719,7 @@ impl Nv12Encoder {
             encoding_params.SetUINT32(&CODECAPI_AVEncCommonMeanBitRate, bitrate)?;
             encoding_params.SetUINT32(&CODECAPI_AVEncCommonMaxBitRate, bitrate)?;
             encoding_params.SetUINT32(&CODECAPI_AVEncCommonBufferSize, bitrate / 8)?;
+            encoding_params.SetUINT32(&CODECAPI_AVEncMPVGOPSize, gop_size)?;
             writer
                 .SetInputMediaType(stream_index, &input_type, Some(&encoding_params))
                 .context("sink SetInputMediaType")?;
@@ -741,14 +761,21 @@ impl Nv12Encoder {
                 audio_channels = audio.channels;
             }
 
-            let (encoder_name, codec_api_log) =
-                configure_encoder_rate_control(&writer, stream_index, bitrate, !use_hardware)
-                    .unwrap_or_else(|e| {
-                        (
-                            "unavailable".to_string(),
-                            format!("rate-control query failed: {e:#}"),
-                        )
-                    });
+            let (encoder_name, codec_api_log, codec_api) = configure_encoder_rate_control(
+                &writer,
+                stream_index,
+                bitrate,
+                !use_hardware,
+                gop_size,
+            )
+            .map(|(name, log, api)| (name, log, Some(api)))
+            .unwrap_or_else(|e| {
+                (
+                    "unavailable".to_string(),
+                    format!("rate-control query failed: {e:#}"),
+                    None,
+                )
+            });
             writer.BeginWriting().context("sink BeginWriting")?;
             Ok(Self {
                 writer,
@@ -766,6 +793,8 @@ impl Nv12Encoder {
                 fps_num,
                 fps_den,
                 transfer,
+                codec_api,
+                gop_size,
             })
         }
     }
@@ -843,6 +872,12 @@ impl Nv12Encoder {
                 / self.fps_num as u128) as i64;
             sample.SetSampleTime(time)?;
             sample.SetSampleDuration(self.frame_duration_100ns)?;
+            if self.gop_size > 0
+                && self.frame_index % i64::from(self.gop_size) == 0
+                && let Some(codec_api) = &self.codec_api
+            {
+                let _ = codec_api.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &VARIANT::from(1u32));
+            }
             self.writer
                 .WriteSample(self.stream_index, &sample)
                 .context("sink WriteSample")?;
@@ -980,5 +1015,17 @@ impl AacEncoder {
             self.writer.Finalize().context("AAC sink Finalize")?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gop_size_frames_uses_two_seconds() {
+        assert_eq!(gop_size_frames(60, 1), 120);
+        assert_eq!(gop_size_frames(30, 1), 60);
+        assert_eq!(gop_size_frames(60000, 1001), 120);
     }
 }
