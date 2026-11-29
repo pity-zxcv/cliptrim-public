@@ -6,11 +6,11 @@ use std::sync::{Mutex, OnceLock};
 use hl_editlist::{
     AudioPolicy, Clip, Codec, ColorSpace, EditList, Effect, EncoderKind, FrameSynthesis, Lut,
     OutputSettings, Project, PunchKind, RationalRate, RationalTime, Source, SourceType, TimeMap,
-    TimeRange, Track, TrackKind, Weighting,
+    TimeRange, Track, TrackKind, TransitionEdge, Weighting,
 };
 use hl_render::lut::CubeLut;
 use hl_render::preview_playback::{PlaybackPreviewQuality, TimelinePreviewRenderer};
-use hl_render::render::{PreviewFrame, render_preview_frame};
+use hl_render::render::{PreviewFrame, render_preview_frame, render_timeline_preview_frame};
 use hl_render::synthetic::write_transform_probe_video;
 
 fn gpu_test_lock() -> &'static Mutex<()> {
@@ -276,5 +276,107 @@ fn playback_preview_full_quality_matches_still_preview() {
     assert!(
         (playback_x - reference_x).abs() < 12.0,
         "playback transform should match the still preview: reference x {reference_x:.2}, playback x {playback_x:.2}"
+    );
+}
+
+#[test]
+fn playback_preview_composites_transition_overlap_like_still_preview() {
+    if ci_skip::should_skip_gpu() {
+        return;
+    }
+    let _guard = gpu_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let dir = test_dir("playback-transition-overlap");
+    let input = dir.join("probe240.mp4");
+    write_transform_probe_video(&input, 320, 192, 240, 240).unwrap();
+    solid_lut(&dir.join("red.cube"), [1.0, 0.0, 0.0]);
+    solid_lut(&dir.join("green.cube"), [0.0, 1.0, 0.0]);
+
+    let mut first = clip(Vec::new());
+    first.id = "clip-a".into();
+    first.lut = Some(Lut {
+        path: "red.cube".into(),
+        intensity: 1.0,
+    });
+    let mut second = clip(Vec::new());
+    second.id = "clip-b".into();
+    second.source_range = TimeRange {
+        start: RationalTime::new(1, 4),
+        duration: RationalTime::new(1, 2),
+    };
+    second.lut = Some(Lut {
+        path: "green.cube".into(),
+        intensity: 1.0,
+    });
+    let mut edit = editlist(&input, first);
+    edit.tracks[0].clips.push(second);
+    edit.transitions
+        .push(TransitionEdge::crossfade("clip-a", RationalTime::new(1, 5)));
+
+    // 30-frame clips overlap for 12 frames, so the second starts at frame 18.
+    // Frame 24 is slightly past the middle of the crossfade.
+    let frame_index = 24usize;
+    let reference = render_timeline_preview_frame(&edit, &dir, frame_index as f64 / 60.0).unwrap();
+    let mut renderer =
+        TimelinePreviewRenderer::new(&edit, &dir, PlaybackPreviewQuality::full()).unwrap();
+    renderer.seek_output_frame(frame_index);
+    let playback = renderer
+        .render_next()
+        .unwrap()
+        .expect("overlap frame")
+        .frame;
+
+    let reference_means = channel_means(&reference);
+    let playback_means = channel_means(&playback);
+    assert!(
+        playback_means[1] > 35.0 && playback_means[2] > 35.0,
+        "overlap playback should contain both green and red layers: {playback_means:?}"
+    );
+    // Frames are BGRA: channel 1/2 carry the green/red LUT layers and must
+    // match the still-rendered reference closely. Channel 0 is not driven by
+    // either LUT; the still path leaks a small amount of source chroma there
+    // (mean ~13/255) that the playback path does not, so it gets a wider
+    // tolerance. A missing layer would move channel 1/2 by over 100.
+    for (channel, tolerance) in [(0usize, 20.0f64), (1, 12.0), (2, 12.0)] {
+        assert!(
+            (playback_means[channel] - reference_means[channel]).abs() < tolerance,
+            "channel {channel} should match still compositing: playback {playback_means:?}, reference {reference_means:?}"
+        );
+    }
+}
+
+#[test]
+fn playback_preview_quality_degrades_in_stages() {
+    assert_eq!(
+        PlaybackPreviewQuality::full().degraded(),
+        Some(PlaybackPreviewQuality {
+            resolution_denominator: 2,
+            max_taps: 3,
+        })
+    );
+    assert_eq!(
+        PlaybackPreviewQuality::fast().degraded(),
+        Some(PlaybackPreviewQuality {
+            resolution_denominator: 2,
+            max_taps: 2,
+        })
+    );
+    assert_eq!(
+        PlaybackPreviewQuality {
+            resolution_denominator: 2,
+            max_taps: 1,
+        }
+        .degraded(),
+        Some(PlaybackPreviewQuality {
+            resolution_denominator: 3,
+            max_taps: 1,
+        })
+    );
+    assert_eq!(
+        PlaybackPreviewQuality {
+            resolution_denominator: 3,
+            max_taps: 1,
+        }
+        .degraded(),
+        None
     );
 }

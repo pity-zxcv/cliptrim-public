@@ -10,7 +10,8 @@ use std::sync::{Arc, mpsc};
 
 use anyhow::{Context, Result, anyhow, bail};
 use hl_editlist::{
-    AudioPolicy, Clip, EditList, OutputTransfer, timeline_frame_layout, validate_editlist,
+    AudioPolicy, Clip, EditList, OutputTransfer, TimelineFrameLayout, evaluate_transition,
+    timeline_frame_layout, transition_after_clip, validate_editlist,
 };
 use windows::Win32::Graphics::Direct3D::D3D_SRV_DIMENSION_TEXTURE2D;
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
@@ -21,6 +22,7 @@ use windows::core::PCSTR;
 use super::stream::ClipFrameStream;
 use crate::audio::AudioTimeline;
 use crate::blend::{Blender, LutBinding, MAX_TAPS};
+use crate::composite::{FrameCompositor, LayerCompositeInput};
 use crate::framestore::{FrameStore, YuvPixelFormat};
 use crate::gpu::Gpu;
 use crate::input::VideoInput;
@@ -82,6 +84,32 @@ impl PlaybackPreviewQuality {
             resolution_denominator: self.resolution_denominator.max(1),
             max_taps: self.max_taps.clamp(1, MAX_TAPS),
         }
+    }
+
+    /// Next lower rung on the playback-quality ladder. Temporal taps are
+    /// thinned before resolution is reduced further, so early degradation
+    /// keeps the compositing geometry identical to the export.
+    pub fn degraded(self) -> Option<Self> {
+        let quality = self.normalized();
+        if quality.max_taps > 3 {
+            return Some(Self {
+                resolution_denominator: quality.resolution_denominator.max(2),
+                max_taps: 3,
+            });
+        }
+        if quality.max_taps > 1 {
+            return Some(Self {
+                resolution_denominator: quality.resolution_denominator,
+                max_taps: quality.max_taps - 1,
+            });
+        }
+        if quality.resolution_denominator < 3 {
+            return Some(Self {
+                resolution_denominator: quality.resolution_denominator + 1,
+                max_taps: 1,
+            });
+        }
+        None
     }
 }
 
@@ -294,7 +322,7 @@ struct ClipPlayback {
     stream: ClipFrameStream<'static>,
     store: FrameStore,
     blender: Blender,
-    converter: BgraPreviewConverter,
+    converter: Option<BgraPreviewConverter>,
     clip_index: usize,
     next_local_frame: usize,
     clip_frames: usize,
@@ -302,6 +330,8 @@ struct ClipPlayback {
     start_frame: usize,
     end_frame: usize,
     decode_ahead_input_frames: usize,
+    blend_width: u32,
+    blend_height: u32,
 }
 
 impl ClipPlayback {
@@ -312,6 +342,7 @@ impl ClipPlayback {
         output_fps: f64,
         quality: PlaybackPreviewQuality,
         compose: bool,
+        adjustment: hl_editlist::TransformSample,
     ) -> Result<()> {
         if self.next_local_frame >= self.clip_frames {
             bail!("clip playback overrun");
@@ -343,11 +374,18 @@ impl ClipPlayback {
                 .zip(wanted.iter().map(|(_, weight)| *weight))
                 .collect();
             let mut transforms = tap_transforms(clip, &wanted, self.input_fps, output_fps);
+            if adjustment != hl_editlist::TransformSample::IDENTITY {
+                for transform in &mut transforms {
+                    transform.add(adjustment);
+                }
+            }
             if quality.resolution_denominator > 1 {
                 let scale = 1.0 / quality.resolution_denominator as f64;
                 for transform in &mut transforms {
                     transform.x_px *= scale;
                     transform.y_px *= scale;
+                    transform.radial_blur_px *= scale;
+                    transform.chromatic_aberration_px *= scale;
                 }
             }
             self.blender.blend(gpu, &self.store, &taps, &transforms)?;
@@ -386,6 +424,7 @@ struct PrefetchInput {
     output_fps: f64,
     output_size: (u32, u32),
     next_index: usize,
+    direct_converter: bool,
     decode_lookahead_output_frames: usize,
 }
 unsafe impl Send for PrefetchInput {}
@@ -417,10 +456,13 @@ pub struct TimelinePreviewRenderer {
     quality: PlaybackPreviewQuality,
     output_fps: f64,
     total_frames: usize,
+    layout: TimelineFrameLayout,
     next_frame: usize,
-    clip: Option<ClipPlayback>,
+    active: Vec<ClipPlayback>,
     prefetch: Option<PendingClipPrefetch>,
     decode_lookahead_output_frames: usize,
+    compositor: Option<FrameCompositor>,
+    composited_converter: Option<BgraPreviewConverter>,
 }
 
 impl TimelinePreviewRenderer {
@@ -458,7 +500,30 @@ impl TimelinePreviewRenderer {
             None => None,
         };
         let output_fps = edit.project.output.fps.fps();
-        let total_frames = timeline_frame_layout(edit).total_frames;
+        let layout = timeline_frame_layout(edit);
+        let total_frames = layout.total_frames;
+        let output_width =
+            scaled_dimension(edit.project.output.width, quality.resolution_denominator);
+        let output_height =
+            scaled_dimension(edit.project.output.height, quality.resolution_denominator);
+        let uses_compositor = edit.delivery.is_some() || !edit.transitions.is_empty();
+        let (compositor, composited_converter) = if uses_compositor {
+            let mode = edit
+                .delivery
+                .as_ref()
+                .map(|delivery| delivery.mode)
+                .unwrap_or(hl_editlist::DeliveryMode::CropCenter);
+            let compositor = FrameCompositor::new(&gpu, output_width, output_height, mode)?;
+            let converter = BgraPreviewConverter::new(
+                &gpu,
+                &compositor.output_texture(),
+                output_width,
+                output_height,
+            )?;
+            (Some(compositor), Some(converter))
+        } else {
+            (None, None)
+        };
         Ok(Self {
             edit: edit.clone(),
             base_dir: base_dir.to_path_buf(),
@@ -467,10 +532,13 @@ impl TimelinePreviewRenderer {
             quality,
             output_fps,
             total_frames,
+            layout,
             next_frame: 0,
-            clip: None,
+            active: Vec::new(),
             prefetch: None,
             decode_lookahead_output_frames,
+            compositor,
+            composited_converter,
         })
     }
 
@@ -484,6 +552,45 @@ impl TimelinePreviewRenderer {
 
     pub fn output_fps(&self) -> f64 {
         self.output_fps
+    }
+
+    pub fn quality(&self) -> PlaybackPreviewQuality {
+        self.quality
+    }
+
+    /// Change quality while keeping the forward decode position. Resolution
+    /// changes invalidate clip-sized blenders/converters, so active clips
+    /// reopen at the current output frame on the next produce call.
+    pub fn set_quality(&mut self, quality: PlaybackPreviewQuality) -> Result<()> {
+        let quality = quality.normalized();
+        if quality == self.quality {
+            return Ok(());
+        }
+        self.quality = quality;
+        self.active.clear();
+        self.prefetch = None;
+        if self.edit.delivery.is_some() || !self.edit.transitions.is_empty() {
+            let (output_width, output_height) = self.output_size();
+            let mode = self
+                .edit
+                .delivery
+                .as_ref()
+                .map(|delivery| delivery.mode)
+                .unwrap_or(hl_editlist::DeliveryMode::CropCenter);
+            let compositor = FrameCompositor::new(&self.gpu, output_width, output_height, mode)?;
+            let converter = BgraPreviewConverter::new(
+                &self.gpu,
+                &compositor.output_texture(),
+                output_width,
+                output_height,
+            )?;
+            self.compositor = Some(compositor);
+            self.composited_converter = Some(converter);
+        } else {
+            self.compositor = None;
+            self.composited_converter = None;
+        }
+        Ok(())
     }
 
     pub fn output_size(&self) -> (u32, u32) {
@@ -501,7 +608,7 @@ impl TimelinePreviewRenderer {
 
     pub fn seek_output_frame(&mut self, frame: usize) {
         self.next_frame = frame.min(self.total_frames);
-        self.clip = None;
+        self.active.clear();
         self.prefetch = None;
     }
 
@@ -521,29 +628,90 @@ impl TimelinePreviewRenderer {
             return Ok(None);
         }
         let timeline_frame = self.next_frame;
-        let Some((clip_index, clip_start, clip_frames)) = self.locate_frame(timeline_frame) else {
+        let active_indices = self.active_clip_indices(timeline_frame);
+        if active_indices.is_empty() {
             return Ok(None);
-        };
-        let local_frame = timeline_frame - clip_start;
-        let reopen = self.clip.as_ref().is_none_or(|state| {
-            state.clip_index != clip_index || state.next_local_frame != local_frame
-        });
-        if reopen {
-            self.open_clip(clip_index, local_frame)?;
         }
-        let clip = self.edit.tracks[0]
-            .clips
-            .get(clip_index)
-            .ok_or_else(|| anyhow!("clip index {clip_index} is out of range"))?
-            .clone();
-        let state = self
-            .clip
-            .as_mut()
-            .ok_or_else(|| anyhow!("clip playback state was not opened"))?;
-        state.produce(&self.gpu, &clip, self.output_fps, self.quality, compose)?;
-        self.next_frame += 1;
+        self.active.retain(|state| {
+            self.layout
+                .clip_starts
+                .get(state.clip_index)
+                .zip(self.layout.clip_frames.get(state.clip_index))
+                .is_some_and(|(start, frames)| timeline_frame < start + frames)
+        });
+        for (clip_index, clip_start, _) in &active_indices {
+            self.ensure_clip_playback(*clip_index, timeline_frame - clip_start)?;
+        }
+        self.active.sort_by_key(|state| state.clip_index);
+
+        let mut adjustment = hl_editlist::TransformSample::IDENTITY;
+        let mut second_mix = None;
+        if active_indices.len() >= 2 {
+            let older = active_indices[0].0;
+            let younger = active_indices[1].0;
+            let overlap = self
+                .layout
+                .overlap_frames
+                .get(older)
+                .copied()
+                .unwrap_or(0)
+                .max(1);
+            let younger_start = self.layout.clip_starts[younger];
+            let weight = ((timeline_frame as f64 + 0.5) - younger_start as f64) / overlap as f64;
+            let weight = weight.clamp(0.0, 1.0);
+            let clips = &self.edit.tracks[0].clips;
+            if let Some(transition) = transition_after_clip(&self.edit, &clips[older].id) {
+                adjustment = evaluate_transition(transition, weight, self.output_fps);
+            }
+            second_mix = Some(weight);
+        }
+
+        for (clip_index, _, _) in &active_indices {
+            let clip = self.edit.tracks[0]
+                .clips
+                .get(*clip_index)
+                .ok_or_else(|| anyhow!("clip index {clip_index} is out of range"))?
+                .clone();
+            let position = self
+                .active
+                .iter()
+                .position(|state| state.clip_index == *clip_index)
+                .ok_or_else(|| anyhow!("clip playback state {clip_index} was not opened"))?;
+            self.active[position].produce(
+                &self.gpu,
+                &clip,
+                self.output_fps,
+                self.quality,
+                compose,
+                adjustment,
+            )?;
+        }
+
+        let primary = active_indices
+            .last()
+            .copied()
+            .ok_or_else(|| anyhow!("timeline frame {timeline_frame} has no primary clip"))?;
         let frame = if compose {
-            state.converter.convert_read(&self.gpu)?
+            let primary_position = self
+                .active
+                .iter()
+                .position(|state| state.clip_index == primary.0)
+                .ok_or_else(|| anyhow!("primary clip playback state was not opened"))?;
+            let primary_state = &self.active[primary_position];
+            let (output_width, output_height) = self.output_size();
+            let direct_aspect = active_indices.len() == 1
+                && self.edit.delivery.is_none()
+                && primary_state.blend_width as u64 * output_height as u64
+                    == output_width as u64 * primary_state.blend_height as u64;
+            if self.compositor.is_some() && !direct_aspect {
+                self.compose_active_frame(&active_indices, second_mix)?
+            } else {
+                self.active[primary_position]
+                    .converter
+                    .as_mut()
+                    .ok_or_else(|| anyhow!("direct playback converter was not created"))?
+                    .convert_read(&self.gpu)?
+            }
         } else {
             PreviewFrame {
                 width: 0,
@@ -551,38 +719,104 @@ impl TimelinePreviewRenderer {
                 bgra: Vec::new(),
             }
         };
-        debug_assert_eq!(state.clip_frames, clip_frames);
-        self.maybe_start_prefetch(clip_index, clip_start, clip_frames);
+        self.next_frame += 1;
+        let next_frame = self.next_frame;
+        self.active.retain(|state| {
+            self.layout
+                .clip_starts
+                .get(state.clip_index)
+                .zip(self.layout.clip_frames.get(state.clip_index))
+                .is_some_and(|(start, frames)| next_frame < start + frames)
+        });
+        self.maybe_start_prefetch(primary.0);
         Ok(Some(PlaybackPreviewFrame {
             timeline_frame,
-            clip_index,
-            clip_output_time: local_frame as f64 / self.output_fps,
+            clip_index: primary.0,
+            clip_output_time: (timeline_frame - primary.1) as f64 / self.output_fps,
             frame,
         }))
     }
 
-    fn locate_frame(&self, frame: usize) -> Option<(usize, usize, usize)> {
-        let layout = timeline_frame_layout(&self.edit);
-        let mut selected = None;
+    fn active_clip_indices(&self, frame: usize) -> Vec<(usize, usize, usize)> {
+        let mut active = Vec::new();
         for index in 0..self.edit.tracks[0].clips.len() {
-            let start = layout.clip_starts.get(index).copied()?;
-            let frames = layout.clip_frames.get(index).copied()?;
+            let Some(start) = self.layout.clip_starts.get(index).copied() else {
+                continue;
+            };
+            let Some(frames) = self.layout.clip_frames.get(index).copied() else {
+                continue;
+            };
             if frame >= start && frame < start + frames {
-                // Overlaps select the newer clip in the incremental playback
-                // path. Still-frame preview uses the exact two-layer compositor.
-                selected = Some((index, start, frames));
+                active.push((index, start, frames));
             }
         }
-        selected
+        active
     }
 
-    fn open_clip(&mut self, clip_index: usize, local_frame: usize) -> Result<()> {
+    fn compose_active_frame(
+        &mut self,
+        active_indices: &[(usize, usize, usize)],
+        second_mix: Option<f64>,
+    ) -> Result<PreviewFrame> {
+        let mut layers = Vec::with_capacity(2);
+        for (clip_index, _, _) in active_indices.iter().take(2) {
+            let state = self
+                .active
+                .iter()
+                .find(|state| state.clip_index == *clip_index)
+                .ok_or_else(|| anyhow!("clip playback state {clip_index} is not active"))?;
+            layers.push((
+                state.blender.float_texture(),
+                state.blend_width,
+                state.blend_height,
+            ));
+        }
+        let first_layer = layers
+            .first()
+            .ok_or_else(|| anyhow!("timeline frame has no compositor input"))?;
+        let first = LayerCompositeInput {
+            texture: &first_layer.0,
+            width: first_layer.1,
+            height: first_layer.2,
+        };
+        let second = layers.get(1).map(|second_layer| {
+            (
+                LayerCompositeInput {
+                    texture: &second_layer.0,
+                    width: second_layer.1,
+                    height: second_layer.2,
+                },
+                second_mix.unwrap_or(0.0),
+            )
+        });
+        let compositor = self
+            .compositor
+            .as_mut()
+            .ok_or_else(|| anyhow!("timeline compositor was not created"))?;
+        compositor.composite(&self.gpu, first, second)?;
+        self.composited_converter
+            .as_mut()
+            .ok_or_else(|| anyhow!("composited playback converter was not created"))?
+            .convert_read(&self.gpu)
+    }
+
+    fn ensure_clip_playback(&mut self, clip_index: usize, local_frame: usize) -> Result<()> {
+        if let Some(position) = self
+            .active
+            .iter()
+            .position(|state| state.clip_index == clip_index)
+        {
+            if self.active[position].next_local_frame == local_frame {
+                return Ok(());
+            }
+            self.active.remove(position);
+        }
         let had_matching_prefetch = self
             .prefetch
             .as_ref()
             .is_some_and(|pending| pending.clip_index == clip_index);
         if let Some(state) = self.take_ready_prefetch(clip_index, local_frame) {
-            self.clip = Some(state);
+            self.active.push(state);
             return Ok(());
         }
         if had_matching_prefetch {
@@ -592,7 +826,7 @@ impl TimelinePreviewRenderer {
             // its result when it completes.
             self.prefetch = None;
         }
-        self.clip = Some(build_clip_playback(
+        self.active.push(build_clip_playback(
             &self.gpu,
             &self.base_dir,
             &self.edit,
@@ -603,6 +837,7 @@ impl TimelinePreviewRenderer {
             clip_index,
             local_frame,
             self.decode_lookahead_output_frames,
+            true,
         )?);
         Ok(())
     }
@@ -628,7 +863,7 @@ impl TimelinePreviewRenderer {
         }
     }
 
-    fn maybe_start_prefetch(&mut self, clip_index: usize, clip_start: usize, clip_frames: usize) {
+    fn maybe_start_prefetch(&mut self, clip_index: usize) {
         if std::env::var_os("HL_PREVIEW_DISABLE_CLIP_PREFETCH").is_some() {
             return;
         }
@@ -638,13 +873,14 @@ impl TimelinePreviewRenderer {
         if self.prefetch.is_some() {
             return;
         }
-        let current_end = clip_start + clip_frames;
-        let remaining_seconds =
-            current_end.saturating_sub(self.next_frame) as f64 / self.output_fps;
+        let next_index = clip_index + 1;
+        let Some(next_start) = self.layout.clip_starts.get(next_index).copied() else {
+            return;
+        };
+        let remaining_seconds = next_start.saturating_sub(self.next_frame) as f64 / self.output_fps;
         if remaining_seconds > CLIP_PREFETCH_LEAD_SECONDS {
             return;
         }
-        let next_index = clip_index + 1;
         let input = PrefetchInput {
             gpu: SharedGpu(Arc::clone(&self.gpu)),
             base_dir: self.base_dir.clone(),
@@ -654,6 +890,7 @@ impl TimelinePreviewRenderer {
             output_fps: self.output_fps,
             output_size: self.output_size(),
             next_index,
+            direct_converter: true,
             decode_lookahead_output_frames: self.decode_lookahead_output_frames,
         };
         let (sender, receiver) = mpsc::channel();
@@ -670,6 +907,7 @@ impl TimelinePreviewRenderer {
                     input.next_index,
                     0,
                     input.decode_lookahead_output_frames,
+                    input.direct_converter,
                 )
                 .map_err(|error| format!("{error:#}"))?;
                 // Advance compressed decode through the first frames of the
@@ -711,6 +949,7 @@ fn build_clip_playback(
     clip_index: usize,
     local_frame: usize,
     decode_lookahead_output_frames: usize,
+    direct_converter: bool,
 ) -> Result<ClipPlayback> {
     let clip = edit.tracks[0]
         .clips
@@ -795,8 +1034,16 @@ fn build_clip_playback(
         project_lut.cloned(),
     )?;
     let (output_width, output_height) = output_size;
-    let converter =
-        BgraPreviewConverter::new(gpu, &blender.float_texture(), output_width, output_height)?;
+    let converter = if direct_converter {
+        Some(BgraPreviewConverter::new(
+            gpu,
+            &blender.float_texture(),
+            output_width,
+            output_height,
+        )?)
+    } else {
+        None
+    };
     Ok(ClipPlayback {
         stream,
         store,
@@ -809,6 +1056,8 @@ fn build_clip_playback(
         start_frame,
         end_frame,
         decode_ahead_input_frames,
+        blend_width,
+        blend_height,
     })
 }
 

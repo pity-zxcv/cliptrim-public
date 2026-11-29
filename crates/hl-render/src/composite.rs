@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use anyhow::{Context, Result, anyhow, bail};
 use hl_editlist::DeliveryMode;
@@ -138,6 +138,7 @@ pub struct FrameCompositor {
     sampler: ID3D11SamplerState,
     constants: ID3D11Buffer,
     input_srvs: HashMap<usize, ID3D11ShaderResourceView>,
+    input_srv_order: VecDeque<usize>,
     width: u32,
     height: u32,
     mode: DeliveryMode,
@@ -210,6 +211,7 @@ impl FrameCompositor {
                 sampler: sampler.ok_or_else(|| anyhow!("no compositor sampler"))?,
                 constants: constants.ok_or_else(|| anyhow!("no compositor constants"))?,
                 input_srvs: HashMap::new(),
+                input_srv_order: VecDeque::new(),
                 width,
                 height,
                 mode,
@@ -246,7 +248,25 @@ impl FrameCompositor {
                 .context("create compositor input SRV")?;
             let srv = srv.ok_or_else(|| anyhow!("no compositor input SRV"))?;
             self.input_srvs.insert(key, srv.clone());
+            self.input_srv_order.push_back(key);
             Ok(srv)
+        }
+    }
+
+    fn trim_input_srv_cache(&mut self, keep0: usize, keep1: usize) {
+        const MAX_CACHED_INPUTS: usize = 4;
+        while self.input_srvs.len() > MAX_CACHED_INPUTS {
+            let Some(position) = self
+                .input_srv_order
+                .iter()
+                .position(|key| *key != keep0 && *key != keep1)
+            else {
+                break;
+            };
+            let Some(key) = self.input_srv_order.remove(position) else {
+                break;
+            };
+            self.input_srvs.remove(&key);
         }
     }
 
@@ -259,6 +279,11 @@ impl FrameCompositor {
         if first.width == 0 || first.height == 0 {
             bail!("compositor input dimensions must be positive");
         }
+        let first_key = first.texture.as_raw() as usize;
+        let second_key = second
+            .as_ref()
+            .map(|(layer, _)| layer.texture.as_raw() as usize)
+            .unwrap_or(first_key);
         let srv0 = self.srv_for(gpu, first.texture)?;
         let (srv1, src1_size, mix, second_enabled) = if let Some((second, mix)) = second {
             (
@@ -275,6 +300,7 @@ impl FrameCompositor {
                 0.0,
             )
         };
+        self.trim_input_srv_cache(first_key, second_key);
         let constants = CompositeConstants {
             dst_size: size_constant(self.width, self.height),
             src0_size: size_constant(first.width, first.height),

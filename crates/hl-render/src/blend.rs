@@ -156,6 +156,17 @@ float3 sample_post_effects_rgb(uint tap, float2 origin, float2 p, float2 dimensi
         return float3(r, g, b);
     }
     float3 acc = float3(0.0, 0.0, 0.0);
+    if (chroma_px < 0.01) {
+        // Without chromatic separation the three channel fetches at each
+        // radial position are identical. Sample the RGB texel once instead of
+        // paying nine source samples for a three-tap radial blur.
+        [unroll]
+        for (int sample_index = 0; sample_index < 3; sample_index++) {
+            float offset = (float(sample_index) - 1.0) * 0.5 * radial_px;
+            acc += sample_rgb(origin, p + direction * offset);
+        }
+        return acc / 3.0;
+    }
     [unroll]
     for (int sample_index = 0; sample_index < 3; sample_index++) {
         float offset = (float(sample_index) - 1.0) * 0.5 * radial_px;
