@@ -140,6 +140,7 @@ struct AutoDraftUiState {
 }
 
 impl AutoDraftUiState {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         id: u64,
         project_generation: u64,
