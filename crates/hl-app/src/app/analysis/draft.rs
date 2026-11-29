@@ -203,7 +203,7 @@ impl HlAppView {
             self.notice = "採用前に最後までプレビューを確認してください".into();
             return;
         }
-        let plan = state.plan().clone();
+        let plan = state.plan();
         match self.model.adopt_auto_draft(plan.edit.clone()) {
             Ok(()) => {
                 if self.playing {
@@ -247,7 +247,7 @@ impl HlAppView {
         self.rebuild_auto_draft_with_mods(
             excluded,
             state.force_event_keys.clone(),
-            state.style_overrides().clone(),
+            state.style_overrides(),
             state.hero_overrides.clone(),
         );
     }
@@ -261,7 +261,7 @@ impl HlAppView {
         self.rebuild_auto_draft_with_mods(
             state.excluded_cluster_keys.clone(),
             forced,
-            state.style_overrides().clone(),
+            state.style_overrides(),
             state.hero_overrides.clone(),
         );
     }
@@ -291,7 +291,7 @@ impl HlAppView {
             .and_then(|current| ids.iter().position(|id| id == current))
             .map(|index| ids[(index + 1) % ids.len()].clone())
             .unwrap_or_else(|| ids[0].clone());
-        let mut overrides = state.style_overrides().clone();
+        let mut overrides = state.style_overrides();
         overrides.insert(cluster_key, next);
         self.rebuild_auto_draft_with_mods(
             state.excluded_cluster_keys.clone(),
@@ -337,7 +337,7 @@ impl HlAppView {
         self.rebuild_auto_draft_with_mods(
             state.excluded_cluster_keys.clone(),
             state.force_event_keys.clone(),
-            state.style_overrides().clone(),
+            state.style_overrides(),
             overrides,
         );
     }
