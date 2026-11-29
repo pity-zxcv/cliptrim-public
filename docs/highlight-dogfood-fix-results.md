@@ -41,3 +41,11 @@ GUI と MCP が呼ぶ `hl-editlist` の共有処理では、目標出力時間�
 `powershell -File tools/rust-check.ps1` は警告 0、試験 1,077 件成功、失敗 0、既存の HEVC ベンチマーク 1 件は ignore。並行負荷中に既存の削除リトライ試験が一度失敗したため、最終実行は `RUST_TEST_THREADS=1` とした。最終ログは `rust-check-final3.log`、末尾は `OK: build / clippy / fmt / deslop / test all passed`。
 
 追加・更新した回帰試験は、bin 登録後の空タイムライン、フォルダー走査の重複と世代、候補の同一行集約と重み、マーカー拡大時の段位置、非線形カーブの 0 ms、複数クリップへの一括適用と 1 回の Undo、失敗時の履歴維持、イベント開始端での時刻丸めを扱う。
+
+## #1 UIA 実装メモ（2026-11-29）
+
+`hl-app` の主要ボタン、タブ、bin の素材行、キル候補行、音声トラック行、スタイル一覧に AccessKit の role / label / `AutomationId` を付けた。繰り返し項目は EditList の source / clip / marker ID とイベント時刻からキーを作る。数値ステッパーと LUT スライダーは Increment / Decrement / SetValue を既存のモデル操作へ接続し、タイムラインには表示中クリップとマーカーの透明な論理子要素を時刻順で重ね、Tab / 矢印 / Enter で移動と選択ができるようにした。見た目の描画は変えていない。
+
+検証用に `tools/uia-probe.ps1` を追加した。UIA tree の列挙、AutomationId 指定の Invoke / Select / SetValue / Focus を JSON 証跡として残せる。`crates/hl-app/src/accessibility.rs` に AutomationId 用キー、数値表示の解析、タイムライン項目順の単体試験を追加した。
+
+実機検証メモ: Narrator を起動しても既存ビルドでは content tree が出ないことを確認したが、その exe は今回の文字列を含まない共有 target の古い artifact だった。最終ビルドは共有 target 上で `hl-mcp` の rustc が繰り返し 0xc0000005 で落ち、UIA 操作証跡と Narrator 読み上げの最終確認は未完。アプリ側コード自体はこのクラッシュ前の `hl-app` コンパイルまで進んだ前半では警告なく通っている。

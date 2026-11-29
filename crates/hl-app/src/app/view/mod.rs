@@ -47,6 +47,9 @@ impl Render for HlAppView {
         crate::frame::client_frame(p.dark).child(
             div()
                 .id("root")
+                .role(Role::Application)
+                .accessibility_id("hl.root")
+                .aria_label("Highlight")
                 .relative()
                 .size_full()
                 .bg(p.bg)

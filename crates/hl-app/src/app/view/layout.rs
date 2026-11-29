@@ -11,8 +11,12 @@ impl HlAppView {
         on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) -> Stateful<Div> {
         let p = self.pal;
+        let label = label.into();
         let mut el = div()
             .id(id)
+            .role(Role::Button)
+            .accessibility_id(format!("hl.{id}"))
+            .aria_label(label.clone())
             .h(px(32.))
             .px(px(12.))
             .rounded(theme::R8)
@@ -25,9 +29,11 @@ impl HlAppView {
             .whitespace_nowrap()
             .bg(if primary { p.primary_bg } else { p.fill_2 })
             .text_color(if primary { p.primary_fg } else { p.label })
-            .child(label.into());
+            .child(label);
         if enabled {
             el = el
+                .focusable()
+                .tab_stop(true)
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)));
         } else {
@@ -86,6 +92,10 @@ impl HlAppView {
             })
             .collect();
         div()
+            .id("export-confirm")
+            .role(Role::Dialog)
+            .accessibility_id("hl.export-confirm")
+            .aria_label("書き出し前の確認")
             .absolute()
             .top(px(60.))
             .right(px(324.))
@@ -173,6 +183,10 @@ impl HlAppView {
             }
         });
         h_flex()
+            .id("main-toolbar")
+            .role(Role::Toolbar)
+            .accessibility_id("hl.main-toolbar")
+            .aria_label("主操作")
             .h(px(48.))
             .px(px(12.))
             .gap(px(8.))
@@ -250,6 +264,7 @@ impl HlAppView {
 
     pub(in crate::app) fn render_bin(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.pal;
+        let row_count = self.bin.len();
         let rows: Vec<AnyElement> = self
             .bin
             .iter()
@@ -277,8 +292,31 @@ impl HlAppView {
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| meta.path.display().to_string());
+                let source_stable_id = self
+                    .source_index_for_path(&meta.path.to_string_lossy())
+                    .and_then(|source_index| self.model.source_id(source_index))
+                    .map(str::to_string)
+                    .unwrap_or_else(|| key.clone());
+                let source_key = crate::accessibility::automation_key(&source_stable_id);
+                let a11y_label = format!(
+                    "{}・{}x{}・{:.0}fps・{}・{}",
+                    name,
+                    meta.width,
+                    meta.height,
+                    meta.fps,
+                    format_time(meta.duration_seconds, false),
+                    chip.0
+                );
                 div()
-                    .id(("source", i))
+                    .id(format!("source-{source_key}"))
+                    .role(Role::ListItem)
+                    .accessibility_id(format!("hl.source.{source_key}"))
+                    .aria_label(a11y_label)
+                    .aria_selected(selected)
+                    .aria_position_in_set(i)
+                    .aria_size_of_set(row_count)
+                    .focusable()
+                    .tab_stop(true)
                     .mx(px(8.))
                     .mb(px(4.))
                     .p(px(8.))
@@ -380,7 +418,16 @@ impl HlAppView {
                             )),
                     ),
                 )
-                .child(v_flex().flex_1().min_h_0().children(rows))
+                .child(
+                    v_flex()
+                        .id("source-list")
+                        .role(Role::List)
+                        .accessibility_id("hl.source-list")
+                        .aria_label("素材一覧")
+                        .flex_1()
+                        .min_h_0()
+                        .children(rows),
+                )
                 .child(div().px(px(12.)).pb(px(8.)).child(self.button(
                     "scan-more",
                     format!("さらに読む・{} 件", self.scan_pending.len()),
@@ -464,6 +511,10 @@ impl HlAppView {
         let playback_started_at = self.playback_started_at;
         let output_fps = self.model.output_fps();
         let video = div()
+            .id("preview-video")
+            .role(Role::Video)
+            .accessibility_id("hl.preview-video")
+            .aria_label("プレビュー")
             .relative()
             .flex_1()
             .min_h_0()
@@ -668,8 +719,14 @@ impl HlAppView {
         on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) -> Stateful<Div> {
         let p = self.pal;
+        let label = label.into();
+        let element_id = id.into();
+        let automation_id = format!("hl.{}", element_id);
         let mut el = div()
-            .id(id)
+            .id(element_id)
+            .role(Role::Button)
+            .accessibility_id(automation_id)
+            .aria_label(label.clone())
             .h(px(24.))
             .px(px(8.))
             .rounded(theme::R8)
@@ -679,9 +736,11 @@ impl HlAppView {
             .text_size(theme::T12)
             .text_color(p.label)
             .bg(p.fill)
-            .child(label.into());
+            .child(label);
         if enabled {
             el = el
+                .focusable()
+                .tab_stop(true)
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)));
         } else {

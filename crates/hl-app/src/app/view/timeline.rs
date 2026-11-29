@@ -235,6 +235,128 @@ impl HlAppView {
         let label_data = data.clips.clone();
         let view_start = self.model.view_start();
         let view_len = self.model.view_len();
+        let mut timeline_items = Vec::new();
+        for clip in &data.clips {
+            let end = clip.start + clip.duration;
+            if end >= view_start && clip.start <= view_start + view_len {
+                timeline_items.push(crate::accessibility::TimelineA11yItem {
+                    kind: crate::accessibility::TimelineItemKind::Clip,
+                    index: clip.index,
+                    stable_id: clip.label.clone(),
+                    time: clip.start,
+                    end_time: Some(end),
+                    selected: clip.selected,
+                });
+            }
+        }
+        for marker in &data.markers {
+            if marker.time >= view_start && marker.time <= view_start + view_len {
+                timeline_items.push(crate::accessibility::TimelineA11yItem {
+                    kind: crate::accessibility::TimelineItemKind::Marker,
+                    index: marker.index,
+                    stable_id: self
+                        .model
+                        .markers()
+                        .get(marker.index)
+                        .map(|marker| marker.id.clone())
+                        .unwrap_or_else(|| format!("marker-{}", marker.index + 1)),
+                    time: marker.time,
+                    end_time: None,
+                    selected: marker.selected,
+                });
+            }
+        }
+        let timeline_items = crate::accessibility::ordered_timeline_items(timeline_items);
+        let timeline_item_count = timeline_items.len();
+        let timeline_a11y_elements = timeline_items
+            .iter()
+            .cloned()
+            .enumerate()
+            .map(|(position, item)| {
+                let stable_key = crate::accessibility::automation_key(&item.stable_id);
+                let (kind_key, role_label) = match item.kind {
+                    crate::accessibility::TimelineItemKind::Clip => ("clip", "クリップ"),
+                    crate::accessibility::TimelineItemKind::Marker => ("marker", "マーカー"),
+                };
+                let label = match item.end_time {
+                    Some(end) => format!(
+                        "{} {}・{:.2} 秒から {:.2} 秒",
+                        role_label, item.stable_id, item.time, end
+                    ),
+                    None => format!("{} {}・{:.2} 秒", role_label, item.stable_id, item.time),
+                };
+                let weak = cx.entity().downgrade();
+                let click_item = item.clone();
+                let key_item = item.clone();
+                let key_weak = cx.entity().downgrade();
+                let mut el = div()
+                    .id((
+                        ElementId::from("timeline-a11y-item"),
+                        format!("{kind_key}-{stable_key}"),
+                    ))
+                    .role(Role::ListItem)
+                    .accessibility_id(format!("hl.timeline.{kind_key}.{stable_key}"))
+                    .aria_label(label)
+                    .aria_selected(item.selected)
+                    .aria_position_in_set(position)
+                    .aria_size_of_set(timeline_item_count)
+                    .focusable()
+                    .tab_stop(true)
+                    .absolute();
+                el = match item.kind {
+                    crate::accessibility::TimelineItemKind::Clip => {
+                        let end = item.end_time.unwrap_or(item.time);
+                        let f0 = ((item.time - view_start) / view_len).clamp(0.0, 1.0) as f32;
+                        let f1 = ((end - view_start) / view_len).clamp(0.0, 1.0) as f32;
+                        el.left(relative(f0))
+                            .top(px(CLIP_Y))
+                            .w(relative((f1 - f0).max(0.005)))
+                            .h(px(CLIP_H))
+                    }
+                    crate::accessibility::TimelineItemKind::Marker => {
+                        let f = ((item.time - view_start) / view_len).clamp(0.0, 1.0) as f32;
+                        el.left(relative(f))
+                            .top(px(layout.marker_y))
+                            .w(px(8.))
+                            .h(px(layout.marker_h))
+                    }
+                };
+                el.on_a11y_action(AccessibleAction::Click, move |_, _, cx| {
+                    weak.update(cx, |this, cx| {
+                        this.activate_timeline_a11y_item(&click_item);
+                        cx.notify();
+                    })
+                    .ok();
+                })
+                .on_key_down(move |ev, window, cx| {
+                    let key = ev.keystroke.key.as_str();
+                    let handled = match key {
+                        "left" | "up" if position > 0 => {
+                            window.focus_prev(cx);
+                            true
+                        }
+                        "right" | "down" if position + 1 < timeline_item_count => {
+                            window.focus_next(cx);
+                            true
+                        }
+                        "enter" => {
+                            key_weak
+                                .update(cx, |this, cx| {
+                                    this.activate_timeline_a11y_item(&key_item);
+                                    cx.notify();
+                                })
+                                .ok();
+                            true
+                        }
+                        _ => false,
+                    };
+                    if handled {
+                        cx.stop_propagation();
+                    }
+                })
+                .into_any_element()
+            })
+            .collect::<Vec<_>>();
         let entity = cx.entity();
         let tl_cell = self.tl_bounds.clone();
         let ent_move = entity.clone();
@@ -399,6 +521,9 @@ impl HlAppView {
                     div().flex_1().min_h_0().px(px(12.)).pb(px(12.)).child(
                         div()
                             .id("timeline-body")
+                            .role(Role::List)
+                            .accessibility_id("hl.timeline")
+                            .aria_label("タイムライン")
                             .relative()
                             .size_full()
                             .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
@@ -427,6 +552,7 @@ impl HlAppView {
                             )
                             .child(canvas_el)
                             .children(labels)
+                            .children(timeline_a11y_elements)
                             .child(marker_label)
                             .child(analysis_label)
                             .child(beat_label)

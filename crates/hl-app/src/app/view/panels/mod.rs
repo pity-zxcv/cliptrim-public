@@ -21,11 +21,12 @@ impl HlAppView {
         .into_iter()
         .enumerate()
         .map(|(i, (value, label))| {
-            self.choice_button(
+            self.choice_button_with_role(
                 ("panel-tab", i),
                 label,
                 tab == value,
                 true,
+                Role::Tab,
                 cx,
                 move |this, _, cx| {
                     this.panel_tab = value;
@@ -47,6 +48,10 @@ impl HlAppView {
                 .size_full()
                 .child(
                     h_flex()
+                        .id("panel-tablist")
+                        .role(Role::TabList)
+                        .accessibility_id("hl.panel-tablist")
+                        .aria_label("編集パネル")
                         .h(px(36.))
                         .px(px(8.))
                         .gap(px(4.))

@@ -89,15 +89,21 @@ impl HlAppView {
             .styles
             .iter()
             .enumerate()
-            .map(|(i, style)| (i, style.name.clone()))
+            .map(|(i, style)| {
+                (
+                    i,
+                    style.name.clone(),
+                    crate::accessibility::automation_key(&style.name),
+                )
+            })
             .collect::<Vec<_>>();
         for pair in style_entries.chunks(2) {
             let buttons = pair
                 .iter()
-                .map(|(i, name)| {
+                .map(|(i, name, key)| {
                     let index = *i;
                     self.mini_button(
-                        ("style-apply", index),
+                        format!("style-apply-{key}"),
                         name.clone(),
                         has_target,
                         cx,
@@ -163,7 +169,15 @@ impl HlAppView {
                     .child("型"),
             )
             .child(h_flex().gap(px(4.)).children(grade_buttons))
-            .child(v_flex().gap(px(4.)).children(style_rows))
+            .child(
+                v_flex()
+                    .id("style-list")
+                    .role(Role::List)
+                    .accessibility_id("hl.style-list")
+                    .aria_label("型一覧")
+                    .gap(px(4.))
+                    .children(style_rows),
+            )
             .child(
                 h_flex()
                     .gap(px(4.))

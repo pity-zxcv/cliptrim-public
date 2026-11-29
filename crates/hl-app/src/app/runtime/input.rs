@@ -184,6 +184,25 @@ impl HlAppView {
         cx.notify();
     }
 
+    pub(in crate::app) fn activate_timeline_a11y_item(
+        &mut self,
+        item: &crate::accessibility::TimelineA11yItem,
+    ) {
+        match item.kind {
+            crate::accessibility::TimelineItemKind::Clip => {
+                self.selected_bin = None;
+                self.speed_focus = false;
+                self.selected_speed_key = None;
+                self.model.set_selected_clip(Some(item.index));
+            }
+            crate::accessibility::TimelineItemKind::Marker => {
+                self.speed_focus = false;
+                self.selected_speed_key = None;
+                self.model.select_marker(item.index, false);
+            }
+        }
+    }
+
     pub(in crate::app) fn stop_playback_for_seek(&mut self) {
         if self.playing {
             self.stop_playback();
@@ -454,6 +473,16 @@ impl HlAppView {
                         self.numeric_input = Some(input);
                     }
                 }
+            }
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        if k.key == "tab" && !k.modifiers.control && !k.modifiers.alt && !k.modifiers.platform {
+            if k.modifiers.shift {
+                window.focus_prev(cx);
+            } else {
+                window.focus_next(cx);
             }
             cx.stop_propagation();
             cx.notify();

@@ -97,9 +97,35 @@ impl HlAppView {
                 .map(|time| format!("出力 {time:.2}s"))
                 .unwrap_or_else(|| "未配置".to_string());
             let label = kill_row_label(row.manual, row.own, row.cluster_size);
+            let source_stable_id = self
+                .model
+                .source_id(row.source_index)
+                .unwrap_or(row.source_key.as_str());
+            let row_key = format!(
+                "{}-{}-{}",
+                crate::accessibility::automation_key(source_stable_id),
+                crate::accessibility::automation_key(&row.kind),
+                crate::accessibility::time_key(row.source_time)
+            );
+            let a11y_label = format!(
+                "{} {:.2} 秒・信頼度 {:.2}・{}・{}",
+                label,
+                row.source_time,
+                row.confidence,
+                row.status.label(),
+                output
+            );
             row_elements.push(
                 div()
-                    .id(("kill-row", row_index))
+                    .id(format!("kill-row-{row_key}"))
+                    .role(Role::ListItem)
+                    .accessibility_id(format!("hl.kill.{row_key}"))
+                    .aria_label(a11y_label)
+                    .aria_selected(active)
+                    .aria_position_in_set(row_index)
+                    .aria_size_of_set(visible_count)
+                    .focusable()
+                    .tab_stop(true)
                     .h(px(28.))
                     .px(px(8.))
                     .rounded(theme::R8)
@@ -436,6 +462,9 @@ impl HlAppView {
             .child(
                 div()
                     .id("kill-candidate-list")
+                    .role(Role::List)
+                    .accessibility_id("hl.kill-candidate-list")
+                    .aria_label("キル候補")
                     .h(px(176.))
                     .overflow_y_scroll()
                     .track_scroll(&self.kill_scroll)
