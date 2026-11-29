@@ -1,0 +1,310 @@
+use crate::app::*;
+
+impl HlAppView {
+    pub(in crate::app) fn render_auto_draft_section(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = self.pal;
+        let can_generate = self.auto_draft_available();
+        let snapshot = self.auto_draft.as_ref().map(|state| {
+            (
+                state.plan.clone(),
+                state.previewed,
+                state.previewing,
+                state.excluded_cluster_keys.clone(),
+            )
+        });
+
+        let mut body = v_flex().gap(px(8.));
+        body = body.child(
+            h_flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(theme::T13)
+                        .font_weight(theme::W500)
+                        .child("自動下書き"),
+                )
+                .child(self.button(
+                    "draft-generate",
+                    if snapshot.is_some() {
+                        "作り直す"
+                    } else {
+                        "下書きを作る"
+                    },
+                    false,
+                    can_generate,
+                    cx,
+                    |this, _, cx| {
+                        this.generate_auto_draft();
+                        cx.notify();
+                    },
+                )),
+        );
+
+        let Some((plan, previewed, previewing, excluded)) = snapshot else {
+            return body
+                .child(
+                    div()
+                        .text_size(theme::T12)
+                        .text_color(p.label_3)
+                        .child("キル解析と拍があると使えます"),
+                )
+                .into_any_element();
+        };
+
+        let adopted = plan
+            .candidates
+            .iter()
+            .filter(|candidate| {
+                matches!(
+                    candidate.status,
+                    hl_editlist::AutoDraftCandidateStatus::AdoptedHero
+                        | hl_editlist::AutoDraftCandidateStatus::AdoptedCluster
+                )
+            })
+            .count();
+        let skipped = plan.candidates.len().saturating_sub(adopted);
+        body = body.child(
+            h_flex()
+                .gap(px(4.))
+                .child(self.button(
+                    "draft-preview",
+                    if previewing {
+                        "停止"
+                    } else {
+                        "プレビュー"
+                    },
+                    false,
+                    true,
+                    cx,
+                    |this, _, cx| {
+                        this.preview_auto_draft();
+                        cx.notify();
+                    },
+                ))
+                .child(self.button(
+                    "draft-adopt",
+                    "採用",
+                    true,
+                    previewed,
+                    cx,
+                    |this, _, cx| {
+                        this.adopt_auto_draft();
+                        cx.notify();
+                    },
+                ))
+                .child(
+                    self.button("draft-discard", "破棄", false, true, cx, |this, _, cx| {
+                        this.discard_auto_draft();
+                        cx.notify();
+                    }),
+                ),
+        );
+        body = body.child(
+            div()
+                .text_size(theme::T12)
+                .text_color(if previewed { p.green } else { p.label_3 })
+                .child(if previewed {
+                    format!(
+                        "{} クリップ・見送り {skipped} 件・確認済み",
+                        plan.clips.len()
+                    )
+                } else {
+                    format!(
+                        "{} クリップ・見送り {skipped} 件・プレビュー後に採用できます",
+                        plan.clips.len()
+                    )
+                }),
+        );
+
+        let mut rows = Vec::new();
+        for (index, clip) in plan.clips.iter().enumerate() {
+            let cluster_key = clip.cluster_key.clone();
+            let style_name = self
+                .style_library
+                .styles
+                .iter()
+                .find(|style| style.id == clip.style_id)
+                .map(|style| style.name.clone())
+                .unwrap_or_else(|| clip.style_id.clone());
+            let detail = format!(
+                "{}・{}・{}{}",
+                format_time(clip.hero_source_time, true),
+                style_name,
+                if clip.cluster_size >= 2 {
+                    format!("{} 連・", clip.cluster_size)
+                } else {
+                    String::new()
+                },
+                if clip.density_thinned {
+                    "演出を間引き"
+                } else {
+                    "ずれ 0.0ms"
+                }
+            );
+            let exclude_key = cluster_key.clone();
+            let style_key = cluster_key.clone();
+            let hero_key = cluster_key.clone();
+            rows.push(
+                h_flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_size(theme::T12)
+                                    .font_weight(theme::W500)
+                                    .child(format!("クリップ {}", index + 1)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(theme::T12)
+                                    .text_color(p.label_3)
+                                    .text_ellipsis()
+                                    .child(detail),
+                            ),
+                    )
+                    .child(self.mini_button(
+                        format!("draft-hero-{index}"),
+                        "主キル",
+                        clip.cluster_size >= 2,
+                        cx,
+                        move |this, _, cx| {
+                            this.cycle_auto_draft_hero(hero_key.clone());
+                            cx.notify();
+                        },
+                    ))
+                    .child(self.mini_button(
+                        format!("draft-style-{index}"),
+                        "型を変える",
+                        true,
+                        cx,
+                        move |this, _, cx| {
+                            this.cycle_auto_draft_style(style_key.clone());
+                            cx.notify();
+                        },
+                    ))
+                    .child(self.mini_button(
+                        format!("draft-exclude-{index}"),
+                        "除外",
+                        true,
+                        cx,
+                        move |this, _, cx| {
+                            this.toggle_auto_draft_cluster(exclude_key.clone());
+                            cx.notify();
+                        },
+                    ))
+                    .into_any_element(),
+            );
+        }
+        for key in excluded.iter().take(4) {
+            let key = key.clone();
+            rows.push(
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(theme::T12)
+                            .text_color(p.label_3)
+                            .child("除外中のクリップ"),
+                    )
+                    .child(self.mini_button(
+                        format!("draft-restore-{}", rows.len()),
+                        "戻す",
+                        true,
+                        cx,
+                        move |this, _, cx| {
+                            this.toggle_auto_draft_cluster(key.clone());
+                            cx.notify();
+                        },
+                    ))
+                    .into_any_element(),
+            );
+        }
+        let mut skipped_candidates = plan
+            .candidates
+            .iter()
+            .filter(|candidate| {
+                !matches!(
+                    candidate.status,
+                    hl_editlist::AutoDraftCandidateStatus::AdoptedHero
+                        | hl_editlist::AutoDraftCandidateStatus::AdoptedCluster
+                        | hl_editlist::AutoDraftCandidateStatus::SkippedNotKill
+                )
+            })
+            .collect::<Vec<_>>();
+        skipped_candidates.sort_by(|a, b| {
+            b.confidence
+                .total_cmp(&a.confidence)
+                .then_with(|| a.source_time.total_cmp(&b.source_time))
+        });
+        let skipped_total = skipped_candidates.len();
+        for (index, candidate) in skipped_candidates.into_iter().take(3).enumerate() {
+            let status = match candidate.status {
+                hl_editlist::AutoDraftCandidateStatus::SkippedNotOwn => "自分以外",
+                hl_editlist::AutoDraftCandidateStatus::SkippedLowConfidence => "低確度",
+                hl_editlist::AutoDraftCandidateStatus::SkippedRejected => "却下",
+                hl_editlist::AutoDraftCandidateStatus::SkippedDuplicate => "重複",
+                hl_editlist::AutoDraftCandidateStatus::SkippedExcluded => "除外中",
+                _ => "見送り",
+            };
+            let event_key = candidate.key.clone();
+            rows.push(
+                h_flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(theme::T12)
+                            .text_color(p.label_3)
+                            .text_ellipsis()
+                            .child(format!(
+                                "候補 {}・{:.2}・{}",
+                                format_time(candidate.source_time, true),
+                                candidate.confidence,
+                                status
+                            )),
+                    )
+                    .child(self.mini_button(
+                        format!("draft-force-{index}"),
+                        "追加",
+                        true,
+                        cx,
+                        move |this, _, cx| {
+                            this.force_auto_draft_event(event_key.clone());
+                            cx.notify();
+                        },
+                    ))
+                    .into_any_element(),
+            );
+        }
+        if skipped_total > 3 {
+            rows.push(
+                div()
+                    .text_size(theme::T12)
+                    .text_color(p.label_3)
+                    .child(format!("見送り候補はほかに {} 件", skipped_total - 3))
+                    .into_any_element(),
+            );
+        }
+        body = body.child(v_flex().gap(px(4.)).children(rows));
+        if !plan.warnings.is_empty() {
+            body = body.child(
+                div()
+                    .text_size(theme::T12)
+                    .text_color(p.trim_text)
+                    .child(plan.warnings[0].clone()),
+            );
+        }
+        body.into_any_element()
+    }
+}

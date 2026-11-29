@@ -1,4 +1,5 @@
 mod density;
+mod draft;
 mod effects;
 mod model;
 mod operations;
@@ -11,6 +12,10 @@ mod validate;
 mod weights;
 
 pub use density::{EffectDensity, effect_density};
+pub use draft::{
+    AutoDraftAnalysis, AutoDraftCandidate, AutoDraftCandidateStatus, AutoDraftClipPlan,
+    AutoDraftError, AutoDraftEvent, AutoDraftOptions, AutoDraftPlan, build_auto_draft,
+};
 pub use effects::{TransformSample, evaluate_effect, evaluate_effects};
 pub use model::{
     AnalysisRef, AudioPolicy, AudioTrack, Clip, Codec, ColorSpace, Delivery, DuckingRegion,

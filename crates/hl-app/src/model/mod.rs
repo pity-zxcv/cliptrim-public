@@ -27,6 +27,7 @@ pub use crate::analysis::{
 };
 
 mod audio;
+mod draft;
 mod editing;
 mod effects;
 mod events;

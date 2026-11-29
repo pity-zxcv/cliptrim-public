@@ -2,7 +2,7 @@
 //! ここは描画・ファイル dialog・裏仕事（probe/波形/preview/render）の接着だけを持つ。
 
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -17,8 +17,9 @@ use crate::kill_review::{
 use gpui_kit::*;
 use hl_analysis::{AnalysisDocument, AnalyzeOptions};
 use hl_editlist::{
-    AudioPolicy, Ease, EncoderKind, EncoderQuality, HighlightStyleLibrary, KillGrade, MarkerKind,
-    PunchKind, builtin_style_library, load_style_library, save_style_library,
+    AudioPolicy, AutoDraftPlan, Ease, EncoderKind, EncoderQuality, HighlightStyleLibrary,
+    KillGrade, MarkerKind, PunchKind, builtin_style_library, load_style_library,
+    save_style_library,
 };
 use hl_render::preview_playback::PlaybackPreviewQuality;
 use hl_render::render::{
@@ -111,6 +112,17 @@ struct AnalysisStatus {
     elapsed_seconds: f64,
     progress: f64,
     error: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct AutoDraftUiState {
+    plan: AutoDraftPlan,
+    previewed: bool,
+    previewing: bool,
+    excluded_cluster_keys: BTreeSet<String>,
+    force_event_keys: BTreeSet<String>,
+    style_overrides: BTreeMap<String, String>,
+    hero_overrides: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug)]
@@ -300,6 +312,7 @@ pub struct HlAppView {
     analysis_status: HashMap<String, AnalysisStatus>,
     analysis_queue: AnalysisQueue,
     analysis_active_key: Option<String>,
+    auto_draft: Option<AutoDraftUiState>,
     selected_kill: Option<KillCandidateRow>,
     kill_pad_before: f64,
     kill_pad_after: f64,

@@ -1,5 +1,26 @@
 # Highlight editor results — 2026-11
 
+## Highlight v4: 自動下書き（2026-11-29）
+
+### 修正
+
+- `hl-editlist` に共有の純粋計画器 `build_auto_draft` を追加した。自キル候補を 3 秒以内の連キルで束ね、主キルを選び、既存の型適用と同時解決の拍合わせでクリップ化する。通常クリップは型を回し、連キル/終端だけ `final-flash` を優先し、`effect_density` 予算を超えるときは軽い前段 Impact → 重要度の低い主 Impact の順で間引く
+- MCP に `draft_edit` を追加した。既定は未採用の draft と `previewToken` を返し、`write=true` は同じ計画の token があるときだけ receipt 付きで EditList を置き換える。`draftPath` へ proxy 用の未採用 draft を書ける
+- hl-app の解析パネルに自動下書き section を追加した。生成後は採用前プレビューが必須で、採用は model 側 1 Undo、クリップごとの除外/復帰・主キル差し替え・型変更、見送り候補の採用ができる。再生は draft の EditList だけを使い、破棄/採用で元の preview に戻る
+
+### 回帰試験
+
+- hl-editlist: 連キル統合と最終キル hero、ソース跨ぎ順序・型非反復、除外/強制候補、密度予算で複数 hero accent まで間引けること
+- hl-app: 自動下書き採用が 1 Undo で元の EditList・選択・スクロールへ戻ること
+- hl-mcp stdio: preview では適用されず draft ファイルが残ること、token なし採用を拒否すること、token 付き採用で最終 EditList が検証を通ること
+
+### 計測
+
+dogfood と同じ解析済み 4 ソースと 120bpm 音楽 bed で MCP 計測した。初回 draft は 16 クリップ、dogfood の 6 場面に合わせるreviewでは 10 クラスタ除外で 6 クリップになった。生成 0.162s・修正版生成 0.062s、利用者相当操作は 14 回（生成1・除外10・preview1・採用1・書き出し1）で、dogfood 手動 97 click・約38分に対し操作数は大きく減った。最終 25.167s/1510frame 書き出しは 13.919s（1.81x realtime, AMF）だった。計測 artifact は `%LOCALAPPDATA%\ClipTrim-dev-artifacts\hl-v4-autodraft\` にある。
+
+制限: `sample-15.mp4` は D:\obs に残っていないため、draft タイミングと解析は本来の 4 本のものを使い、レンダリング時だけ同形式 240fps の `Replay 2026-11-29 10-34-28.mp4` をそのソースの身代わりにした。proxy 全体レンダーは `decoder made no progress while waiting for frame 39847` で失敗したが、同じ draft の最終レンダーは成功し、2s/12s/24s のフレームを確認した。修正版 density は 25.156s に Impact 5 個（1.99/10s）で、最低 style budget 1.6/10s を hero だけでは満たせないケースでは間引きが不十分だったため、追加修正で複数 hero accent の最終手段間引きを regression test に入れた。
+
+
 ## Highlight v1: 演出の型×拍合わせ・解析 4fps 統一・MCP validation/外部更新（2026-11-29）
 
 ### 修正

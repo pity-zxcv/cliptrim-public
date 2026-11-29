@@ -1,5 +1,6 @@
 mod analysis;
 mod audio;
+mod draft;
 mod effects;
 mod markers;
 mod settings;

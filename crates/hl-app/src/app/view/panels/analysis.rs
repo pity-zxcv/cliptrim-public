@@ -221,6 +221,7 @@ impl HlAppView {
                     )),
             )
             .children(status_lines)
+            .child(self.render_auto_draft_section(cx))
             .child(self.stepper_row(
                 "kill-pre",
                 "前の余白",

@@ -903,3 +903,20 @@ fn failed_single_alignment_does_not_create_an_undo_step() {
     assert_eq!(model.undo_depth(), undo_before);
     assert_eq!(model.video_clips()[clip].time_map, time_map);
 }
+
+#[test]
+fn auto_draft_adoption_is_one_undo_step() {
+    let mut model = model_with_clip();
+    let original_id = model.video_clips()[0].id.clone();
+    let undo_before = model.undo_depth();
+    let mut draft = model.editlist();
+    draft.tracks[0].clips[0].id = "clip-99".into();
+
+    model.adopt_auto_draft(draft).expect("adopt draft");
+
+    assert_eq!(model.undo_depth(), undo_before + 1);
+    assert_eq!(model.video_clips()[0].id, "clip-99");
+    assert!(model.undo());
+    assert_eq!(model.video_clips()[0].id, original_id);
+    assert_eq!(model.undo_depth(), undo_before);
+}
