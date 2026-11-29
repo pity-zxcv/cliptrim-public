@@ -262,3 +262,40 @@ sparse extraction の実測では、11/29 10:34 の 180 秒素材で 4 点 spars
 - row event 自体を下位 lane から上位 lane へ進む時刻へ遅らせる実験では、0720 は改善する一方、0624 の 150.0 行が 151.25 へ遅れて rows 15/0/0 → 14/1/1、own 5/0/0 → 4/1/1 に悪化した。行イベントの遅延は採用せず、own attribution だけの遅延に限定した。
 
 0720 の rows 側には引き続き 123.50/155.50/159.00/170.00 の FP と、126.00 duplicate row・158.00 otherFeed の FN が残っている。own kills は全 6 本で FP/FN 0 になったが、複数行同時入れ替わりの row 検出自体は未解決である。2026-11-29-1038 は既存 fixture が無く、今回は評価集合へ追加していない。
+
+
+## 2026-11-30: キル検出の holdout 過学習チェック（hl-w4）
+
+w2 で調整に使った 6 本とは別に、D:\obs から 6 本（2026-10-20-0231 / 10-22-1510 / 11-16-2320 / 11-17-1826 / 11-22-2338 / 11-29-1038）を選び、検出器出力を見ずに 2fps の killfeed ROI コンタクトシートと拡大クロップでラベルした。fixture は `crates/hl-analysis/tests/fixtures/valorant-replay-2026-*.killfeed-labels.json`、集合定義は `killfeed-eval-sets.json` の `validation` / `holdout`。`11-16-2320` は 23-20-05 / 23-20-46 の重複 replay があったため、ROI ピクセル比較で `sample-07.mp4` と確認した。uncertain 行は 0 件だった。評価は現 master の既定 `legacy-fullframe`・480px・4fps・±0.5s。検出ロジックは変更していない。結果 JSON は `%LOCALAPPDATA%\ClipTrim-dev-artifacts\hl-w4-killfeed\eval-holdout\` と `eval-validation\`。
+
+### holdout 6 本（既定 legacy-fullframe）
+
+| material | rows TP/FP/FN | rows P/R/F1 | own TP/FP/FN | own P/R/F1 |
+|---|---:|---:|---:|---:|
+| 2026-10-20-0231 | 12/0/0 | 1.000/1.000/1.000 | 3/0/2 | 1.000/0.600/0.750 |
+| 2026-10-22-1510 | 20/1/1 | 0.952/0.952/0.952 | 8/1/0 | 0.889/1.000/0.941 |
+| 2026-11-16-2320 | 19/3/1 | 0.864/0.950/0.905 | 4/0/0 | 1.000/1.000/1.000 |
+| 2026-11-17-1826 | 16/3/1 | 0.842/0.941/0.889 | 5/0/0 | 1.000/1.000/1.000 |
+| 2026-11-22-2338 | 13/1/1 | 0.929/0.929/0.929 | 4/0/0 | 1.000/1.000/1.000 |
+| 2026-11-29-1038 | 15/1/0 | 0.938/1.000/0.968 | 3/2/0 | 0.600/1.000/0.750 |
+| **holdout aggregate** | **95/9/4** | **0.913/0.960/0.936** | **27/3/2** | **0.900/0.931/0.915** |
+| validation aggregate（再実行） | **100/4/2** | **0.962/0.980/0.971** | **30/0/0** | **1.000/1.000/1.000** |
+
+validation は w2 の最終値をそのまま再現した。holdout では rows が -0.048 P / -0.021 R、own kills が -0.100 P / -0.069 R 下がり、特に own kill の 1.000/1.000 は調整セットへの過学習だったと判断できる。ただし holdout でも row 検出自体は 0.936 F1 を保ち、劣化の大半は own attribution と row tracking の重複である。
+
+### FP/FN の原因分類（修正は未実施）
+
+| 原因 | 該当 | 影響 |
+|---|---|---|
+| 行の fingerprint 喪失・lane 移動・fade-out 後の再取得による duplicate/fragment | rows FP: 11-16 28.25/146.00、11-17 163.25/165.25、11-22 134.75、11-29 159.75 | rows FP 6。11-29 159.75 は同じ fragment に own attribution も乗り own FP 1 |
+| 行の出現アニメーション・性能 HUD 重なりで検出時刻が ±0.5s を超えて遅れる | 10-22: truth 120.00 / pred 120.75、11-16: truth 80.00 / pred 80.75 | それぞれ rows FP+FN 1 組 |
+| 同時または短間隔に入る複数行の merge/取りこぼし | 11-17 143.00 の 2 行中 1 行、11-22 138.00 の kill+otherFeed 同時行中 1 行 | rows FN 2 |
+| 480px full-frame で黄色 own 枠の vote が弱く、own attribution だけ落ちる | 10-20 50.50/137.50。行自体は TP | own FN 2 |
+| アシスト肖像・agent 色などの弱い黄色を own 本体と誤認 | 10-22 4.25、11-29 56.75 | own FP 2 |
+| blind ラベルの漏れ（評価後の原因確認で実在行を確認） | 11-17 89.50。84.50 行の expiry と入れ替わる同時刻で、ラベル作製時は count 不変に見えた | rows FP 1 として計上。ラベルは blind 条件を保つため変更していない |
+
+11-17 89.50 を仮に実在行として数える sensitivity では rows は 96/8/4（P/R/F1 0.923/0.960/0.941）になるが、正式値は frozen blind labels に対する 95/9/4 のままとする。own kill 29 件中 27 件は行・ attribution とも合っており、行検出より先に own attribution の信頼性（弱い黄色 vote の閾値・アシスト黄色の排除）と、lane shift/fade-out 中の track identity が次の改善対象である。
+
+### ツール追加
+
+`hl_killfeed_eval_set` example を追加し、`killfeed-eval-sets.json` の named set をまとめて評価して per-media JSON と aggregate JSON を書けるようにした。`KillfeedLabel` は後方互換で `certainty` / `note` を受け、`uncertain` 行を truth から外しつつ ±0.5s 内の予測も採点対象から外す。回帰試験は uncertain 行の rows/own 除外、named set 選択、旧 fixture JSON の読み込み互換をカバーする。

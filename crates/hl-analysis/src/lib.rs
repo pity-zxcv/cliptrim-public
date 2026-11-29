@@ -25,8 +25,9 @@ pub use cache::{
 };
 pub use eval::{
     AudioEvaluationWindow, AudioEventEvaluation, AudioLabel, AudioLabelDocument,
-    KillfeedEvaluation, KillfeedLabelDocument, evaluate_audio_events, evaluate_killfeed,
-    summarize_audio_evaluations, summarize_evaluations,
+    KillfeedEvaluation, KillfeedEvaluationSet, KillfeedEvaluationSetDocument,
+    KillfeedLabelDocument, evaluate_audio_events, evaluate_killfeed, summarize_audio_evaluations,
+    summarize_evaluations,
 };
 pub use killfeed::{KillfeedFrame, detect_killfeed};
 pub use model::*;
