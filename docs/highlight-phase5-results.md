@@ -42,6 +42,50 @@
 - 最終検証: `powershell -File tools/rust-check.ps1` が build / clippy / fmt / deslop / test まで完走し、末尾は `OK: build / clippy / fmt / deslop / test all passed`。最終 binary で EditList の `encoderQuality=quality` が report encoder `amf-transcoding-quality` と AMF readback `quality_preset=2` を出すことを確認した。
 
 
+
+## 2026-11-29: 長尺実素材の書き出し品質と alhazen 枠数 patch（hl-u11）
+
+### 長尺実素材での encoder 比較
+
+条件: `D:\obs\sample-13.mp4`（読み取り専用、2560x1440・240fps・HEVC・BT.709）から 4 シーン 16 秒ずつ、計 64 秒・3840 フレームの Edit を作った。シーンは解析 JSON の motion/sceneChange/killfeed から、静止（100-116s）・速いパン（50-66s）・フラッシュ/シーン変化（68-84s）・キルフィード（118-134s）を選んだ。キルフィード部には u4 の impact（punch/shake/flash）を 3 回入れ、全クリップは windowed 5-tap equal、出力は 2560x1440p60 H.264 24 Mbps mute。レンダリング直後・encoder 直前の NV12 を `--frames-raw-nv12` で 1 回だけ採取し、各出力との差を ffmpeg `libvmaf`（vmaf_v0.6.1）で見た。raw dump は frame ごとの GPU readback + 約 20 GiB 書き込みを伴うため速度計測からは分け、AMF speed は raw dump なしで別途測り直した。binary は rust-check が作る shared debug binary。成果物と生ログは `%LOCALAPPDATA%\ClipTrim-dev-artifacts\hl-u11-quality\`（`measurement-summary.json`、各 render/VMAF/GPU log、`reference.nv12`）。
+
+| encoder / preset | realtime | bitrate | VMAF mean / min | GPU video engine avg | VRAM avg / max |
+|---|---:|---:|---:|---:|---:|
+| AMF direct `transcoding-speed` | 1.41x | 24.014 Mbps | 93.701 / 69.98 | 49.9% | 255 / 295 MiB |
+| AMF direct `transcoding-balanced` | 1.40x | 24.014 Mbps | 93.701 / 69.98 | 49.0% | 259 / 295 MiB |
+| AMF direct `transcoding-quality` | 1.01x | 24.144 Mbps | 95.441 / 84.08 | 50.9% | 255 / 295 MiB |
+| MF SinkWriter | 1.17x | 24.012 Mbps | 96.559 / 72.12 | 50.6% | 281 / 600 MiB |
+
+シーン別 VMAF mean:
+
+| encoder / preset | 静止 | 速いパン | フラッシュ | キルフィード |
+|---|---:|---:|---:|---:|
+| AMF speed / balanced | 94.517 | 93.995 | 94.561 | 91.844 |
+| AMF quality | 96.453 | 94.560 | 95.862 | 95.084 |
+| MF SinkWriter | 96.518 | 97.932 | 96.357 | 95.494 |
+
+所見:
+
+- AMF speed と balanced は出力ファイルが byte 同一（SHA-256 `588b0a34…d65eb`）で、速度も同じだった。readback 上 `quality_preset` は 1/0 に分かれているが、この RX 9070 XT + AMF 1.5.3.0 では同じ bitstream になった。
+- AMF quality は High/CABAC/PCVBR/ref 2 へ実際に切り替わり、全体 +1.74 VMAF、キルフィードでは +3.24 VMAF 改善した。代わりに 1.41x から 1.01x へ遅くなる。
+- MF SinkWriter は今回の材料では最も mean VMAF が高く、AMF quality より速かった。ただし VRAM max が約 600 MiB（AMF の約 295 MiB の 2 倍）に跳ね、encoder 名・詳細設定が readback できず profile も Baseline のままなので、品質が材料依存で再現するかの確認が要る。min VMAF はフラッシュ境界で 72.12 まで落ち、AMF quality の 84.08 より低い。
+- 既定プリセットは今回は変えない。speed は最速だが品質が劣り、quality は品質が上がるが 1x 前後まで落ち、MF は mean は良いが VRAM と制御性に懸念がある。どれも全面的に優位ではないため、現行の speed 既定 + 最終成果物向けの quality 選択という u4 の形を維持する。次に見直すなら、MF の VRAM 急増と encoder 設定 readback を調べてから backend auto 優先順を測定ベースで決める。
+- 計測では `hl-render` に一時的な `--frames-raw-nv12` 計測口を入れ、parallel / smart-render child には継承させず、8-bit NV12・偶数サイズだけを採取した。encoder 直前 reference を取る診断用であり、アプリ本体の常設機能としては残していない。再現用 patch は `%LOCALAPPDATA%\ClipTrim-dev-artifacts\hl-u11-quality\raw-nv12-instrumentation.patch` にある。
+
+### alhazen frame pool / MF conversion ring patch
+
+`pity-zxcv/alhazen-core` のローカルクローン `%LOCALAPPDATA%\ClipTrim-dev-artifacts\alhazen-fork\` に、設計書どおり `PlayerConfig::frame_pool_len` / `conversion_ring_len`（`None` は backend 既定）、`OutputPrefs` の 2 値、MF decoder の `with_buffer_sizes`、可変 `FramePool::with_keep`、MF staging/pending ring の可変化を patch として用意した。fallback/reopen/backend switch で値が失われないようにし、ring 1/2/6/12 で EOF drain と processor recreate、HDR fallback を通る試験を足した。fork には push していない。ローカル commit は `60cf2a87eee1ec4ba22256c3711f090717f13733`。アプリ側の依存 revision も変えていない。
+
+BGRA 1 フレームと、既定 ring6/pool8 から減る上限の見積もり（queue や renderer が保持する `Arc` は別）:
+
+| output | 1 frame | ring2/pool4 で減る上限 | ring3/pool4 | ring3/pool6 |
+|---|---:|---:|---:|---:|
+| 2560x1440 | 14.0625 MiB | 112.5 MiB | 98.4375 MiB | 70.3125 MiB |
+| 1920x1080 | 7.910156 MiB | 63.28125 MiB | 55.371094 MiB | 39.550781 MiB |
+| 1280x720 | 3.515625 MiB | 28.125 MiB | 24.609375 MiB | 17.578125 MiB |
+
+preview が 720p なら ring3/pool4 でも約 24.6 MiB、1080p full-size なら約 55.4 MiB 減る計算。ring を下げると Map 待ちが増え得るため、アプリ側値は fork 取り込み後に decode throughput と drop を測って決める。
+
 ## 2026-11-30: MCP の AI 操作性（hl-u9）
 
 ### MCP batch / scaffold / kill / beat
