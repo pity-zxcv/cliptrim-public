@@ -6,17 +6,16 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 use cliptrim_storage::atomic_json;
 use hl_analysis::{
-    AnalysisDocument, AnalyzeOptions, analyze_cached, analyze_media, audio_track_marker_beats,
-    cache_file_path as shared_analysis_cache_file_path, cache_key as shared_analysis_cache_key,
-    default_cache_dir as default_analysis_cache_dir, extract_video_frames, is_kill_event,
-    write_contact_sheet, write_rgb_png,
+    AnalysisDocument, AnalyzeOptions, KillLabelAction, KillReviewStatus, analyze_cached,
+    analyze_media, audio_track_marker_beats, cache_file_path as shared_analysis_cache_file_path,
+    cache_key as shared_analysis_cache_key, default_cache_dir as default_analysis_cache_dir,
+    extract_video_frames, is_kill_event, save_kill_review, write_contact_sheet, write_rgb_png,
 };
 use hl_editlist::{
-    AudioPolicy, AutoDraftAnalysis, AutoDraftEvent, AutoDraftOptions, Codec, Delivery,
-    DeliveryAspect, DeliveryMode, EditList, FrameSynthesis, Lut, OutputSettings, Project,
-    RationalRate, RationalTime, Source, SourceType, StyleTarget, Track, TrackKind,
-    align_clip_event_to_output_time, apply_style_to_editlist, build_auto_draft,
-    builtin_style_library, create_clip_for_event,
+    AudioPolicy, AutoDraftOptions, Codec, Delivery, DeliveryAspect, DeliveryMode, EditList,
+    FrameSynthesis, Lut, OutputSettings, Project, RationalRate, RationalTime, Source, SourceType,
+    StyleTarget, Track, TrackKind, align_clip_event_to_output_time, apply_style_to_editlist,
+    build_auto_draft, builtin_style_library, create_clip_for_event,
     import_beat_markers as import_beat_markers_shared, load_style_library, nearest_marker_time,
     rational_time, rebase_editlist_paths, resolve_editlist_path, resolve_style_paths,
     source_time_to_output, timeline_duration as shared_timeline_duration, validate_editlist,
@@ -33,7 +32,9 @@ const ANALYZER_CACHE_VERSION: u32 = 7;
 const ANALYSIS_BATCH_HARD_CONCURRENCY_LIMIT: usize = 4;
 const ANALYSIS_BATCH_MAX_ITEMS: usize = 32;
 
+mod review_tools;
 mod tool_support;
+use review_tools::*;
 use tool_support::*;
 
 #[derive(Clone)]
@@ -785,6 +786,21 @@ impl HlMcpServer {
         if !validation.errors.is_empty() {
             return Err(editlist_validation_error("editlistPath", &validation));
         }
+        // クリップ採用は確認済みとして GUI と同じ sidecar に残す。学習ラベル保存は fail-open。
+        let (review_cache_path, mut review) = review_for_analysis(&analysis_path, &analysis);
+        review.set_status(event.time, &event.kind, false, KillReviewStatus::Confirmed);
+        let review_written = review_cache_path
+            .as_ref()
+            .is_some_and(|cache_path| save_kill_review(cache_path, &review).is_ok());
+        let label_path = record_review_label_fail_open(
+            &analysis,
+            KillLabelAction::Confirmed,
+            event.time,
+            Some(event.time),
+            Some(event.kind.clone()),
+            event.confidence,
+            false,
+        );
         let (hash, transaction_id, receipt) = self
             .write_editlist_transaction(
                 &editlist_path,
@@ -804,6 +820,8 @@ impl HlMcpServer {
             "event": {"id": input.event_id, "type": event.kind, "time": event.time, "confidence": event.confidence},
             "analysisRef": analysis_ref,
             "validation": validation_json(&validation),
+            "reviewWritten": review_written,
+            "labelPath": label_path,
             "receiptPath": receipt.to_string_lossy(),
         })))
     }
@@ -1438,6 +1456,45 @@ impl HlMcpServer {
     }
 
     #[tool(
+        name = "get_kill_review",
+        description = "Read the shared GUI/MCP kill-review sidecar for an analysis JSON, plus accumulated label counts"
+    )]
+    fn get_kill_review(
+        &self,
+        Parameters(input): Parameters<GetKillReviewInput>,
+    ) -> Result<Json<Value>, McpError> {
+        let analysis_path = self.read_path(&input.analysis_path).map_err(err)?;
+        Ok(Json(get_kill_review_response(&analysis_path).map_err(err)?))
+    }
+
+    #[tool(
+        name = "set_kill_review_status",
+        description = "Confirm, hold, reject, or time-correct a kill candidate in the shared GUI/MCP review sidecar; corrections are also accumulated as fail-open labels"
+    )]
+    fn set_kill_review_status(
+        &self,
+        Parameters(input): Parameters<SetKillReviewStatusInput>,
+    ) -> Result<Json<Value>, McpError> {
+        let analysis_path = self.read_path(&input.analysis_path).map_err(err)?;
+        Ok(Json(set_kill_review_status_response(
+            &analysis_path,
+            input,
+        )?))
+    }
+
+    #[tool(
+        name = "add_manual_kill",
+        description = "Add a manual own-kill candidate to the shared GUI/MCP review sidecar; it participates in draft_edit"
+    )]
+    fn add_manual_kill(
+        &self,
+        Parameters(input): Parameters<AddManualKillInput>,
+    ) -> Result<Json<Value>, McpError> {
+        let analysis_path = self.read_path(&input.analysis_path).map_err(err)?;
+        Ok(Json(add_manual_kill_response(&analysis_path, input)?))
+    }
+
+    #[tool(
         name = "draft_edit",
         description = "Generate an explainable one-shot draft EditList from analyzed kills and beats; preview the returned draft, then adopt it with write=true plus previewToken"
     )]
@@ -1469,32 +1526,12 @@ impl HlMcpServer {
         for analysis_input in &input.analysis_paths {
             let analysis_path = self.read_path(analysis_input).map_err(err)?;
             let document = read_analysis_document(&analysis_path).map_err(err)?;
-            let media_path = PathBuf::from(&document.media.path);
-            let source = edit
-                .sources
-                .iter()
-                .find(|source| media_path_matches(editlist_base, &source.path, &media_path));
-            let source_id = source.map(|source| source.id.clone());
-            let analysis_ref = analysis_ref_for_editlist(&editlist_path, &analysis_path);
-            analyses.push(AutoDraftAnalysis {
-                source_id,
-                media_path: document.media.path.clone(),
-                analysis_path: Some(analysis_ref),
-                events: document
-                    .events
-                    .iter()
-                    .enumerate()
-                    .map(|(index, event)| AutoDraftEvent {
-                        key: Some(analysis_event_id(index, event)),
-                        time: event.time,
-                        kind: event.kind.clone(),
-                        confidence: event.confidence,
-                        own_kill: event.kind == "ownKillCandidate",
-                        manual: false,
-                        rejected: false,
-                    })
-                    .collect(),
-            });
+            analyses.push(auto_draft_analysis(
+                &edit,
+                &editlist_path,
+                &analysis_path,
+                &document,
+            ));
         }
 
         let mut beat_markers = Vec::new();

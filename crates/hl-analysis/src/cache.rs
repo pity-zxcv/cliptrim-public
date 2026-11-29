@@ -9,7 +9,7 @@ use anyhow::{Context, Result, bail};
 use cliptrim_media::CancelToken;
 use serde::{Deserialize, Serialize};
 
-use crate::video::{extract_analysis_frames, write_rgb_png};
+use crate::video::{extract_analysis_frames, write_evidence_contact_strip, write_rgb_png};
 use crate::{AnalysisDocument, AnalyzeOptions, analyze_media_with_cancel_and_progress};
 
 const CACHE_VERSION: u32 = 3;
@@ -171,6 +171,7 @@ fn without_evidence_paths(document: &AnalysisDocument) -> AnalysisDocument {
     let mut document = document.clone();
     for event in &mut document.events {
         event.evidence_frame_path = None;
+        event.details.remove("contactStripPath");
     }
     document
 }
@@ -191,6 +192,20 @@ fn evidence_is_missing(event: &crate::AnalysisEvent) -> bool {
         .is_none_or(|path| !Path::new(path).is_file())
 }
 
+fn contact_strip_missing(event: &crate::AnalysisEvent) -> bool {
+    if !matches!(
+        event.kind.as_str(),
+        "killFeedLineCandidate" | "ownKillCandidate" | "killConfirmed"
+    ) {
+        return false;
+    }
+    event
+        .details
+        .get("contactStripPath")
+        .and_then(|value| value.as_str())
+        .is_none_or(|path| !Path::new(path).is_file())
+}
+
 fn materialize_missing_evidence(
     media_path: &Path,
     options: &AnalyzeOptions,
@@ -199,12 +214,22 @@ fn materialize_missing_evidence(
     let Some(dir) = options.evidence_dir.as_deref() else {
         return document;
     };
-    let missing_times = document
-        .events
-        .iter()
-        .filter(|event| evidence_is_missing(event))
-        .map(|event| event.time)
-        .collect::<Vec<_>>();
+    let mut missing_times = Vec::new();
+    for event in &document.events {
+        if evidence_is_missing(event) || contact_strip_missing(event) {
+            missing_times.push(event.time);
+            if contact_strip_missing(event) {
+                missing_times.extend([
+                    (event.time - 0.5).max(0.0),
+                    (event.time - 0.25).max(0.0),
+                    event.time + 0.25,
+                    event.time + 0.5,
+                ]);
+            }
+        }
+    }
+    missing_times.sort_by(|a, b| a.total_cmp(b));
+    missing_times.dedup_by(|a, b| (*a - *b).abs() < 0.01);
     if missing_times.is_empty() {
         return document;
     }
@@ -244,6 +269,18 @@ fn materialize_missing_evidence(
             event.evidence_frame_path = Some(path.to_string_lossy().to_string());
         }
     }
+    for event in &mut document.events {
+        if !contact_strip_missing(event) {
+            continue;
+        }
+        let prefix = evidence_prefix(&event.kind);
+        if let Ok(strip) = write_evidence_contact_strip(dir, prefix, &frames, event.time, true) {
+            event
+                .details
+                .insert("contactStripPath".into(), strip.into());
+        }
+    }
+
     let visual_evidence = document
         .events
         .iter()
@@ -427,13 +464,17 @@ mod tests {
             kind: "ownKillCandidate".into(),
             confidence: 0.9,
             evidence_frame_path: Some("missing/evidence.png".into()),
-            details: serde_json::Map::new(),
+            details: serde_json::Map::from_iter([(
+                "contactStripPath".to_string(),
+                serde_json::Value::String("missing/strip.png".into()),
+            )]),
         });
         write_cache(&cache_path, &key, &document).unwrap();
         let cached = read_cache(&cache_path, &key).unwrap();
         assert_eq!(cached.events.len(), 1);
         assert_eq!(cached.events[0].kind, "ownKillCandidate");
         assert!(cached.events[0].evidence_frame_path.is_none());
+        assert!(!cached.events[0].details.contains_key("contactStripPath"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

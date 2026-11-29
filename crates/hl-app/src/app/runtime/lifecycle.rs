@@ -100,6 +100,7 @@ impl HlAppView {
             playback_fps: 0.0,
             playback_skipped_frames: 0,
             playback_audition: None,
+            playback_output_position: None,
             playback_ring: Arc::new(PlaybackFrameRing::new()),
             scanout_sync: ScanoutSyncDispatcher::new(),
             window_hwnd: None,

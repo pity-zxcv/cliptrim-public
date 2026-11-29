@@ -1,143 +1,23 @@
 use hl_analysis::AnalysisEvent;
 
-use crate::kill_review::{KILL_CLUSTER_GAP_SECONDS, KillReviewStatus, contiguous_cluster};
+use crate::kill_review::KillReviewStatus;
 
-pub(in crate::app) const KILL_CONFIRMED_KIND: &str = "killConfirmed";
-pub(in crate::app) const KILL_FEED_GROUP_TOLERANCE_SECONDS: f64 = 0.08;
+pub(in crate::app) const KILL_CONFIRMED_KIND: &str = hl_analysis::KILL_CONFIRMED_KIND;
 /// 自キルの黄色枠票がそろった候補と、利用者へ判断を委ねる候補を分ける帯。
 /// 6 本評価では strong な TP が 0.84 以上、弱い TP が 0.73 以下に出たため、
 /// 自動側へ寄せるのは 0.80 以上だけにする。検出側の採否ではなく表示帯。
 pub(in crate::app) const HIGH_CONFIDENCE_OWN_KILL: f64 = 0.80;
 
-#[derive(Clone, Debug)]
-pub(in crate::app) struct KillEventGroupSummary<'a> {
-    pub representative: &'a AnalysisEvent,
-    pub events: Vec<&'a AnalysisEvent>,
-    pub own: bool,
-    pub confirmed: bool,
-    pub importance_confidence: f64,
-    pub cluster_size: usize,
-}
+pub(in crate::app) type KillEventGroupSummary<'a> = hl_analysis::KillEventGroupSummary<'a>;
 
 pub(in crate::app) fn is_kill_row_event(event: &AnalysisEvent) -> bool {
     hl_analysis::is_kill_event(&event.kind) || event.kind == KILL_CONFIRMED_KIND
 }
 
-pub(in crate::app) fn is_own_kill_event(event: &AnalysisEvent) -> bool {
-    event.kind == "ownKillCandidate"
-        || event
-            .details
-            .get("ownKill")
-            .and_then(|value| value.as_bool())
-            .unwrap_or(false)
-}
-
-fn lane(event: &AnalysisEvent) -> Option<i64> {
-    event.details.get("lane").and_then(|value| value.as_i64())
-}
-
-fn same_feed_line(a: &AnalysisEvent, b: &AnalysisEvent) -> bool {
-    if (a.time - b.time).abs() > KILL_FEED_GROUP_TOLERANCE_SECONDS {
-        return false;
-    }
-    match (lane(a), lane(b)) {
-        (Some(a), Some(b)) => a == b,
-        _ => true,
-    }
-}
-
-fn representative_rank(event: &AnalysisEvent) -> u8 {
-    match event.kind.as_str() {
-        "ownKillCandidate" => 3,
-        "killFeedLineCandidate" => 2,
-        KILL_CONFIRMED_KIND => 1,
-        _ => 0,
-    }
-}
-
 pub(in crate::app) fn summarize_kill_events<'a>(
     events: &[&'a AnalysisEvent],
 ) -> Vec<KillEventGroupSummary<'a>> {
-    let mut sorted = events.to_vec();
-    sorted.sort_by(|a, b| {
-        a.time
-            .total_cmp(&b.time)
-            .then(lane(a).cmp(&lane(b)))
-            .then(a.kind.cmp(&b.kind))
-    });
-    let mut groups: Vec<Vec<&AnalysisEvent>> = Vec::new();
-    for event in sorted {
-        let mut matching = None;
-        for (index, group) in groups.iter().enumerate().rev() {
-            let first = group[0];
-            if event.time - first.time > KILL_FEED_GROUP_TOLERANCE_SECONDS {
-                break;
-            }
-            if same_feed_line(first, event) {
-                matching = Some(index);
-                break;
-            }
-        }
-        if let Some(index) = matching {
-            groups[index].push(event);
-        } else {
-            groups.push(vec![event]);
-        }
-    }
-
-    let mut summaries = groups
-        .into_iter()
-        .map(|group| {
-            let representative = group
-                .iter()
-                .copied()
-                .max_by(|a, b| {
-                    representative_rank(a)
-                        .cmp(&representative_rank(b))
-                        .then(a.confidence.total_cmp(&b.confidence))
-                })
-                .expect("kill event group is not empty");
-            let own = group.iter().any(|event| is_own_kill_event(event));
-            let confirmed = group.iter().any(|event| event.kind == KILL_CONFIRMED_KIND);
-            let semantic_confidence = group
-                .iter()
-                .filter(|event| event.kind != "killFeedLineCandidate")
-                .map(|event| event.confidence)
-                .fold(0.0_f64, f64::max);
-            let importance_confidence = if semantic_confidence > 0.0 {
-                semantic_confidence
-            } else {
-                representative.confidence
-            };
-            KillEventGroupSummary {
-                representative,
-                events: group,
-                own,
-                confirmed,
-                importance_confidence,
-                cluster_size: usize::from(own),
-            }
-        })
-        .collect::<Vec<_>>();
-
-    let own_times = summaries
-        .iter()
-        .filter(|summary| summary.own)
-        .map(|summary| summary.representative.time)
-        .collect::<Vec<_>>();
-    for summary in &mut summaries {
-        if !summary.own {
-            continue;
-        }
-        summary.cluster_size = contiguous_cluster(
-            &own_times,
-            summary.representative.time,
-            KILL_CLUSTER_GAP_SECONDS,
-        )
-        .map(|(first, last)| last + 1 - first)
-        .unwrap_or(1);
-    }
-    summaries
+    hl_analysis::summarize_kill_events(events)
 }
 
 pub(in crate::app) fn needs_review_lane(row: &KillCandidateRowLike) -> bool {

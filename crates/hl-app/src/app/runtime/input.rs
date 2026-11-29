@@ -517,6 +517,16 @@ impl HlAppView {
         }
         match k.key.as_str() {
             "space" => self.toggle_play(),
+            "k" => self.add_manual_kill_at_playhead(),
+            "l" => self.toggle_kill_audition(),
+            "," => {
+                let delta = -1.0 / self.model.output_fps();
+                self.correct_selected_kill_time(delta);
+            }
+            "." => {
+                let delta = 1.0 / self.model.output_fps();
+                self.correct_selected_kill_time(delta);
+            }
             "s" => {
                 if let Some(index) = self.model.split_clip_at(self.model.playhead()) {
                     self.notice = format!("クリップ {} に分割しました", index + 1);

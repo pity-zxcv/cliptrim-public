@@ -4,7 +4,9 @@ mod cache;
 mod eval;
 mod killfeed;
 mod killfeed_legacy;
+mod labels;
 mod model;
+mod review;
 mod scaler;
 mod video;
 
@@ -30,7 +32,9 @@ pub use eval::{
     summarize_evaluations,
 };
 pub use killfeed::{KillfeedFrame, detect_killfeed};
+pub use labels::*;
 pub use model::*;
+pub use review::*;
 pub use scaler::RgbFrame;
 pub use video::{
     BOTTOM_HUD_ROI, KILL_FEED_ROI, TimedRgbFrame, analyze_video_samples, extract_analysis_frames,

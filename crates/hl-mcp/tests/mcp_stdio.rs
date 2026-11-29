@@ -174,6 +174,9 @@ async fn stdio_server_runs_required_tool_flow() -> Result<()> {
         "get_analysis_batch_status",
         "scaffold_editlist",
         "create_clip_from_kill_event",
+        "get_kill_review",
+        "set_kill_review_status",
+        "add_manual_kill",
         "import_beat_markers",
         "align_clip_to_beat",
         "draft_edit",
@@ -183,7 +186,7 @@ async fn stdio_server_runs_required_tool_flow() -> Result<()> {
     ] {
         assert!(names.contains(&expected), "missing {expected} in {names:?}");
     }
-    assert_eq!(names.len(), 19, "unexpected tools: {names:?}");
+    assert_eq!(names.len(), 22, "unexpected tools: {names:?}");
 
     let analysis = mcp.call_tool("analyze_media", json!({
         "path": video.to_string_lossy(), "maxDurationSeconds": 1.0, "sampleFps": 2.0, "sampleWidth": 160
@@ -662,6 +665,109 @@ async fn analysis_batch_scaffold_kill_clip_beats_and_structured_errors() -> Resu
     assert!(
         imported["markerIds"].as_array().unwrap().len() >= 2,
         "{imported}"
+    );
+
+    let manual = mcp
+        .call_tool(
+            "add_manual_kill",
+            json!({"analysisPath": &first_output, "time": 1.4}),
+        )
+        .await?;
+    assert_eq!(manual["added"], true, "{manual}");
+    assert!(manual["labelPath"].as_str().is_some(), "{manual}");
+
+    let corrected = mcp
+        .call_tool(
+            "set_kill_review_status",
+            json!({
+                "analysisPath": &first_output,
+                "time": 0.8,
+                "kind": "ownKillCandidate",
+                "status": "confirmed",
+                "correctedTime": 0.82,
+                "confidence": 0.9
+            }),
+        )
+        .await?;
+    assert_eq!(corrected["written"], true, "{corrected}");
+    assert_eq!(
+        corrected["candidate"]["correctedTime"].as_f64(),
+        Some(0.82),
+        "{corrected}"
+    );
+
+    let review = mcp
+        .call_tool("get_kill_review", json!({"analysisPath": &first_output}))
+        .await?;
+    assert_eq!(
+        review["candidates"].as_array().unwrap().len(),
+        2,
+        "{review}"
+    );
+    assert!(
+        Path::new(review["reviewMetaPath"].as_str().unwrap()).exists(),
+        "{review}"
+    );
+    assert!(
+        review["labelCounts"]["events"].as_u64().unwrap() >= 2,
+        "{review}"
+    );
+
+    let draft = mcp
+        .call_tool(
+            "draft_edit",
+            json!({
+                "editlistPath": "kill-edit.json",
+                "analysisPaths": [&first_output]
+            }),
+        )
+        .await?;
+    let candidates = draft["draft"]["candidates"].as_array().unwrap();
+    assert!(
+        candidates
+            .iter()
+            .any(|candidate| { candidate["kind"] == "manualKill" && candidate["manual"] == true }),
+        "{draft}"
+    );
+    assert!(
+        candidates.iter().any(|candidate| {
+            candidate["kind"] == "ownKillCandidate"
+                && (candidate["sourceTime"].as_f64().unwrap() - 0.82).abs() < 0.001
+        }),
+        "{draft}"
+    );
+
+    let rejected = mcp
+        .call_tool(
+            "set_kill_review_status",
+            json!({
+                "analysisPath": &first_output,
+                "time": 0.8,
+                "kind": "ownKillCandidate",
+                "status": "rejected",
+                "confidence": 0.9
+            }),
+        )
+        .await?;
+    assert_eq!(rejected["written"], true, "{rejected}");
+    let draft_rejected = mcp
+        .call_tool(
+            "draft_edit",
+            json!({
+                "editlistPath": "kill-edit.json",
+                "analysisPaths": [&first_output]
+            }),
+        )
+        .await?;
+    assert!(
+        draft_rejected["draft"]["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|candidate| {
+                candidate["kind"] == "ownKillCandidate" && candidate["status"] == "skippedRejected"
+            }),
+        "{draft_rejected}"
     );
 
     let aligned = mcp

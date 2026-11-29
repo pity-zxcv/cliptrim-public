@@ -63,11 +63,13 @@ impl HlAppView {
         let tx = self.wake_tx.clone();
         std::thread::spawn(move || {
             let AnalysisJob { key, path, video } = job;
+            let cache_dir = media_analysis::default_cache_dir();
+            let evidence_dir = cache_dir.join("evidence").join(&key);
             let options = AnalyzeOptions {
                 source_type: video.then(|| "replayPov".to_string()),
+                evidence_dir: video.then_some(evidence_dir),
                 ..AnalyzeOptions::highlight_video()
             };
-            let cache_dir = media_analysis::default_cache_dir();
             let _ = tx.send_blocking(WorkEvent::AnalysisStarted { key: key.clone() });
             let ticker_stop = Arc::new(AtomicBool::new(false));
             let ticker_tx = tx.clone();
@@ -183,7 +185,12 @@ impl HlAppView {
         let mut rows = Vec::new();
         for summary in summarize_kill_events(&events) {
             let representative = summary.representative;
-            let occurrence = self.clip_output_for_source_event(source_index, representative.time);
+            let display_time = entry
+                .review_store
+                .meta_for(representative.time, &representative.kind, false)
+                .map(|meta| meta.effective_time())
+                .unwrap_or(representative.time);
+            let occurrence = self.clip_output_for_source_event(source_index, display_time);
             let status = summary
                 .events
                 .iter()
@@ -197,7 +204,8 @@ impl HlAppView {
             rows.push(KillCandidateRow {
                 source_index,
                 source_key: key.clone(),
-                source_time: representative.time,
+                source_time: display_time,
+                identity_time: representative.time,
                 kind: representative.kind.clone(),
                 confidence: representative.confidence,
                 sort_weight: kill_sort_weight(&summary),
@@ -207,19 +215,33 @@ impl HlAppView {
                 output_time: occurrence.map(|(_, output)| output),
                 status,
                 manual: false,
+                evidence_path: summary
+                    .events
+                    .iter()
+                    .find_map(|event| event.evidence_frame_path.clone()),
+                contact_strip_path: summary.events.iter().find_map(|event| {
+                    event
+                        .details
+                        .get("contactStripPath")
+                        .and_then(|value| value.as_str())
+                        .map(str::to_string)
+                }),
             });
         }
         for manual in entry.review_store.manual_candidates() {
             if rows.iter().any(|row| {
-                (row.source_time - manual.time).abs() <= KILL_REVIEW_TIME_TOLERANCE_SECONDS
+                (row.source_time - manual.effective_time()).abs()
+                    <= KILL_REVIEW_TIME_TOLERANCE_SECONDS
             }) {
                 continue;
             }
-            let occurrence = self.clip_output_for_source_event(source_index, manual.time);
+            let display_time = manual.effective_time();
+            let occurrence = self.clip_output_for_source_event(source_index, display_time);
             rows.push(KillCandidateRow {
                 source_index,
                 source_key: key.clone(),
-                source_time: manual.time,
+                source_time: display_time,
+                identity_time: manual.time,
                 kind: manual.kind.clone(),
                 confidence: 1.0,
                 sort_weight: 2.0,
@@ -229,6 +251,8 @@ impl HlAppView {
                 output_time: occurrence.map(|(_, output)| output),
                 status: manual.status,
                 manual: true,
+                evidence_path: None,
+                contact_strip_path: None,
             });
         }
         rows.sort_by(|a, b| {
@@ -320,6 +344,38 @@ impl HlAppView {
         self.clip_output_for_source_event(row.source_index, row.source_time)
     }
 
+    fn record_kill_label_for_row(
+        &self,
+        row: &KillCandidateRow,
+        action: hl_analysis::KillLabelAction,
+    ) {
+        let Some(media_text) = self.model.source_path(row.source_index) else {
+            return;
+        };
+        let media = resolve_path(&self.model.base_dir(), media_text);
+        if !media.exists() {
+            return;
+        }
+        let event = hl_analysis::KillLabelCandidate {
+            time: row.source_time,
+            kind: if row.own || row.manual {
+                "ownKill"
+            } else {
+                "otherKill"
+            }
+            .to_string(),
+            action,
+            source_time: Some(row.identity_time),
+            source_kind: Some(row.kind.clone()),
+            confidence: row.confidence,
+            manual: row.manual,
+            certainty: String::new(),
+            note: String::new(),
+        };
+        // fail-open: ラベル保存に失敗しても確認操作や編集は止めない。
+        let _ = hl_analysis::record_kill_label(&media_analysis::default_cache_dir(), &media, event);
+    }
+
     fn persist_kill_review_key(&self, source_key: &str) -> Result<(), String> {
         let entry = self
             .analysis
@@ -343,9 +399,18 @@ impl HlAppView {
             };
             entry
                 .review_store
-                .set_status(row.source_time, &row.kind, row.manual, status);
+                .set_status(row.identity_time, &row.kind, row.manual, status);
         }
         self.persist_kill_review_key(&row.source_key)?;
+        match status {
+            KillReviewStatus::Confirmed => {
+                self.record_kill_label_for_row(row, hl_analysis::KillLabelAction::Confirmed)
+            }
+            KillReviewStatus::Rejected => {
+                self.record_kill_label_for_row(row, hl_analysis::KillLabelAction::Rejected)
+            }
+            _ => {}
+        }
         if let Some(selected) = &mut self.selected_kill
             && selected.source_index == row.source_index
             && selected.kind == row.kind
@@ -375,6 +440,37 @@ impl HlAppView {
         if let Err(error) = self.set_kill_status_for_row(row, KillReviewStatus::Confirmed) {
             self.notice = format!("候補の状態を保存できません・{error}");
         }
+    }
+
+    /// 選択候補の表示・編集時刻だけを補正する。検出時刻は同一性キーとして残す。
+    pub(in crate::app) fn correct_selected_kill_time(&mut self, delta_seconds: f64) {
+        let Some(row) = self.selected_kill.clone() else {
+            self.notice = "キル候補を選んでください".into();
+            return;
+        };
+        let corrected = (row.source_time + delta_seconds).max(0.0);
+        {
+            let Some(entry) = self.analysis.get_mut(&row.source_key) else {
+                self.notice = "解析結果がありません".into();
+                return;
+            };
+            entry
+                .review_store
+                .correct_time(row.identity_time, &row.kind, row.manual, corrected);
+        }
+        if let Err(error) = self.persist_kill_review_key(&row.source_key) {
+            self.notice = format!("候補の時刻を保存できません・{error}");
+        }
+        let occurrence = self.clip_output_for_source_event(row.source_index, corrected);
+        let corrected_row = KillCandidateRow {
+            source_time: corrected,
+            clip_index: occurrence.map(|(clip, _)| clip).or(row.clip_index),
+            output_time: occurrence.map(|(_, output)| output),
+            ..row
+        };
+        self.record_kill_label_for_row(&corrected_row, hl_analysis::KillLabelAction::Corrected);
+        self.selected_kill = Some(corrected_row);
+        self.notice = format!("候補時刻を {corrected:.3}s に修正しました");
     }
 
     pub(in crate::app) fn select_kill_candidate(&mut self, row: KillCandidateRow) {
@@ -432,12 +528,27 @@ impl HlAppView {
             }
         };
         self.stop_playback();
-        self.start_playback_session(
-            edit_json,
-            start,
-            Some((start, end)),
-            Some((row.source_key.clone(), row.source_time)),
-        );
+        let audition = if row.clip_index.is_some() {
+            // 配置済みクリップでは時間伸縮があり得るため、手動追加には使わない。
+            PlaybackAudition {
+                source_key: row.source_key.clone(),
+                source_time: row.source_time,
+                output_start: start,
+                output_end: end,
+                source_start: row.source_time,
+                source_end: row.source_time,
+            }
+        } else {
+            PlaybackAudition {
+                source_key: row.source_key.clone(),
+                source_time: row.source_time,
+                output_start: start,
+                output_end: end,
+                source_start: (row.source_time - self.kill_pad_before).max(0.0),
+                source_end: row.source_time + self.kill_pad_after,
+            }
+        };
+        self.start_playback_session(edit_json, start, Some((start, end)), Some(audition));
         self.notice = format!(
             "候補をループ試聴しています・前 {:.1}s・後 {:.1}s",
             self.kill_pad_before, self.kill_pad_after
@@ -453,17 +564,25 @@ impl HlAppView {
         self.start_kill_audition();
     }
 
-    pub(in crate::app) fn add_manual_kill_at_playhead(&mut self) {
-        let Some((clip_index, source_index, source_time)) =
-            self.model.output_time_to_source(self.model.playhead())
-        else {
-            self.notice = "再生位置がクリップにありません".into();
+    fn source_index_for_analysis_key(&self, source_key: &str) -> Option<usize> {
+        (0..self.model.source_count()).find(|source_index| {
+            self.analysis_entry_for_source(*source_index)
+                .is_some_and(|(_, key)| key == source_key)
+        })
+    }
+
+    fn add_manual_kill_for_source(
+        &mut self,
+        source_index: usize,
+        source_key: String,
+        source_time: f64,
+        clip_index: Option<usize>,
+        output_time: Option<f64>,
+    ) {
+        if !source_time.is_finite() || source_time < 0.0 {
+            self.notice = "手動キルの時刻を決められません".into();
             return;
-        };
-        let Some((_, key)) = self.analysis_entry_for_source(source_index) else {
-            self.notice = "先に素材を解析してください".into();
-            return;
-        };
+        }
         if let Some(row) = self
             .kill_rows_for_source(source_index)
             .into_iter()
@@ -481,7 +600,7 @@ impl HlAppView {
             return;
         }
         let added = {
-            let Some(entry) = self.analysis.get_mut(&key) else {
+            let Some(entry) = self.analysis.get_mut(&source_key) else {
                 self.notice = "解析結果がありません".into();
                 return;
             };
@@ -491,26 +610,123 @@ impl HlAppView {
             self.notice = "同じ手動候補は既にあります".into();
             return;
         }
-        if let Err(error) = self.persist_kill_review_key(&key) {
+        if let Err(error) = self.persist_kill_review_key(&source_key) {
+            // fail-open: sidecar を書けなくても編集操作は止めない。
             self.notice = format!("候補の状態を保存できません・{error}");
         }
-        let output = self.model.source_time_to_output(clip_index, source_time);
-        let row = KillCandidateRow {
+        let label_row = KillCandidateRow {
             source_index,
-            source_key: key,
+            source_key: source_key.clone(),
             source_time,
+            identity_time: source_time,
             kind: MANUAL_KILL_KIND.into(),
             confidence: 1.0,
             sort_weight: 2.0,
             own: true,
             cluster_size: 1,
-            clip_index: Some(clip_index),
-            output_time: output,
+            clip_index,
+            output_time,
             status: KillReviewStatus::Unreviewed,
             manual: true,
+            evidence_path: None,
+            contact_strip_path: None,
         };
+        self.record_kill_label_for_row(&label_row, hl_analysis::KillLabelAction::Manual);
+        let row = label_row;
         self.select_kill_candidate(row);
-        self.notice = "手動のキル候補を足しました".into();
+        self.notice = "手動のキル候補を足しました・内容を確認してください".into();
+    }
+
+    /// K キー 1 つで、タイムライン上の再生位置か、素材/候補試聴中の再生位置に
+    /// 手動キルを足す。足した直後は未確認候補として選択し、人の確認を残す。
+    pub(in crate::app) fn add_manual_kill_at_playhead(&mut self) {
+        if let Some(audition) = self.playback_audition.clone()
+            && let Some(output) = self.playback_output_position
+            && let Some(source_time) = audition.source_time_at_output(output)
+            && let Some(source_index) = self.source_index_for_analysis_key(&audition.source_key)
+        {
+            self.add_manual_kill_for_source(
+                source_index,
+                audition.source_key,
+                source_time,
+                None,
+                None,
+            );
+            return;
+        }
+        let Some((clip_index, source_index, source_time)) =
+            self.model.output_time_to_source(self.model.playhead())
+        else {
+            self.notice = "再生位置がクリップにありません・素材試聴中にも K で足せます".into();
+            return;
+        };
+        let Some((_, key)) = self.analysis_entry_for_source(source_index) else {
+            self.notice = "先に素材を解析してください".into();
+            return;
+        };
+        let output = self.model.source_time_to_output(clip_index, source_time);
+        self.add_manual_kill_for_source(source_index, key, source_time, Some(clip_index), output);
+    }
+
+    /// 選択した素材全体を一時クリップとして試聴する。試聴中の K で
+    /// まだタイムラインへ置いていない素材にも手動キルを足せる。
+    pub(in crate::app) fn start_source_audition(&mut self) {
+        if self.playing && self.playback_audition.is_some() {
+            self.stop_playback();
+            self.request_preview();
+            return;
+        }
+        let Some(source_index) = self.current_analysis_source_index() else {
+            self.notice = "試聴する素材を選んでください".into();
+            return;
+        };
+        let Some((_, key)) = self.analysis_entry_for_source(source_index) else {
+            self.notice = "先に素材を解析してください".into();
+            return;
+        };
+        let base_edit = self.model.editlist();
+        let Some(source) = base_edit.sources.get(source_index) else {
+            self.notice = "素材がありません".into();
+            return;
+        };
+        let duration = source.duration.seconds();
+        if duration <= 0.1 {
+            self.notice = "素材の長さを読めません".into();
+            return;
+        }
+        let source_id = source.id.clone();
+        let mut edit = self.model.editlist();
+        edit.project.audio_policy = AudioPolicy::Keep;
+        if let Err(error) = hl_editlist::create_clip_for_event(
+            &mut edit, &source_id, 0.0, 0.0, duration, None, false,
+        ) {
+            self.notice = format!("素材試聴を準備できません・{error}");
+            return;
+        }
+        let output_start = hl_editlist::timeline_duration(&self.model.editlist());
+        let output_end = hl_editlist::timeline_duration(&edit);
+        let edit_json = match serde_json::to_string_pretty(&edit) {
+            Ok(json) => json,
+            Err(error) => {
+                self.notice = format!("素材試聴を準備できません・{error}");
+                return;
+            }
+        };
+        self.stop_playback();
+        self.start_playback_session(
+            edit_json,
+            output_start,
+            None,
+            Some(PlaybackAudition {
+                source_key: key,
+                source_time: 0.0,
+                output_start,
+                output_end,
+                source_start: 0.0,
+                source_end: duration,
+            }),
+        );
+        self.notice = "素材を試聴しています・K で手動キルを足せます".into();
     }
 
     pub(in crate::app) fn selected_kill_cluster(&self) -> Vec<KillCandidateRow> {
@@ -566,7 +782,7 @@ impl HlAppView {
                     if let Some(entry) = self.analysis.get_mut(&selected.source_key) {
                         for row in &rows {
                             entry.review_store.set_status(
-                                row.source_time,
+                                row.identity_time,
                                 &row.kind,
                                 row.manual,
                                 KillReviewStatus::Confirmed,
@@ -576,6 +792,9 @@ impl HlAppView {
                 }
                 if let Err(error) = self.persist_kill_review_key(&selected.source_key) {
                     self.notice = format!("候補の状態を保存できません・{error}");
+                }
+                for row in &rows {
+                    self.record_kill_label_for_row(row, hl_analysis::KillLabelAction::Confirmed);
                 }
                 let output = self
                     .model

@@ -267,6 +267,7 @@ impl HlAppView {
                     }
                     self.player_img_pts = Some(timeline_frame as f64);
                     let position = stats.selected_output_time.unwrap_or(output_time);
+                    self.playback_output_position = Some(position);
                     if self.playback_audition.is_none() {
                         self.model.seek(position);
                     }

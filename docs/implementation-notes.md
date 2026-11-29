@@ -3889,3 +3889,25 @@ segment clip の sourceRange を、元クリップ範囲と素材 duration の�
 
 - `proxy_segment_clamps_frame_rounded_style_consumption_to_source_end`: frost-velocity 後に frame 境界へ丸めると source 2.0s を超える条件を再現し、segment validation が通り source end が素材内に収まることを固定
 - `stdio_server_runs_required_tool_flow`: 実 MCP tool flow で apply_style → render_proxy_segment → get_rendered_frames を通す
+
+## Highlight x2: キル確認・訂正の導線と正解候補蓄積（2026-11-30）
+
+キル検出ルールは変えず、候補の確認・訂正を GUI/MCP 共通の metadata に寄せ、人の判断を正解候補として蓄積する経路を足した。学習・ラベル保存は fail-open で、保存失敗は編集操作を止めない。録画の実体キーはパス＋サイズ＋更新時刻のまま。
+
+### 修正
+
+- 手動キル追加を素材再生へ広げた。タイムラインに未配置でも bin 選択素材を仮の全幅 EditList で試聴し、K で確認付き manual kill を足せる。manual kill は検出イベントへ重複しない範囲で候補行へ出て、自動下書きでは own-kill 扱いの信頼済み候補になる
+- GUI の KillReviewStore を `hl-analysis` の共有 review store へ移し、MCP も同じ `<shared-cache>.user.json` を読み書きするようにした。確認・hold・却下・時刻修正を保持し、`draft_edit` は confirmed の信頼度補正、correctedTime、rejected の skip、manual kill の追加を GUI と同じ規則で planner へ渡す。MCP に `get_kill_review` / `set_kill_review_status` / `add_manual_kill` を追加した
+- 候補行に evidence frame と ±0.5s の contact strip を出す。cache 本文には evidence path を残さず、cache hit 時に呼び出し側 evidence dir で欠けた PNG/contact strip だけ再生成する。行ごとのループ試聴は従来の候補行操作を維持し、未配置素材では仮 EditList の出力位置を素材時刻へ戻す
+- 採用・却下・手動追加・時刻修正を `%LOCALAPPDATA%\ClipTrim\cache\analysis\label-candidates` へ素材ごとに追記する。既存 fixture に近い time/kind/certainty/note へ action・sourceTime/sourceKind・manual を足した形式で、同じ候補への繰り返し修正は最新へ置き換える。UI の候補数表示と CLI で件数を確認できる
+- `hl-analysis` example `hl_killfeed_labels` に `count` / `promote` / `export-crops` を追加した。`promote` は人が確認した正解候補を既存 killfeed fixture 形式へ書き、`export-crops` は将来の shadow model 用に行単位 crop PNG と labels JSON を書き出す。学習自体は行わない
+
+### 回帰試験
+
+- hl-analysis unit: label identity が path+size+mtime で安定すること、crop、promote の fixture 形状、contact strip 連結、cache が evidence/contactStripPath を保存せず cache hit 時に再生成すること
+- hl-app unit: feed/own/confirmed grouping、manual occurrence、unplaced source audition の素材時刻写像、clip 内 audition が線形 source 写像を名乗らないこと
+- hl-mcp stdio integration: manual kill 追加、confirmed/correctedTime/rejected の review sidecar、draft candidates への manual/corrected/rejected 反映、label count、preview token 付き draft adoption
+
+### 検証
+
+`powershell -File tools/rust-check.ps1` 完走: build / clippy / fmt / deslop / test all passed。MCP 操作証跡と `hl_killfeed_labels count/promote/export-crops` 証跡は `%LOCALAPPDATA%/ClipTrim-dev-artifacts/hl-x2-kill-review/` に保存した。
