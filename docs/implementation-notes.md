@@ -3918,3 +3918,22 @@ segment clip の sourceRange を、元クリップ範囲と素材 duration の�
 - `upsert` / `update` は従来どおり全体を原子的に保存できたときだけメモリへ反映し、その後に索引を作り直す。保存失敗時にメモリとファイルがずれない不変条件は変えていない
 - 追加試験: 大文字小文字だけが違う重複レコードで、従来の線形 `find` と同じく先頭レコードが選ばれることを固定した。既存の upsert/reload/unknown-version/failed-write 試験もそのまま通す
 - 計測上の計算量は 1 件参照あたりレコード数比例からほぼ定数へ変わる。永続化は原子性を優先して従来どおり全体書き換えなので、書込みコストは変えていない
+
+## ClipTrim z1: 元動画削除の台帳 TOCTOU 閉塞（2026-11-30）
+
+### 修正
+
+- 画面専用 `Ledger` に path 単位の書き込み排他を追加し、`upsert` / `update` を同じ録画で直列化した。削除 worker は臨界区間へ入ってから計画 ID・照合世代・実体キー・強検証 Ready・盛り上がり確認を読み直し、receipt・出力・元動画の照合と削除、`deleted=true` の記録まで同じ path lock で行う。`in-use` 再試行の sleep は lock の外なので、待ち中の台帳更新は止まらず、次回試行の再照合で拒否される
+- 削除と並走していた保存の `upsert` が削除後に走った場合は `deleted=true` を引き継ぐ。消えた元動画を未削除へ戻さず、遅れた強検証完了の更新も従来どおり `deleted` を見て適用しない
+- 削除経路を確認した。GUI の手動削除と `--auto-delete` はどちらも `Model::tidy_delete` → Controller → `Backend::delete_source` → `real::save::remove` の同じ経路で、CLI は probe / index / export / verify / learn だけで削除口を持たない。production で pipeline / storage の `remove_source` を呼ぶのはこの経路だけで、同じ台帳隙間を持つ別経路はなかった
+
+### 回帰試験
+
+- `deletion_retry_refuses_resave_of_same_source` / `deletion_retry_refuses_source_file_swap` / `deletion_retry_refuses_receipt_swap` は、共有違反と sleep のタイミングに頼らず、照合直後・削除直前へ同期 hook で台帳更新・元ファイル差し替え・receipt 差し替えを差し込む形へ変えた。必ず拒否され、実体が残ることを固定した
+- `upsert_after_delete_keeps_deleted_marker`: 削除後に走った再保存の `upsert` が `deleted` を維持し、世代だけ進めることを固定した
+
+### 検証
+
+`powershell -File tools/rust-check.ps1` 完走: build / clippy / fmt / deslop / test all passed。cliptrim-app 125 件と real_backend 5 件を含む workspace test は 0 failed で、C# 差分試験 `export_verify_fixture_report_matches` / `export_verify_real_sample_report_matches` / `learn_eval_同じ学習データでcsと一致` / `learn_train_同じ学習データでcsと一致` も通った
+
+追加修正（同日）: `deleted` の引き継ぎは path 一致ではなく、サイズと更新時刻も一致する同一実体の再保存だけに限定した。削除後に同じ path へ別実体が置かれた場合は新しい控えとして `deleted=false` から始める。`upsert_after_delete_with_different_entity_key_starts_undeleted` がサイズ違いと更新時刻違いの両方を固定する。この修正後の `powershell -File tools/rust-check.ps1` も末尾 `OK: build / clippy / fmt / deslop / test all passed` で完走した

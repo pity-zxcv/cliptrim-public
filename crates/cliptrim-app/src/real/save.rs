@@ -1098,17 +1098,27 @@ pub(super) fn delete_source(
 }
 
 fn remove(s: &Arc<Shared>, path: &Path, ticket: &RemovalTicket) -> Result<i64, String> {
+    remove_inner(s, path, ticket, None)
+}
+
+fn remove_inner(
+    s: &Arc<Shared>,
+    path: &Path,
+    ticket: &RemovalTicket,
+    before_removal: Option<&dyn Fn()>,
+) -> Result<i64, String> {
     let services = s.services.as_ref().ok_or("保存の準備ができていません")?;
     // 画面のプレーヤーが開いていると共有違反になる。画面は削除の前に閉じている。
     // 自分のキャッシュ（索引）は実体を開いたままにしないので、ここで捨てるだけ。
     s.st.lock().unwrap().media.remove(path);
     // プレーヤーが閉じるのは非同期なので、共有違反（in-use）のときだけ少し待つ。
-    // 待つたびに受付時の計画・世代へ照合し直し、計画と実行結果も読み直す。
+    // 待ちは台帳の臨界区間の外に置き、待っている間も同じ録画の更新を止めない。
     let mut features_persisted = false;
     let mut fallback_freed = 0;
     let mut last = None;
+    let mut before_removal = before_removal;
     for attempt in 0..=10 {
-        let (record, plan, run) = load_removal_target(s, path, ticket)?;
+        let (record, plan, _run) = load_removal_target(s, path, ticket)?;
         // 学習の特徴量の書き込みが終わってから消す（fail-open。待てなくても止めない）。
         if !features_persisted {
             if let Some(l) = s.learning.get() {
@@ -1119,7 +1129,23 @@ fn remove(s: &Arc<Shared>, path: &Path, ticket: &RemovalTicket) -> Result<i64, S
             features_persisted = true;
         }
         fallback_freed = record.freed_bytes();
-        let result = services.remove_source(&plan, &run, true, record.attention_cleared(), None);
+        if let Some(hook) = before_removal.take() {
+            hook();
+        }
+        let result = s.ledger.with_path_lock(path, |permit| {
+            let (record, plan, run) = load_removal_target(s, path, ticket)?;
+            let result =
+                services.remove_source(&plan, &run, true, record.attention_cleared(), None);
+            if result.removed
+                && let Err(error) = s.ledger.update_while_locked(permit, |r| r.deleted = true)
+            {
+                eprintln!("保存履歴を書けませんでした: {error}");
+                s.emit(BackendEvent::Notice {
+                    message: "削除しましたが、保存履歴を書けませんでした".to_string(),
+                });
+            }
+            Ok::<_, String>(result)
+        })?;
         if result.removed || result.error_code.as_deref() != Some("in-use") || attempt == 10 {
             last = Some(result);
             break;
@@ -1131,12 +1157,6 @@ fn remove(s: &Arc<Shared>, path: &Path, ticket: &RemovalTicket) -> Result<i64, S
         return Err(result
             .error_message
             .unwrap_or_else(|| "削除できませんでした".to_string()));
-    }
-    if let Err(error) = s.ledger.update(path, |r| r.deleted = true) {
-        eprintln!("保存履歴を書けませんでした: {error}");
-        s.emit(BackendEvent::Notice {
-            message: "削除しましたが、保存履歴を書けませんでした".to_string(),
-        });
     }
     let mut st = s.st.lock().unwrap();
     st.verify.remove(path);
@@ -1155,7 +1175,6 @@ fn remove(s: &Arc<Shared>, path: &Path, ticket: &RemovalTicket) -> Result<i64, S
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::windows::fs::OpenOptionsExt;
 
     use cliptrim_core::VideoSelection;
     use cliptrim_storage::domain;
@@ -1314,20 +1333,16 @@ mod tests {
         }
     }
 
-    fn retry_while_locked(fixture: &RemovalFixture, mutate: impl FnOnce()) -> Result<i64, String> {
-        let lock = std::fs::OpenOptions::new()
-            .read(true)
-            .share_mode(0x00000003)
-            .open(&fixture.source)
-            .unwrap();
+    fn mutate_after_validation(
+        fixture: &RemovalFixture,
+        mutate: impl Fn() + Send + 'static,
+    ) -> Result<i64, String> {
         let s = fixture.backend.s.clone();
         let source = fixture.source.clone();
         let ticket = fixture.ticket.clone();
-        let worker = std::thread::spawn(move || remove(&s, &source, &ticket));
-        std::thread::sleep(Duration::from_millis(450));
-        mutate();
-        drop(lock);
-        worker.join().unwrap()
+        std::thread::spawn(move || remove_inner(&s, &source, &ticket, Some(&mutate)))
+            .join()
+            .unwrap()
     }
 
     #[test]
@@ -1376,7 +1391,7 @@ mod tests {
         let fixture = removal_fixture("resave");
         let s = fixture.backend.s.clone();
         let source = fixture.source.clone();
-        let result = retry_while_locked(&fixture, move || {
+        let result = mutate_after_validation(&fixture, move || {
             s.ledger
                 .update(&source, |r| {
                     r.plan_id = "resaved-plan".to_string();
@@ -1392,19 +1407,12 @@ mod tests {
     fn deletion_retry_refuses_source_file_swap() {
         let fixture = removal_fixture("swap");
         let source = fixture.source.clone();
-        let result = retry_while_locked(&fixture, move || {
+        let result = mutate_after_validation(&fixture, move || {
             // 同じパスの内容を別の録画へ書き換える。
             std::fs::write(&source, vec![3u8; 256]).unwrap();
         });
-        // どの検査が先に差し替えを見つけるかはタイミング次第（確認世代の照合か、
-        // 保存計画作成時の実体との照合）。どちらで断っても安全側なので、断ったことと
-        // 実体が残ることを確かめる。
         let err = result.unwrap_err();
-        assert!(
-            err == "確かめた内容が変わりました"
-                || err == "元動画の実体が保存計画の作成時と変わっています。削除しません。",
-            "差し替えた実体の削除を断る: {err}"
-        );
+        assert_eq!(err, "確かめた内容が変わりました");
         assert!(fixture.source.is_file(), "差し替えた実体を消さない");
     }
 
@@ -1412,7 +1420,7 @@ mod tests {
     fn deletion_retry_refuses_receipt_swap() {
         let fixture = removal_fixture("receipt");
         let receipt_path = fixture.receipt_path.clone();
-        let result = retry_while_locked(&fixture, move || {
+        let result = mutate_after_validation(&fixture, move || {
             std::fs::write(&receipt_path, br#"{"schemaVersion":1}"#).unwrap();
         });
         let err = result.unwrap_err();
