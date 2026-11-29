@@ -691,7 +691,7 @@ pub(crate) fn mutate_editlist_transaction(
     allow_empty_video: bool,
     mutate: impl FnOnce(&mut EditList) -> std::result::Result<Value, McpError>,
 ) -> std::result::Result<Json<Value>, McpError> {
-    let mut edit = read_editlist(&path).map_err(|error| {
+    let mut edit = read_editlist(path).map_err(|error| {
         internal_error_with_context(
             error,
             "editlist_read_failed",
