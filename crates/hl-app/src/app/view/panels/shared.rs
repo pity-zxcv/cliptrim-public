@@ -10,9 +10,29 @@ impl HlAppView {
         cx: &mut Context<Self>,
         on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) -> Stateful<Div> {
+        self.choice_button_with_role(id, label, active, enabled, Role::RadioButton, cx, on_click)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::app) fn choice_button_with_role(
+        &self,
+        id: impl Into<ElementId>,
+        label: impl Into<SharedString>,
+        active: bool,
+        enabled: bool,
+        role: Role,
+        cx: &mut Context<Self>,
+        on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> Stateful<Div> {
         let p = self.pal;
+        let label = label.into();
+        let element_id = id.into();
+        let automation_id = format!("hl.{}", element_id);
         let mut el = div()
-            .id(id)
+            .id(element_id)
+            .role(role)
+            .accessibility_id(automation_id)
+            .aria_label(label.clone())
             .h(px(24.))
             .px(px(8.))
             .rounded(theme::R8)
@@ -22,9 +42,20 @@ impl HlAppView {
             .text_size(theme::T12)
             .text_color(if active { p.inv_fg } else { p.label })
             .bg(if active { p.inv } else { p.fill })
-            .child(label.into());
+            .child(label);
+        if role == Role::Tab {
+            el = el.aria_selected(active);
+        } else if role == Role::RadioButton {
+            el = el.aria_toggled(if active {
+                Toggled::True
+            } else {
+                Toggled::False
+            });
+        }
         if enabled {
             el = el
+                .focusable()
+                .tab_stop(true)
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)));
         } else {
@@ -43,42 +74,90 @@ impl HlAppView {
         enabled: bool,
         cx: &mut Context<Self>,
         on_delta: impl Fn(&mut Self, f64) + 'static,
-    ) -> Div {
+    ) -> Stateful<Div> {
         let p = self.pal;
         let action = Rc::new(on_delta);
         let minus = action.clone();
         let plus = action.clone();
-        h_flex()
+        let numeric_value = crate::accessibility::stepper_numeric_value(&value);
+        let mut row = h_flex()
+            .id(id)
+            .role(Role::SpinButton)
+            .accessibility_id(format!("hl.{id}"))
+            .aria_label(label.to_string())
+            .aria_value(value.clone())
+            .aria_numeric_value_step(step)
             .h(px(28.))
             .items_center()
-            .gap(px(4.))
-            .child(
-                div()
-                    .w(px(84.))
-                    .text_size(theme::T12)
-                    .text_color(p.label_2)
-                    .child(label.to_string()),
-            )
-            .child(
-                self.mini_button((id, 1usize), "−", enabled, cx, move |this, _, cx| {
-                    minus(this, -step);
+            .gap(px(4.));
+        if let Some(value) = numeric_value {
+            row = row.aria_numeric_value(value);
+        }
+        if enabled {
+            row = row.focusable().tab_stop(true);
+            let weak = cx.entity().downgrade();
+            let increment = action.clone();
+            row = row.on_a11y_action(AccessibleAction::Increment, move |_, _, cx| {
+                let increment = increment.clone();
+                weak.update(cx, |this, cx| {
+                    increment(this, step);
                     cx.notify();
-                }),
-            )
-            .child(
-                div()
-                    .w(px(64.))
-                    .text_align(TextAlign::Center)
-                    .font_family(theme::MONO)
-                    .text_size(theme::T12)
-                    .child(value),
-            )
-            .child(
-                self.mini_button((id, 2usize), "+", enabled, cx, move |this, _, cx| {
-                    plus(this, step);
+                })
+                .ok();
+            });
+            let weak = cx.entity().downgrade();
+            let decrement = action.clone();
+            row = row.on_a11y_action(AccessibleAction::Decrement, move |_, _, cx| {
+                let decrement = decrement.clone();
+                weak.update(cx, |this, cx| {
+                    decrement(this, -step);
                     cx.notify();
-                }),
-            )
+                })
+                .ok();
+            });
+            if let Some(current) = numeric_value {
+                let weak = cx.entity().downgrade();
+                let set_value = action.clone();
+                row = row.on_a11y_action(AccessibleAction::SetValue, move |data, _, cx| {
+                    let Some(target) = crate::accessibility::action_numeric_value(data) else {
+                        return;
+                    };
+                    let set_value = set_value.clone();
+                    weak.update(cx, |this, cx| {
+                        set_value(this, target - current);
+                        cx.notify();
+                    })
+                    .ok();
+                });
+            }
+        }
+        row.child(
+            div()
+                .w(px(84.))
+                .text_size(theme::T12)
+                .text_color(p.label_2)
+                .child(label.to_string()),
+        )
+        .child(
+            self.mini_button((id, 1usize), "−", enabled, cx, move |this, _, cx| {
+                minus(this, -step);
+                cx.notify();
+            }),
+        )
+        .child(
+            div()
+                .w(px(64.))
+                .text_align(TextAlign::Center)
+                .font_family(theme::MONO)
+                .text_size(theme::T12)
+                .child(value),
+        )
+        .child(
+            self.mini_button((id, 2usize), "+", enabled, cx, move |this, _, cx| {
+                plus(this, step);
+                cx.notify();
+            }),
+        )
     }
 
     pub(in crate::app) fn lut_slider(
@@ -150,15 +229,66 @@ impl HlAppView {
         .absolute()
         .size_full();
         let down_cell = cell.clone();
-        div()
-            .id(match target {
-                LutTarget::Clip(_) => ElementId::from("lut-slider-clip"),
-                LutTarget::Project => ElementId::from("lut-slider-project"),
-            })
+        let (element_id, automation_id, label) = match target {
+            LutTarget::Clip(_) => (
+                ElementId::from("lut-slider-clip"),
+                "hl.lut-slider.clip",
+                "クリップ LUT の強さ",
+            ),
+            LutTarget::Project => (
+                ElementId::from("lut-slider-project"),
+                "hl.lut-slider.project",
+                "プロジェクト LUT の強さ",
+            ),
+        };
+        let mut slider = div()
+            .id(element_id)
+            .role(Role::Slider)
+            .accessibility_id(automation_id)
+            .aria_label(label)
+            .aria_numeric_value(intensity)
+            .aria_min_numeric_value(0.0)
+            .aria_max_numeric_value(1.0)
+            .aria_numeric_value_step(0.05)
+            .aria_orientation(Orientation::Horizontal)
             .relative()
             .h(px(24.))
             .w_full()
-            .cursor_pointer()
+            .cursor_pointer();
+        if enabled {
+            slider = slider.focusable().tab_stop(true);
+            for action in [AccessibleAction::Increment, AccessibleAction::Decrement] {
+                let weak = cx.entity().downgrade();
+                slider = slider.on_a11y_action(action, move |_, _, cx| {
+                    let delta = if action == AccessibleAction::Increment {
+                        0.05
+                    } else {
+                        -0.05
+                    };
+                    weak.update(cx, |this, cx| {
+                        if this.model.set_lut_intensity(target, intensity + delta) {
+                            this.request_preview();
+                        }
+                        cx.notify();
+                    })
+                    .ok();
+                });
+            }
+            let weak = cx.entity().downgrade();
+            slider = slider.on_a11y_action(AccessibleAction::SetValue, move |data, _, cx| {
+                let Some(value) = crate::accessibility::action_numeric_value(data) else {
+                    return;
+                };
+                weak.update(cx, |this, cx| {
+                    if this.model.set_lut_intensity(target, value) {
+                        this.request_preview();
+                    }
+                    cx.notify();
+                })
+                .ok();
+            });
+        }
+        slider
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, ev: &MouseDownEvent, _, cx| {

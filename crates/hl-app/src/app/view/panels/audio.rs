@@ -8,8 +8,18 @@ impl HlAppView {
         for (i, track) in self.model.audio_tracks().iter().enumerate() {
             let active = selected == Some(i);
             let duration = self.audio_effective_duration(i);
+            let track_key = crate::accessibility::automation_key(&track.id);
             let row = div()
-                .id(("audio-track", i))
+                .id(format!("audio-track-{track_key}"))
+                .role(Role::ListItem)
+                .accessibility_id(format!("hl.audio-track.{track_key}"))
+                .aria_label(format!(
+                    "{}・{:.1} 秒・音量 {:.2} 倍",
+                    track.id, duration, track.volume
+                ))
+                .aria_selected(active)
+                .focusable()
+                .tab_stop(true)
                 .h(px(28.))
                 .px(px(8.))
                 .rounded(theme::R8)
@@ -66,7 +76,15 @@ impl HlAppView {
                         }),
                     ),
             )
-            .child(v_flex().gap(px(4.)).children(list));
+            .child(
+                v_flex()
+                    .id("audio-track-list")
+                    .role(Role::List)
+                    .accessibility_id("hl.audio-track-list")
+                    .aria_label("音声トラック")
+                    .gap(px(4.))
+                    .children(list),
+            );
 
         let Some(index) = selected else {
             return panel.into_any_element();

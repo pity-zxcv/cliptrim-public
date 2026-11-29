@@ -146,6 +146,10 @@ impl EditorModel {
         self.edit.sources.get(index).map(|s| s.path.as_str())
     }
 
+    pub fn source_id(&self, index: usize) -> Option<&str> {
+        self.edit.sources.get(index).map(|s| s.id.as_str())
+    }
+
     pub fn source_path_by_id(&self, id: &str) -> Option<&str> {
         self.edit
             .sources
