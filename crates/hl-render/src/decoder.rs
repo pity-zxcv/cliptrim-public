@@ -6,9 +6,11 @@ use windows::core::Interface;
 
 use crate::gpu::Gpu;
 use crate::input::CodecConfig;
+use crate::mf::MediaFoundationLease;
 
 pub struct Decoder {
     pub mft: IMFTransform,
+    _media_foundation: MediaFoundationLease,
     output_format: windows::core::GUID,
     pub name: String,
     pub gpu_accepted: bool,
@@ -22,6 +24,7 @@ pub struct DecodedFrame {
 
 impl Decoder {
     pub fn new(gpu: &Gpu, codec: &CodecConfig, width: u32, height: u32, fps: u32) -> Result<Self> {
+        let media_foundation = MediaFoundationLease::acquire()?;
         unsafe {
             let subtype = match codec {
                 CodecConfig::Hevc { .. } => MFVideoFormat_HEVC,
@@ -111,6 +114,7 @@ impl Decoder {
             mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
             Ok(Self {
                 mft,
+                _media_foundation: media_foundation,
                 output_format,
                 name,
                 gpu_accepted,

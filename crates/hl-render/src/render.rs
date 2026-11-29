@@ -319,7 +319,12 @@ fn render_serial_inner(
     };
 
     let mut inputs = HashMap::new();
-    for source in &edit.sources {
+    for source in edit.sources.iter().filter(|source| {
+        edit.tracks
+            .iter()
+            .flat_map(|track| track.clips.iter())
+            .any(|clip| clip.source_id == source.id)
+    }) {
         let path = resolve_source_path(base_dir, source);
         let input = VideoInput::open(&path)?;
         check_source_matches(&edit, source, &input, &mut warnings)?;
@@ -1223,6 +1228,10 @@ fn render_composited_timeline(
         output.transfer,
     )?;
     let mut active: Vec<ActiveClipRender> = Vec::new();
+    // Transitions need at most two live clips. Retired pipelines keep their
+    // shaders, frame-store textures, and direct converter here so cutting back
+    // to the same input shape/LUT does not compile and allocate everything again.
+    let mut pipeline_pool: Vec<ClipPipeline> = Vec::new();
     let clips = &edit.tracks[0].clips;
     for frame in 0..layout.total_frames {
         for clip_index in 0..clips.len() {
@@ -1244,6 +1253,7 @@ fn render_composited_timeline(
                 input_colors[clip_index],
                 output.transfer,
                 output.bit_depth,
+                &mut pipeline_pool,
             )?);
         }
         if active.is_empty() {
@@ -1330,7 +1340,17 @@ fn render_composited_timeline(
             feeder.write_until(encoder, *total_frames as f64 / output_fps)?;
         }
         let next_frame = frame + 1;
-        active.retain(|state| next_frame < state.global_end);
+        let mut index = 0usize;
+        while index < active.len() {
+            if next_frame < active[index].global_end {
+                index += 1;
+                continue;
+            }
+            let retired = active.remove(index);
+            if pipeline_pool.len() < 2 {
+                pipeline_pool.push(retired.pipeline);
+            }
+        }
     }
     Ok(())
 }
@@ -1360,6 +1380,7 @@ fn open_active_clip(
     input_color: InputColorimetry,
     output_transfer: OutputTransfer,
     output_bit_depth: u8,
+    pipeline_pool: &mut Vec<ClipPipeline>,
 ) -> Result<ActiveClipRender> {
     let clip = &edit.tracks[0].clips[clip_index];
     let input = inputs
@@ -1403,16 +1424,33 @@ fn open_active_clip(
         output_transfer,
         clip_lut: clip_lut_key(clip),
     };
-    let pipeline = ClipPipeline::new(
-        gpu,
-        input,
-        key,
-        cache_slots,
-        start_frame,
-        clip_lut,
-        project_lut,
-        edit.delivery.is_none(),
-    )?;
+    let reusable_index = pipeline_pool.iter().position(|pipeline| {
+        pipeline.key == key && pipeline.store.slot_count as usize >= cache_slots
+    });
+    let pipeline = if let Some(index) = reusable_index {
+        let mut pipeline = pipeline_pool.remove(index);
+        if pipeline.stream.can_continue_with(input, start_frame) {
+            pipeline.stream.continue_from(start_frame);
+            pipeline
+                .stream
+                .release_below(&mut pipeline.store, start_frame);
+        } else {
+            pipeline.store.reset();
+            pipeline.stream = ClipFrameStream::new_owned(gpu, input.clone(), start_frame)?;
+        }
+        pipeline
+    } else {
+        ClipPipeline::new(
+            gpu,
+            input,
+            key,
+            cache_slots,
+            start_frame,
+            clip_lut,
+            project_lut,
+            edit.delivery.is_none(),
+        )?
+    };
     Ok(ActiveClipRender {
         pipeline,
         clip_index,
@@ -2045,6 +2083,7 @@ pub fn render_timeline_preview_frame(
         None => None,
     };
     let mut rendered = Vec::new();
+    let mut pipeline_pool = Vec::new();
     for clip_index in active_indices.iter().copied().take(2) {
         let clip = &clips[clip_index];
         let source = edit
@@ -2072,6 +2111,7 @@ pub fn render_timeline_preview_frame(
             input_color,
             OutputTransfer::Sdr,
             8,
+            &mut pipeline_pool,
         )?;
         let local_frame = frame - global_start;
         let mut adjustment = hl_editlist::TransformSample::IDENTITY;

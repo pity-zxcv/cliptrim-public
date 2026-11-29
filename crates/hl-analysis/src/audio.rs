@@ -655,13 +655,33 @@ fn kill_template_correlation(mono: &[f32], sample_rate: u32, time: f64) -> f64 {
         .fold(0.0, f64::max)
 }
 
+fn direct_template_correlation(
+    mono: &[f32],
+    start: usize,
+    centered_template: &[f32],
+    template_norm: f32,
+) -> f64 {
+    let segment = &mono[start..start + centered_template.len()];
+    let segment_mean = segment.iter().sum::<f32>() / segment.len() as f32;
+    let mut numerator = 0.0f32;
+    let mut segment_power = 0.0f32;
+    for (sample, template_sample) in segment.iter().zip(centered_template.iter()) {
+        let centered = sample - segment_mean;
+        numerator += centered * template_sample;
+        segment_power += centered * centered;
+    }
+    let denominator = segment_power.sqrt() * template_norm + 1e-8;
+    f64::from(numerator / denominator)
+}
+
 fn max_template_correlation(mono: &[f32], sample_rate: u32, time: f64, template: &[f32]) -> f64 {
     if template.len() < 32 || mono.len() < template.len() + sample_rate as usize / 20 {
         return 0.0;
     }
     // The detector onset is approximate. Match the short self-recorded template
-    // in a +/-25 ms neighborhood; one ms steps preserve carrier phase and are inside the 50 ms
-    // evaluation tolerance and keep the per-onset cost bounded.
+    // in a +/-25 ms neighborhood; one ms steps preserve carrier phase and are inside
+    // the 50 ms evaluation tolerance. The window is deliberately tiny, so the direct
+    // normalized kernel is cheaper than repeatedly planning small FFTs here.
     let search_radius = (0.025 * sample_rate as f64) as isize;
     let step = (0.001 * sample_rate as f64).max(1.0) as isize;
     let center = (time * sample_rate as f64).round() as isize;
@@ -683,17 +703,12 @@ fn max_template_correlation(mono: &[f32], sample_rate: u32, time: f64, template:
     while lag <= search_radius {
         let start = center + lag;
         if start >= 0 && start as usize + template.len() <= mono.len() {
-            let segment = &mono[start as usize..start as usize + template.len()];
-            let segment_mean = segment.iter().sum::<f32>() / segment.len() as f32;
-            let mut numerator = 0.0f32;
-            let mut segment_power = 0.0f32;
-            for (sample, template_sample) in segment.iter().zip(centered_template.iter()) {
-                let centered = sample - segment_mean;
-                numerator += centered * template_sample;
-                segment_power += centered * centered;
-            }
-            let denominator = segment_power.sqrt() * template_norm + 1e-8;
-            best = best.max(f64::from(numerator / denominator));
+            best = best.max(direct_template_correlation(
+                mono,
+                start as usize,
+                &centered_template,
+                template_norm,
+            ));
         }
         lag += step;
     }

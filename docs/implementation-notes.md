@@ -3889,3 +3889,11 @@ segment clip の sourceRange を、元クリップ範囲と素材 duration の�
 
 - `proxy_segment_clamps_frame_rounded_style_consumption_to_source_end`: frost-velocity 後に frame 境界へ丸めると source 2.0s を超える条件を再現し、segment validation が通り source end が素材内に収まることを固定
 - `stdio_server_runs_required_tool_flow`: 実 MCP tool flow で apply_style → render_proxy_segment → get_rendered_frames を通す
+
+
+## Rust Ledger のパス索引化（2026-11-30）
+
+- `Ledger.records` を `LedgerState { records, by_path }` にし、ASCII 大小文字を畳んだパスから先頭レコード位置への `HashMap` を持つ。`get` / `get_by_path` は件数比例の線形走査ではなく索引で候補を 1 件に絞り、`get` は従来どおりサイズと更新時刻を検査する
+- `upsert` / `update` は従来どおり全体を原子的に保存できたときだけメモリへ反映し、その後に索引を作り直す。保存失敗時にメモリとファイルがずれない不変条件は変えていない
+- 追加試験: 大文字小文字だけが違う重複レコードで、従来の線形 `find` と同じく先頭レコードが選ばれることを固定した。既存の upsert/reload/unknown-version/failed-write 試験もそのまま通す
+- 計測上の計算量は 1 件参照あたりレコード数比例からほぼ定数へ変わる。永続化は原子性を優先して従来どおり全体書き換えなので、書込みコストは変えていない

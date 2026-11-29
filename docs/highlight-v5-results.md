@@ -86,3 +86,25 @@ radial blur は 0.40x → 0.94x と 2.3 倍速くなり、shader の 9→3 sampl
 - 証跡フレーム: 同ディレクトリ `confirmation-frames` 内の frameNNNNNN.png（30 フレーム毎）。`frame000630.png` は transition 中央で radial blur が明確に出ている。
 - この worst-case 構成の書き出しは 0.47x 実時間比だった。speed curve + windowed + impact が全部乗る構成であり、上記の tap 数分析どおり。エンコーダは output_empty_polls が多く encoder 側は待たされている（描画ボトルネック）。基準 2.5x に届かない組み合わせのさらなる最適化（shader sample 共有・合成パス削減）は後続課題。
 
+
+
+## 解析 pipeline・重い演出 export・リソース衛生（2026-11-30）
+
+### 実装
+
+- 解析は同じ `VideoInput` を映像抽出と metadata 利用で共有し、音声 decode/解析を scoped worker へ逃がして映像抽出と重ねる。解析スレッドは below-normal priority にし、前景の編集・preview/export スレッドへ譲る。音声のテンプレート相関は FFT 試作が small window では plan/alloc 負荷で逆効果だったため、数値を変えない direct kernel に戻し、並行化側で wall-clock を削る方針とした
+- export の composited timeline では退いた clip pipeline を最大 2 本 reuse し、同じ source key と十分な frame-store なら `ClipPipeline` を作り直さない。radial blur + chromatic aberration の shader は同じ ray 上の 5 sample を共有し、従来の 9 sample 相当を減らす
+- `MediaFoundationLease` を GPU/decoder/source-reader owner の寿命に結び付け、最後の lease drop で `MFShutdown` する。波形 range reader は file ごとに bounded/serialized cache し、連続する chunk は小さな PCM overlap を保持して forward decode を継続する
+- ClipTrim Ledger は ASCII case folding の path index を持ち、参照を線形走査からほぼ定数にした。保存は従来どおり全体の atomic write で、保存成功後だけ memory/index を更新する
+
+### 計測
+
+- heavy synthetic export（同じ `w1-heavy.json`、318 frames/10.6s、AMF speed）: 53.071s/0.1997x → 42.862s/0.2473x。encoder は引き続き `output_empty_polls` が多く renderer 側支配だが、24% 改善した。before/after 動画の SSIM All 0.990992・PSNR avg 44.935 dB で、shader sample 共有による大きな構造劣化は見えない
+- waveform initial visible chunk（同じ 179.499s 素材）: progressive initial decode 0.278s → 0.205s。legacy whole-file decode は 1.954s → 1.060s だったが、共有 target 上の他 build が走る環境で absolute wall-clock は変動が大きい
+- cold analysis は baseline 67.076s に対し、負荷中の測定では 161.078s となった。この値は他の rust-check/evaluation と重なり解析 process の CPU 使用率が低い conditions であり、最終的な speedup 証拠としては使わない。cold analysis の有効な before/after は引き続き要測定
+
+### 検証
+
+- `powershell -File tools/rust-check.ps1`: build / clippy / fmt / deslop / test all passed
+- Ledger: 大文字小文字だけが違う重複レコードで従来の線形 `find` と同じ先頭一致を返す試験を追加
+- killfeed equality は validation/holdout/test manifest（現行 fixture では 6+6+4=16 本。指示の 22 本という数と manifest は一致していない）を baseline/after binary で比較する。結果は `%LOCALAPPDATA%\ClipTrim-dev-artifacts\hl-x3-perf\killfeed-compare-final.log`
