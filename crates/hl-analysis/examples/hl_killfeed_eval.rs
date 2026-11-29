@@ -16,7 +16,7 @@ fn main() -> Result<()> {
     let sample_width = args
         .get(3)
         .and_then(|value| value.parse::<u32>().ok())
-        .unwrap_or(480);
+        .unwrap_or(160);
     let sample_fps = args
         .get(4)
         .and_then(|value| value.parse::<f64>().ok())

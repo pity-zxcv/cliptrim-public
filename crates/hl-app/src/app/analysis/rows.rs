@@ -1,9 +1,13 @@
 use hl_analysis::AnalysisEvent;
 
-use crate::kill_review::{KILL_CLUSTER_GAP_SECONDS, contiguous_cluster};
+use crate::kill_review::{KILL_CLUSTER_GAP_SECONDS, KillReviewStatus, contiguous_cluster};
 
 pub(in crate::app) const KILL_CONFIRMED_KIND: &str = "killConfirmed";
 pub(in crate::app) const KILL_FEED_GROUP_TOLERANCE_SECONDS: f64 = 0.08;
+/// 自キルの黄色枠票がそろった候補と、利用者へ判断を委ねる候補を分ける帯。
+/// 6 本評価では strong な TP が 0.84 以上、弱い TP が 0.73 以下に出たため、
+/// 自動側へ寄せるのは 0.80 以上だけにする。検出側の採否ではなく表示帯。
+pub(in crate::app) const HIGH_CONFIDENCE_OWN_KILL: f64 = 0.80;
 
 #[derive(Clone, Debug)]
 pub(in crate::app) struct KillEventGroupSummary<'a> {
@@ -136,6 +140,23 @@ pub(in crate::app) fn summarize_kill_events<'a>(
     summaries
 }
 
+pub(in crate::app) fn needs_review_lane(row: &KillCandidateRowLike) -> bool {
+    !row.manual
+        && row.own
+        && row.status == KillReviewStatus::Unreviewed
+        && row.confidence < HIGH_CONFIDENCE_OWN_KILL
+}
+
+/// UI 行のうち salvage 判定に必要な最小情報。rows モジュールの試験からは
+/// GPUI 側の KillCandidateRow へ依存せずに同じ規則を検査する。
+#[derive(Clone, Copy, Debug)]
+pub(in crate::app) struct KillCandidateRowLike {
+    pub own: bool,
+    pub confidence: f64,
+    pub status: KillReviewStatus,
+    pub manual: bool,
+}
+
 pub(in crate::app) fn kill_sort_weight(summary: &KillEventGroupSummary<'_>) -> f64 {
     (summary.importance_confidence
         + if summary.own { 0.45 } else { 0.0 }
@@ -243,6 +264,33 @@ mod tests {
                 .cluster_size,
             2
         );
+    }
+
+    #[test]
+    fn mid_confidence_unreviewed_own_rows_use_review_lane() {
+        let row = KillCandidateRowLike {
+            own: true,
+            confidence: HIGH_CONFIDENCE_OWN_KILL - 0.01,
+            status: KillReviewStatus::Unreviewed,
+            manual: false,
+        };
+        assert!(needs_review_lane(&row));
+        assert!(!needs_review_lane(&KillCandidateRowLike {
+            confidence: HIGH_CONFIDENCE_OWN_KILL,
+            ..row
+        }));
+        assert!(!needs_review_lane(&KillCandidateRowLike {
+            status: KillReviewStatus::Confirmed,
+            ..row
+        }));
+        assert!(!needs_review_lane(&KillCandidateRowLike {
+            own: false,
+            ..row
+        }));
+        assert!(!needs_review_lane(&KillCandidateRowLike {
+            manual: true,
+            ..row
+        }));
     }
 
     #[test]

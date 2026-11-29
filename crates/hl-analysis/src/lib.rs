@@ -31,9 +31,10 @@ pub use killfeed::{KillfeedFrame, detect_killfeed};
 pub use model::*;
 pub use scaler::RgbFrame;
 pub use video::{
-    BOTTOM_HUD_ROI, KILL_FEED_ROI, TimedRgbFrame, analyze_video_samples, extract_video_frames,
-    extract_video_frames_with_cancel, extract_video_frames_with_cancel_and_progress,
-    write_contact_sheet, write_rgb_png,
+    BOTTOM_HUD_ROI, KILL_FEED_ROI, TimedRgbFrame, analyze_video_samples, extract_analysis_frames,
+    extract_analysis_frames_with_cancel, extract_analysis_frames_with_cancel_and_progress,
+    extract_video_frames, extract_video_frames_with_cancel,
+    extract_video_frames_with_cancel_and_progress, write_contact_sheet, write_rgb_png,
 };
 
 pub const ANALYSIS_CANCELLED: &str = "analysis cancelled";
@@ -126,7 +127,7 @@ pub fn analyze_media_with_cancel_and_progress(
             .collect::<Vec<_>>();
         check_cancel(cancel)?;
         let frames = if let Some(progress) = progress {
-            extract_video_frames_with_cancel_and_progress(
+            extract_analysis_frames_with_cancel_and_progress(
                 &path,
                 &times,
                 options.sample_width,
@@ -134,7 +135,7 @@ pub fn analyze_media_with_cancel_and_progress(
                 Some(&|fraction| progress(0.25 + fraction.clamp(0.0, 1.0) * 0.55)),
             )?
         } else {
-            extract_video_frames_with_cancel(&path, &times, options.sample_width, cancel)?
+            extract_analysis_frames_with_cancel(&path, &times, options.sample_width, cancel)?
         };
         if let Some(progress) = progress {
             progress(0.82);

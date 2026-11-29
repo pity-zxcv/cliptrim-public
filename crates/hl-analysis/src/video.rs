@@ -15,11 +15,13 @@ use crate::model::{
 };
 use crate::scaler::{AnalysisScaler, RgbFrame};
 
+/// キルフィード検出に使うソース領域。GPU 上でこの矩形だけを 1/2 スケールへ切り出す。
+/// レーン座標は引き続き全画面正規化座標で持ち、検出時にこの矩形へ写す。
 pub const KILL_FEED_ROI: NormalizedRoi = NormalizedRoi {
-    x: 0.78,
-    y: 0.035,
-    width: 0.215,
-    height: 0.14,
+    x: 0.66,
+    y: 0.06,
+    width: 0.34,
+    height: 0.22,
 };
 
 pub const BOTTOM_HUD_ROI: NormalizedRoi = NormalizedRoi {
@@ -29,11 +31,42 @@ pub const BOTTOM_HUD_ROI: NormalizedRoi = NormalizedRoi {
     height: 0.12,
 };
 
+const FULL_FRAME_ROI: NormalizedRoi = NormalizedRoi {
+    x: 0.0,
+    y: 0.0,
+    width: 1.0,
+    height: 1.0,
+};
+
+const RESEEK_GAP_SECONDS: f64 = 4.0;
+const NOT_ACCEPTING_LIMIT: usize = 512;
+
 #[derive(Clone)]
 pub struct TimedRgbFrame {
     pub time: f64,
     pub frame_index: usize,
+    /// 全体の縮小フレーム。シーン変化・動き・MCP の確認画像に使う。
     pub frame: RgbFrame,
+    /// 解析経路だけが持つ GPU 直接クロップ。汎用フレーム抽出では None。
+    pub killfeed_roi: Option<RgbFrame>,
+}
+
+impl TimedRgbFrame {
+    pub fn killfeed_frame(&self) -> (&RgbFrame, NormalizedRoi) {
+        if let Some(roi) = &self.killfeed_roi {
+            (roi, KILL_FEED_ROI)
+        } else {
+            (&self.frame, FULL_FRAME_ROI)
+        }
+    }
+
+    pub fn evidence_image(&self, killfeed: bool) -> &RgbFrame {
+        if killfeed {
+            self.killfeed_frame().0
+        } else {
+            &self.frame
+        }
+    }
 }
 
 pub fn extract_video_frames(
@@ -60,6 +93,50 @@ pub fn extract_video_frames_with_cancel_and_progress(
     cancel: &CancelToken,
     progress: Option<&dyn Fn(f64)>,
 ) -> Result<Vec<TimedRgbFrame>> {
+    extract_frames_impl(path, times_seconds, output_width, cancel, progress, false)
+}
+
+pub fn extract_analysis_frames(
+    path: &Path,
+    times_seconds: &[f64],
+    output_width: u32,
+) -> Result<Vec<TimedRgbFrame>> {
+    extract_analysis_frames_with_cancel(path, times_seconds, output_width, CancelToken::none())
+}
+
+pub fn extract_analysis_frames_with_cancel(
+    path: &Path,
+    times_seconds: &[f64],
+    output_width: u32,
+    cancel: &CancelToken,
+) -> Result<Vec<TimedRgbFrame>> {
+    extract_analysis_frames_with_cancel_and_progress(
+        path,
+        times_seconds,
+        output_width,
+        cancel,
+        None,
+    )
+}
+
+pub fn extract_analysis_frames_with_cancel_and_progress(
+    path: &Path,
+    times_seconds: &[f64],
+    output_width: u32,
+    cancel: &CancelToken,
+    progress: Option<&dyn Fn(f64)>,
+) -> Result<Vec<TimedRgbFrame>> {
+    extract_frames_impl(path, times_seconds, output_width, cancel, progress, true)
+}
+
+fn extract_frames_impl(
+    path: &Path,
+    times_seconds: &[f64],
+    output_width: u32,
+    cancel: &CancelToken,
+    progress: Option<&dyn Fn(f64)>,
+    include_killfeed_roi: bool,
+) -> Result<Vec<TimedRgbFrame>> {
     check_cancel(cancel)?;
     if times_seconds.is_empty() {
         return Ok(Vec::new());
@@ -76,127 +153,53 @@ pub fn extract_video_frames_with_cancel_and_progress(
         requested.entry(index).or_insert(*time);
     }
     let target_indices: BTreeSet<usize> = requested.keys().copied().collect();
-    let start = *target_indices
-        .iter()
-        .next()
-        .ok_or_else(|| anyhow!("no frame indices requested"))?;
-    let max_target = *target_indices
-        .iter()
-        .next_back()
-        .ok_or_else(|| anyhow!("no frame indices requested"))?;
+    if target_indices.is_empty() {
+        bail!("no frame indices requested");
+    }
     let gpu = Gpu::create()?;
-    let scaler = AnalysisScaler::new(&gpu, input.width, input.height, output_width)?;
-    let target_decode = input.presentation_to_decode(start);
-    let key_decode = input.keyframe_decode_before(target_decode);
-    let decoder = Decoder::new(
-        &gpu,
-        &input.codec(),
-        input.width,
-        input.height,
-        input.fps.round().max(1.0) as u32,
-    )?;
+    let scaler = if include_killfeed_roi {
+        AnalysisScaler::new_with_killfeed_roi(
+            &gpu,
+            input.width,
+            input.height,
+            output_width,
+            KILL_FEED_ROI,
+        )?
+    } else {
+        AnalysisScaler::new(&gpu, input.width, input.height, output_width)?
+    };
     let mut file =
         File::open(input.path()).with_context(|| format!("open {}", input.path().display()))?;
-    let mut read_buffer = Vec::new();
-    let mut packet = Vec::new();
-    let mut timestamp_to_decode = BTreeMap::new();
     let mut decoded = BTreeMap::new();
-    let mut next_decode = key_decode;
-    let mut drain_started = false;
-    let mut drained = false;
-    let mut idle_guard = 0usize;
-    let mut last_reported = usize::MAX;
     let target_context = FrameTargetContext {
+        gpu: &gpu,
         input: &input,
         scaler: &scaler,
         target_indices: &target_indices,
         requested: &requested,
     };
-
-    while decoded.len() < target_indices.len() {
+    let segments = plan_extraction_segments(&input, &target_indices);
+    let mut last_reported = usize::MAX;
+    for segment in segments {
         check_cancel(cancel)?;
-        let mut made_progress = false;
-        if next_decode < input.frame_count {
-            let decode = next_decode;
-            let (pts, duration) =
-                input.read_annexb_packet(&mut file, decode, &mut read_buffer, &mut packet)?;
-            let pts_100ns = input.time_to_100ns(pts);
-            let duration_100ns = input.time_to_100ns(duration).max(1);
-            timestamp_to_decode.insert(pts_100ns, decode);
-            let sample = decoder.make_sample(&packet, pts_100ns, duration_100ns)?;
-            loop {
-                if decoder.process_input(&sample)? {
-                    break;
-                }
-                receive_available(
-                    &gpu,
-                    &decoder,
-                    &target_context,
-                    &timestamp_to_decode,
-                    &mut decoded,
-                )?;
-            }
-            next_decode += 1;
-            made_progress = true;
-        } else if !drained {
-            if !drain_started {
-                decoder.drain();
-                drain_started = true;
-            }
-            let before = decoded.len();
-            for _ in 0..4096 {
-                match decoder.receive()? {
-                    Some(frame) => {
-                        insert_if_target(
-                            &gpu,
-                            &target_context,
-                            &timestamp_to_decode,
-                            &mut decoded,
-                            frame,
-                        )?;
-                    }
-                    None => {
-                        drained = true;
-                        break;
-                    }
-                }
-            }
-            made_progress |= decoded.len() != before;
-            if drained {
-                break;
-            }
-        }
-        made_progress |= receive_available(
-            &gpu,
-            &decoder,
-            &target_context,
-            &timestamp_to_decode,
+        target_context.decode_segment(
+            &mut file,
+            segment,
+            cancel,
             &mut decoded,
+            progress,
+            &mut last_reported,
         )?;
-        if let Some(progress) = progress
-            && decoded.len() != last_reported
-        {
-            last_reported = decoded.len();
-            progress(decoded.len() as f64 / target_indices.len().max(1) as f64);
-        }
-        if decoded.contains_key(&max_target) && decoded.len() == target_indices.len() {
-            break;
-        }
-        if made_progress {
-            idle_guard = 0;
-        } else {
-            idle_guard += 1;
-            if idle_guard > 2_000 {
-                bail!("frame extraction made no progress");
-            }
-        }
-        if !made_progress && next_decode >= input.frame_count && drained {
+        if decoded.len() == target_indices.len() {
             break;
         }
     }
-    if let Some(progress) = progress {
-        progress(decoded.len() as f64 / target_indices.len().max(1) as f64);
-    }
+    report_progress(
+        progress,
+        &mut last_reported,
+        decoded.len(),
+        target_indices.len(),
+    );
     if decoded.len() != target_indices.len() {
         let missing: Vec<usize> = target_indices
             .iter()
@@ -216,17 +219,203 @@ pub fn extract_video_frames_with_cancel_and_progress(
         .collect())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ExtractionSegment {
+    start_decode: usize,
+    end_decode: usize,
+    target_count: usize,
+}
+
+fn group_target_indices(targets: &BTreeSet<usize>, max_gap: usize) -> Vec<Vec<usize>> {
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    for target in targets.iter().copied() {
+        let extend = groups
+            .last()
+            .and_then(|group| group.last())
+            .is_some_and(|last| target.saturating_sub(*last) <= max_gap);
+        if extend {
+            if let Some(group) = groups.last_mut() {
+                group.push(target);
+            }
+        } else {
+            groups.push(vec![target]);
+        }
+    }
+    groups
+}
+
+fn plan_extraction_segments(
+    input: &VideoInput,
+    target_indices: &BTreeSet<usize>,
+) -> Vec<ExtractionSegment> {
+    let max_gap = (input.fps * RESEEK_GAP_SECONDS).ceil().max(1.0) as usize;
+    let mut segments: Vec<ExtractionSegment> = Vec::new();
+    for group in group_target_indices(target_indices, max_gap) {
+        let mut min_decode = usize::MAX;
+        let mut max_decode = 0usize;
+        let group_len = group.len();
+        for presentation in group {
+            let decode = input.presentation_to_decode(presentation);
+            min_decode = min_decode.min(decode);
+            max_decode = max_decode.max(decode);
+        }
+        if min_decode == usize::MAX {
+            continue;
+        }
+        let start = input.keyframe_decode_before(min_decode);
+        if let Some(last) = segments.last_mut()
+            && start <= last.end_decode.saturating_add(1)
+        {
+            last.end_decode = last.end_decode.max(max_decode);
+            last.target_count += group_len;
+            continue;
+        }
+        segments.push(ExtractionSegment {
+            start_decode: start,
+            end_decode: max_decode,
+            target_count: group_len,
+        });
+    }
+    segments
+}
+
 struct FrameTargetContext<'a> {
+    gpu: &'a Gpu,
     input: &'a VideoInput,
     scaler: &'a AnalysisScaler,
     target_indices: &'a BTreeSet<usize>,
     requested: &'a BTreeMap<usize, f64>,
 }
 
+impl FrameTargetContext<'_> {
+    fn decode_segment(
+        &self,
+        file: &mut File,
+        segment: ExtractionSegment,
+        cancel: &CancelToken,
+        decoded: &mut BTreeMap<usize, TimedRgbFrame>,
+        progress: Option<&dyn Fn(f64)>,
+        last_reported: &mut usize,
+    ) -> Result<()> {
+        let decoder = Decoder::new(
+            self.gpu,
+            &self.input.codec(),
+            self.input.width,
+            self.input.height,
+            self.input.fps.round().max(1.0) as u32,
+        )?;
+        let mut read_buffer = Vec::new();
+        let mut packet = Vec::new();
+        let mut timestamp_to_decode = BTreeMap::new();
+        let decoded_before_segment = decoded.len();
+        let mut next_decode = segment.start_decode;
+        let mut drain_started = false;
+        let mut drained = false;
+        let mut idle_guard = 0usize;
+        loop {
+            check_cancel(cancel)?;
+            let mut made_progress = false;
+            if next_decode <= segment.end_decode {
+                let decode = next_decode;
+                let (pts, duration) =
+                    self.input
+                        .read_annexb_packet(file, decode, &mut read_buffer, &mut packet)?;
+                let pts_100ns = self.input.time_to_100ns(pts);
+                let duration_100ns = self.input.time_to_100ns(duration).max(1);
+                timestamp_to_decode.insert(pts_100ns, decode);
+                let sample = decoder.make_sample(&packet, pts_100ns, duration_100ns)?;
+                self.process_input_with_backpressure(
+                    &decoder,
+                    &sample,
+                    &timestamp_to_decode,
+                    decoded,
+                    cancel,
+                )?;
+                next_decode += 1;
+                made_progress = true;
+            } else if !drained {
+                if !drain_started {
+                    decoder.drain();
+                    drain_started = true;
+                }
+                let before = decoded.len();
+                for _ in 0..4096 {
+                    check_cancel(cancel)?;
+                    match decoder.receive()? {
+                        Some(frame) => {
+                            insert_if_target(self, &timestamp_to_decode, decoded, frame)?;
+                        }
+                        None => {
+                            drained = true;
+                            break;
+                        }
+                    }
+                }
+                made_progress |= decoded.len() != before;
+            } else {
+                break;
+            }
+            made_progress |= receive_available(self, &decoder, &timestamp_to_decode, decoded)?;
+            report_progress(
+                progress,
+                last_reported,
+                decoded.len(),
+                self.target_indices.len(),
+            );
+            if decoded.len() - decoded_before_segment >= segment.target_count {
+                break;
+            }
+            if made_progress {
+                idle_guard = 0;
+            } else {
+                idle_guard += 1;
+                if idle_guard > 2_000 {
+                    bail!("frame extraction made no progress");
+                }
+            }
+            if next_decode > segment.end_decode && drained {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn process_input_with_backpressure(
+        &self,
+        decoder: &Decoder,
+        sample: &windows::Win32::Media::MediaFoundation::IMFSample,
+        timestamp_to_decode: &BTreeMap<i64, usize>,
+        decoded: &mut BTreeMap<usize, TimedRgbFrame>,
+        cancel: &CancelToken,
+    ) -> Result<()> {
+        for _ in 0..NOT_ACCEPTING_LIMIT {
+            check_cancel(cancel)?;
+            if decoder.process_input(sample)? {
+                return Ok(());
+            }
+            receive_available(self, decoder, timestamp_to_decode, decoded)?;
+        }
+        bail!("decoder did not accept input after {NOT_ACCEPTING_LIMIT} attempts");
+    }
+}
+
+fn report_progress(
+    progress: Option<&dyn Fn(f64)>,
+    last_reported: &mut usize,
+    decoded: usize,
+    total: usize,
+) {
+    if let Some(progress) = progress
+        && decoded != *last_reported
+    {
+        *last_reported = decoded;
+        progress(decoded as f64 / total.max(1) as f64);
+    }
+}
+
 fn receive_available(
-    gpu: &Gpu,
-    decoder: &Decoder,
     context: &FrameTargetContext<'_>,
+    decoder: &Decoder,
     timestamp_to_decode: &BTreeMap<i64, usize>,
     decoded: &mut BTreeMap<usize, TimedRgbFrame>,
 ) -> Result<bool> {
@@ -234,8 +423,7 @@ fn receive_available(
     for _ in 0..64 {
         match decoder.receive()? {
             Some(frame) => {
-                made_progress |=
-                    insert_if_target(gpu, context, timestamp_to_decode, decoded, frame)?;
+                made_progress |= insert_if_target(context, timestamp_to_decode, decoded, frame)?;
             }
             None => return Ok(made_progress),
         }
@@ -244,7 +432,6 @@ fn receive_available(
 }
 
 fn insert_if_target(
-    gpu: &Gpu,
     context: &FrameTargetContext<'_>,
     timestamp_to_decode: &BTreeMap<i64, usize>,
     decoded: &mut BTreeMap<usize, TimedRgbFrame>,
@@ -262,7 +449,7 @@ fn insert_if_target(
     {
         return Ok(false);
     }
-    let scaled = context.scaler.scale(gpu, &frame)?;
+    let scaled = context.scaler.scale_frames(context.gpu, &frame)?;
     decoded.insert(
         presentation,
         TimedRgbFrame {
@@ -272,7 +459,8 @@ fn insert_if_target(
                 .copied()
                 .unwrap_or_else(|| presentation as f64 / context.input.fps),
             frame_index: presentation,
-            frame: scaled,
+            frame: scaled.frame,
+            killfeed_roi: scaled.killfeed_roi,
         },
     );
     Ok(true)
@@ -291,13 +479,18 @@ fn decode_for_timestamp(map: &BTreeMap<i64, usize>, timestamp: i64) -> Option<us
     .map(|(_, decode)| *decode)
 }
 
-fn write_evidence_frame(dir: &Path, prefix: &str, sample: &TimedRgbFrame) -> Result<String> {
+fn write_evidence_frame(
+    dir: &Path,
+    prefix: &str,
+    sample: &TimedRgbFrame,
+    killfeed: bool,
+) -> Result<String> {
     std::fs::create_dir_all(dir)
         .with_context(|| format!("create evidence dir {}", dir.display()))?;
     let filename = format!("{prefix}-{:.3}-f{}.png", sample.time, sample.frame_index)
         .replace([':', '\\', '/'], "-");
     let path = dir.join(filename);
-    write_rgb_png(&sample.frame, &path)?;
+    write_rgb_png(sample.evidence_image(killfeed), &path)?;
     Ok(path.to_string_lossy().to_string())
 }
 
@@ -326,7 +519,7 @@ pub fn analyze_video_samples(
                 confidence,
             });
             let evidence_frame_path = evidence_dir
-                .map(|dir| write_evidence_frame(dir, "scene", current))
+                .map(|dir| write_evidence_frame(dir, "scene", current, false))
                 .transpose()?;
             let mut details = serde_json::Map::new();
             details.insert("histogramChange".into(), comparison.histogram_change.into());
@@ -342,9 +535,13 @@ pub fn analyze_video_samples(
     }
     let killfeed_frames = samples
         .iter()
-        .map(|sample| KillfeedFrame {
-            time: sample.time,
-            frame: &sample.frame,
+        .map(|sample| {
+            let (frame, source_rect) = sample.killfeed_frame();
+            KillfeedFrame {
+                time: sample.time,
+                frame,
+                source_rect,
+            }
         })
         .collect::<Vec<_>>();
     let mut killfeed_events = detect_killfeed(&killfeed_frames);
@@ -376,7 +573,7 @@ pub fn analyze_video_samples(
             } else {
                 "killfeed"
             };
-            event.evidence_frame_path = Some(write_evidence_frame(dir, prefix, sample)?);
+            event.evidence_frame_path = Some(write_evidence_frame(dir, prefix, sample, true)?);
         }
     }
     events.extend(killfeed_events);
@@ -384,6 +581,17 @@ pub fn analyze_video_samples(
         .first()
         .map(|sample| (sample.frame.width, sample.frame.height))
         .unwrap_or((0, 0));
+    let (kill_feed_frame_width, kill_feed_frame_height, kill_feed_source_roi) = samples
+        .first()
+        .map(|sample| {
+            let (frame, source_rect) = sample.killfeed_frame();
+            (
+                Some(frame.width),
+                Some(frame.height),
+                (sample.killfeed_roi.is_some()).then_some(source_rect),
+            )
+        })
+        .unwrap_or((None, None, None));
     Ok((
         VideoAnalysis {
             sample_fps,
@@ -396,6 +604,9 @@ pub fn analyze_video_samples(
                 kill_feed: KILL_FEED_ROI,
                 bottom_hud: BOTTOM_HUD_ROI,
                 kill_feed_candidate_count: kill_count,
+                kill_feed_source_roi,
+                kill_feed_frame_width,
+                kill_feed_frame_height,
             },
         },
         events,
@@ -481,4 +692,25 @@ pub fn write_contact_sheet(frames: &[TimedRgbFrame], path: &Path, columns: usize
         rgb,
     };
     write_rgb_png(&sheet, path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sparse_targets_are_grouped_only_within_reseek_gap() {
+        let targets = [10, 20, 980, 990, 2_000]
+            .into_iter()
+            .collect::<BTreeSet<_>>();
+        let groups = group_target_indices(&targets, 40);
+        assert_eq!(groups, vec![vec![10, 20], vec![980, 990], vec![2_000]]);
+    }
+
+    #[test]
+    fn adjacent_targets_stay_in_one_group() {
+        let targets = [10, 20, 59].into_iter().collect::<BTreeSet<_>>();
+        let groups = group_target_indices(&targets, 40);
+        assert_eq!(groups, vec![vec![10, 20, 59]]);
+    }
 }

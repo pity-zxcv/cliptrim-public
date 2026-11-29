@@ -9,10 +9,10 @@ use anyhow::{Context, Result, bail};
 use cliptrim_media::CancelToken;
 use serde::{Deserialize, Serialize};
 
-use crate::video::{extract_video_frames, write_rgb_png};
+use crate::video::{extract_analysis_frames, write_rgb_png};
 use crate::{AnalysisDocument, AnalyzeOptions, analyze_media_with_cancel_and_progress};
 
-const CACHE_VERSION: u32 = 2;
+const CACHE_VERSION: u32 = 3;
 
 #[derive(Clone, Debug)]
 pub struct CachedAnalysis {
@@ -207,7 +207,8 @@ fn materialize_missing_evidence(
     if missing_times.is_empty() {
         return document;
     }
-    let Ok(frames) = extract_video_frames(media_path, &missing_times, options.sample_width) else {
+    let Ok(frames) = extract_analysis_frames(media_path, &missing_times, options.sample_width)
+    else {
         return document;
     };
     if frames.is_empty() {
@@ -234,7 +235,11 @@ fn materialize_missing_evidence(
         )
         .replace([':', '\\', '/'], "-");
         let path = dir.join(filename);
-        if write_rgb_png(&sample.frame, &path).is_ok() {
+        let killfeed_evidence = matches!(
+            event.kind.as_str(),
+            "killFeedLineCandidate" | "ownKillCandidate" | "killConfirmed"
+        );
+        if write_rgb_png(sample.evidence_image(killfeed_evidence), &path).is_ok() {
             event.evidence_frame_path = Some(path.to_string_lossy().to_string());
         }
     }

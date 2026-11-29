@@ -115,3 +115,49 @@ GUI/MCP で実素材 4 本から highlight Edit を通し作りした記録を `
 - 下位層の media key/waveform/scan/probe を `media_state.rs` と `scan.rs` に寄せ、project→analysis/runtime、project 内部、view 内部に出た module cycle を依存方向の整理で解消した。`EditorModel` の操作面が元から広いことは公開 API を変えられない今回の範囲では縮められないため、既存 architectural debt として `shallow-module hl_app::model` を lint baseline に記録した（新規の cycle/tangle ではない）。
 - 分割後は `crates/hl-app/src` 12 項目、`app/` 10 項目、`model/` 11 項目で、hl-app 内の最大ファイルは `app/analysis/ops.rs` の 844 行。`media`・`media_key`・`preview_audio` は公開名を保ったまま `src/media/` に集め、目標の 1 ファイル 1200 行以下・1 フォルダー 12 項目以下を満たす。
 - 検証: `powershell -File tools/rust-check.ps1` が build / clippy / fmt / deslop / test まで完走。実アプリを `--demo --background` で起動し、実録画の preview・速度カーブ・3 クリップの timeline・side panel が描画されることを `%LOCALAPPDATA%\ClipTrim-dev-artifacts\hl-app-split\hl-app-after-split.png` で確認した。
+
+## 2026-11-29: キルフィード GPU ROI・長区間抽出・低確信度サルベージ（hl-v6）
+
+### 実装
+
+- キルフィード検出は全画面縮小画像からの切り出しをやめ、D3D11 compute shader が Y/UV plane から通常の解析縮小画像とキルフィード ROI を別々に作る。ROI は全画面正規化座標 `x=0.66, y=0.06, w=0.34, h=0.22` で、2560x1440 入力では 434x158 の RGB になる。160px など小さい全画面解析幅を選んでも ROI 解像度は落ちない。ROI 座標は shader 定数で検証し、負値・非 finite・1.0 を超える矩形は fail-closed にする。
+- `TimedRgbFrame` は通常縮小画像と `killfeed_roi` を一緒に持ち、キルフィード証拠画像は ROI を使う。`KillfeedFrame` は画像の全画面正規化 source rect を持ち、レーン座標は供給された画像が全画面縮小でも ROI クロップでも同じ全画面座標から写像する。
+- `extract_video_frames` は 4 秒を超える target gap で連続デコードをやめ、キーフレーム/デコード順対応から必要区間だけを再シークしてデコードする。密集 target では従来どおり連続デコードし、backpressure・drain・cancel の終端を区間ごとに行う。`examples/measure_frame_extraction.rs` は sparse target と 4fps dense target の抽出時間を比較する。
+- キルフィード tracker はレーン fingerprint の ordered DP matching を保ちつつ、上行移動を許し下行移動を拒否する。新規行は既存行より上でもアクティブ行数が増えたときに作る。一方、行数が増えていないときに、直前まで見えていた未一致トラックと同じレーンまたはそれより上へ現れた行はシフト断片とみなして再種しない。古い行の減光と入れ替わる本当の下位新規行は残す。最後の高スコア行は round/clip 境界で全確認帧数に足りなくても rescue するが、弱い未確認行は rescue しない。
+- 高解像度 ROI ではエージェント顔・髪の黄色っぽい画素まで残るため、自分キル黄色枠は従来の局所集中度だけでなく列方向の連続 yellow run でも認める。細い枠は基準サイズ換算で画素数が小さくなるため、垂直連続性がある場合は局所画素閾値を下げた。行頭 10% 未満の portrait 領域は attacker 側の黄色票にしない。
+- アプリ側は confidence 0.80 未満の未確認・非手動 own kill を通常候補と混ぜず、末尾の「要確認 N 件・採用は利用者が決めます」帯に出す。行ラベルは `要確認・` 始まり、確認ボタンはこの帯の選択時だけ `採用` になる。検出器の採否ではなくレビュー導線であり、採用は利用者操作だけで確定する。
+
+### 評価セット拡張とラベル手順
+
+`D:\obs` は読み取り専用で走査した。既存 6 fixture のうち `sample-15.mp4` は媒体が `D:\obs` に残っていないため、検出器変更後の再解析ができない。追加候補は 2560x1440 HEVC 240fps・約179秒の 11月 replay で、走査結果は `%LOCALAPPDATA%\ClipTrim-dev-artifacts\hl-v6-killfeed\eval-set-inventory.md` にある。
+
+ラベル手順は次のとおり。対象は commit せず、コンタクトシートも `%LOCALAPPDATA%\ClipTrim-dev-artifacts\hl-v6-killfeed\label-scan\` に置く。
+
+```sh
+ffmpeg -hide_banner -loglevel error -ss 0 -t 180 -i "D:/obs/<media>" \
+  -vf "crop=870:316:1690:86,scale=435:158,fps=2,tile=4x15" \
+  -frames:v 6 "<artifact-dir>/sheet%02d.png"
+```
+
+crop は 2560x1440 における ROI `x=0.66,y=0.06,w=0.34,h=0.22` の整数近似で、1 tile は 0.5 秒、1 sheet は row-major に 30 秒、6 sheet で 180 秒を見る。`labeled/sheetNN.png` は各 tile に秒数を重ねた確認用である。行が視認できるようになった時刻を 0.5 秒単位で記録し、黄色強調が attacker 側なら `ownKill`、victim 側なら `ownDeath`、それ以外のキル行は `otherKill` とする。ラウンド開始 UI・スコアボード・中央装備表示はキルフィード行に数えない。同時表示の複数行は同時刻の重複イベントとして数える。
+
+この手順で `Replay 2026-11-29 10-34-28.mp4` に 15 行（`ownKill` 1・`ownDeath` 2・`otherKill` 12）を付け、`crates/hl-analysis/tests/fixtures/sample-16.killfeed-labels.json` へ追加した。先頭ですでに見えている行は初出時刻を推定できないため 0.0 秒とした。`sample-17.mp4` も走査したが fixture 化は未了である。
+
+### 計測
+
+評価コマンドは `hl_killfeed_eval <labels-json> <media-mp4> [artifact-dir] [sample-width] [sample-fps]` で、今回は full-frame `160`・`4fps`。ROI は full-frame 幅に依存しない。±0.5 秒 greedy 対応は従来どおり。生 JSON・証拠画像・runner は `%LOCALAPPDATA%\ClipTrim-dev-artifacts\hl-v6-killfeed\eval-v6-final\` にある。
+
+| material | rows TP/FP/FN | rows P/R/F1 | own TP/FP/FN | own P/R/F1 |
+|---|---:|---:|---:|---:|
+| 2026-11-23-0335 | 18/0/4 | 1.000/0.818/0.900 | 7/0/1 | 1.000/0.875/0.933 |
+| 2026-11-23-2135 | 15/2/1 | 0.882/0.938/0.909 | 3/0/0 | 1.000/1.000/1.000 |
+| 2026-11-25-0624 | 15/1/0 | 0.938/1.000/0.968 | 5/1/0 | 0.833/1.000/0.909 |
+| 2026-11-25-0720 | 16/4/4 | 0.800/0.800/0.800 | 4/1/3 | 0.800/0.571/0.667 |
+| 2026-11-26-2051 | 14/1/0 | 0.933/1.000/0.966 | 6/1/0 | 0.857/1.000/0.923 |
+| 2026-11-29-1034（新規） | 15/0/0 | 1.000/1.000/1.000 | 1/0/0 | 1.000/1.000/1.000 |
+| 既存 5 本 aggregate | 78/8/9 | 0.907/0.897/0.902 | 25/3/4 | 0.893/0.862/0.877 |
+| 再解析可能な 6 本 aggregate | 93/8/9 | 0.921/0.912/0.916 | 26/3/4 | 0.897/0.867/0.881 |
+
+比較用の Phase 3f 既存 5 本（11/27 を除く再解析可能分へ換算）は rows TP/FP/FN 84/4/3・P/R/F1 0.955/0.966/0.960、own 27/1/2・0.964/0.931/0.947 だった。したがって今回の最終値は own recall・rows recall が下がり、FP も増えており、閾値変更の採用条件「6 本評価で FP が増えない」は満たせなかった。11/25 07:20 の FP の多くは性能 HUD に重なった実在行をラベルより早く拾う timing/labeling 差だが、評価ルール上は FP として残る。0624/1126 の lane shift 断片、0720 の複数行同時入れ替わり、0335 の短間隔連続行は未解決である。
+
+新規 11/29 10:34 では rows precision/recall とも 1.0、own kill も 1/1 を検出できた。これは高解像度 ROI と黄色 run が未知素材へある程度一般化することを示すが、既存 5 本の悪化を相殺するものではない。解析 wall time は 180 秒素材あたり 48.9–61.0 秒（約 3.0–3.7x realtime、exe 起動・decode・GPU scale/readback・評価 JSON 出力込み）だった。sparse extraction 用の測定例 `measure_frame_extraction` を追加したが、今回の最終計測は end-to-end 解析時間であり、dense 比較の正式値は残課題とする。

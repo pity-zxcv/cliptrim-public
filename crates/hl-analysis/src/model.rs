@@ -170,6 +170,14 @@ pub struct RoiSummary {
     pub kill_feed: NormalizedRoi,
     pub bottom_hud: NormalizedRoi,
     pub kill_feed_candidate_count: usize,
+    /// キルフィード検出画像が全画面から切り出したソース領域。
+    /// 古いキャッシュや全画面画像だけの入力では None。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kill_feed_source_roi: Option<NormalizedRoi>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kill_feed_frame_width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kill_feed_frame_height: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -209,7 +217,7 @@ impl AnalyzeOptions {
         Self {
             sample_fps: 4.0,
             max_duration_seconds: None,
-            sample_width: 480,
+            sample_width: 160,
             evidence_dir: None,
             source_type: Some("replayPov".into()),
         }
@@ -221,7 +229,7 @@ impl Default for AnalyzeOptions {
         Self {
             sample_fps: 4.0,
             max_duration_seconds: None,
-            sample_width: 480,
+            sample_width: 160,
             evidence_dir: None,
             source_type: None,
         }
