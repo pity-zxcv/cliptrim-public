@@ -97,7 +97,8 @@ pub fn extract_video_frames_with_cancel_and_progress(
     cancel: &CancelToken,
     progress: Option<&dyn Fn(f64)>,
 ) -> Result<Vec<TimedRgbFrame>> {
-    extract_frames_impl(path, times_seconds, output_width, cancel, progress, false)
+    let input = VideoInput::open(path)?;
+    extract_frames_impl(&input, times_seconds, output_width, cancel, progress, false)
 }
 
 pub fn extract_analysis_frames(
@@ -148,8 +149,27 @@ pub(crate) fn extract_analysis_frames_with_cancel_progress_and_roi(
     progress: Option<&dyn Fn(f64)>,
     include_killfeed_roi: bool,
 ) -> Result<Vec<TimedRgbFrame>> {
+    let input = VideoInput::open(path)?;
+    extract_analysis_frames_with_cancel_progress_roi_and_input(
+        &input,
+        times_seconds,
+        output_width,
+        cancel,
+        progress,
+        include_killfeed_roi,
+    )
+}
+
+pub(crate) fn extract_analysis_frames_with_cancel_progress_roi_and_input(
+    input: &VideoInput,
+    times_seconds: &[f64],
+    output_width: u32,
+    cancel: &CancelToken,
+    progress: Option<&dyn Fn(f64)>,
+    include_killfeed_roi: bool,
+) -> Result<Vec<TimedRgbFrame>> {
     extract_frames_impl(
-        path,
+        input,
         times_seconds,
         output_width,
         cancel,
@@ -159,7 +179,7 @@ pub(crate) fn extract_analysis_frames_with_cancel_progress_and_roi(
 }
 
 fn extract_frames_impl(
-    path: &Path,
+    input: &VideoInput,
     times_seconds: &[f64],
     output_width: u32,
     cancel: &CancelToken,
@@ -170,7 +190,6 @@ fn extract_frames_impl(
     if times_seconds.is_empty() {
         return Ok(Vec::new());
     }
-    let input = VideoInput::open(path)?;
     let mut requested = BTreeMap::new();
     for time in times_seconds {
         if !time.is_finite() || *time < 0.0 {
@@ -202,12 +221,12 @@ fn extract_frames_impl(
     let mut decoded = BTreeMap::new();
     let target_context = FrameTargetContext {
         gpu: &gpu,
-        input: &input,
+        input,
         scaler: &scaler,
         target_indices: &target_indices,
         requested: &requested,
     };
-    let segments = plan_extraction_segments(&input, &target_indices);
+    let segments = plan_extraction_segments(input, &target_indices);
     let mut last_reported = usize::MAX;
     for segment in segments {
         check_cancel(cancel)?;

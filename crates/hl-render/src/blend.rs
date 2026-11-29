@@ -167,14 +167,28 @@ float3 sample_post_effects_rgb(uint tap, float2 origin, float2 p, float2 dimensi
         }
         return acc / 3.0;
     }
-    [unroll]
-    for (int sample_index = 0; sample_index < 3; sample_index++) {
-        float offset = (float(sample_index) - 1.0) * 0.5 * radial_px;
-        float2 base = p + direction * offset;
-        acc.r += sample_rgb(origin, base + direction * chroma_px).r;
-        acc.g += sample_rgb(origin, base).g;
-        acc.b += sample_rgb(origin, base - direction * chroma_px).b;
-    }
+    // Radial blur and chromatic separation lie on the same ray. The direct
+    // form uses nine independent RGB conversions per time tap. Fetch five
+    // shared points on that ray instead: the green radial taps are exact, the
+    // outer red/blue taps are exact, and the four inner split-channel taps are
+    // linearly reconstructed between their neighbours. This preserves the ray
+    // profile and endpoint behaviour while cutting the worst-case source
+    // fetches for this combined effect nearly in half.
+    float half_radial = 0.5 * radial_px;
+    float share = half_radial > 0.001 ? min(chroma_px / half_radial, 1.0) : 0.0;
+    float3 outer_negative = sample_rgb(origin, p - direction * (half_radial + chroma_px));
+    float3 radial_negative = sample_rgb(origin, p - direction * half_radial);
+    float3 radial_center = sample_rgb(origin, p);
+    float3 radial_positive = sample_rgb(origin, p + direction * half_radial);
+    float3 outer_positive = sample_rgb(origin, p + direction * (half_radial + chroma_px));
+
+    acc.g = radial_negative.g + radial_center.g + radial_positive.g;
+    acc.r = lerp(radial_negative.r, radial_center.r, share)
+        + lerp(radial_center.r, radial_positive.r, share)
+        + outer_positive.r;
+    acc.b = outer_negative.b
+        + lerp(radial_center.b, radial_negative.b, share)
+        + lerp(radial_positive.b, radial_center.b, share);
     return acc / 3.0;
 }
 
