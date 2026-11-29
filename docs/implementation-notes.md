@@ -3793,7 +3793,6 @@ GitHub 非公開リポジトリで、手元の共有 target や GPU・実素材�
 - `concurrent_saves_leave_one_complete_json_document` が通り、同時保存で完全な JSON だけが残ることを確認した
 - actionlint 1.7.12（SHA-256 確認済み）で `.github/workflows/rust-check.yml` を検査し、違反 0
 
-<<<<<<< HEAD
 
 ## ClipTrim: 学習の再学習レース解消・実 time_base 指標・評価基準（2026-11-29）
 
@@ -3817,7 +3816,7 @@ GitHub 非公開リポジトリで、手元の共有 target や GPU・実素材�
 ### 検証
 
 `powershell -File tools/rust-check.ps1` を実行し、build（0 warnings）・clippy（-D warnings）・fmt・deslop・cargo test --workspace を通した。テストは最後の Doc-tests まで 0 failed で完走し、追加した再学習レース・実 time_base・末尾固定ベースライン・learn metrics の回帰試験もすべて成功した。
-=======
+
 ## Highlight v1: 演出の型×拍合わせ・解析 4fps 統一・MCP validation/外部更新（2026-11-29）
 
 ### 修正
@@ -3853,7 +3852,6 @@ ClipTrim 保存後解析に相当する公開 cache API を、`D:\obs\sample-14.
 ### 検証
 
 `powershell -File tools/rust-check.ps1` 完走: build / clippy / fmt / deslop / test all passed
->>>>>>> pity-zxcv/hl-v1
 
 ## Highlight: dogfood 2 の製品側修正（2026-11-30）
 

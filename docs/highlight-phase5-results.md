@@ -116,7 +116,6 @@ GUI/MCP で実素材 4 本から highlight Edit を通し作りした記録を `
 - 分割後は `crates/hl-app/src` 12 項目、`app/` 10 項目、`model/` 11 項目で、hl-app 内の最大ファイルは `app/analysis/ops.rs` の 844 行。`media`・`media_key`・`preview_audio` は公開名を保ったまま `src/media/` に集め、目標の 1 ファイル 1200 行以下・1 フォルダー 12 項目以下を満たす。
 - 検証: `powershell -File tools/rust-check.ps1` が build / clippy / fmt / deslop / test まで完走。実アプリを `--demo --background` で起動し、実録画の preview・速度カーブ・3 クリップの timeline・side panel が描画されることを `%LOCALAPPDATA%\ClipTrim-dev-artifacts\hl-app-split\hl-app-after-split.png` で確認した。
 
-<<<<<<< HEAD
 ## 2026-11-29: 描画・音声・書き出し品質バグ（hl-v2）
 
 対象は review 追加案 #2/#4/#5/#9。変更は `crates/hl-render` に限定した。実験成果物は `%LOCALAPPDATA%\ClipTrim-dev-artifacts\hl-v2-quality\`、比較用の u11 成果物は `%LOCALAPPDATA%\ClipTrim-dev-artifacts\hl-u11-quality\`。
@@ -138,7 +137,7 @@ GUI/MCP で実素材 4 本から highlight Edit を通し作りした記録を `
 | MF SinkWriter | 1.169x | 1.595x | +36.4% | 24.013 Mbps | TBD |
 
 速度改善は decoder/blender/converter/framestore reuse によるものだが、今回は同時に 2 秒 GOP 強制の encoder コストも入っている。つまり単独の reuse 効果ではなく、品質修正込みの end-to-end before/after として読む必要がある。VMAF の min は killfeed の impact/flash 区間に集中する。v2 は意図的に impact へ overscan を足すため、u11 reference と完全に同じ画素ではない点に注意。
-=======
+
 ## 2026-11-29: キルフィード GPU ROI・長区間抽出・低確信度サルベージ（hl-v6）
 
 ### 実装
@@ -229,7 +228,6 @@ crop は 2560x1440 における ROI `x=0.66,y=0.06,w=0.34,h=0.22` の整数近�
 修正後の同一 6 本 validation でも既定値は変わらず rows 99/4/3・P/R/F1 0.961/0.971/0.966、own 28/1/2・0.966/0.933/0.949（既存 5 本では rows 84/4/3、own 27/1/2）だった。rescue 削除後の opt-in `roi-v6` は rows 93/6/9・own 26/3/4 で、初回 v6 より FP は 8→6 へ減ったが recall は改善せず baseline 条件を満たさない。`tracker-v6-fullframe` は rows 96/4/6・own 28/1/2 で、FP は baseline と同じでも recall が下がる。したがって ROI/v6 は引き続き既定 off の評価用経路である。生 JSON は `%LOCALAPPDATA%\ClipTrim-dev-artifacts\hl-v6-killfeed\ablation-fixed\`、集計は `ablation-fixed-table.txt` にある。
 
 sparse extraction の実測では、11/29 10:34 の 180 秒素材で 4 点 sparse target が 0.855 秒、4fps dense target が 46.629 秒（54.6x）だった。sparse で再シークした presentation index と dense 連続デコードの同 index は full-frame/ROI とも画素 hash が一致し、`sparseMatchesDenseDecode=true` だった。評価解析自体は 0.25 秒間隔の dense target なので、この再シーク経路は今回の P/R 差の原因ではない。結果は `%LOCALAPPDATA%\ClipTrim-dev-artifacts\hl-v6-killfeed\frame-extraction-1034\frame-extraction-measurement.json`。
->>>>>>> pity-zxcv/hl-v6
 
 ## 2026-11-29: 既定 legacy tracker の残件修正（hl-w2）
 
