@@ -60,7 +60,7 @@ fn file_signature(path: &Path) -> Result<(u64, u64, u32)> {
 pub fn cache_key(path: &Path, options: &AnalyzeOptions) -> Result<String> {
     let (size, secs, nanos) = file_signature(path)?;
     let text = format!(
-        "{}|{}|{}.{:09}|fps={:.6}|width={}|max={:?}|type={:?}|v{}",
+        "{}|{}|{}.{:09}|fps={:.6}|width={}|max={:?}|type={:?}|kf={}|v{}",
         normalized_path(path),
         size,
         secs,
@@ -69,6 +69,7 @@ pub fn cache_key(path: &Path, options: &AnalyzeOptions) -> Result<String> {
         options.sample_width,
         options.max_duration_seconds,
         options.source_type,
+        options.killfeed_mode.as_str(),
         CACHE_VERSION
     );
     let mut hash = 0xcbf29ce484222325u64;

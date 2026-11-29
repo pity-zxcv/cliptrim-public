@@ -39,6 +39,7 @@ fn main() -> Result<()> {
                 sample_width: 480,
                 evidence_dir: None,
                 source_type: Some("replayPov".into()),
+                killfeed_mode: Default::default(),
             },
         )?;
         let evaluation = evaluate_audio_events(&labels, &analysis.events, 0.05);

@@ -16,6 +16,7 @@ fn main() -> Result<()> {
             sample_width: 320,
             evidence_dir: None,
             source_type: Some("replayPov".into()),
+            killfeed_mode: Default::default(),
         },
     )?;
     let start = args[1].parse::<f64>()?;

@@ -10,8 +10,12 @@ use hl_render::input::VideoInput;
 
 use crate::check_cancel;
 use crate::killfeed::{KillfeedFrame, detect_killfeed};
+use crate::killfeed_legacy::{
+    KillfeedFrame as LegacyKillfeedFrame, detect_killfeed as detect_killfeed_legacy,
+};
 use crate::model::{
-    AnalysisEvent, MotionSample, NormalizedRoi, RoiSummary, SceneChange, VideoAnalysis,
+    AnalysisEvent, KillfeedAnalysisMode, MotionSample, NormalizedRoi, RoiSummary, SceneChange,
+    VideoAnalysis,
 };
 use crate::scaler::{AnalysisScaler, RgbFrame};
 
@@ -126,7 +130,32 @@ pub fn extract_analysis_frames_with_cancel_and_progress(
     cancel: &CancelToken,
     progress: Option<&dyn Fn(f64)>,
 ) -> Result<Vec<TimedRgbFrame>> {
-    extract_frames_impl(path, times_seconds, output_width, cancel, progress, true)
+    extract_analysis_frames_with_cancel_progress_and_roi(
+        path,
+        times_seconds,
+        output_width,
+        cancel,
+        progress,
+        true,
+    )
+}
+
+pub(crate) fn extract_analysis_frames_with_cancel_progress_and_roi(
+    path: &Path,
+    times_seconds: &[f64],
+    output_width: u32,
+    cancel: &CancelToken,
+    progress: Option<&dyn Fn(f64)>,
+    include_killfeed_roi: bool,
+) -> Result<Vec<TimedRgbFrame>> {
+    extract_frames_impl(
+        path,
+        times_seconds,
+        output_width,
+        cancel,
+        progress,
+        include_killfeed_roi,
+    )
 }
 
 fn extract_frames_impl(
@@ -499,6 +528,7 @@ pub fn analyze_video_samples(
     sample_fps: f64,
     source_type: Option<&str>,
     evidence_dir: Option<&Path>,
+    killfeed_mode: KillfeedAnalysisMode,
 ) -> Result<(VideoAnalysis, Vec<AnalysisEvent>)> {
     let mut motion = Vec::new();
     let mut scene_changes = Vec::new();
@@ -536,15 +566,35 @@ pub fn analyze_video_samples(
     let killfeed_frames = samples
         .iter()
         .map(|sample| {
-            let (frame, source_rect) = sample.killfeed_frame();
-            KillfeedFrame {
-                time: sample.time,
-                frame,
-                source_rect,
+            if killfeed_mode.uses_roi() {
+                let (frame, source_rect) = sample.killfeed_frame();
+                (sample.time, frame, source_rect)
+            } else {
+                (sample.time, &sample.frame, FULL_FRAME_ROI)
             }
         })
         .collect::<Vec<_>>();
-    let mut killfeed_events = detect_killfeed(&killfeed_frames);
+    let mut killfeed_events = if killfeed_mode.uses_v6_tracker() {
+        let frames = killfeed_frames
+            .iter()
+            .map(|(time, frame, source_rect)| KillfeedFrame {
+                time: *time,
+                frame,
+                source_rect: *source_rect,
+            })
+            .collect::<Vec<_>>();
+        detect_killfeed(&frames)
+    } else {
+        let frames = killfeed_frames
+            .iter()
+            .map(|(time, frame, source_rect)| LegacyKillfeedFrame {
+                time: *time,
+                frame,
+                source_rect: *source_rect,
+            })
+            .collect::<Vec<_>>();
+        detect_killfeed_legacy(&frames)
+    };
     let kill_count = killfeed_events
         .iter()
         .filter(|event| event.kind == "killFeedLineCandidate")
@@ -584,11 +634,15 @@ pub fn analyze_video_samples(
     let (kill_feed_frame_width, kill_feed_frame_height, kill_feed_source_roi) = samples
         .first()
         .map(|sample| {
-            let (frame, source_rect) = sample.killfeed_frame();
+            let (frame, source_rect) = if killfeed_mode.uses_roi() {
+                sample.killfeed_frame()
+            } else {
+                (&sample.frame, FULL_FRAME_ROI)
+            };
             (
                 Some(frame.width),
                 Some(frame.height),
-                (sample.killfeed_roi.is_some()).then_some(source_rect),
+                (killfeed_mode.uses_roi() && sample.killfeed_roi.is_some()).then_some(source_rect),
             )
         })
         .unwrap_or((None, None, None));

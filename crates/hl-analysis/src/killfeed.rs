@@ -122,40 +122,6 @@ impl RowTrack {
         (self.left_votes >= 2 && self.left_votes * 2 >= self.count || self.strong_left_votes >= 4)
             && self.left_votes > self.right_votes
     }
-
-    fn row_strength_score(&self) -> f64 {
-        let first = &self.first;
-        let color_score = ((first.green + first.red) as f64 / 240.0).clamp(0.0, 1.0);
-        let pair_score = (first.pair as f64 / 70.0).clamp(0.0, 1.0);
-        let shape_score = (first.strong_columns as f64 / 34.0).clamp(0.0, 1.0);
-        0.48 + color_score * 0.18 + pair_score * 0.16 + shape_score * 0.14
-    }
-
-    fn high_score_transition_rescue(&self) -> bool {
-        self.row_strength_score() >= 0.78
-            && self.first.green + self.first.red >= 110
-            && self.first.strong_columns >= 10
-            && self.count >= 2
-    }
-
-    fn rescue_before_transition(
-        &self,
-        frame_count: usize,
-        last_time: f64,
-        confirm_frames: usize,
-        observations: &[Vec<LaneObservation>],
-    ) -> bool {
-        if self.count >= confirm_frames || !self.high_score_transition_rescue() {
-            return false;
-        }
-        let ends_before_confirmation_can_complete = self.first_time + 0.75 >= last_time - 1e-9;
-        let feed_clears_immediately = self
-            .last_index
-            .checked_add(1)
-            .filter(|next_index| *next_index < frame_count)
-            .is_some_and(|next_index| observations[next_index].iter().all(|row| !row.active));
-        ends_before_confirmation_can_complete || feed_clears_immediately
-    }
 }
 
 pub fn detect_killfeed(frames: &[KillfeedFrame<'_>]) -> Vec<AnalysisEvent> {
@@ -198,18 +164,12 @@ fn detect_killfeed_from_observations(
     let memory_frames = (1.5 / frame_delta).ceil().max(1.0) as usize;
     let confirm_frames = (0.75 / frame_delta).ceil().max(2.0) as usize;
     let tracks = track_rows(frames, observations, memory_frames);
-    let last_time = frames.last().map(|frame| frame.time).unwrap_or(0.0);
+    // 6 本の切り分け評価では confirmation rescue は TP を 1 件も増やさず、
+    // 2 帧だけ映った性能 HUD 重なり行を FP として残した。確認帧数ルールは
+    // legacy と同じく rescue なしに戻す。
     let confirmed = tracks
         .iter()
-        .filter(|track| {
-            track.count >= confirm_frames
-                || track.rescue_before_transition(
-                    frames.len(),
-                    last_time,
-                    confirm_frames,
-                    observations,
-                )
-        })
+        .filter(|track| track.count >= confirm_frames)
         .collect::<Vec<_>>();
     let mut events = Vec::new();
     for (position, track) in confirmed.iter().enumerate() {
@@ -233,29 +193,16 @@ fn detect_killfeed_from_observations(
         if fragmented_duplicate {
             continue;
         }
-        let rescued = track.count < confirm_frames;
         let mut row_event = track.row_event();
-        row_event.details.insert(
-            "confirmation".into(),
-            if rescued {
-                "highScoreTransitionRescue"
-            } else {
-                "tracked"
-            }
-            .into(),
-        );
+        row_event
+            .details
+            .insert("confirmation".into(), "tracked".into());
         events.push(row_event);
         if track.is_own_kill() {
             let mut own_event = track.own_kill_event();
-            own_event.details.insert(
-                "confirmation".into(),
-                if rescued {
-                    "highScoreTransitionRescue"
-                } else {
-                    "tracked"
-                }
-                .into(),
-            );
+            own_event
+                .details
+                .insert("confirmation".into(), "tracked".into());
             events.push(own_event);
         }
     }
@@ -515,11 +462,21 @@ fn observe_lane(
     }
 
     // 検出閾値は 480x270 全画面縮小（レーン幅 164px・高さ約 9px）で作った
-    // 基準値なので、GPU ROI クロップの画素数に左右されないよう基準相当へ正規化する。
+    // 基準値。legacy full-frame では生画素数をそのまま使い、GPU ROI クロップの
+    // 高解像度入力だけ基準相当へ正規化する。
     const REFERENCE_LANE_WIDTH: f64 = 164.0;
     const REFERENCE_LANE_HEIGHT: f64 = 9.0;
-    let x_scale = (width as f64 / REFERENCE_LANE_WIDTH).max(0.1);
-    let y_scale = (height as f64 / REFERENCE_LANE_HEIGHT).max(0.1);
+    let normalize_counts = source_rect.width < 0.999 || source_rect.height < 0.999;
+    let x_scale = if normalize_counts {
+        (width as f64 / REFERENCE_LANE_WIDTH).max(0.1)
+    } else {
+        1.0
+    };
+    let y_scale = if normalize_counts {
+        (height as f64 / REFERENCE_LANE_HEIGHT).max(0.1)
+    } else {
+        1.0
+    };
     let area_scale = (x_scale * y_scale).max(0.01);
 
     let mut green_raw = 0usize;
@@ -586,14 +543,14 @@ fn observe_lane(
         .iter()
         .rposition(|count| *count > 0)
         .unwrap_or(0);
-    let left_edge_columns = scale_count(8, x_scale).max(1);
+    let left_edge_columns = scale_length(8, x_scale).max(1);
     let left_edge_count_raw = team_projection.iter().take(left_edge_columns).sum();
     let left_edge_count = scale_count(left_edge_count_raw, area_scale);
     let team_total = team_projection.iter().sum::<usize>();
     let right_half_total = team_projection.iter().skip(width / 2).sum::<usize>();
     let right_half_fraction = (right_half_total as f64) / (team_total.max(1) as f64);
     let x_max_required = ((width as f64) * 0.62) as usize;
-    let right_aligned_shape = x_max >= x_max_required.max(scale_count(72, x_scale))
+    let right_aligned_shape = x_max >= x_max_required.max(scale_length(72, x_scale))
         && right_half_fraction >= 0.35
         && (pair_active || left_edge_count <= 4);
     let active = (pair_active || (mono_active && lane_index < 4)) && right_aligned_shape;
@@ -670,6 +627,10 @@ fn map_source_coordinate(
         return 0.0;
     }
     ((coordinate - source_start) / source_extent).clamp(0.0, 1.0) * frame_pixels as f64
+}
+
+fn scale_length(count: usize, scale: f64) -> usize {
+    (count as f64 * scale.max(0.01)).round().max(0.0) as usize
 }
 
 fn scale_count(count: usize, scale: f64) -> usize {
@@ -972,7 +933,7 @@ mod tests {
     }
 
     #[test]
-    fn high_score_row_at_video_end_is_rescued_before_full_confirmation() {
+    fn high_score_row_at_video_end_is_not_rescued_without_full_confirmation() {
         let image = test_rgb_frame();
         let source_rect = test_source_rect();
         let frames = [
@@ -1001,15 +962,7 @@ mod tests {
             vec![first_lanes, second_lanes, empty_lanes],
         );
 
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].kind, "killFeedLineCandidate");
-        assert_eq!(
-            events[0]
-                .details
-                .get("confirmation")
-                .and_then(|v| v.as_str()),
-            Some("highScoreTransitionRescue")
-        );
+        assert!(events.is_empty());
     }
 
     #[test]

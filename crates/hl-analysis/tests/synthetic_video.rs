@@ -3,7 +3,9 @@ mod ci_skip;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
-use hl_analysis::{analyze_video_samples, extract_analysis_frames, extract_video_frames};
+use hl_analysis::{
+    KillfeedAnalysisMode, analyze_video_samples, extract_analysis_frames, extract_video_frames,
+};
 use hl_render::encoder::{Nv12Encoder, Nv12EncoderSettings};
 use hl_render::gpu::Gpu;
 
@@ -78,7 +80,7 @@ fn synthetic_scene_change_video_is_detected() -> Result<()> {
     })?;
     let times = (0..30).map(|i| i as f64 / 10.0 + 0.02).collect::<Vec<_>>();
     let frames = extract_video_frames(&video, &times, 160)?;
-    let (analysis, events) = analyze_video_samples(&frames, 10.0, None, None)?;
+    let (analysis, events) = analyze_video_samples(&frames, 10.0, None, None, Default::default())?;
     assert!(
         analysis
             .scene_changes
@@ -122,7 +124,7 @@ fn synthetic_roi_rectangle_is_detected() -> Result<()> {
     })?;
     let times = (0..35).map(|i| i as f64 / 10.0 + 0.02).collect::<Vec<_>>();
     let frames = extract_video_frames(&video, &times, 480)?;
-    let (_, events) = analyze_video_samples(&frames, 10.0, None, None)?;
+    let (_, events) = analyze_video_samples(&frames, 10.0, None, None, Default::default())?;
     let kills = events
         .iter()
         .filter(|event| event.kind == "killFeedLineCandidate")
@@ -162,7 +164,18 @@ fn analysis_frames_include_gpu_killfeed_roi_and_sparse_targets_decode() -> Resul
     let roi = frames[0].killfeed_roi.as_ref().expect("analysis ROI frame");
     assert_eq!((roi.width, roi.height), (54, 20));
 
-    let (analysis, _) = analyze_video_samples(&frames, 10.0, None, None)?;
+    // 既定経路は phase3f と同じく full-frame legacy のままで、ROI が抽出結果に
+    // 乗っていてもキルフィード検出へ使わない。ROI/v6 tracker は明示 opt-in。
+    let (legacy_analysis, _) =
+        analyze_video_samples(&frames, 10.0, None, None, KillfeedAnalysisMode::default())?;
+    assert_eq!(
+        legacy_analysis.roi_summary.kill_feed_frame_width,
+        Some(frames[0].frame.width)
+    );
+    assert!(legacy_analysis.roi_summary.kill_feed_source_roi.is_none());
+
+    let (analysis, _) =
+        analyze_video_samples(&frames, 10.0, None, None, KillfeedAnalysisMode::RoiV6)?;
     assert_eq!(analysis.roi_summary.kill_feed_frame_width, Some(54));
     assert_eq!(analysis.roi_summary.kill_feed_frame_height, Some(20));
     assert!(analysis.roi_summary.kill_feed_source_roi.is_some());

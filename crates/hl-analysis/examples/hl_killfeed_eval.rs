@@ -1,13 +1,15 @@
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
-use hl_analysis::{AnalyzeOptions, KillfeedLabelDocument, analyze_media, evaluate_killfeed};
+use hl_analysis::{
+    AnalyzeOptions, KillfeedAnalysisMode, KillfeedLabelDocument, analyze_media, evaluate_killfeed,
+};
 
 fn main() -> Result<()> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
-    if args.len() < 2 || args.len() > 5 {
+    if args.len() < 2 || args.len() > 6 {
         anyhow::bail!(
-            "usage: hl_killfeed_eval <labels-json> <media-mp4> [artifact-dir] [sample-width] [sample-fps]"
+            "usage: hl_killfeed_eval <labels-json> <media-mp4> [artifact-dir] [sample-width] [sample-fps] [legacy|tracker|roi|v6]"
         );
     }
     let labels_path = PathBuf::from(&args[0]);
@@ -16,11 +18,18 @@ fn main() -> Result<()> {
     let sample_width = args
         .get(3)
         .and_then(|value| value.parse::<u32>().ok())
-        .unwrap_or(160);
+        .unwrap_or(480);
     let sample_fps = args
         .get(4)
         .and_then(|value| value.parse::<f64>().ok())
         .unwrap_or(4.0);
+    let killfeed_mode = args
+        .get(5)
+        .map(|value| {
+            KillfeedAnalysisMode::parse(value)
+                .unwrap_or_else(|| panic!("unknown killfeed mode: {value}"))
+        })
+        .unwrap_or_default();
     let labels: KillfeedLabelDocument = serde_json::from_str(
         &std::fs::read_to_string(&labels_path)
             .with_context(|| format!("read {}", labels_path.display()))?,
@@ -34,6 +43,7 @@ fn main() -> Result<()> {
             sample_width,
             evidence_dir,
             source_type: Some("replayPov".into()),
+            killfeed_mode,
         },
     )?;
     let evaluation = evaluate_killfeed(&labels, &analysis.events, 0.5);

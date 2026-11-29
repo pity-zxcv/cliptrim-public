@@ -120,11 +120,11 @@ GUI/MCP で実素材 4 本から highlight Edit を通し作りした記録を `
 
 ### 実装
 
-- キルフィード検出は全画面縮小画像からの切り出しをやめ、D3D11 compute shader が Y/UV plane から通常の解析縮小画像とキルフィード ROI を別々に作る。ROI は全画面正規化座標 `x=0.66, y=0.06, w=0.34, h=0.22` で、2560x1440 入力では 434x158 の RGB になる。160px など小さい全画面解析幅を選んでも ROI 解像度は落ちない。ROI 座標は shader 定数で検証し、負値・非 finite・1.0 を超える矩形は fail-closed にする。
-- `TimedRgbFrame` は通常縮小画像と `killfeed_roi` を一緒に持ち、キルフィード証拠画像は ROI を使う。`KillfeedFrame` は画像の全画面正規化 source rect を持ち、レーン座標は供給された画像が全画面縮小でも ROI クロップでも同じ全画面座標から写像する。
+- キルフィード検出の opt-in 経路では全画面縮小画像からの切り出しをやめ、D3D11 compute shader が Y/UV plane から通常の解析縮小画像とキルフィード ROI を別々に作る。ROI は全画面正規化座標 `x=0.66, y=0.06, w=0.34, h=0.22` で、2560x1440 入力では 434x158 の RGB になる。160px など小さい全画面解析幅を選んでも ROI 解像度は落ちない。ROI 座標は shader 定数で検証し、負値・非 finite・1.0 を超える矩形は fail-closed にする。
+- `TimedRgbFrame` は通常縮小画像と `killfeed_roi` を一緒に持てる。既定経路では legacy full-frame を使い、ROI は opt-in 時だけキルフィード検出・証拠画像に使う。`KillfeedFrame` は画像の全画面正規化 source rect を持ち、レーン座標は供給された画像が全画面縮小でも ROI クロップでも同じ全画面座標から写像する。
 - `extract_video_frames` は 4 秒を超える target gap で連続デコードをやめ、キーフレーム/デコード順対応から必要区間だけを再シークしてデコードする。密集 target では従来どおり連続デコードし、backpressure・drain・cancel の終端を区間ごとに行う。`examples/measure_frame_extraction.rs` は sparse target と 4fps dense target の抽出時間を比較する。
-- キルフィード tracker はレーン fingerprint の ordered DP matching を保ちつつ、上行移動を許し下行移動を拒否する。新規行は既存行より上でもアクティブ行数が増えたときに作る。一方、行数が増えていないときに、直前まで見えていた未一致トラックと同じレーンまたはそれより上へ現れた行はシフト断片とみなして再種しない。古い行の減光と入れ替わる本当の下位新規行は残す。最後の高スコア行は round/clip 境界で全確認帧数に足りなくても rescue するが、弱い未確認行は rescue しない。
-- 高解像度 ROI ではエージェント顔・髪の黄色っぽい画素まで残るため、自分キル黄色枠は従来の局所集中度だけでなく列方向の連続 yellow run でも認める。細い枠は基準サイズ換算で画素数が小さくなるため、垂直連続性がある場合は局所画素閾値を下げた。行頭 10% 未満の portrait 領域は attacker 側の黄色票にしない。
+- opt-in の v6 tracker はレーン fingerprint の ordered DP matching を保ちつつ、上行移動を許し下行移動を拒否する。新規行は既存行より上でもアクティブ行数が増えたときに作る。一方、行数が増えていないときに、直前まで見えていた未一致トラックと同じレーンまたはそれより上へ現れた行はシフト断片とみなして再種しない。古い行の減光と入れ替わる本当の下位新規行は残す。最後の高スコア行は round/clip 境界で全確認帧数に足りなくても rescue するが、弱い未確認行は rescue しない。
+- opt-in の高解像度 ROI ではエージェント顔・髪の黄色っぽい画素まで残るため、自分キル黄色枠は従来の局所集中度だけでなく列方向の連続 yellow run でも認める。細い枠は基準サイズ換算で画素数が小さくなるため、垂直連続性がある場合は局所画素閾値を下げた。行頭 10% 未満の portrait 領域は attacker 側の黄色票にしない。
 - アプリ側は confidence 0.80 未満の未確認・非手動 own kill を通常候補と混ぜず、末尾の「要確認 N 件・採用は利用者が決めます」帯に出す。行ラベルは `要確認・` 始まり、確認ボタンはこの帯の選択時だけ `採用` になる。検出器の採否ではなくレビュー導線であり、採用は利用者操作だけで確定する。
 
 ### 評価セット拡張とラベル手順
@@ -161,3 +161,48 @@ crop は 2560x1440 における ROI `x=0.66,y=0.06,w=0.34,h=0.22` の整数近�
 比較用の Phase 3f 既存 5 本（11/27 を除く再解析可能分へ換算）は rows TP/FP/FN 84/4/3・P/R/F1 0.955/0.966/0.960、own 27/1/2・0.964/0.931/0.947 だった。したがって今回の最終値は own recall・rows recall が下がり、FP も増えており、閾値変更の採用条件「6 本評価で FP が増えない」は満たせなかった。11/25 07:20 の FP の多くは性能 HUD に重なった実在行をラベルより早く拾う timing/labeling 差だが、評価ルール上は FP として残る。0624/1126 の lane shift 断片、0720 の複数行同時入れ替わり、0335 の短間隔連続行は未解決である。
 
 新規 11/29 10:34 では rows precision/recall とも 1.0、own kill も 1/1 を検出できた。これは高解像度 ROI と黄色 run が未知素材へある程度一般化することを示すが、既存 5 本の悪化を相殺するものではない。解析 wall time は 180 秒素材あたり 48.9–61.0 秒（約 3.0–3.7x realtime、exe 起動・decode・GPU scale/readback・評価 JSON 出力込み）だった。sparse extraction 用の測定例 `measure_frame_extraction` を追加したが、今回の最終計測は end-to-end 解析時間であり、dense 比較の正式値は残課題とする。
+
+### 2026-11-29 追試: 悪化原因の切り分けと既定経路の復元
+
+初回評価は baseline 条件を壊していた。`sample_width=160` は ROI 有効時の補助画像幅で、legacy full-frame 比較には使えないため、既定を 480px/4fps full-frame へ戻し、キルフィード検出を `KillfeedAnalysisMode` で切り替えられるようにした。既定は `LegacyFullFrame`（phase3f tracker・480px 全画面縮小）。`TrackerV6FullFrame`、`LegacyRoi`、`RoiV6` は評価用 opt-in で、cache key にも mode を含める。アプリ/MCP の既定解析は `AnalyzeOptions::highlight_video()` 経由で legacy のままである。
+
+同一 6 本・同一抽出フレームで 4 経路を切り分けた。`legacy-fullframe` は既存 5 本 aggregate rows 84/4/3・own 27/1/2 で Phase 3f baseline を厳密に再現し、新規 11/29 10:34 でも rows 15/0/0・own 1/0/0 だった。したがって sparse extraction を含む現在の decode/scaler 経路は、少なくとも 4fps dense 評価では baseline 精度を壊していない。
+
+| mode | set | rows TP/FP/FN | rows P/R/F1 | own TP/FP/FN | own P/R/F1 |
+|---|---|---:|---:|---:|---:|
+| legacy-fullframe（既定） | 既存 5 本 | **84/4/3** | **0.955/0.966/0.960** | **27/1/2** | **0.964/0.931/0.947** |
+| tracker-v6-fullframe | 既存 5 本 | 81/4/6 | 0.953/0.931/0.942 | 27/1/2 | 0.964/0.931/0.947 |
+| legacy-roi | 既存 5 本 | 83/9/4 | 0.902/0.954/0.927 | 0/0/29 | 0.000/0.000/0.000 |
+| roi-v6（初回 v6） | 既存 5 本 | 78/8/9 | 0.907/0.897/0.902 | 25/3/4 | 0.893/0.862/0.877 |
+| legacy-fullframe（既定） | 6 本 | **99/4/3** | **0.961/0.971/0.966** | **28/1/2** | **0.966/0.933/0.949** |
+| tracker-v6-fullframe | 6 本 | 96/4/6 | 0.960/0.941/0.950 | 28/1/2 | 0.966/0.933/0.949 |
+| legacy-roi | 6 本 | 98/9/4 | 0.916/0.961/0.938 | 0/0/30 | 0.000/0.000/0.000 |
+| roi-v6（初回 v6） | 6 本 | 93/8/9 | 0.921/0.912/0.916 | 26/3/4 | 0.897/0.867/0.881 |
+
+原因の分離:
+
+1. **tracker の構造変更**は full-frame でも rows recall を落とした。0335 では 21/0/1 → 19/0/3、2135 では 16/0/0 → 15/1/1。短間隔行を上行シフト断片と誤って潰す方向であり、0720 の FP を 1 件減らす代償としても全体 recall が悪い。
+2. **GPU ROI 単独**は rows ではほぼ recall を保つが FP を増やし（既存 5 本 4 → 9）、legacy 黄縁判定を高解像度入力へそのまま持ち込むと own kill が全滅した。したがって ROI だけを既定にすることはできない。
+3. **黄色 run を含む v6 判定**は ROI 上の own kill を復活させ、1034 では 1/1 を検出した。ただし rows の FP/FN は解消しない。0624/1126 の余分な行断片がそのまま own FP になる。
+4. **transition rescue**は 6 本全体で 1 件だけ発火し、その 1 件は TP ではなく 2135 の FP だった。TP 改善が確認できないため rescue は削除し、確認帧数ルールを legacy と同じに戻した。
+5. **sparse extraction**は評価抽出が 0.25 秒間隔で連続している限り 1 つの dense segment になり、今回の P/R 差を作らない。長区間シークは別途 `measure_frame_extraction` で sparse/dense の同一 presentation index の画素 hash を比較するようにした。
+6. **低確信度サルベージ**は detector の採否を変えない UI レビュー導線なので P/R に影響しない。通常候補へ混ぜず、利用者が採用を決める要件はそのまま残す。
+
+素材別の既定/new-path 対応（rows と own の TP/FP/FN）:
+
+| material | legacy-fullframe rows | roi-v6 rows | legacy-fullframe own | roi-v6 own |
+|---|---:|---:|---:|---:|
+| 2026-11-23-0335 | **21/0/1** | 18/0/4 | **7/0/1** | 7/0/1 |
+| 2026-11-23-2135 | **16/0/0** | 15/2/1 | **3/0/0** | 3/0/0 |
+| 2026-11-25-0624 | **15/0/0** | 15/1/0 | **5/0/0** | 5/1/0 |
+| 2026-11-25-0720 | **18/4/2** | 16/4/4 | **6/1/1** | 4/1/3 |
+| 2026-11-26-2051 | **14/0/0** | 14/1/0 | **6/0/0** | 6/1/0 |
+| 2026-11-29-1034 | **15/0/0** | 15/0/0 | **1/0/0** | 1/0/0 |
+
+この結果、既定経路は baseline と同じ精度へ戻し、ROI/v6 tracker は既定では使わない。追試後の修正として、full-frame 入力では v6 tracker の画素数正規化を無効にして legacy と同じ生画素数を使い、ROI 上の列数換算で掛ける/割るを誤っていた left-edge と x-max の換算を修正した。これらは opt-in 精度の是正であって、既定の legacy 判定には入らない。0335 の短間隔同時行、0720 の複数行同時入れ替わり、ROI 上の lane-shift 断片は未解決である。
+
+切り分け用 runner は共有 target の exe を直接実行せず、`%LOCALAPPDATA%\ClipTrim-dev-artifacts\hl-v6\bin\hl_killfeed_ablate.exe` へコピーして実行した。生 JSON・素材別 4 mode 表は `%LOCALAPPDATA%\ClipTrim-dev-artifacts\hl-v6-killfeed\ablation\`、集計表は `ablation-table.txt` にある。1 素材あたり 49.5–67.8 秒で 4 mode を評価できた（同一 decode 済みフレームを使い回す `hl_killfeed_ablate`）。
+
+修正後の同一 6 本 validation でも既定値は変わらず rows 99/4/3・P/R/F1 0.961/0.971/0.966、own 28/1/2・0.966/0.933/0.949（既存 5 本では rows 84/4/3、own 27/1/2）だった。rescue 削除後の opt-in `roi-v6` は rows 93/6/9・own 26/3/4 で、初回 v6 より FP は 8→6 へ減ったが recall は改善せず baseline 条件を満たさない。`tracker-v6-fullframe` は rows 96/4/6・own 28/1/2 で、FP は baseline と同じでも recall が下がる。したがって ROI/v6 は引き続き既定 off の評価用経路である。生 JSON は `%LOCALAPPDATA%\ClipTrim-dev-artifacts\hl-v6-killfeed\ablation-fixed\`、集計は `ablation-fixed-table.txt` にある。
+
+sparse extraction の実測では、11/29 10:34 の 180 秒素材で 4 点 sparse target が 0.855 秒、4fps dense target が 46.629 秒（54.6x）だった。sparse で再シークした presentation index と dense 連続デコードの同 index は full-frame/ROI とも画素 hash が一致し、`sparseMatchesDenseDecode=true` だった。評価解析自体は 0.25 秒間隔の dense target なので、この再シーク経路は今回の P/R 差の原因ではない。結果は `%LOCALAPPDATA%\ClipTrim-dev-artifacts\hl-v6-killfeed\frame-extraction-1034\frame-extraction-measurement.json`。

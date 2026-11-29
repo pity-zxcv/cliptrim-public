@@ -202,6 +202,51 @@ pub struct AnalysisEvent {
     pub details: serde_json::Map<String, serde_json::Value>,
 }
 
+/// キルフィード検出の入力画像と tracker 世代。phase3f と同じ既定経路を
+/// 崩さないため default は legacy full-frame。GPU ROI と v6 tracker は
+/// 評価・検証用の opt-in で、十分な精度が確認できるまでアプリ既定へは使わない。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum KillfeedAnalysisMode {
+    /// phase3f 相当: 480px 全画面縮小 + legacy tracker。
+    #[default]
+    LegacyFullFrame,
+    /// 480px 全画面縮小 + v6 tracker/yellow 判定。
+    TrackerV6FullFrame,
+    /// GPU ROI 高解像度 + legacy tracker/yellow 判定（ROI だけの切り分け用）。
+    LegacyRoi,
+    /// GPU ROI 高解像度 + v6 tracker/yellow 判定。
+    RoiV6,
+}
+
+impl KillfeedAnalysisMode {
+    pub fn uses_roi(self) -> bool {
+        matches!(self, Self::LegacyRoi | Self::RoiV6)
+    }
+
+    pub fn uses_v6_tracker(self) -> bool {
+        matches!(self, Self::TrackerV6FullFrame | Self::RoiV6)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::LegacyFullFrame => "legacy-fullframe",
+            Self::TrackerV6FullFrame => "tracker-v6-fullframe",
+            Self::LegacyRoi => "legacy-roi",
+            Self::RoiV6 => "roi-v6",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "legacy" | "legacy-fullframe" => Some(Self::LegacyFullFrame),
+            "tracker" | "tracker-v6" | "tracker-v6-fullframe" => Some(Self::TrackerV6FullFrame),
+            "roi" | "legacy-roi" => Some(Self::LegacyRoi),
+            "v6" | "roi-v6" => Some(Self::RoiV6),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct AnalyzeOptions {
     pub sample_fps: f64,
@@ -209,6 +254,7 @@ pub struct AnalyzeOptions {
     pub sample_width: u32,
     pub evidence_dir: Option<PathBuf>,
     pub source_type: Option<String>,
+    pub killfeed_mode: KillfeedAnalysisMode,
 }
 
 impl AnalyzeOptions {
@@ -217,9 +263,10 @@ impl AnalyzeOptions {
         Self {
             sample_fps: 4.0,
             max_duration_seconds: None,
-            sample_width: 160,
+            sample_width: 480,
             evidence_dir: None,
             source_type: Some("replayPov".into()),
+            killfeed_mode: KillfeedAnalysisMode::default(),
         }
     }
 }
@@ -229,9 +276,10 @@ impl Default for AnalyzeOptions {
         Self {
             sample_fps: 4.0,
             max_duration_seconds: None,
-            sample_width: 160,
+            sample_width: 480,
             evidence_dir: None,
             source_type: None,
+            killfeed_mode: KillfeedAnalysisMode::default(),
         }
     }
 }

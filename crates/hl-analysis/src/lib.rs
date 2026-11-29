@@ -3,6 +3,7 @@ mod beatmap;
 mod cache;
 mod eval;
 mod killfeed;
+mod killfeed_legacy;
 mod model;
 mod scaler;
 mod video;
@@ -127,15 +128,23 @@ pub fn analyze_media_with_cancel_and_progress(
             .collect::<Vec<_>>();
         check_cancel(cancel)?;
         let frames = if let Some(progress) = progress {
-            extract_analysis_frames_with_cancel_and_progress(
+            crate::video::extract_analysis_frames_with_cancel_progress_and_roi(
                 &path,
                 &times,
                 options.sample_width,
                 cancel,
                 Some(&|fraction| progress(0.25 + fraction.clamp(0.0, 1.0) * 0.55)),
+                options.killfeed_mode.uses_roi(),
             )?
         } else {
-            extract_analysis_frames_with_cancel(&path, &times, options.sample_width, cancel)?
+            crate::video::extract_analysis_frames_with_cancel_progress_and_roi(
+                &path,
+                &times,
+                options.sample_width,
+                cancel,
+                None,
+                options.killfeed_mode.uses_roi(),
+            )?
         };
         if let Some(progress) = progress {
             progress(0.82);
@@ -146,6 +155,7 @@ pub fn analyze_media_with_cancel_and_progress(
             sample_fps,
             options.source_type.as_deref(),
             options.evidence_dir.as_deref(),
+            options.killfeed_mode,
         )?;
         check_cancel(cancel)?;
         video_analysis = Some(analysis);

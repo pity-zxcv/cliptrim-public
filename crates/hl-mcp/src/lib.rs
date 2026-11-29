@@ -152,6 +152,7 @@ impl HlMcpServer {
             sample_width: item.sample_width.unwrap_or(defaults.sample_width),
             evidence_dir: Some(evidence_dir.clone()),
             source_type: item.source_type.clone().or(default_source_type),
+            killfeed_mode: defaults.killfeed_mode,
         };
         let cache_key = shared_analysis_cache_key(&item.media, &options)?;
         let expected_shared_cache_path =
