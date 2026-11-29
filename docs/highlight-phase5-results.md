@@ -299,3 +299,87 @@ validation は w2 の最終値をそのまま再現した。holdout では rows 
 ### ツール追加
 
 `hl_killfeed_eval_set` example を追加し、`killfeed-eval-sets.json` の named set をまとめて評価して per-media JSON と aggregate JSON を書けるようにした。`KillfeedLabel` は後方互換で `certainty` / `note` を受け、`uncertain` 行を truth から外しつつ ±0.5s 内の予測も採点対象から外す。回帰試験は uncertain 行の rows/own 除外、named set 選択、旧 fixture JSON の読み込み互換をカバーする。
+
+## 2026-11-30: legacy キル検出の仕組み修正と blind test（hl-w6）
+
+w4 の holdout 過学習を受け、調整対象を既存 12 本（validation 6 + holdout 6）へ広げ、単発の録画専用閾値ではなく tracker/attribution の仕組みだけを直した。調査は decoder と同じ 480px/4fps frame を cache し、まず Python replica が baseline と 10-20 のイベント列を完全一致させることを確認してから使った。採否は最後に Rust 実装へ移植し、`hl_killfeed_eval_set` の media decode 結果で確認した。実験 artifact は `%LOCALAPPDATA%/ClipTrim-dev-artifacts/hl-w6-killfeed/`、frame dump example は `hl_dump_killfeed_frames`（開発用・既定経路ではない）。
+
+### 採用した変更
+
+- **直接観測 fingerprint による identity 連続性**: 行が複数 sample 見えなかったあと再出現した場合、減衰・平均済み fingerprint だけでなく、最後に直接観測した fingerprint も一致判定に使う。fade/性能 HUD で fingerprint が崩れた fragment を同一行へ戻し、重複イベントを防ぐ。
+- **黄色枠の vertical-run rescue（初期限定）**: 弱い黄色 vote を拾う vertical-run rescue は track 開始後おおよそ 2 秒だけに限定する。行の寿命後半で現れるアシスト肖像や agent 色の黄色を拾わないためである。
+- **時間的に一貫した own voting**: 既存の attacker/defender 側 vote 数比較を保ちつつ、`(left_votes >= 2 && left_votes * 2 >= count) || strong_left_votes >= 4` の一貫性条件で own attribution を立てる。単発の弱い黄色ではなく、track 内で繰り返し見える黄色枠を evidence にする。
+
+回帰試験は `killfeed_legacy::tests` に追加した（直接 fingerprint の continuity、early-only rescue、黄色投票、下位 lane/期限切れ挙動）。`RowTrack` の rescue window は frame interval から作り、直接外から書き換えない。
+
+### ラベル修正
+
+w4 の blind fixture は、評価後の原因確認で得た画素証拠がある行だけを修正した。証拠 crop/contact sheet は artifact の `label-review` / `hl-w6-inspect` 系にある。
+
+| material | 修正 | 根拠 |
+|---|---|---|
+| 2026-10-22-1510 | 120.00 `otherKill` → 121.00 | 4fps exact crop で 120.50 まで行ピクセルが無く、120.75 に初めて完全表示。2fps first-visible 規約では 121.0 |
+| 2026-11-16-2320 | 28.00 `otherKill`、145.50 `otherKill` を追加 | zoom/contact sheet で実在行を確認。元ラベルは count 不変に見える区間で漏れていた |
+| 2026-11-17-1826 | 89.50 `otherKill` を追加 | 84.50 行 expiry と同時で count が変わらず blind scan で漏れたが、実在行を確認 |
+| 2026-11-22-2338 | persistent `otherFeed` を 138.00 → 134.50 | 134.0 death row の下に 134.5 から見え、138.0 まで継続する |
+| 2026-11-29-1038 | 159.50 `ownKill` を追加 | 154.5 行 fade 後に黄色枠の `Cilly -> クローヴ` 行が新規に見える |
+
+### 12 本開発集合（既定 legacy-fullframe・480px・4fps・±0.5s）
+
+w4 baseline は validation rows 100/4/2・own 30/0/0、holdout rows 95/9/4・own 27/3/2。w6 最終版は次のとおり（TP/FP/FN）。
+
+| material | rows | own |
+|---|---:|---:|
+| validation 2026-11-23-0335 | 22/0/0 | 8/0/0 |
+| validation 2026-11-23-2135 | 16/0/0 | 3/0/0 |
+| validation 2026-11-25-0624 | 15/0/0 | 5/0/0 |
+| validation 2026-11-25-0720 | 18/4/2 | 7/0/0 |
+| validation 2026-11-26-2051 | 14/0/0 | 6/0/0 |
+| validation 2026-11-29-1034 | 15/0/0 | 1/0/0 |
+| **validation aggregate** | **100/4/2** | **30/0/0** |
+| holdout 2026-10-20-0231 | 12/0/0 | 5/0/0 |
+| holdout 2026-10-22-1510 | 21/0/0 | 8/0/0 |
+| holdout 2026-11-16-2320 | 21/1/1 | 4/0/0 |
+| holdout 2026-11-17-1826 | 17/2/1 | 5/0/0 |
+| holdout 2026-11-22-2338 | 14/0/0 | 4/0/0 |
+| holdout 2026-11-29-1038 | 16/0/0 | 4/0/0 |
+| **holdout aggregate** | **101/3/2** | **30/0/0** |
+| **12 本合計** | **201/7/4** | **60/0/0** |
+
+validation aggregate は rows P/R/F1 0.962/0.980/0.971、holdout aggregate は rows 0.971/0.981/0.976、両集合とも own P/R/F1 は 1.000。w4 holdout baseline との比較では rows TP +6・FP -6・FN -2、own TP +3・FP -3・FN -2 で、どの録画でも w4 baseline より悪化していない。残る row error は validation 0720 の FP 123.5/155.5/159.0/170.0・FN 126.0/158.0、holdout 11-16 の 80.0 付近 timing split、11-17 の 143.0 同時行漏れと 163.25/165.25 fragment である。
+
+### 試して採らなかった構造変更
+
+| 実験 | 12 本 rows/own への影響 | 判定 |
+|---|---|---|
+| memory frames を短く/長くする | 0 frame で壊滅、他も rows/own が悪化 | 不採用 |
+| 同一 lane の連続 visible を必須にする | rows 192/6/13 まで recall 低下 | 不採用 |
+| count-based bottom-row 作成に置き換える | 197/10/8、gap continuity 併用でも 198/10/7 | 不採用 |
+| 若い上位 lane track を 2–4.5 秒 block | 全設定で別録画が悪化 | 不採用 |
+| cosine fingerprint similarity | gap continuity より効かず、低閾値は回帰 | 不採用 |
+| vertical-run/runmass rescue を全期間に許す | own FN は減るが FP が出る。閾値を絞ると validation FN | 初期限定だけ採用 |
+
+### blind test 集合
+
+調整終了後に、既存 12 本へ一度も入れていない 4 本を録画 inventory から選んだ（内容や detector 出力は選択に使っていない）。
+
+1. `sample-03.mp4`
+2. `sample-04.mp4`
+3. `sample-05.mp4`
+4. `sample-06.mp4`
+
+ラベルは detector を見ず、全時間を 1fps contact sheet（行寿命より短い間隔）で走査し、loose frame/row-change aid が示す区間を 2fps tight crop と拡大 keyframe で目視確認した。aid が見落とし、全時間走査だけで見つかった行は **0 件**だった。最終 test fixture 48 行中 40 行は確定、8 行は同時多発区間で exact count/own attribution が残ったため `uncertain` とし、標準 evaluator どおり rows/own の truth から外し、±0.5s 内予測も採点しない。`sample-05.mp4` は全時間走査で行が 0 件で、false positive 耐性だけを検査する素材である。
+
+### test 集合 1 回評価（frozen detector・480px・4fps・±0.5s）
+
+test 集合の評価は最終 detector を固定したあと 1 回だけ実行し、この数値を見て detector は調整していない。結果 JSON は `%LOCALAPPDATA%/ClipTrim-dev-artifacts/hl-w6-killfeed/eval-test-once/killfeed-set-evaluation.json`。
+
+| material | rows TP/FP/FN | rows P/R/F1 | own TP/FP/FN | own P/R/F1 | uncertain rows |
+|---|---:|---:|---:|---:|---:|
+| 2026-11-01-0326 | 13/6/3 | 0.684/0.812/0.743 | 1/2/2 | 0.333/0.333/0.333 | 0 |
+| 2026-11-07-1518 | 12/2/0 | 0.857/1.000/0.923 | 2/0/1 | 1.000/0.667/0.800 | 4 |
+| 2026-11-10-1354 | 0/0/0 | –/–/– | 0/0/0 | –/–/– | 0 |
+| 2026-11-13-1432 | 12/1/0 | 0.923/1.000/0.960 | 5/0/1 | 1.000/0.833/0.909 | 4 |
+| **test aggregate** | **37/9/3** | **0.804/0.925/0.860** | **8/2/4** | **0.800/0.667/0.727** | **8** |
+
+対応する開発 12 本は rows 201/7/4・P/R/F1 0.966/0.980/0.973、own 60/0/0・1.000/1.000/1.000 だった。したがって blind test の rows 0.804/0.925/0.860、own 0.800/0.667/0.727 が現時点の実精度であり、開発集合の own 1.000 はまだ一般化していない。特に 11-01 では uncertain 行が無いのに rows FP 6/FN 3・own FP 2/FN 2 が出た。test 数値からの再調整は今回の条件により行わず、次回は独立した原因分類として扱う。uncertain 8 行に対応する予測 8 件（うち own 予測 3 件）は evaluator が採点から外した。行ゼロ素材では detector の FP は 0 だった。
