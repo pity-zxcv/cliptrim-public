@@ -13,8 +13,9 @@ use cliptrim_core::learning::{
 };
 use cliptrim_core::progress::ExportProgress;
 use cliptrim_core::{
-    ExportClip, ExportClipResult, ExportPlan, ExportRunResult, SourceIdentity, TimeBase, Timestamp,
-    VideoSelection,
+    ExportClip, ExportClipResult, ExportPlan, ExportRunResult, PacketEntry, PacketFlags,
+    PacketIndex, PacketTrack, SourceIdentity, StreamDescriptor, StreamKind, TimeBase, Timestamp,
+    VideoSelection, VideoStreamInfo,
 };
 use cliptrim_learn::export_service::LearningExportService;
 use cliptrim_learn::settings::AppSettingsAutomationLevels;
@@ -587,6 +588,126 @@ fn 学習が例外を投げても保存は成功する() {
     assert_eq!(1, example.kept_ranges.len());
     assert_eq!(144_000, example.kept_ranges[0].start_pts);
     assert_eq!(320_000, example.kept_ranges[0].end_pts);
+}
+
+#[test]
+fn 再学習要求は特徴量の保存後に届く() {
+    let fixture = Fixture::new();
+    let sha = "ab".repeat(32);
+    let source = source_identity(&sha);
+    let plan = plan(&source, clip(144_000, 320_000));
+
+    // 抽出を試験側で止められるようにし、録画を開いた時点のウォームアップを再現する。
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+    let release_in = release.clone();
+    let extractor: cliptrim_learn::signal_cache::SignalExtractor = Arc::new(move |_| {
+        let (lock, cvar) = &*release_in;
+        let mut open = lock.lock().unwrap();
+        while !*open {
+            open = cvar.wait(open).unwrap();
+        }
+        Ok(signals(0))
+    });
+    let signal_cache = Arc::new(LearningSignalCache::new(extractor));
+    signal_cache.get_or_start(&minimal_index(&source));
+
+    let recorder = cliptrim_learn::recorder::LearningRecorder::new(
+        fixture.paths.clone(),
+        Some(Arc::new(|_| None)),
+        signal_cache,
+    )
+    .expect("recorder");
+    let notified = Arc::new((Mutex::new(false), Condvar::new()));
+    let notified_in = notified.clone();
+    let features_in = fixture.features.clone();
+    let sha_in = sha.clone();
+    recorder.on_retrain_requested(Box::new(move || {
+        assert!(
+            features_in.exists(&sha_in),
+            "再学習要求の時点で特徴量がディスクにある"
+        );
+        let (lock, cvar) = &*notified_in;
+        *lock.lock().unwrap() = true;
+        cvar.notify_all();
+    }));
+
+    let runner: cliptrim_learn::export_service::ExportRunner =
+        Arc::new(|plan, _progress| Ok(run_result(plan)));
+    let mut export = LearningExportService::new(runner, Some(recorder));
+    export.set_log(Box::new(|_| {}));
+    export.run(&plan, &|_: &ExportProgress| {}).expect("export");
+
+    // 通知がまだ来ないことを確認してから抽出を終わらせる（完了待ちは notify 側）。
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    assert!(!*notified.0.lock().unwrap(), "抽出中に再学習へ進まない");
+    {
+        let (lock, cvar) = &*release;
+        *lock.lock().unwrap() = true;
+        cvar.notify_all();
+    }
+    let (lock, cvar) = &*notified;
+    let mut seen = lock.lock().unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !*seen {
+        let (next, timeout) = cvar
+            .wait_timeout(seen, deadline - std::time::Instant::now())
+            .unwrap();
+        seen = next;
+        if timeout.timed_out() {
+            panic!("再学習要求が来ない");
+        }
+    }
+}
+
+fn minimal_index(source: &SourceIdentity) -> PacketIndex {
+    let time_base = TimeBase::new(1, 15360).expect("time base");
+    let packets = vec![PacketEntry {
+        ordinal: 0,
+        pts: 0,
+        dts: 0,
+        duration: 64,
+        file_offset: 0,
+        size: 1000,
+        flags: PacketFlags::KEY.raw(),
+    }];
+    let descriptor = StreamDescriptor {
+        index: 0,
+        kind: StreamKind::Video,
+        codec_name: "hevc".into(),
+        codec_tag: "hev1".into(),
+        time_base,
+        duration_ticks: Some(64),
+        codec_config_hash: "sha256:video".into(),
+        video: Some(VideoStreamInfo {
+            width: 2560,
+            height: 1440,
+            coded_width: 2560,
+            coded_height: 1440,
+            pixel_format: "yuv420p".into(),
+            profile: "Main".into(),
+            level: Some(153),
+            color_range: "tv".into(),
+            color_space: "bt709".into(),
+            color_transfer: "bt709".into(),
+            color_primaries: "bt709".into(),
+            sample_aspect_ratio: "1:1".into(),
+            display_aspect_ratio: "16:9".into(),
+            has_b_frames: false,
+            average_frame_rate: "240/1".into(),
+            extradata_size: 0,
+        }),
+        audio: None,
+        language: None,
+        handler_name: None,
+        is_default: true,
+    };
+    PacketIndex::new(
+        source.clone(),
+        vec![PacketTrack::new(descriptor, packets)],
+        vec![0],
+        time_base,
+    )
+    .expect("index")
 }
 
 // ---- 補助 ----

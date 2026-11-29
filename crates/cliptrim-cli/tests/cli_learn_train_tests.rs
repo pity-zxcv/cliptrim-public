@@ -12,6 +12,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use cliptrim_media::tools::{MediaToolKind, MediaToolLocator};
+use cliptrim_storage::dotnet_time::parse_o;
+use cliptrim_storage::learning_metrics_store::{
+    EndpointCorrection, LearningMetricEligibility, LearningMetricEntry, LearningMetricsStore,
+};
 use cliptrim_storage::model_store::ModelStore;
 use cliptrim_storage::paths::ClipTrimPaths;
 use serde_json::Value;
@@ -36,6 +40,89 @@ fn run_learn(args: &[String]) -> (i32, Value) {
 
 fn models_of(root: &Path) -> ModelStore {
     ModelStore::new(ClipTrimPaths::from_root(root)).expect("models")
+}
+
+#[test]
+fn learn_metricsは時系列と採用率をオフライン集計する() {
+    let dir = temp_dir("cli-learn-metrics");
+    let paths = ClipTrimPaths::from_root(&dir);
+    paths.ensure_directories().expect("directories");
+    let store = LearningMetricsStore::new(paths).expect("metrics");
+    let at = |text: &str| parse_o(Some(text)).expect("time");
+    let entry = |plan: &str,
+                 at_time: cliptrim_storage::dotnet_time::DateTimeOffset,
+                 correction: Option<f64>,
+                 accepted: bool,
+                 model: Option<&str>| LearningMetricEntry {
+        plan_id: plan.to_string(),
+        recorded_at: at_time,
+        suggestion_ranges: if correction.is_some() {
+            vec![cliptrim_storage::learning_domain::LearningRange::new(0, 10)]
+        } else {
+            Vec::new()
+        },
+        final_ranges: vec![cliptrim_storage::learning_domain::LearningRange::new(0, 10)],
+        corrections: correction
+            .map(|seconds| EndpointCorrection {
+                start_seconds: seconds,
+                end_seconds: 0.0,
+            })
+            .into_iter()
+            .collect(),
+        accepted_as_suggested: accepted,
+        preset_used: Some(false),
+        range_count: 1,
+        eligibility: LearningMetricEligibility::Included,
+        model_generation: model.map(str::to_string),
+        restored: false,
+    };
+    store
+        .record(
+            "key",
+            &common::hex_sha(0),
+            "a.mp4",
+            entry(
+                "plan-a",
+                at("2026-11-07T15:15:43+09:00"),
+                Some(2.0),
+                true,
+                Some("model-1"),
+            ),
+        )
+        .expect("record a");
+    store
+        .record(
+            "key",
+            &common::hex_sha(1),
+            "b.mp4",
+            entry("plan-b", at("2026-11-08T15:15:43+09:00"), None, false, None),
+        )
+        .expect("record b");
+
+    let (exit, json) = run_learn(&learn_args("metrics", &dir, &["--period", "day"]));
+
+    assert_eq!(exit, 0);
+    assert_eq!(json["subcommand"], "metrics");
+    assert_eq!(json["total"]["entries"], 2);
+    assert_eq!(json["total"]["proposalCount"], 1);
+    assert_eq!(json["total"]["adoptionRate"], 1.0);
+    assert_eq!(json["total"]["correctionMedianSeconds"], 2.0);
+    assert_eq!(json["byPeriod"].as_array().expect("periods").len(), 2);
+    assert_eq!(
+        json["byModelGeneration"].as_array().expect("models").len(),
+        2
+    );
+
+    // 期間フィルタで後半だけに絞れる。
+    let (exit, filtered) = run_learn(&learn_args(
+        "metrics",
+        &dir,
+        &["--since", "2026-11-08", "--period", "day"],
+    ));
+    assert_eq!(exit, 0);
+    assert_eq!(filtered["total"]["entries"], 1);
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -101,6 +188,28 @@ fn 学習して採用モデルを保存しlearn_statusからも見える() {
     assert_eq!(status_exit, 0);
     assert_eq!(status["trainableExamples"].as_i64(), Some(COUNT as i64));
     assert!(status["bytes"]["models"].as_i64().unwrap_or(0) > 0);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn learn_evalは末尾30秒と60秒の固定ベースラインを返す() {
+    let dir = temp_dir("cli-eval-tail-baselines");
+    seed_data(&dir, 10);
+
+    let (exit, json) = run_learn(&learn_args("eval", &dir, &[]));
+
+    assert_eq!(exit, 0);
+    assert_eq!(json["ready"], true);
+    let baselines = json["fixedBaselines"].as_array().expect("fixedBaselines");
+    assert_eq!(baselines.len(), 2);
+    assert_eq!(baselines[0]["kind"], "tail30");
+    assert_eq!(baselines[1]["kind"], "tail60");
+    for baseline in baselines {
+        assert_eq!(baseline["metrics"]["recordings"], 10);
+        assert!(baseline["metrics"]["unchangedRate"].is_number());
+        assert!(baseline["metrics"]["boundaryErrorMedianSegments"].is_number());
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }

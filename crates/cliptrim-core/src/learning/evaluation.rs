@@ -373,6 +373,51 @@ pub fn copy_end_offsets(
     result
 }
 
+/// 「末尾 N 秒固定」プリセットが作る範囲。画面の開始端の吸着と同じく、
+/// 希望開始位置以下の最も近い安全境界へ倒し、終端は録画末尾にする。
+pub fn fixed_tail_ranges(target: &PreparedRecording, seconds: f64) -> Vec<DecodedRange> {
+    let grid = &target.signals.grid;
+    if grid.is_empty() || !(seconds.is_finite() && seconds > 0.0) {
+        return Vec::new();
+    }
+    let tick_seconds = target.signals.header.seconds_per_tick();
+    if !(tick_seconds.is_finite() && tick_seconds > 0.0) {
+        return Vec::new();
+    }
+    let points = grid.points();
+    let end_pts = points[points.len() - 1];
+    let desired_start = end_pts - (seconds / tick_seconds) as i64;
+    let start_pts = points
+        .iter()
+        .copied()
+        .rfind(|point| *point <= desired_start)
+        .unwrap_or(points[0]);
+    if end_pts <= start_pts {
+        return Vec::new();
+    }
+    vec![DecodedRange {
+        start_pts,
+        end_pts_exclusive: end_pts,
+        confidence: 0.5,
+    }]
+}
+
+/// 同じ評価入力の各録画へ「末尾 N 秒固定」を当てたときの指標。
+/// 固定規則は学習しないため折ごとの学習は要らないが、対象録画と正解・集計は
+/// モデルの録画単位交差検証と同じものを使う。
+pub fn evaluate_fixed_tail(prepared: &[PreparedRecording], seconds: f64) -> EvaluationMetrics {
+    let mut total = EvaluationAccumulator::new();
+    for recording in prepared {
+        let predicted = fixed_tail_ranges(recording, seconds);
+        total.add(
+            &recording.signals.grid,
+            &recording.example.kept_ranges,
+            &predicted,
+        );
+    }
+    total.to_metrics()
+}
+
 /// 区間の和集合の長さ（tick）。
 pub fn union_ticks(ranges: &[(i64, i64)]) -> i64 {
     let mut sorted: Vec<(i64, i64)> = ranges
@@ -484,4 +529,76 @@ fn union_ranges(ranges: &[(i64, i64)]) -> Vec<(i64, i64)> {
     }
 
     merged
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::learning::base_signals::{BaseSignalHeader, BaseSignalVideo, BaseSignals};
+    use crate::learning::datetime::DateTimeOffset;
+    use crate::learning::examples::LearningExample;
+    use crate::learning::grid::SegmentGrid;
+
+    fn recording(denominator: i32) -> PreparedRecording {
+        let grid = SegmentGrid::new(&[20_000, 40_000, 60_000, 80_000], 0, 100_000);
+        let signals = BaseSignals {
+            grid,
+            header: BaseSignalHeader {
+                video_time_base_numerator: 1,
+                video_time_base_denominator: denominator,
+                video_end_pts: 100_000,
+                file_name: "a.mp4".into(),
+                directory: "d".into(),
+                width: 0,
+                height: 0,
+                frame_rate_numerator: 0,
+                frame_rate_denominator: 0,
+                captured_at: DateTimeOffset::MIN,
+            },
+            video: BaseSignalVideo {
+                segment_count: 5,
+                total_bytes: vec![0; 5],
+                key_frame_bytes: vec![0; 5],
+                max_frame_bytes: vec![0; 5],
+                frame_count: vec![0; 5],
+            },
+            audio: Vec::new(),
+        };
+        PreparedRecording {
+            example: LearningExample {
+                source_sha256: "a".repeat(64),
+                file_name: "a.mp4".into(),
+                directory: "d".into(),
+                profile_key: "d|a.mp4".into(),
+                feature_schema_version: 1,
+                kept_ranges: vec![LearningRange::new(40_000, 100_000)],
+                commits: Vec::new(),
+                excluded_from_training: false,
+                first_recorded_at: DateTimeOffset::MIN,
+                updated_at: DateTimeOffset::MIN,
+            },
+            signals,
+            time: DateTimeOffset::MIN,
+        }
+    }
+
+    #[test]
+    fn fixed_tail_snaps_start_to_previous_boundary() {
+        // 1/15360 のとき 30 秒は 460,800 tick なので、100,000 tick の録画では先頭全体になる。
+        let recording = recording(15_360);
+        let predicted = fixed_tail_ranges(&recording, 30.0);
+        assert_eq!(predicted.len(), 1);
+        assert_eq!(predicted[0].start_pts, 0);
+        assert_eq!(predicted[0].end_pts_exclusive, 100_000);
+    }
+
+    #[test]
+    fn fixed_tail_uses_recording_time_base() {
+        // 1/1000 なら 30 秒は 30,000 tick。希望 70,000 以下の境界 60,000 に倒れる。
+        let recording = recording(1_000);
+        let predicted = fixed_tail_ranges(&recording, 30.0);
+        assert_eq!(predicted.len(), 1);
+        assert_eq!(predicted[0].start_pts, 60_000);
+        assert_eq!(predicted[0].end_pts_exclusive, 100_000);
+    }
 }

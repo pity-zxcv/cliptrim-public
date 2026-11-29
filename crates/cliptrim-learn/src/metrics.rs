@@ -11,7 +11,7 @@ use cliptrim_storage::dotnet_time::DateTimeOffset;
 use cliptrim_storage::learning_domain::{LearningExample, LearningRange};
 use cliptrim_storage::learning_metrics_store::{
     EndpointCorrection, LearningMetricEligibility, LearningMetricEntry, LearningMetricsRecord,
-    LearningMetricsStore, pts_delta_seconds,
+    LearningMetricsStore, pts_delta_seconds_with_tick,
 };
 
 /// ポップオーバーに出す直近の本数。
@@ -146,6 +146,7 @@ pub fn infer_preset_used(
     suggestion_ranges: &[LearningRange],
     accepted_as_suggested: bool,
     video_end_pts: Option<i64>,
+    seconds_per_tick: Option<f64>,
 ) -> Option<bool> {
     if final_ranges.len() != 1 {
         return Some(false);
@@ -159,7 +160,10 @@ pub fn infer_preset_used(
     if range.end_pts != video_end_pts {
         return Some(false);
     }
-    let length_seconds = pts_delta_seconds(range.end_pts.saturating_sub(range.start_pts));
+    let length_seconds = pts_delta_seconds_with_tick(
+        range.end_pts.saturating_sub(range.start_pts),
+        seconds_per_tick,
+    );
     Some(
         PRESET_LENGTH_SECONDS
             .iter()
@@ -172,6 +176,7 @@ pub fn infer_preset_used(
 pub fn endpoint_corrections(
     suggestion_ranges: &[LearningRange],
     final_ranges: &[LearningRange],
+    seconds_per_tick: Option<f64>,
 ) -> Vec<EndpointCorrection> {
     // 基本形（提案 1 つ・保存 1 つ）では、IoU が低くても端点の差を記録する。
     // 提案を外して別の場所を残した保存も「その提案をどれだけ直したか」として意味があるため。
@@ -180,10 +185,14 @@ pub fn endpoint_corrections(
         && final_ranges.len() == 1
     {
         return vec![EndpointCorrection {
-            start_seconds: pts_delta_seconds(
+            start_seconds: pts_delta_seconds_with_tick(
                 final_range.start_pts.saturating_sub(suggestion.start_pts),
+                seconds_per_tick,
             ),
-            end_seconds: pts_delta_seconds(final_range.end_pts.saturating_sub(suggestion.end_pts)),
+            end_seconds: pts_delta_seconds_with_tick(
+                final_range.end_pts.saturating_sub(suggestion.end_pts),
+                seconds_per_tick,
+            ),
         }];
     }
 
@@ -211,16 +220,27 @@ pub fn endpoint_corrections(
         matched[index] = true;
         let final_range = final_ranges[index];
         corrections.push(EndpointCorrection {
-            start_seconds: pts_delta_seconds(
+            start_seconds: pts_delta_seconds_with_tick(
                 final_range.start_pts.saturating_sub(suggestion.start_pts),
+                seconds_per_tick,
             ),
-            end_seconds: pts_delta_seconds(final_range.end_pts.saturating_sub(suggestion.end_pts)),
+            end_seconds: pts_delta_seconds_with_tick(
+                final_range.end_pts.saturating_sub(suggestion.end_pts),
+                seconds_per_tick,
+            ),
         });
     }
     corrections
 }
 
-/// 1 コミット分の指標を作る。`video_end_pts` はプリセット推定だけに使う。
+/// 指標を作るときに使う映像終端と time_base。どちらも分からなければ None。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MetricVideoTiming {
+    pub video_end_pts: Option<i64>,
+    pub seconds_per_tick: Option<f64>,
+}
+
+/// 1 コミット分の指標を作る。映像終端はプリセット推定だけに使う。
 pub fn metric_entry_of(
     plan_id: &str,
     recorded_at: DateTimeOffset,
@@ -228,9 +248,13 @@ pub fn metric_entry_of(
     final_ranges: Vec<LearningRange>,
     eligibility: LearningMetricEligibility,
     model_generation: Option<String>,
-    video_end_pts: Option<i64>,
+    video_timing: MetricVideoTiming,
 ) -> LearningMetricEntry {
-    let corrections = endpoint_corrections(&suggestion_ranges, &final_ranges);
+    let corrections = endpoint_corrections(
+        &suggestion_ranges,
+        &final_ranges,
+        video_timing.seconds_per_tick,
+    );
     let accepted_as_suggested = !suggestion_ranges.is_empty()
         && suggestion_ranges.len() == final_ranges.len()
         && suggestion_ranges
@@ -240,7 +264,8 @@ pub fn metric_entry_of(
         &final_ranges,
         &suggestion_ranges,
         accepted_as_suggested,
-        video_end_pts,
+        video_timing.video_end_pts,
+        video_timing.seconds_per_tick,
     );
     LearningMetricEntry {
         plan_id: plan_id.to_string(),
@@ -295,7 +320,7 @@ pub fn plan_ranges_in(plans_directory: &Path, plan_id: &str) -> Option<Vec<Learn
 pub fn restore_missing_metrics(
     metrics: &LearningMetricsStore,
     examples: &[LearningExample],
-    mut video_end_pts_of: impl FnMut(&str) -> Option<i64>,
+    mut video_timing_of: impl FnMut(&str) -> Option<(i64, f64)>,
     mut plan_ranges_of: impl FnMut(&str) -> Option<Vec<LearningRange>>,
 ) -> usize {
     let mut restored_count = 0;
@@ -356,6 +381,7 @@ pub fn restore_missing_metrics(
                 // 後から手動除外されても、保存当時の採用率を変えない。
                 LearningMetricEligibility::Included
             };
+            let timing = video_timing_of(&example.source_sha256);
             let mut entry = metric_entry_of(
                 &commit.plan_id,
                 commit.committed_at,
@@ -366,7 +392,12 @@ pub fn restore_missing_metrics(
                     .suggestion
                     .as_ref()
                     .map(|suggestion| suggestion.model_id.clone()),
-                video_end_pts_of(&example.source_sha256),
+                timing
+                    .map(|(end, tick)| MetricVideoTiming {
+                        video_end_pts: Some(end),
+                        seconds_per_tick: Some(tick),
+                    })
+                    .unwrap_or_default(),
             );
             entry.restored = true;
             if metrics
@@ -539,26 +570,54 @@ mod tests {
 
     #[test]
     fn single_range_correction_is_recorded_even_when_suggestion_is_elsewhere() {
-        let corrections = endpoint_corrections(&[range(0, 15_360)], &[range(30_720, 46_080)]);
+        let corrections = endpoint_corrections(
+            &[range(0, 15_360)],
+            &[range(30_720, 46_080)],
+            Some(1.0 / 15_360.0),
+        );
         assert_eq!(corrections.len(), 1);
         assert_eq!(corrections[0].start_seconds, 2.0);
         assert_eq!(corrections[0].end_seconds, 2.0);
     }
 
     #[test]
+    fn time_base_conversion_uses_actual_tick_seconds() {
+        // 1/1000 の録画では 2,000 tick が 2 秒。15360 固定なら 0.1302 秒になる。
+        let corrections = endpoint_corrections(
+            &[range(0, 1_000)],
+            &[range(2_000, 3_000)],
+            Some(1.0 / 1_000.0),
+        );
+        assert!((corrections[0].start_seconds - 2.0).abs() < 1e-9);
+
+        // time_base が不明な古い経路だけ 1/15360 の後方互換換算に残る。
+        let legacy = endpoint_corrections(&[range(0, 1_000)], &[range(15_360, 16_360)], None);
+        assert!((legacy[0].start_seconds - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
     fn preset_inference_requires_tail_and_preset_length() {
         let tail = vec![range(460_800, 921_600)];
         assert_eq!(
-            infer_preset_used(&tail, &[], false, Some(921_600)),
+            infer_preset_used(&tail, &[], false, Some(921_600), Some(1.0 / 15_360.0)),
             Some(true)
         );
         assert_eq!(
-            infer_preset_used(&[range(0, 460_800)], &[], false, Some(921_600)),
+            infer_preset_used(
+                &[range(0, 460_800)],
+                &[],
+                false,
+                Some(921_600),
+                Some(1.0 / 15_360.0)
+            ),
             Some(false)
         );
-        assert_eq!(infer_preset_used(&tail, &[], false, None), None);
         assert_eq!(
-            infer_preset_used(&tail, &tail, true, Some(921_600)),
+            infer_preset_used(&tail, &[], false, None, Some(1.0 / 15_360.0)),
+            None
+        );
+        assert_eq!(
+            infer_preset_used(&tail, &tail, true, Some(921_600), Some(1.0 / 15_360.0)),
             Some(false)
         );
     }

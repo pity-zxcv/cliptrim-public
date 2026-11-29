@@ -20,12 +20,22 @@ use crate::paths::ClipTrimPaths;
 /// 指標ファイルの版。
 pub const LEARNING_METRICS_SCHEMA_VERSION: i32 = 1;
 
-/// 学習例と同じ固定換算（映像 time_base 15360）。ずれの秒数の記録に使う。
+/// 映像 time_base が分からない古い記録・復元データに使う固定換算（1/15360）。
+/// 新しい記録では実際の映像 time_base を使い、これは後方互換のための既定値に留める。
 pub const METRICS_TIME_BASE_DENOMINATOR: f64 = 15360.0;
 
-/// PTS の差を秒へ直す（表示・集計用）。
+/// PTS の差を秒へ直す（time_base が分からない場合の後方互換経路）。
 pub fn pts_delta_seconds(delta_pts: i64) -> f64 {
     delta_pts as f64 / METRICS_TIME_BASE_DENOMINATOR
+}
+
+/// PTS の差を実際の映像 time_base（1 tick の秒）で秒へ直す。
+/// 不正・不明な値のときだけ 1/15360 の後方互換既定へ倒す。
+pub fn pts_delta_seconds_with_tick(delta_pts: i64, seconds_per_tick: Option<f64>) -> f64 {
+    match seconds_per_tick {
+        Some(tick) if tick.is_finite() && tick > 0.0 => delta_pts as f64 * tick,
+        _ => pts_delta_seconds(delta_pts),
+    }
 }
 
 /// 学習入力に入るかどうか（範囲が 2 つ以上でも指標には「対象外」として残す）。

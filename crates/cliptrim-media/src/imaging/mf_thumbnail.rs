@@ -127,6 +127,18 @@ impl Drop for DecoderGuard {
             if !self.activate_ptr.is_null() {
                 CoTaskMemFree(Some(self.activate_ptr as *const _));
             }
+        }
+    }
+}
+
+/// `MFStartup` が成功した時点で作る対応解放ガード。
+/// デコーダ MFT の活性化に失敗した経路でも、スコープを抜けるとき必ず
+/// `MFShutdown` を呼ぶ（Media Foundation の利用回数を漏らさない）。
+struct MfRuntimeGuard;
+
+impl Drop for MfRuntimeGuard {
+    fn drop(&mut self) {
+        unsafe {
             let _ = MFShutdown();
         }
     }
@@ -156,17 +168,17 @@ unsafe fn activate_decoder() -> Option<(IMFTransform, DecoderGuard)> {
             }
             return None;
         }
+        // 列の解放は活性化の成否と切り離す。最初の activate が無効・
+        // ActivateObject に失敗した早期 return でも CoTaskMemFree を逃がさない。
+        let guard = DecoderGuard {
+            activate_ptr: activates,
+        };
         let activates_slice = std::slice::from_raw_parts(activates, count as usize);
         let mft = activates_slice[0]
             .as_ref()?
             .ActivateObject::<IMFTransform>()
             .ok()?;
-        Some((
-            mft,
-            DecoderGuard {
-                activate_ptr: activates,
-            },
-        ))
+        Some((mft, guard))
     }
 }
 
@@ -611,6 +623,7 @@ fn decode_keys_worker(
         if MFStartup(MF_VERSION, 0).is_err() {
             return None;
         }
+        let _mf_runtime = MfRuntimeGuard;
         let (mft, _guard) = activate_decoder()?;
 
         let input_type = MFCreateMediaType().ok()?;

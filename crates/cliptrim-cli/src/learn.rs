@@ -11,6 +11,7 @@ use cliptrim_storage::domain::VerificationLevel;
 use cliptrim_storage::dotnet_time::DateTimeOffset;
 use cliptrim_storage::feature_store::FeatureStore;
 use cliptrim_storage::learning_domain::{LearningExample, LearningProfile, LearningRange};
+use cliptrim_storage::learning_metrics_store::{LearningMetricEntry, LearningMetricsStore};
 use cliptrim_storage::learning_store::{LearningExampleStore, is_usable_key};
 use cliptrim_storage::model_store::ModelStore;
 use cliptrim_storage::paths::ClipTrimPaths;
@@ -35,8 +36,9 @@ pub fn run(line: &CommandLine) -> Result<u8, String> {
         Some("eval") => eval(line),
         Some("train") => train(line),
         Some("suggest") => suggest(line),
+        Some("metrics") => metrics_report(line),
         None => Err(
-            "learn には status / import / eval / train / suggest のいずれかを指定してください。"
+            "learn には status / import / eval / train / suggest / metrics のいずれかを指定してください。"
                 .to_string(),
         ),
         Some(other) => Err(format!("learn の未知の副コマンドです: {other}")),
@@ -536,6 +538,30 @@ fn baseline_json(result: &learning::TrainingResult) -> Value {
     Value::Object(object)
 }
 
+fn fixed_baselines_json(
+    prepared: &[learning::trainer::PreparedRecording],
+) -> (
+    Value,
+    Vec<(f64, cliptrim_core::learning::EvaluationMetrics)>,
+) {
+    let mut rows = Vec::new();
+    let mut values = Vec::new();
+    for seconds in [30.0, 60.0] {
+        let metrics = learning::evaluation::evaluate_fixed_tail(prepared, seconds);
+        let mut object = Map::new();
+        object.insert("kind".to_string(), Value::from(format!("tail{seconds:.0}")));
+        object.insert(
+            "kindName".to_string(),
+            Value::from(format!("末尾 {seconds:.0} 秒固定")),
+        );
+        object.insert("seconds".to_string(), num(seconds));
+        object.insert("metrics".to_string(), metrics_json(&metrics));
+        rows.push(Value::Object(object));
+        values.push((seconds, metrics));
+    }
+    (Value::Array(rows), values)
+}
+
 fn eval(line: &CommandLine) -> Result<u8, String> {
     let paths = paths(line);
     paths.ensure_directories().map_err(|e| e.to_string())?;
@@ -595,6 +621,8 @@ fn eval(line: &CommandLine) -> Result<u8, String> {
     }
 
     let training = learning::TrainingInput::from(input.paired.clone(), input.signals.clone());
+    let prepared = learning::trainer::prepare(&training);
+    let (fixed_baselines, fixed_baseline_values) = fixed_baselines_json(&prepared);
     let Some(result) = learning::trainer::train(
         &training,
         input.current_model.as_ref(),
@@ -641,6 +669,7 @@ fn eval(line: &CommandLine) -> Result<u8, String> {
     selected.insert("decoder".to_string(), decoder_json(&model.decoder));
     object.insert("selected".to_string(), Value::Object(selected));
     object.insert("baseline".to_string(), baseline_json(&result));
+    object.insert("fixedBaselines".to_string(), fixed_baselines);
     object.insert("candidates".to_string(), candidates_json(&result));
     write_json(object);
 
@@ -649,6 +678,9 @@ fn eval(line: &CommandLine) -> Result<u8, String> {
         "  素朴な基準（層A のみ）: {}",
         metrics_line(&result.baselines)
     );
+    for (seconds, metrics) in &fixed_baseline_values {
+        eprintln!("  末尾 {seconds:.0} 秒固定: {}", metrics_line(metrics));
+    }
     for candidate in &result.candidates {
         eprintln!(
             "  {}{}: {}",
@@ -671,10 +703,11 @@ fn eval(line: &CommandLine) -> Result<u8, String> {
 
 fn metrics_line(metrics: &cliptrim_core::learning::EvaluationMetrics) -> String {
     format!(
-        "再現率 {:.1}% / 適合率 {:.1}% / F2 {:.3} / 境界誤差の中央値 {:.2} セグメント",
+        "再現率 {:.1}% / 適合率 {:.1}% / F2 {:.3} / 無修正率 {:.1}% / 境界誤差の中央値 {:.2} セグメント",
         metrics.clip_recall * 100.0,
         metrics.clip_precision * 100.0,
         metrics.f2,
+        metrics.unchanged_rate * 100.0,
         metrics.boundary_error_median_segments
     )
 }
@@ -813,6 +846,214 @@ fn train(line: &CommandLine) -> Result<u8, String> {
         eprintln!("  現行モデルを据え置きました（--force で強制的に保存できます）。");
     }
 
+    Ok(EXIT_SUCCESS)
+}
+
+// ============================== metrics ==============================
+
+fn parse_time_filter(text: &str) -> Option<DateTimeOffset> {
+    let text = text.trim();
+    let normalized = if text.len() == 10 {
+        format!("{text}T00:00:00")
+    } else {
+        text.to_string()
+    };
+    cliptrim_storage::dotnet_time::parse_o(Some(&normalized))
+}
+
+fn median(values: &mut Vec<f64>) -> Option<f64> {
+    values.retain(|value| value.is_finite() && *value >= 0.0);
+    values.sort_by(f64::total_cmp);
+    let middle = values.len() / 2;
+    match values.len() {
+        0 => None,
+        n if n % 2 == 1 => Some(values[middle]),
+        _ => Some((values[middle - 1] + values[middle]) / 2.0),
+    }
+}
+
+fn metric_summary<'a>(entries: impl Iterator<Item = &'a LearningMetricEntry>) -> Value {
+    let entries: Vec<&LearningMetricEntry> = entries.collect();
+    let proposals: Vec<&&LearningMetricEntry> =
+        entries.iter().filter(|e| e.has_suggestion()).collect();
+    let accepted = proposals.iter().filter(|e| e.accepted_as_suggested).count();
+    let mut corrections: Vec<f64> = proposals
+        .iter()
+        .filter_map(|e| e.correction_seconds())
+        .collect();
+    let preset_known = entries.iter().filter(|e| e.preset_used.is_some()).count();
+    let preset_used = entries
+        .iter()
+        .filter(|e| e.preset_used == Some(true))
+        .count();
+    let excluded = entries
+        .iter()
+        .filter(|e| !e.eligibility.is_included())
+        .count();
+    let mut object = Map::new();
+    object.insert("entries".into(), Value::from(entries.len() as i64));
+    object.insert("proposalCount".into(), Value::from(proposals.len() as i64));
+    insert_optional(
+        &mut object,
+        "adoptionRate",
+        (!proposals.is_empty()).then(|| num(round(accepted as f64 / proposals.len() as f64, 4))),
+    );
+    insert_optional(
+        &mut object,
+        "correctionMedianSeconds",
+        median(&mut corrections).map(|v| num(round(v, 3))),
+    );
+    object.insert("presetUsedCount".into(), Value::from(preset_used as i64));
+    object.insert("presetKnownCount".into(), Value::from(preset_known as i64));
+    insert_optional(
+        &mut object,
+        "presetUsageRate",
+        (preset_known > 0).then(|| num(round(preset_used as f64 / preset_known as f64, 4))),
+    );
+    object.insert("excludedCount".into(), Value::from(excluded as i64));
+    insert_optional(
+        &mut object,
+        "excludedRatio",
+        (!entries.is_empty()).then(|| num(round(excluded as f64 / entries.len() as f64, 4))),
+    );
+    Value::Object(object)
+}
+
+/// `learning/metrics` を対話画面を介さず期間別・モデル世代別に集計する。
+/// 学習データやモデルは変更しない読み取り専用コマンド。
+fn metrics_report(line: &CommandLine) -> Result<u8, String> {
+    let paths = paths(line);
+    paths.ensure_directories().map_err(|e| e.to_string())?;
+    let store = LearningMetricsStore::new(paths.clone()).map_err(|e| e.to_string())?;
+    let records = store.load_all();
+
+    let since = line
+        .value("since")
+        .map(|v| parse_time_filter(v).ok_or_else(|| format!("--since の時刻を読めません: {v}")))
+        .transpose()?;
+    let until = line
+        .value("until")
+        .map(|v| parse_time_filter(v).ok_or_else(|| format!("--until の時刻を読めません: {v}")))
+        .transpose()?;
+    let model_filter = line.value("model").map(str::to_string);
+    let period = line.value("period").unwrap_or("month");
+    if !matches!(period, "day" | "month") {
+        return Err("--period には day か month を指定してください。".into());
+    }
+
+    let mut filtered: Vec<&LearningMetricEntry> = Vec::new();
+    for record in &records {
+        for entry in &record.entries {
+            if since.is_some_and(|since| entry.recorded_at < since)
+                || until.is_some_and(|until| entry.recorded_at > until)
+                || model_filter
+                    .as_deref()
+                    .is_some_and(|model| entry.model_generation.as_deref() != Some(model))
+            {
+                continue;
+            }
+            filtered.push(entry);
+        }
+    }
+    filtered.sort_by_key(|entry| entry.recorded_at.utc_ticks());
+
+    let mut models: std::collections::BTreeMap<String, Vec<&LearningMetricEntry>> =
+        Default::default();
+    let mut periods: std::collections::BTreeMap<String, Vec<&LearningMetricEntry>> =
+        Default::default();
+    for entry in &filtered {
+        models
+            .entry(
+                entry
+                    .model_generation
+                    .clone()
+                    .unwrap_or_else(|| "(none)".into()),
+            )
+            .or_default()
+            .push(*entry);
+        let stamp = entry.recorded_at.to_o_string();
+        let key = if period == "day" {
+            stamp[..10].to_string()
+        } else {
+            stamp[..7].to_string()
+        };
+        periods.entry(key).or_default().push(*entry);
+    }
+    let model_rows: Vec<Value> = models
+        .into_iter()
+        .map(|(model, entries)| {
+            let mut object = Map::new();
+            object.insert(
+                "modelGeneration".into(),
+                if model == "(none)" {
+                    Value::Null
+                } else {
+                    Value::from(model)
+                },
+            );
+            object.insert("metrics".into(), metric_summary(entries.into_iter()));
+            Value::Object(object)
+        })
+        .collect();
+    let period_rows: Vec<Value> = periods
+        .into_iter()
+        .map(|(key, entries)| {
+            let mut object = Map::new();
+            object.insert("period".into(), Value::from(key));
+            object.insert("metrics".into(), metric_summary(entries.into_iter()));
+            Value::Object(object)
+        })
+        .collect();
+    let total = metric_summary(filtered.iter().copied());
+
+    let mut filters = Map::new();
+    insert_optional(
+        &mut filters,
+        "since",
+        since.map(|v| Value::from(v.to_o_string())),
+    );
+    insert_optional(
+        &mut filters,
+        "until",
+        until.map(|v| Value::from(v.to_o_string())),
+    );
+    insert_optional(
+        &mut filters,
+        "modelGeneration",
+        model_filter.map(Value::from),
+    );
+    filters.insert("period".into(), Value::from(period));
+
+    let mut object = Map::new();
+    object.insert("command".into(), Value::from("learn"));
+    object.insert("subcommand".into(), Value::from("metrics"));
+    object.insert(
+        "learningDirectory".into(),
+        Value::from(paths.learning_directory().to_string_lossy().into_owned()),
+    );
+    object.insert("filters".into(), Value::Object(filters));
+    object.insert("total".into(), total.clone());
+    object.insert("byModelGeneration".into(), Value::Array(model_rows));
+    object.insert("byPeriod".into(), Value::Array(period_rows));
+    write_json(object);
+
+    eprintln!(
+        "学習の時系列指標: {} 件（提案あり {} 件）",
+        total["entries"].as_i64().unwrap_or(0),
+        total["proposalCount"].as_i64().unwrap_or(0)
+    );
+    if let Some(rate) = total["adoptionRate"].as_f64() {
+        eprintln!("  採用率: {:.1}%", rate * 100.0);
+    }
+    if let Some(value) = total["correctionMedianSeconds"].as_f64() {
+        eprintln!("  端点修正量の中央値: {value:.3} 秒");
+    }
+    if let Some(rate) = total["presetUsageRate"].as_f64() {
+        eprintln!("  末尾プリセット使用率: {:.1}%", rate * 100.0);
+    }
+    if let Some(rate) = total["excludedRatio"].as_f64() {
+        eprintln!("  学習対象外の割合: {:.1}%", rate * 100.0);
+    }
     Ok(EXIT_SUCCESS)
 }
 
