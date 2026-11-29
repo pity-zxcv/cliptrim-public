@@ -3793,3 +3793,26 @@ GitHub 非公開リポジトリで、手元の共有 target や GPU・実素材�
 - `concurrent_saves_leave_one_complete_json_document` が通り、同時保存で完全な JSON だけが残ることを確認した
 - actionlint 1.7.12（SHA-256 確認済み）で `.github/workflows/rust-check.yml` を検査し、違反 0
 
+
+## ClipTrim: 学習の再学習レース解消・実 time_base 指標・評価基準（2026-11-29）
+
+保存成功後の学習記録を、実データがたまる前の段階でも狂わない形に整えた。学習は fail-open、提案はプレビュー経由、録画の実体キーはパス＋サイズ＋更新時刻のままで、SHA-256 を保存前の仕組みへは使っていない。
+
+### 修正
+
+- 保存→特徴抽出→再学習の順序を直した。保存後の再学習要求は、特徴量がディスクにあり、端点ずれのセグメント数の埋め直しまで終わってから発火する。同じ抽出を共有する連続保存でも、保存ごとに抽出完了を待つ。抽出失敗では再学習を始めないが、保存や学習例の記録は止めない
+- 学習効果指標の秒換算を 15360 固定から録画の実 time_base へ変えた。特徴ファイルの `video_time_base_*`、完成済みの信号キャッシュ、索引の順で使い、分からない古い経路だけ従来どおり 1/15360 へ倒す。既存の指標 JSON の形式は変えず読み続けられる
+- `cliptrim learn eval` に末尾 30 秒固定・末尾 60 秒固定の素朴ベースラインを追加した。開始端は録画の安全境界へ内側へ倒し、評価・集計は学習モデルと同じ録画単位の正解と IoU 規則を使う。JSON の `fixedBaselines` は Rust 側の追加項目で、C# 差分試験ではこのキーだけを追加差分として扱い、共有キーは従来どおり比較する
+- `cliptrim learn metrics` を追加した。`learning/metrics` を読み取り専用で集計し、全体・モデル世代別・期間別（day/month）の採用率、修正量中央値、末尾プリセット使用率、学習対象外の割合を JSON と stderr 要約に出す。`--since` / `--until` / `--model` / `--period` で絞り込める
+- `cliptrim-media` の Media Foundation サムネイル経路で、`MFStartup` 成功直後に RAII ガードを作るようにした。HEVC デコーダの活性化に失敗しても `MFShutdown` が対で呼ばれる。レビュー #10 が指摘した `hl-render` / `hl-app` の波形チャンク reader 再利用は、今回の変更範囲「`crates/cliptrim-*` に限る」外なので実施しなかった（ClipTrim 側の波形は全体を 1 回で decode しており、チャンクごとに reader を開き直す経路はない）。`alhazen-core` パッチ固定化も今回は見送り
+
+### 回帰試験
+
+- 再学習要求が、試験で遅らせた特徴抽出の完了前には発火せず、完了後には特徴ファイルが存在した状態で発火する
+- time_base 1/1000 で 2,000 tick が 2 秒になること、time_base 不明時だけ 1/15360 の後方互換換算になること
+- 末尾固定ベースラインが希望開始位置以下の安全境界へ倒れ、録画の実 time_base を使うこと
+- `learn metrics` が採用率・修正量中央値・期間別集計・期間フィルタを返すこと
+
+### 検証
+
+`powershell -File tools/rust-check.ps1` を実行し、build（0 warnings）・clippy（-D warnings）・fmt・deslop・cargo test --workspace を通した。テストは最後の Doc-tests まで 0 failed で完走し、追加した再学習レース・実 time_base・末尾固定ベースライン・learn metrics の回帰試験もすべて成功した。

@@ -127,7 +127,7 @@ pub struct LearningRecorder {
     /// 録画の実体キー（パス・サイズ・更新時刻）→ 直近に画面へ出した提案一式。
     suggestions: Mutex<HashMap<String, PendingSuggestion>>,
     log: Log,
-    retrain_listeners: Mutex<Vec<RetrainListener>>,
+    retrain_listeners: Arc<Mutex<Vec<RetrainListener>>>,
 }
 
 impl LearningRecorder {
@@ -154,7 +154,7 @@ impl LearningRecorder {
             pending: Arc::new(Mutex::new(HashMap::new())),
             suggestions: Mutex::new(HashMap::new()),
             log: Arc::new(Mutex::new(None)),
-            retrain_listeners: Mutex::new(Vec::new()),
+            retrain_listeners: Arc::new(Mutex::new(Vec::new())),
         });
         let _ = std::panic::catch_unwind(AssertUnwindSafe(|| recorder.restore_metrics()));
         Ok(recorder)
@@ -180,7 +180,7 @@ impl LearningRecorder {
             pending: Arc::new(Mutex::new(HashMap::new())),
             suggestions: Mutex::new(HashMap::new()),
             log: Arc::new(Mutex::new(None)),
-            retrain_listeners: Mutex::new(Vec::new()),
+            retrain_listeners: Arc::new(Mutex::new(Vec::new())),
         });
         let _ = std::panic::catch_unwind(AssertUnwindSafe(|| recorder.restore_metrics()));
         recorder
@@ -357,14 +357,11 @@ impl LearningRecorder {
                 suggestion.is_some()
             ));
 
-            // 特徴量と端点ずれの埋め直しはバックグラウンドで作る（保存の戻りを待たせない）。
-            self.schedule_feature_extraction(&plan.source);
-
-            // 学習の再実行もバックグラウンド（計画書 §5.5）。保存のたびに全データで
-            // やり直すので、増分学習はしない。学習の失敗で保存は止めない（I5）。
-            let listeners = self.retrain_listeners.lock().unwrap();
-            for listener in listeners.iter() {
-                let _ = std::panic::catch_unwind(AssertUnwindSafe(listener));
+            // 学習の再実行は特徴量の保存と端点ずれの埋め直しが終わってから始める
+            // （計画書 §5.5）。先に通知すると特徴未保存の新しい例を学習が読み飛ばし、
+            // モデル更新が 1 本分遅れる。学習の失敗で保存は止めない（I5）。
+            if let Some(task) = self.schedule_feature_extraction(&plan.source) {
+                self.notify_retrain_when_features_ready(&plan.source, task);
             }
         }));
     }
@@ -440,9 +437,12 @@ impl LearningRecorder {
             metrics,
             &examples,
             |sha| {
-                features
-                    .try_load(sha)
-                    .map(|signals| signals.header.video_end_pts)
+                features.try_load(sha).map(|signals| {
+                    (
+                        signals.header.video_end_pts,
+                        signals.header.seconds_per_tick(),
+                    )
+                })
             },
             |plan_id| metrics::plan_ranges_in(&plans_directory, plan_id),
         );
@@ -468,6 +468,7 @@ impl LearningRecorder {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
+        let (video_end_pts, seconds_per_tick) = self.video_timing(&plan.source);
         let entry = metrics::metric_entry_of(
             &plan.plan_id,
             commit.committed_at,
@@ -482,7 +483,10 @@ impl LearningRecorder {
                 .suggestion
                 .as_ref()
                 .map(|suggestion| suggestion.model_id.clone()),
-            self.video_end_pts(&plan.source),
+            metrics::MetricVideoTiming {
+                video_end_pts,
+                seconds_per_tick,
+            },
         );
         if let Err(error) = metrics.record(
             &LearningSignalCache::key_of(&plan.source),
@@ -494,22 +498,36 @@ impl LearningRecorder {
         }
     }
 
-    /// プリセット推定に使う映像終端。既存の特徴・完成済みの抽出・索引を使い、
-    /// 分からなければ None（推定で埋めない）。
-    fn video_end_pts(&self, source: &SourceIdentity) -> Option<i64> {
+    /// 端点ずれとプリセット推定に使う映像終端・実際の time_base。
+    /// 既存の特徴・完成済みの抽出・索引を使い、分からなければ time_base だけは
+    /// 後方互換の 1/15360 に倒す（end が分からない過去分は推測で埋めない）。
+    fn video_timing(&self, source: &SourceIdentity) -> (Option<i64>, Option<f64>) {
         if let Some(signals) = self.features.try_load(&source.sha256) {
-            return Some(signals.header.video_end_pts);
+            return (
+                Some(signals.header.video_end_pts),
+                Some(signals.header.seconds_per_tick()),
+            );
         }
         if let Some(task) = self.signal_cache.try_get(source)
             && task.is_ready()
             && let Ok(signals) = task.wait()
         {
-            return Some(signals.header.video_end_pts);
+            return (
+                Some(signals.header.video_end_pts),
+                Some(signals.header.seconds_per_tick()),
+            );
         }
         self.index_factory
             .as_ref()
             .and_then(|factory| factory(&source.canonical_path))
-            .map(|index| index.video_end().ticks())
+            .map(|index| {
+                let time_base = index.video().time_base();
+                (
+                    Some(index.video_end().ticks()),
+                    Some(time_base.numerator() as f64 / time_base.denominator() as f64),
+                )
+            })
+            .unwrap_or((None, None))
     }
 
     fn record_example(&self, plan: &ExportPlan, ranges: &[LearningRange], commit: LearningCommit) {
@@ -648,9 +666,11 @@ impl LearningRecorder {
                     );
                 }
 
-                // ずれ（セグメント数）はグリッドが分かった時点で、まだずれを持たない全コミットへ
-                // 埋め直す。最初の保存だけでなく 2 回目以降の保存にも効く。
-                refine_outcome_shifts(&examples, &source.sha256, &signals.grid, &log);
+                // 通常経路では抽出タスクの完了（削除前の待機）までにずれも入るようにする。
+                // 既に完了した抽出を共有する連続保存では、再学習待ち側でもう一度冪等に埋め直す。
+                let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                    refine_outcome_shifts(&examples, &source.sha256, &signals.grid, &log);
+                }));
                 Ok(())
             },
             move |_outcome| {
@@ -661,6 +681,41 @@ impl LearningRecorder {
         );
         pending_map.insert(sha_key, task.clone());
         Some(task)
+    }
+
+    /// 特徴量タスクの完了を待ち、特徴がディスクへあり端点ずれの埋め直しまで終えてから
+    /// 再学習を要求する。同じ抽出を共有する連続した保存でも、保存ごとにここで待つため
+    /// 「通知だけが先に走る」レースにならない。
+    fn notify_retrain_when_features_ready(&self, source: &SourceIdentity, task: PendingTask) {
+        let source = source.clone();
+        let features = self.features.clone();
+        let examples = self.examples.clone();
+        let listeners = self.retrain_listeners.clone();
+        let log = self.log.clone();
+        let spawned = std::thread::Builder::new()
+            .name("cliptrim-learn-retrain".to_string())
+            .spawn(move || {
+                let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                    if task.wait().is_err() || !features.exists(&source.sha256) {
+                        return;
+                    }
+                    if let Some(signals) = features.try_load(&source.sha256) {
+                        // ずれの埋め直しは学習の付属情報なので、失敗しても再学習自体は進める。
+                        let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                            refine_outcome_shifts(&examples, &source.sha256, &signals.grid, &log);
+                        }));
+                    }
+                    let listeners = listeners.lock().unwrap();
+                    for listener in listeners.iter() {
+                        let _ = std::panic::catch_unwind(AssertUnwindSafe(listener));
+                    }
+                }));
+            });
+        if let Err(error) = spawned {
+            self.write_owned(&format!(
+                "learning: retrain waiter を起動できませんでした: {error}"
+            ));
+        }
     }
 
     /// ログを 1 行出す。ログの失敗で記録・保存を止めない（学習は fail-open。不変条件 I5）。

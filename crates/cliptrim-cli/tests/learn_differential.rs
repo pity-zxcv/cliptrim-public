@@ -31,6 +31,9 @@ const VOLATILE_KEYS: &[&str] = &[
     "modelId",
     "learningDirectory",
     "source",
+    // Rust 側で追加した末尾固定プリセット比較。C# 版には無い出力なので、
+    // このキーだけ追加差分として許容し、既存キーは従来どおり厳密に比べる。
+    "fixedBaselines",
 ];
 
 fn repo_root() -> PathBuf {

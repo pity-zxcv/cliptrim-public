@@ -104,6 +104,7 @@ struct CommandLine {
 impl CommandLine {
     const VALUE_OPTIONS: &'static [&'static str] = &[
         "source", "out", "range", "name", "verify", "plan", "plan-out", "data-dir", "level",
+        "since", "until", "model", "period",
     ];
     const FLAG_OPTIONS: &'static [&'static str] =
         &["no-sha256", "sha256", "include-priming", "help", "force"];
@@ -552,6 +553,10 @@ fn print_help() {
     );
     eprintln!("  cliptrim learn eval [--data-dir <dir>]");
     eprintln!("      学習例で交差検証を回し、基準と候補モデルごとの指標を表示します。");
+    eprintln!(
+        "  cliptrim learn metrics [--data-dir <dir>] [--period day|month] [--since <日時>] [--until <日時>] [--model <id>]"
+    );
+    eprintln!("      learning/metrics を期間別・モデル世代別に集計します。");
     eprintln!("  cliptrim learn train [--data-dir <dir>] [--force]");
     eprintln!("      学習を実行し、採用されたモデルを保存します（--force で採否を飛ばして保存）。");
     eprintln!("  cliptrim learn suggest <元動画> [--data-dir <dir>]");
