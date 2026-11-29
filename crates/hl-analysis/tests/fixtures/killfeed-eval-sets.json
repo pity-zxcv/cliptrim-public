@@ -1,0 +1,27 @@
+{
+  "schemaVersion": 1,
+  "sets": [
+    {
+      "name": "validation",
+      "labels": [
+        "sample-10.killfeed-labels.json",
+        "sample-11.killfeed-labels.json",
+        "sample-12.killfeed-labels.json",
+        "sample-13.killfeed-labels.json",
+        "sample-14.killfeed-labels.json",
+        "sample-16.killfeed-labels.json"
+      ]
+    },
+    {
+      "name": "holdout",
+      "labels": [
+        "sample-01.killfeed-labels.json",
+        "sample-02.killfeed-labels.json",
+        "sample-08.killfeed-labels.json",
+        "sample-07.killfeed-labels.json",
+        "sample-09.killfeed-labels.json",
+        "sample-17.killfeed-labels.json"
+      ]
+    }
+  ]
+}

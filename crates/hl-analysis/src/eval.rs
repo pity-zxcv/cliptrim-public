@@ -16,6 +16,30 @@ pub struct KillfeedLabelDocument {
 pub struct KillfeedLabel {
     pub time: f64,
     pub kind: String,
+    #[serde(default)]
+    pub certainty: String,
+    #[serde(default)]
+    pub note: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KillfeedEvaluationSetDocument {
+    pub schema_version: u32,
+    pub sets: Vec<KillfeedEvaluationSet>,
+}
+
+impl KillfeedEvaluationSetDocument {
+    pub fn set(&self, name: &str) -> Option<&KillfeedEvaluationSet> {
+        self.sets.iter().find(|set| set.name == name)
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KillfeedEvaluationSet {
+    pub name: String,
+    pub labels: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -44,6 +68,9 @@ pub struct KillfeedEvaluation {
     pub tolerance_seconds: f64,
     pub all_rows: DetectionMetric,
     pub own_kills: DetectionMetric,
+    pub uncertain_row_count: usize,
+    pub unscored_row_predictions: usize,
+    pub unscored_own_kill_predictions: usize,
 }
 
 pub fn evaluate_killfeed(
@@ -51,26 +78,69 @@ pub fn evaluate_killfeed(
     predictions: &[AnalysisEvent],
     tolerance_seconds: f64,
 ) -> KillfeedEvaluation {
-    let all_truth = labels.events.iter().collect::<Vec<_>>();
+    let all_truth = labels
+        .events
+        .iter()
+        .filter(|label| !is_uncertain(label))
+        .collect::<Vec<_>>();
+    let uncertain_truth = labels
+        .events
+        .iter()
+        .filter(|label| is_uncertain(label))
+        .collect::<Vec<_>>();
     let all_predictions = predictions
         .iter()
         .filter(|event| event.kind == "killFeedLineCandidate")
         .collect::<Vec<_>>();
-    let own_truth = labels
-        .events
+    let (all_predictions, unscored_row_predictions) =
+        discard_uncertain_matches(&uncertain_truth, &all_predictions, tolerance_seconds);
+    let own_truth = all_truth
         .iter()
+        .copied()
         .filter(|label| label.kind == "ownKill")
         .collect::<Vec<_>>();
     let own_predictions = predictions
         .iter()
         .filter(|event| event.kind == "ownKillCandidate")
         .collect::<Vec<_>>();
+    let (own_predictions, unscored_own_kill_predictions) =
+        discard_uncertain_matches(&uncertain_truth, &own_predictions, tolerance_seconds);
     KillfeedEvaluation {
         media_file: labels.media_file.clone(),
         tolerance_seconds,
         all_rows: match_metric(&all_truth, &all_predictions, tolerance_seconds),
         own_kills: match_metric(&own_truth, &own_predictions, tolerance_seconds),
+        uncertain_row_count: uncertain_truth.len(),
+        unscored_row_predictions,
+        unscored_own_kill_predictions,
     }
+}
+
+fn is_uncertain(label: &KillfeedLabel) -> bool {
+    label.certainty.eq_ignore_ascii_case("uncertain")
+}
+
+fn discard_uncertain_matches<'a>(
+    uncertain_truth: &[&KillfeedLabel],
+    predictions: &[&'a AnalysisEvent],
+    tolerance_seconds: f64,
+) -> (Vec<&'a AnalysisEvent>, usize) {
+    if uncertain_truth.is_empty() {
+        return (predictions.to_vec(), 0);
+    }
+    let mut scored = Vec::new();
+    let mut discarded = 0usize;
+    for prediction in predictions {
+        if uncertain_truth
+            .iter()
+            .any(|label| (prediction.time - label.time).abs() <= tolerance_seconds)
+        {
+            discarded += 1;
+        } else {
+            scored.push(*prediction);
+        }
+    }
+    (scored, discarded)
 }
 
 fn match_metric(
@@ -427,6 +497,18 @@ pub fn summarize_evaluations(evaluations: &[KillfeedEvaluation]) -> KillfeedEval
             .unwrap_or(0.5),
         all_rows: all,
         own_kills: own,
+        uncertain_row_count: evaluations
+            .iter()
+            .map(|evaluation| evaluation.uncertain_row_count)
+            .sum(),
+        unscored_row_predictions: evaluations
+            .iter()
+            .map(|evaluation| evaluation.unscored_row_predictions)
+            .sum(),
+        unscored_own_kill_predictions: evaluations
+            .iter()
+            .map(|evaluation| evaluation.unscored_own_kill_predictions)
+            .sum(),
     }
 }
 
@@ -484,10 +566,14 @@ mod tests {
                 KillfeedLabel {
                     time: 10.0,
                     kind: "ownKill".into(),
+                    certainty: String::new(),
+                    note: String::new(),
                 },
                 KillfeedLabel {
                     time: 10.0,
                     kind: "ownKill".into(),
+                    certainty: String::new(),
+                    note: String::new(),
                 },
             ],
         };
@@ -500,5 +586,98 @@ mod tests {
         assert_eq!(evaluation.own_kills.true_positives, 2);
         assert_eq!(evaluation.own_kills.false_positives, 1);
         assert_eq!(evaluation.own_kills.false_negatives, 0);
+    }
+
+    fn label(time: f64, kind: &str, certainty: &str) -> KillfeedLabel {
+        KillfeedLabel {
+            time,
+            kind: kind.into(),
+            certainty: certainty.into(),
+            note: String::new(),
+        }
+    }
+
+    #[test]
+    fn uncertain_rows_are_not_scored_as_hits_or_false_positives() {
+        let labels = KillfeedLabelDocument {
+            schema_version: 1,
+            media_file: "x.mp4".into(),
+            media_root: "D:/obs".into(),
+            events: vec![
+                label(10.0, "otherKill", ""),
+                label(20.0, "otherKill", "uncertain"),
+            ],
+        };
+        let predictions = vec![
+            prediction(10.1, "killFeedLineCandidate"),
+            prediction(20.1, "killFeedLineCandidate"),
+            prediction(40.0, "killFeedLineCandidate"),
+        ];
+        let evaluation = evaluate_killfeed(&labels, &predictions, 0.5);
+        assert_eq!(evaluation.all_rows.truth_count, 1);
+        assert_eq!(evaluation.all_rows.predicted_count, 2);
+        assert_eq!(evaluation.all_rows.true_positives, 1);
+        assert_eq!(evaluation.all_rows.false_positives, 1);
+        assert_eq!(evaluation.all_rows.false_negatives, 0);
+        assert_eq!(evaluation.uncertain_row_count, 1);
+        assert_eq!(evaluation.unscored_row_predictions, 1);
+    }
+
+    #[test]
+    fn uncertain_rows_do_not_score_own_kill_predictions() {
+        let labels = KillfeedLabelDocument {
+            schema_version: 1,
+            media_file: "x.mp4".into(),
+            media_root: "D:/obs".into(),
+            events: vec![
+                label(10.0, "ownKill", ""),
+                label(20.0, "ownKill", "uncertain"),
+            ],
+        };
+        let predictions = vec![
+            prediction(10.1, "ownKillCandidate"),
+            prediction(20.1, "ownKillCandidate"),
+            prediction(40.0, "ownKillCandidate"),
+        ];
+        let evaluation = evaluate_killfeed(&labels, &predictions, 0.5);
+        assert_eq!(evaluation.own_kills.truth_count, 1);
+        assert_eq!(evaluation.own_kills.predicted_count, 2);
+        assert_eq!(evaluation.own_kills.true_positives, 1);
+        assert_eq!(evaluation.own_kills.false_positives, 1);
+        assert_eq!(evaluation.unscored_own_kill_predictions, 1);
+    }
+
+    #[test]
+    fn evaluation_set_manifest_selects_named_set() {
+        let manifest: KillfeedEvaluationSetDocument = serde_json::from_str(
+            r#"{
+                "schemaVersion": 1,
+                "sets": [
+                    { "name": "validation", "labels": ["a.json"] },
+                    { "name": "holdout", "labels": ["b.json", "c.json"] }
+                ]
+            }"#,
+        )
+        .unwrap();
+        assert!(manifest.set("missing").is_none());
+        assert_eq!(
+            manifest.set("holdout").map(|set| set.labels.as_slice()),
+            Some(["b.json".to_string(), "c.json".to_string()].as_slice())
+        );
+    }
+
+    #[test]
+    fn legacy_label_json_without_certainty_still_loads() {
+        let labels: KillfeedLabelDocument = serde_json::from_str(
+            r#"{
+                "schemaVersion": 1,
+                "mediaFile": "x.mp4",
+                "mediaRoot": "D:/obs",
+                "events": [{ "time": 1.0, "kind": "otherKill" }]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(labels.events[0].certainty, "");
+        assert_eq!(labels.events[0].note, "");
     }
 }
