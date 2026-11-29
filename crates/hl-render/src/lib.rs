@@ -6,6 +6,7 @@ pub mod decoder;
 pub mod encoder;
 pub mod framestore;
 pub mod gpu;
+pub mod gpu_timing;
 pub mod input;
 pub mod lut;
 pub(crate) mod mf;

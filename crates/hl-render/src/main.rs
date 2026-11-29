@@ -45,6 +45,9 @@ struct Args {
     /// Experimental AMF application-side input queue depth.
     #[arg(long, default_value_t = 8)]
     amf_queue_depth: usize,
+    /// Record D3D11 timestamp-query and CPU stage timings in the report JSON.
+    #[arg(long)]
+    profile_stages: bool,
     /// Internal serialized RenderOptions used by process-isolated parallel child renders.
     #[arg(long, hide = true)]
     render_options_json: Option<PathBuf>,
@@ -86,6 +89,7 @@ fn main() -> Result<()> {
             "igpu" => EncoderAdapter::Igpu,
             other => anyhow::bail!("unknown encoder adapter {other}"),
         };
+        options.profile_stages = args.profile_stages;
     }
     let edit_text = std::fs::read_to_string(&args.editlist)?;
     let editlist: hl_editlist::EditList = serde_json::from_str(&edit_text)?;

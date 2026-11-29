@@ -108,3 +108,33 @@ radial blur は 0.40x → 0.94x と 2.3 倍速くなり、shader の 9→3 sampl
 - `powershell -File tools/rust-check.ps1`: build / clippy / fmt / deslop / test all passed
 - Ledger: 大文字小文字だけが違う重複レコードで従来の線形 `find` と同じ先頭一致を返す試験を追加
 - killfeed equality は validation/holdout/test manifest（現行 fixture では 6+6+4=16 本。指示の 22 本という数と manifest は一致していない）を baseline/after binary で比較する。結果は `%LOCALAPPDATA%\ClipTrim-dev-artifacts\hl-x3-perf\killfeed-compare-final.log`
+
+## y2 高速化計測（2026-11-30）
+
+### 実装
+
+- `--profile-stages` を追加し、D3D11 timestamp query で inputs / blend+LUT / composite / NV12 convert / encode submit、CPU 側の finalize+mux を report JSON に出す。AMF/VCN encode 自体は D3D11 queue 外なので AMF stats と wall-clock で見る
+- AMF direct path では encoder が ownership を返した NV12 surface だけを再利用し、UAV も texture ごとに cache する。in-flight surface は再利用しない
+- transform が identity の tap では luma を `Load` の center-fetch にする（従来どおり chroma は bilinear 再構成）
+- preview の品質低下は初回 12 skipped frames ではなく 4 frames で始め、以後 12 frames ごとに一段下げる
+- analysis の RGBA→RGB packing を SSSE3 shuffle にする。画素値を変えない
+
+### before/after
+
+計測は shared-target lock 取得後、コピーした exe で実施。before は x3 後・y2 前のコピー、after は y2 のコピー。
+
+| 対象 | before | after | 変化 |
+|---|---:|---:|---:|
+| 実 Edit 4 clips (`u11`, AMF q8) | 34.070s / 1.878x | 33.077s / 1.935x | 2.9% 短縮 |
+| heavy synthetic (`w1-heavy`, AMF q8) | 29.320s / 0.362x | 27.539s / 0.385x | 6.1% 短縮 |
+| cold analysis（179.5s/240fps 実素材） | 44.223s | 44.354s | 差なし |
+
+stage profile（profile 自体の負荷で wall-clock は悪化するため内訳専用）では、u11 は CPU inputs 29.747s / GPU inputs 32.111s に対し GPU blend 0.491s、heavy は CPU inputs 48.913s / GPU inputs 45.997s に対し GPU blend 0.972s。現状の支配項目は blend shader ではなく、temporal window 用に decoded NV12 frame を atlas へコピーする inputs 経路である。u11 では AMF `queue_blocked_seconds` も 15.208s あり encode 待ちが残るが、heavy では encoder はほぼ空いている。次に削るべきなのは shader ではなく decode output の atlas copy / frame reuse 構造。
+
+preview production bench（`w1-heavy`、after のみ。y2 前の同 edit 実行ファイルを保存し忘れたため同条件 before なし）: fast 6.76fps / full 18.19fps。品質低下閾値は早めたが、入力コピーが支配のままでは 60fps に届かない。fast/full の逆転は window 前方読みとキャッシュ状態の影響を含むので、次回は同一条件の before/after を取り直す。
+
+frame extraction harness: sparse 4点 0.382s、dense 714 samples 48.656s、sparse/dense の画素 mismatch なし。analysis の SSSE3 packing は候補数 29・event 数 173を維持したが wall-clock 改善は測定限界内だった。dense 4fps decode 自体が残る支配項目。
+
+killfeed equality: validation/holdout/test の 16 本について、evaluation・eventCounts・event 検出値は before/after で完全一致した。証跡 PNG pathと x2 で追加された contactStripPath は artifact 出力先が違うため比較から除いたが、検出結果に差はない。
+
+検証: `powershell -File tools/rust-check.ps1` は build / clippy / fmt / deslop / test all passed。

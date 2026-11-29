@@ -416,6 +416,35 @@ fn normal_behavior() -> MockBehavior {
 }
 
 #[test]
+fn completed_input_texture_is_returned_for_recycling() {
+    let Harness {
+        mut core,
+        counts,
+        state,
+        path,
+        dir,
+    } = harness(normal_behavior(), false, 2);
+    write_mock_frame(&mut core, &counts).unwrap();
+    wait_for_in_flight(&core, 0);
+
+    for _ in 0..1_000 {
+        if !core.shared.lock().recycled_inputs.is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(core.shared.lock().recycled_inputs.len(), 1);
+    assert_eq!(core.take_recycled_textures().len(), 1);
+    assert!(core.shared.lock().recycled_inputs.is_empty());
+
+    drop(core);
+    assert_terminated(&state);
+    assert_released(&counts);
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn premature_output_eof_releases_waiting_input_and_resources() {
     let behavior = MockBehavior {
         output: OutputBehavior::EofAfterSubmissions(1),

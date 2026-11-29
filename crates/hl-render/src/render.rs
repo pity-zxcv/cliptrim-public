@@ -21,6 +21,7 @@ use crate::crossamf::{CrossAmfEncoder, CrossAmfEncoderInit};
 use crate::encoder::{AacEncoderSettings, Nv12Converter, Nv12Encoder, Nv12EncoderSettings};
 use crate::framestore::{FrameStore, YuvPixelFormat};
 use crate::gpu::Gpu;
+use crate::gpu_timing::{CpuStage, GpuStageMark, GpuStageProfiler};
 use crate::input::VideoInput;
 use crate::lut::{GpuLut, load_cube_lut};
 use stream::ClipFrameStream;
@@ -437,6 +438,7 @@ fn render_serial_inner(
         }
         input_colors.push(input_color);
     }
+    let mut stage_profiler = GpuStageProfiler::new(options.profile_stages);
     if edit.delivery.is_some() || !edit.transitions.is_empty() {
         render_composited_timeline(
             &edit,
@@ -452,6 +454,7 @@ fn render_serial_inner(
             project_lut.clone(),
             &input_colors,
             audio_feeder.as_mut(),
+            &mut stage_profiler,
         )?;
     } else {
         let mut clip_pipeline = None;
@@ -475,6 +478,7 @@ fn render_serial_inner(
                     input_color: input_colors[clip_index],
                     output_transfer: output.transfer,
                     output_bit_depth: output.bit_depth,
+                    stage_profiler: &mut stage_profiler,
                 },
                 clip,
                 clip_index,
@@ -491,7 +495,12 @@ fn render_serial_inner(
     }
 
     emit_stage(&stage, RenderStage::Encoding);
+    let finalize_started = Instant::now();
     let amf_stats = encoder.finalize().context("finalize encoder")?;
+    stage_profiler.add_cpu_seconds(
+        CpuStage::FinalizeMux,
+        finalize_started.elapsed().as_secs_f64(),
+    );
     // MF finalizes its MP4 inside the encoder; AMF/audio uses the packet mux in
     // finalize. Expose the container boundary even though those implementations
     // keep their detailed ownership inside the encoder backends.
@@ -505,6 +514,11 @@ fn render_serial_inner(
     )?;
 
     let elapsed = wall.elapsed().as_secs_f64();
+    let stage_profile = if options.profile_stages {
+        Some(stage_profiler.finish(&gpu)?)
+    } else {
+        None
+    };
     let output_duration = total_frames as f64 / output_fps;
     Ok(RenderReport {
         output_path: final_output_path.to_string_lossy().to_string(),
@@ -524,6 +538,7 @@ fn render_serial_inner(
         warnings,
         parallel: None,
         smart_render: smart_evaluation,
+        stage_profile,
     })
 }
 
@@ -747,6 +762,15 @@ impl AmfVideoEncoder {
         }
     }
 
+    fn take_recycled_textures(&self) -> Vec<ID3D11Texture2D> {
+        match self {
+            Self::Direct(encoder) => encoder.take_recycled_textures(),
+            // Cross-adapter AMF owns different iGPU-local textures; the input
+            // surface produced by the renderer is copied, not retained there.
+            Self::Cross(_) => Vec::new(),
+        }
+    }
+
     fn finalize(self) -> Result<(usize, crate::amf::AmfEncoderStats)> {
         match self {
             Self::Direct(encoder) => encoder.finalize(),
@@ -864,6 +888,13 @@ impl RenderVideoEncoder {
         }
     }
 
+    fn take_recycled_textures(&self) -> Vec<ID3D11Texture2D> {
+        match self {
+            Self::Mf(_) => Vec::new(),
+            Self::Amf(encoder) => encoder.video.take_recycled_textures(),
+        }
+    }
+
     fn write_audio_pcm(&mut self, samples: &[i16]) -> Result<()> {
         match self {
             Self::Mf(encoder) => encoder.write_audio_pcm(samples),
@@ -953,6 +984,7 @@ struct ClipRenderContext<'a> {
     input_color: InputColorimetry,
     output_transfer: OutputTransfer,
     output_bit_depth: u8,
+    stage_profiler: &'a mut GpuStageProfiler,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1158,21 +1190,42 @@ fn render_clip(
             tap_end_frame,
         )?;
         let indices: Vec<usize> = wanted.iter().map(|(index, _)| *index).collect();
+        let frame_cpu = Instant::now();
+        context.stage_profiler.begin_frame(gpu)?;
+        let inputs_cpu = Instant::now();
         let slots = pipeline.stream.slots(gpu, &mut pipeline.store, &indices)?;
+        context
+            .stage_profiler
+            .add_cpu_seconds(CpuStage::Inputs, inputs_cpu.elapsed().as_secs_f64());
+        context.stage_profiler.mark(gpu, GpuStageMark::Inputs);
         let taps: Vec<(u32, f64)> = slots
             .iter()
             .copied()
             .zip(wanted.iter().map(|(_, weight)| *weight))
             .collect();
         let transforms = tap_transforms(clip, &wanted, input_fps, output_fps);
+        let blend_cpu = Instant::now();
         pipeline
             .blender
             .blend(gpu, &pipeline.store, &taps, &transforms)?;
-        let nv12 = pipeline
+        context
+            .stage_profiler
+            .add_cpu_seconds(CpuStage::BlendLut, blend_cpu.elapsed().as_secs_f64());
+        context.stage_profiler.mark(gpu, GpuStageMark::Blend);
+        context.stage_profiler.mark(gpu, GpuStageMark::Composite);
+        let converter = pipeline
             .converter
             .as_mut()
-            .ok_or_else(|| anyhow!("clip pipeline has no NV12 converter"))?
-            .convert(gpu)?;
+            .ok_or_else(|| anyhow!("clip pipeline has no NV12 converter"))?;
+        for texture in context.encoder.take_recycled_textures() {
+            converter.recycle_surface(texture);
+        }
+        let convert_cpu = Instant::now();
+        let nv12 = converter.convert(gpu)?;
+        context
+            .stage_profiler
+            .add_cpu_seconds(CpuStage::Convert, convert_cpu.elapsed().as_secs_f64());
+        context.stage_profiler.mark(gpu, GpuStageMark::Convert);
         if let Some(dir) = &options.frames_png_dir
             && options.png_every > 0
             && (*context.total_frames).is_multiple_of(options.png_every)
@@ -1180,14 +1233,27 @@ fn render_clip(
             let path = dir.join(format!("frame{:06}.png", *context.total_frames));
             save_nv12_png(gpu, &nv12, &path)?;
         }
+        let encode_cpu = Instant::now();
         context.encoder.write_frame(&nv12)?;
+        context
+            .stage_profiler
+            .add_cpu_seconds(CpuStage::EncodeSubmit, encode_cpu.elapsed().as_secs_f64());
+        context.stage_profiler.mark(gpu, GpuStageMark::Submit);
         *context.total_frames += 1;
         if let Some(progress) = context.progress.as_ref() {
             progress(*context.total_frames, context.total_expected_frames);
         }
+        let audio_cpu = Instant::now();
         if let Some(feeder) = audio_feeder.as_mut() {
             feeder.write_until(context.encoder, *context.total_frames as f64 / output_fps)?;
         }
+        context
+            .stage_profiler
+            .add_cpu_seconds(CpuStage::Audio, audio_cpu.elapsed().as_secs_f64());
+        context
+            .stage_profiler
+            .add_cpu_seconds(CpuStage::Total, frame_cpu.elapsed().as_secs_f64());
+        context.stage_profiler.end_frame(gpu)?;
         let minimum = indices.iter().copied().min().unwrap_or(start_frame);
         pipeline.stream.release_below(&mut pipeline.store, minimum);
     }
@@ -1209,6 +1275,7 @@ fn render_composited_timeline(
     project_lut: Option<LutBinding>,
     input_colors: &[InputColorimetry],
     mut audio_feeder: Option<&mut AudioFeeder<'_>>,
+    stage_profiler: &mut GpuStageProfiler,
 ) -> Result<()> {
     let output = &edit.project.output;
     let output_size = (output.width, output.height);
@@ -1278,10 +1345,20 @@ fn render_composited_timeline(
             }
             second_mix = Some(weight);
         }
+        let frame_cpu = Instant::now();
+        stage_profiler.begin_frame(gpu)?;
         for state in &mut active {
             let local_frame = frame.saturating_sub(state.global_start);
             let clip = &clips[state.clip_index];
-            render_active_clip_frame(state, gpu, clip, local_frame, output_fps, adjustment)?;
+            render_active_clip_frame(
+                state,
+                gpu,
+                clip,
+                local_frame,
+                output_fps,
+                adjustment,
+                stage_profiler,
+            )?;
         }
         let first_state = &active[0];
         let first_texture = first_state.pipeline.blender.float_texture();
@@ -1305,6 +1382,7 @@ fn render_composited_timeline(
                 second_mix.unwrap_or(0.0),
             )
         });
+        let recycled_surfaces = encoder.take_recycled_textures();
         let nv12 = if active.len() == 1
             && edit.delivery.is_none()
             && first_state.pipeline.key.input_width as u64 * output.height as u64
@@ -1314,16 +1392,34 @@ fn render_composited_timeline(
             // identity for matching aspect ratios. Use the clip's direct NV12
             // converter so the common non-overlap path does not pay an extra
             // full-frame FP16 pass.
-            active[0]
+            let direct = active[0]
                 .pipeline
                 .converter
                 .as_mut()
-                .ok_or_else(|| anyhow!("active clip has no direct NV12 converter"))?
-                .convert(gpu)?
+                .ok_or_else(|| anyhow!("active clip has no direct NV12 converter"))?;
+            for texture in recycled_surfaces {
+                direct.recycle_surface(texture);
+            }
+            stage_profiler.mark(gpu, GpuStageMark::Composite);
+            let convert_cpu = Instant::now();
+            let nv12 = direct.convert(gpu)?;
+            stage_profiler.add_cpu_seconds(CpuStage::Convert, convert_cpu.elapsed().as_secs_f64());
+            nv12
         } else {
+            for texture in recycled_surfaces {
+                converter.recycle_surface(texture);
+            }
+            let composite_cpu = Instant::now();
             let _composed = compositor.composite(gpu, first, second)?;
-            converter.convert(gpu)?
+            stage_profiler
+                .add_cpu_seconds(CpuStage::Composite, composite_cpu.elapsed().as_secs_f64());
+            stage_profiler.mark(gpu, GpuStageMark::Composite);
+            let convert_cpu = Instant::now();
+            let nv12 = converter.convert(gpu)?;
+            stage_profiler.add_cpu_seconds(CpuStage::Convert, convert_cpu.elapsed().as_secs_f64());
+            nv12
         };
+        stage_profiler.mark(gpu, GpuStageMark::Convert);
         if let Some(dir) = &options.frames_png_dir
             && options.png_every > 0
             && (*total_frames).is_multiple_of(options.png_every)
@@ -1331,14 +1427,21 @@ fn render_composited_timeline(
             let path = dir.join(format!("frame{:06}.png", *total_frames));
             save_nv12_png(gpu, &nv12, &path)?;
         }
+        let encode_cpu = Instant::now();
         encoder.write_frame(&nv12)?;
+        stage_profiler.add_cpu_seconds(CpuStage::EncodeSubmit, encode_cpu.elapsed().as_secs_f64());
+        stage_profiler.mark(gpu, GpuStageMark::Submit);
         *total_frames += 1;
         if let Some(progress) = progress.as_ref() {
             progress(*total_frames, total_expected_frames);
         }
+        let audio_cpu = Instant::now();
         if let Some(feeder) = audio_feeder.as_mut() {
             feeder.write_until(encoder, *total_frames as f64 / output_fps)?;
         }
+        stage_profiler.add_cpu_seconds(CpuStage::Audio, audio_cpu.elapsed().as_secs_f64());
+        stage_profiler.add_cpu_seconds(CpuStage::Total, frame_cpu.elapsed().as_secs_f64());
+        stage_profiler.end_frame(gpu)?;
         let next_frame = frame + 1;
         let mut index = 0usize;
         while index < active.len() {
@@ -1469,6 +1572,7 @@ fn render_active_clip_frame(
     local_frame: usize,
     output_fps: f64,
     adjustment: hl_editlist::TransformSample,
+    stage_profiler: &mut GpuStageProfiler,
 ) -> Result<()> {
     let output_time = local_frame as f64 / output_fps;
     let mapped_seconds = clip.time_map.map_output_time(output_time);
@@ -1486,11 +1590,14 @@ fn render_active_clip_frame(
     )?;
     let indices: Vec<usize> = wanted.iter().map(|(index, _)| *index).collect();
     let minimum = indices.iter().copied().min().unwrap_or(state.start_frame);
+    let inputs_cpu = Instant::now();
     let slots =
         state
             .pipeline
             .stream
             .slots_releasing(gpu, &mut state.pipeline.store, &indices, minimum)?;
+    stage_profiler.add_cpu_seconds(CpuStage::Inputs, inputs_cpu.elapsed().as_secs_f64());
+    stage_profiler.mark(gpu, GpuStageMark::Inputs);
     let taps: Vec<(u32, f64)> = slots
         .iter()
         .copied()
@@ -1502,10 +1609,13 @@ fn render_active_clip_frame(
             transform.add(adjustment);
         }
     }
+    let blend_cpu = Instant::now();
     state
         .pipeline
         .blender
         .blend(gpu, &state.pipeline.store, &taps, &transforms)?;
+    stage_profiler.add_cpu_seconds(CpuStage::BlendLut, blend_cpu.elapsed().as_secs_f64());
+    stage_profiler.mark(gpu, GpuStageMark::Blend);
     state
         .pipeline
         .stream
@@ -2084,6 +2194,7 @@ pub fn render_timeline_preview_frame(
     };
     let mut rendered = Vec::new();
     let mut pipeline_pool = Vec::new();
+    let mut stage_profiler = GpuStageProfiler::new(false);
     for clip_index in active_indices.iter().copied().take(2) {
         let clip = &clips[clip_index];
         let source = edit
@@ -2132,7 +2243,15 @@ pub fn render_timeline_preview_frame(
             }
             mix = Some(weight);
         }
-        render_active_clip_frame(&mut state, &gpu, clip, local_frame, output_fps, adjustment)?;
+        render_active_clip_frame(
+            &mut state,
+            &gpu,
+            clip,
+            local_frame,
+            output_fps,
+            adjustment,
+            &mut stage_profiler,
+        )?;
         rendered.push((state, mix));
     }
     let mode = edit

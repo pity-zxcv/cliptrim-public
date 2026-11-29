@@ -15,6 +15,13 @@ use super::ring::{
 };
 use crate::app::WorkEvent;
 
+// At 60 fps twelve misses are a visible fifth-of-a-second hitch before the
+// first quality reduction. Start the already-conservative tap/resolution
+// ladder after four missed deadlines, then require another twelve for each
+// following rung so one impact spike does not cascade through every step.
+const INITIAL_DEGRADE_SKIPPED_FRAMES: usize = 4;
+const DEGRADE_STEP_SKIPPED_FRAMES: usize = 12;
+
 pub(crate) struct PlaybackWorkerParams {
     pub(crate) edit_json: String,
     pub(crate) base: PathBuf,
@@ -185,7 +192,7 @@ fn degrade_quality_after_skips(
             degraded.resolution_denominator, degraded.max_taps
         );
     }
-    *next_threshold = skipped_frames + 30;
+    *next_threshold = skipped_frames + DEGRADE_STEP_SKIPPED_FRAMES;
 }
 
 pub(crate) fn run_playback_worker(params: &PlaybackWorkerParams) -> anyhow::Result<()> {
@@ -249,7 +256,7 @@ pub(crate) fn run_playback_worker(params: &PlaybackWorkerParams) -> anyhow::Resu
     let mut audio_sync_priming_seconds = 0.0;
 
     let mut skipped_frames = 0usize;
-    let mut degrade_threshold = 12usize;
+    let mut degrade_threshold = INITIAL_DEGRADE_SKIPPED_FRAMES;
     let mut produced_times = std::collections::VecDeque::new();
     let mut av_sync_samples: Vec<(f64, f64, f64, f64, f64)> = Vec::new();
     // Keep the completed-frame ring shallow. Two frames of forward lookahead

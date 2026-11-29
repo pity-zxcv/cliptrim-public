@@ -327,22 +327,81 @@ fn read_output_plane(gpu: &Gpu, plane: &OutputPlane) -> Result<RgbFrame> {
         let height = plane.height as usize;
         let pitch = mapped.RowPitch as usize;
         let base = mapped.pData.cast::<u8>();
-        let mut rgb = vec![0u8; width * height * 3];
-        for y in 0..height {
-            for x in 0..width {
-                let src = y * pitch + x * 4;
-                let dst = (y * width + x) * 3;
-                rgb[dst] = *base.add(src);
-                rgb[dst + 1] = *base.add(src + 1);
-                rgb[dst + 2] = *base.add(src + 2);
-            }
-        }
+        let rgb = rgba_plane_to_rgb(base, pitch, width, height);
         gpu.context().Unmap(&plane.staging, 0);
         Ok(RgbFrame {
             width: plane.width,
             height: plane.height,
             rgb,
         })
+    }
+}
+
+fn rgba_plane_to_rgb(base: *const u8, pitch: usize, width: usize, height: usize) -> Vec<u8> {
+    let mut rgb = vec![0u8; width * height * 3];
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("ssse3") {
+        unsafe {
+            rgba_plane_to_rgb_ssse3(base, pitch, width, height, rgb.as_mut_ptr());
+        }
+        return rgb;
+    }
+    unsafe {
+        rgba_plane_to_rgb_scalar(base, pitch, width, height, rgb.as_mut_ptr());
+    }
+    rgb
+}
+
+unsafe fn rgba_plane_to_rgb_scalar(
+    base: *const u8,
+    pitch: usize,
+    width: usize,
+    height: usize,
+    dst: *mut u8,
+) {
+    unsafe {
+        for y in 0..height {
+            let src_row = base.add(y * pitch);
+            let dst_row = dst.add(y * width * 3);
+            for x in 0..width {
+                std::ptr::copy_nonoverlapping(src_row.add(x * 4), dst_row.add(x * 3), 3);
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "ssse3")]
+unsafe fn rgba_plane_to_rgb_ssse3(
+    base: *const u8,
+    pitch: usize,
+    width: usize,
+    height: usize,
+    dst: *mut u8,
+) {
+    unsafe {
+        use std::arch::x86_64::{
+            _mm_loadu_si128, _mm_setr_epi8, _mm_shuffle_epi8, _mm_storeu_si128,
+        };
+
+        // Four RGBA pixels become twelve RGB bytes. The sixteen-byte store
+        // intentionally overlaps the next group; groups are written in order,
+        // and the final group is handled scalar so the store never leaves the
+        // destination allocation.
+        let shuffle = _mm_setr_epi8(0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, -1, -1, -1, -1);
+        let vector_groups = (width / 4).saturating_sub(1);
+        for y in 0..height {
+            let src_row = base.add(y * pitch);
+            let dst_row = dst.add(y * width * 3);
+            for group in 0..vector_groups {
+                let rgba = _mm_loadu_si128(src_row.add(group * 16).cast());
+                let rgb = _mm_shuffle_epi8(rgba, shuffle);
+                _mm_storeu_si128(dst_row.add(group * 12).cast(), rgb);
+            }
+            for x in vector_groups * 4..width {
+                std::ptr::copy_nonoverlapping(src_row.add(x * 4), dst_row.add(x * 3), 3);
+            }
+        }
     }
 }
 
@@ -487,5 +546,36 @@ mod tests {
             })
             .is_err()
         );
+    }
+
+    #[test]
+    fn rgba_packing_preserves_rgb_channel_order() {
+        let width = 7usize;
+        let height = 3usize;
+        let pitch = width * 4 + 12;
+        let mut rgba = vec![0u8; pitch * height];
+        let mut expected = vec![0u8; width * height * 3];
+        for y in 0..height {
+            for x in 0..width {
+                let src = y * pitch + x * 4;
+                rgba[src] = (x + y * width) as u8;
+                rgba[src + 1] = 100 + (x + y * width) as u8;
+                rgba[src + 2] = 200u8.wrapping_sub((x + y * width) as u8);
+                rgba[src + 3] = 255;
+                let dst = (y * width + x) * 3;
+                expected[dst] = rgba[src];
+                expected[dst + 1] = rgba[src + 1];
+                expected[dst + 2] = rgba[src + 2];
+            }
+        }
+        assert_eq!(
+            rgba_plane_to_rgb(rgba.as_ptr(), pitch, width, height),
+            expected
+        );
+        let mut scalar = vec![0u8; expected.len()];
+        unsafe {
+            rgba_plane_to_rgb_scalar(rgba.as_ptr(), pitch, width, height, scalar.as_mut_ptr());
+        }
+        assert_eq!(scalar, expected);
     }
 }

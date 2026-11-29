@@ -430,6 +430,7 @@ fn smart_render_inner(request: &SmartRenderRequest<'_>, work_dir: &Path) -> Resu
         warnings,
         parallel: None,
         smart_render: Some(evaluation.clone()),
+        stage_profile: None,
     })
 }
 

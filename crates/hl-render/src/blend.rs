@@ -139,11 +139,33 @@ float3 sample_rgb(float2 origin, float2 p) {
     return yuv_to_rgb(y, uv);
 }
 
+float3 sample_rgb_center_fetch(float2 origin, float2 p) {
+    // The untransformed temporal-blend path samples exact luma texel centers.
+    // A bilinear luma fetch there evaluates the same texel four times; loading
+    // it once removes most of the sampler work in large windows. Chroma keeps
+    // bilinear sampling because MPEG 4:2:0 chroma is intentionally positioned
+    // between luma columns/rows. The integer slot origin is reconstructed from
+    // the normalized atlas placement and the texture size exposed by HLSL.
+    uint atlas_width;
+    uint atlas_height;
+    y_plane.GetDimensions(atlas_width, atlas_height);
+    float2 p_y = mirror_clamp01(p, edge_texels.xy);
+    float2 p_chroma = mirror_clamp01(p, edge_texels.zw);
+    float2 atlas_uv = origin + p_y * frame_scale;
+    int2 texel = clamp(
+        int2(floor(atlas_uv * float2(atlas_width, atlas_height))),
+        int2(0, 0),
+        int2(atlas_width - 1, atlas_height - 1));
+    float y = y_plane.Load(int3(texel, 0)).r;
+    float2 uv = uv_plane.SampleLevel(linear_sampler, origin + p_chroma * frame_scale, 0).rg;
+    return yuv_to_rgb(y, uv);
+}
+
 float3 sample_post_effects_rgb(uint tap, float2 origin, float2 p, float2 dimensions) {
     float radial_px = min(max(transform_c[tap].x, 0.0), 64.0);
     float chroma_px = min(max(transform_c[tap].y, 0.0), 16.0);
     if (radial_px < 0.01 && chroma_px < 0.01) {
-        return sample_rgb(origin, p);
+        return lut_params1.w > 0.5 ? sample_rgb_center_fetch(origin, p) : sample_rgb(origin, p);
     }
     float2 center = transform_b[tap].yz;
     float2 delta_px = (p - center) * dimensions;
@@ -480,7 +502,7 @@ impl Blender {
                 self.clip_lut.lut.size as f32,
                 self.project_lut.lut.size as f32,
                 if spatial_transforms_enabled { 1.0 } else { 0.0 },
-                0.0,
+                if spatial_transforms_enabled { 0.0 } else { 1.0 },
             ],
             color_range: self.color_params.range,
             color_coefficients: self.color_params.coefficients,
