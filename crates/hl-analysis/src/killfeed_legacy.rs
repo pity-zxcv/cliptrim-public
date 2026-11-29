@@ -1,5 +1,5 @@
-// phase3f のキルフィード tracker を固定した既定経路。ROI 入力へだけ座標・画素数を写す。
-// 構造変更や閾値変更は killfeed.rs 側の opt-in 実験へ残し、ここは回帰防止用に最小差分で保つ。
+// phase3f 由来のキルフィード tracker を使う既定経路。ROI 入力へだけ座標・画素数を写す。
+// ここでは 6 本 validation を通った既定動作の修正だけを保ち、未採用の構造変更や閾値変更は killfeed.rs 側の opt-in 実験へ残す。
 
 use crate::model::{AnalysisEvent, NormalizedRoi};
 use crate::scaler::RgbFrame;
@@ -63,6 +63,21 @@ struct RowTrack {
     strong_left_votes: usize,
     strong_right_votes: usize,
     first: LaneObservation,
+    own_kill_time: Option<f64>,
+}
+
+fn is_fragmented_duplicate(
+    track: &RowTrack,
+    earlier: &RowTrack,
+    max_track_age_frames: usize,
+) -> bool {
+    let expired_identity =
+        earlier.last_index.saturating_sub(earlier.first_index) >= max_track_age_frames;
+    !expired_identity
+        && track.first_index > earlier.first_index
+        && track.first_index <= earlier.last_index + 2
+        && track.first_lane < earlier.first_lane
+        && fingerprint_difference(&track.best_fingerprint, &earlier.best_fingerprint) < 1.15
 }
 
 impl RowTrack {
@@ -93,10 +108,14 @@ impl RowTrack {
                         || row.yellow_local_count >= 8),
             ),
             first: row.clone(),
+            own_kill_time: (lane + 1 < LANES.len()).then_some(time),
         }
     }
 
-    fn update(&mut self, lane: usize, row: &LaneObservation, index: usize) {
+    fn update(&mut self, lane: usize, row: &LaneObservation, index: usize, time: f64) {
+        if self.own_kill_time.is_none() && lane + 3 <= LANES.len() {
+            self.own_kill_time = Some(time);
+        }
         for (current, incoming) in self.fingerprint.iter_mut().zip(&row.fingerprint) {
             *current = *current * 0.75 + *incoming * 0.25;
         }
@@ -157,19 +176,17 @@ pub fn detect_killfeed(frames: &[KillfeedFrame<'_>]) -> Vec<AnalysisEvent> {
         .unwrap_or(0.5);
     let memory_frames = (1.5 / frame_delta).ceil().max(1.0) as usize;
     let confirm_frames = (0.75 / frame_delta).ceil().max(2.0) as usize;
-    let tracks = track_rows(frames, &observations, memory_frames);
+    let max_track_age_frames = (8.0 / frame_delta).ceil().max(1.0) as usize;
+    let tracks = track_rows(frames, &observations, memory_frames, max_track_age_frames);
     let confirmed = tracks
         .iter()
         .filter(|track| track.count >= confirm_frames)
         .collect::<Vec<_>>();
     let mut events = Vec::new();
     for (position, track) in confirmed.iter().enumerate() {
-        let fragmented_duplicate = confirmed[..position].iter().any(|earlier| {
-            track.first_index > earlier.first_index
-                && track.first_index <= earlier.last_index + 2
-                && track.first_lane < earlier.first_lane
-                && fingerprint_difference(&track.best_fingerprint, &earlier.best_fingerprint) < 1.15
-        });
+        let fragmented_duplicate = confirmed[..position]
+            .iter()
+            .any(|earlier| is_fragmented_duplicate(track, earlier, max_track_age_frames));
         if fragmented_duplicate {
             continue;
         }
@@ -249,7 +266,7 @@ impl RowTrack {
         "multi-frame concentrated yellow border vote on the attacker side of a tracked killfeed row".into(),
     );
         AnalysisEvent {
-            time: self.first_time,
+            time: self.own_kill_time.unwrap_or(self.first_time),
             kind: "ownKillCandidate".into(),
             confidence,
             evidence_frame_path: None,
@@ -262,6 +279,7 @@ fn track_rows(
     frames: &[KillfeedFrame<'_>],
     observations: &[Vec<LaneObservation>],
     memory_frames: usize,
+    max_track_age_frames: usize,
 ) -> Vec<RowTrack> {
     let mut tracks: Vec<RowTrack> = Vec::new();
     let mut next_id = 0usize;
@@ -282,12 +300,12 @@ fn track_rows(
             .iter()
             .map(|(track_index, track)| (*track_index, track))
             .collect::<Vec<_>>();
-        let matches = align_tracks(&recent_refs, &rows);
+        let matches = align_tracks(&recent_refs, &rows, index, max_track_age_frames);
         let mut matched_rows = vec![false; rows.len()];
         for (row_position, track_position) in matches {
             let (lane, row) = rows[row_position];
             let track_index = recent_owned[track_position].0;
-            tracks[track_index].update(lane, row, index);
+            tracks[track_index].update(lane, row, index, frames[index].time);
             matched_rows[row_position] = true;
         }
         let mut matched_existing_below = false;
@@ -310,6 +328,8 @@ fn track_rows(
 fn align_tracks(
     tracks: &[(usize, &RowTrack)],
     rows: &[(usize, &LaneObservation)],
+    index: usize,
+    max_track_age_frames: usize,
 ) -> Vec<(usize, usize)> {
     let n = tracks.len();
     let m = rows.len();
@@ -318,6 +338,9 @@ fn align_tracks(
     }
     let mut weights = vec![vec![0.0f32; m]; n];
     for (track_index, (_, track)) in tracks.iter().enumerate() {
+        if index.saturating_sub(track.first_index) > max_track_age_frames {
+            continue;
+        }
         for (row_index, (_, row)) in rows.iter().enumerate() {
             let difference = fingerprint_difference(&track.fingerprint, &row.fingerprint).min(
                 fingerprint_difference(&track.best_fingerprint, &row.fingerprint),
@@ -635,4 +658,74 @@ fn near(pixel: [u8; 3], target: [i32; 3], tolerance: f64) -> bool {
         })
         .sum::<i32>() as f64;
     distance.sqrt() <= tolerance
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn observation(fingerprint_value: f32) -> LaneObservation {
+        LaneObservation {
+            active: true,
+            green: 120,
+            red: 80,
+            white: 40,
+            strong_columns: 30,
+            pair: 40,
+            left_edge_count: 0,
+            right_half_fraction: 0.9,
+            yellow_count: 12,
+            yellow_peak: 5,
+            yellow_concentration: 0.8,
+            yellow_local_count: 8,
+            yellow_relative_x: 0.3,
+            yellow_edge: true,
+            yellow_left: true,
+            fingerprint: vec![fingerprint_value; FP_BINS],
+        }
+    }
+
+    #[test]
+    fn expired_track_is_not_aligned_to_a_similar_row() {
+        let row = observation(0.4);
+        let track = RowTrack::new(0, 0, &row, 0.0, 0);
+        let tracks = [(0usize, &track)];
+        let rows = [(0usize, &row)];
+
+        assert_eq!(align_tracks(&tracks, &rows, 32, 32).len(), 1);
+        assert!(align_tracks(&tracks, &rows, 33, 32).is_empty());
+    }
+
+    #[test]
+    fn expired_track_does_not_suppress_a_replacement_as_fragmented_duplicate() {
+        let row = observation(0.4);
+        let mut earlier = RowTrack::new(0, 1, &row, 0.0, 0);
+        earlier.last_index = 32;
+        let replacement = RowTrack::new(1, 0, &row, 8.0, 32);
+
+        assert!(!is_fragmented_duplicate(&replacement, &earlier, 32));
+        assert!(is_fragmented_duplicate(&replacement, &earlier, 33));
+    }
+
+    #[test]
+    fn bottom_lane_own_attribution_waits_until_row_clears_the_bottom_two_lanes() {
+        let row = observation(0.4);
+        let mut track = RowTrack::new(0, 4, &row, 10.0, 0);
+        assert!(track.is_own_kill());
+        assert_eq!(track.own_kill_event().time, 10.0);
+
+        track.update(3, &row, 1, 10.25);
+        assert_eq!(track.own_kill_event().time, 10.0);
+
+        track.update(2, &row, 2, 10.5);
+        assert_eq!(track.own_kill_event().time, 10.5);
+    }
+
+    #[test]
+    fn own_attribution_outside_the_bottom_lane_keeps_the_row_start_time() {
+        let row = observation(0.4);
+        let track = RowTrack::new(0, 3, &row, 10.0, 0);
+
+        assert_eq!(track.own_kill_event().time, 10.0);
+    }
 }
