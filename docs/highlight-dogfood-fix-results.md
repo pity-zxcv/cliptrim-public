@@ -48,4 +48,17 @@ GUI と MCP が呼ぶ `hl-editlist` の共有処理では、目標出力時間�
 
 検証用に `tools/uia-probe.ps1` を追加した。UIA tree の列挙、AutomationId 指定の Invoke / Select / SetValue / Focus を JSON 証跡として残せる。`crates/hl-app/src/accessibility.rs` に AutomationId 用キー、数値表示の解析、タイムライン項目順の単体試験を追加した。
 
-実機検証メモ: Narrator を起動しても既存ビルドでは content tree が出ないことを確認したが、その exe は今回の文字列を含まない共有 target の古い artifact だった。最終ビルドは共有 target 上で `hl-mcp` の rustc が繰り返し 0xc0000005 で落ち、UIA 操作証跡と Narrator 読み上げの最終確認は未完。アプリ側コード自体はこのクラッシュ前の `hl-app` コンパイルまで進んだ前半では警告なく通っている。
+実機検証（2026-11-29 完走）: 当初 content tree が空に見えたのは、共有 target が他 worktree（hl-u11）由来の古い `hl-app.exe` で、アクセシビリティ実装を含まないバイナリを調べていたためだった。正しいバイナリでは AccessKit の遅延 activation（WM_GETOBJECT → 初期 tree → 次フレームの TreeUpdate）がそのまま動き、追加の GPUI パッチは不要だった。なお `hl-mcp` を何度も落としていた rustc の 0xc0000005 は、失敗したビルドの孤児プロセスが shared target へ並行して書き込むことで増殖する既知の環境問題（tools/shared-target-lock.ps1 参照）で、ロックが素直に直列化された実行では再発しなかった。
+
+検証は `%LOCALAPPDATA%\ClipTrim-dev-artifacts\hl-uia\` に JSON 証跡を残した。beat フィクスチャ（素材 4・クリップ 6・マーカー 119）を開いた時点で control view に 175 ノード、そのうち `hl.*` の AutomationId を持つものが 168 件あった。
+
+- 列挙: ツールバー（`hl.new` / `hl.open` / `hl.save` / `hl.export`）、パネルタブ（`hl.panel-tab-0..4`）、bin の素材行（`hl.source.src-N`）、キル候補行（`hl.kill.<source>-<kind>-<time>`）、タイムライン論理子（`hl.timeline.clip.<id>` / `hl.timeline.marker.<id>`）、スタイル適用ボタン（日本語名を含む `hl.style-apply-…`）まで名前つきで並ぶ
+- Select: パネルタブ `isSelected` false→true でパネルが実際に切り替わり、キル候補行・素材行・タイムラインクリップでも選択状態が遷移する
+- Invoke: キル候補行を選ぶと `hl.kill-make-clip` が Invoke を得て、実行で新規クリップ（clip-12）がタイムラインに現れ候補行が「確認済み・出力 53.69s」に変わる。`hl.beat-align-all` で配置済みクリップの開始・終了が拍へ動く。`hl.save` で EditList が保存される
+- SetValue: ステッパー `hl.kill-pre` の RangeValue が 3→4.5、LUT スライダー `hl.lut-slider.project` が 0.6→0.85 へ実際に変わる
+- dogfood 手順の UIA 通し: 素材行の選択 → `hl.add-clip`（clip-13 が追加）→ キル候補の選択 → `hl.kill-make-clip` → `hl.beat-align-all` → `hl.save` までを UIA だけで通し、保存ファイルに 8 クリップが残ることを確認した
+- 無効時のボタンはクリックハンドラを持たないため Invoke を出さず、有効化すると動的に Invoke が付くことも確認した
+
+Narrator 確認は未実施（検証中にユーザーが PC を使用中だったため、音の出る支援技術の起動を見送った）。読み上げに必要な名前・役割・状態は UIA tree 上ですべて確認できている。
+
+最終 `powershell -File tools/rust-check.ps1` は build / clippy / fmt / deslop / test すべて成功（末尾 `OK: build / clippy / fmt / deslop / test all passed`）。
