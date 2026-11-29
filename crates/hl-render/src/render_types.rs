@@ -102,6 +102,11 @@ pub struct RenderOptions {
     /// copy path and falls back to the rendering adapter when unavailable.
     #[serde(default)]
     pub encoder_adapter: EncoderAdapter,
+    /// Opt-in D3D11 timestamp-query and CPU stage profiling for performance
+    /// measurements. Production rendering leaves this off because query
+    /// retirement can add a small pipeline bubble on some drivers.
+    #[serde(default)]
+    pub profile_stages: bool,
 }
 
 impl Default for RenderOptions {
@@ -120,6 +125,7 @@ impl Default for RenderOptions {
             amf_preset: AmfPreset::TranscodingSpeed,
             amf_force_init_failure: false,
             encoder_adapter: EncoderAdapter::Auto,
+            profile_stages: false,
         }
     }
 }
@@ -142,6 +148,8 @@ pub struct RenderReport {
     pub parallel: Option<ParallelRenderReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub smart_render: Option<SmartRenderEvaluation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage_profile: Option<crate::gpu_timing::RenderStageProfile>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

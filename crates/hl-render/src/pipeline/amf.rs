@@ -189,7 +189,7 @@ impl AmfOutputData for AMFData {
 }
 
 struct PendingInput<T, S> {
-    _texture: T,
+    texture: T,
     _surface: S,
 }
 
@@ -200,6 +200,7 @@ struct PendingInput<T, S> {
 struct SharedState<T, S> {
     output_frames: usize,
     pending_inputs: BTreeMap<i64, PendingInput<T, S>>,
+    recycled_inputs: Vec<T>,
     output_error: Option<String>,
     output_empty_polls: u64,
     in_flight: usize,
@@ -218,6 +219,7 @@ impl<T, S> Shared<T, S> {
             state: Mutex::new(SharedState {
                 output_frames: 0,
                 pending_inputs: BTreeMap::new(),
+                recycled_inputs: Vec::new(),
                 output_error: None,
                 output_empty_polls: 0,
                 in_flight: 0,
@@ -377,6 +379,10 @@ impl AmfH264Encoder {
         self.core.write_frame(texture)
     }
 
+    pub fn take_recycled_textures(&self) -> Vec<ID3D11Texture2D> {
+        self.core.take_recycled_textures()
+    }
+
     pub fn finalize(self) -> Result<(usize, AmfEncoderStats)> {
         self.core.finalize()
     }
@@ -461,6 +467,10 @@ where
         self.shared.lock().in_flight
     }
 
+    fn take_recycled_textures(&self) -> Vec<T> {
+        std::mem::take(&mut self.shared.lock().recycled_inputs)
+    }
+
     fn wait_for_in_flight_below(&self, limit: usize) -> Result<()> {
         let started = Instant::now();
         loop {
@@ -489,7 +499,7 @@ where
             state.pending_inputs.insert(
                 pts,
                 PendingInput {
-                    _texture: texture.clone(),
+                    texture: texture.clone(),
                     _surface: surface.clone(),
                 },
             );
@@ -883,10 +893,13 @@ where
                 data.write_access_unit(&mut writer)?;
                 let mut state = shared.lock();
                 state.output_frames += 1;
-                if state.pending_inputs.remove(&pts).is_none() {
+                let Some(pending) = state.pending_inputs.remove(&pts) else {
                     bail!("AMF output PTS {pts} has no pending input");
-                }
+                };
                 state.in_flight = state.in_flight.saturating_sub(1);
+                if state.recycled_inputs.len() < 32 {
+                    state.recycled_inputs.push(pending.texture);
+                }
                 drop(state);
                 shared.changed.notify_all();
             }

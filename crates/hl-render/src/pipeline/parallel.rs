@@ -265,6 +265,7 @@ pub(crate) fn render_parallel_inner(
             warnings
         },
         smart_render: None,
+        stage_profile: None,
         parallel: Some(ParallelRenderReport {
             segments: segment_count,
             segment_realtime_multipliers: child_reports

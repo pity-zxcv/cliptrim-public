@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -17,6 +18,12 @@ use crate::color::output_yuv_encode_params;
 use crate::framestore::YuvPixelFormat;
 use crate::gpu::Gpu;
 
+struct EncoderSurface {
+    texture: ID3D11Texture2D,
+    y_uav: ID3D11UnorderedAccessView,
+    uv_uav: ID3D11UnorderedAccessView,
+}
+
 pub struct Nv12Converter {
     shader: ID3D11ComputeShader,
     sampler: ID3D11SamplerState,
@@ -26,6 +33,8 @@ pub struct Nv12Converter {
     dst: (u32, u32),
     format: YuvPixelFormat,
     transfer: OutputTransfer,
+    free_surfaces: Vec<EncoderSurface>,
+    surface_views: HashMap<usize, (ID3D11UnorderedAccessView, ID3D11UnorderedAccessView)>,
 }
 
 const CONVERT_SHADER: &str = r#"
@@ -191,16 +200,48 @@ impl Nv12Converter {
                 dst,
                 format,
                 transfer,
+                free_surfaces: Vec::new(),
+                surface_views: HashMap::new(),
             })
         }
     }
 
+    /// Return an encoder surface whose asynchronous AMF input ownership has
+    /// completed. Media Foundation does not expose the same ownership boundary,
+    /// so callers must only recycle surfaces returned by the direct AMF output
+    /// worker; other encoders continue to receive freshly allocated surfaces.
+    pub fn recycle_surface(&mut self, texture: ID3D11Texture2D) {
+        const FREE_SURFACE_LIMIT: usize = 32;
+        let key = texture.as_raw() as usize;
+        let views = self.surface_views.remove(&key);
+        if self.free_surfaces.len() >= FREE_SURFACE_LIMIT {
+            return;
+        }
+        let Some((y_uav, uv_uav)) = views else {
+            return;
+        };
+        self.free_surfaces.push(EncoderSurface {
+            texture,
+            y_uav,
+            uv_uav,
+        });
+    }
+
     pub fn convert(&mut self, gpu: &Gpu) -> Result<ID3D11Texture2D> {
-        // MF may keep input surfaces alive asynchronously. Reusing a small ring
+        // MF may keep input surfaces alive asynchronously. Reusing a ring there
         // silently rewrites queued frames (the synthetic barcode test catches
-        // this), so each frame gets a fresh surface. Nv12Encoder drops them as
-        // sink-writer statistics report completion, bounding live memory.
-        let (output, y_uav, uv_uav) = self.create_surface(gpu)?;
+        // this), so MF frames still allocate fresh surfaces. Direct AMF reports
+        // exact input completion through its output worker; those surfaces are
+        // returned with recycle_surface and reused here without copying pixels.
+        let surface = match self.free_surfaces.pop() {
+            Some(surface) => surface,
+            None => self.create_surface(gpu)?,
+        };
+        let output = surface.texture.clone();
+        let y_uav = surface.y_uav;
+        let uv_uav = surface.uv_uav;
+        self.surface_views
+            .insert(output.as_raw() as usize, (y_uav.clone(), uv_uav.clone()));
         let bit_depth = if self.format == YuvPixelFormat::P010 {
             10
         } else {
@@ -265,14 +306,7 @@ impl Nv12Converter {
         Ok(output)
     }
 
-    fn create_surface(
-        &self,
-        gpu: &Gpu,
-    ) -> Result<(
-        ID3D11Texture2D,
-        ID3D11UnorderedAccessView,
-        ID3D11UnorderedAccessView,
-    )> {
+    fn create_surface(&mut self, gpu: &Gpu) -> Result<EncoderSurface> {
         unsafe {
             let desc = D3D11_TEXTURE2D_DESC {
                 Width: self.dst.0,
@@ -307,7 +341,11 @@ impl Nv12Converter {
             };
             let y_uav = create_plane_uav(gpu, &output, y_format)?;
             let uv_uav = create_plane_uav(gpu, &output, uv_format)?;
-            Ok((output, y_uav, uv_uav))
+            Ok(EncoderSurface {
+                texture: output,
+                y_uav,
+                uv_uav,
+            })
         }
     }
 }

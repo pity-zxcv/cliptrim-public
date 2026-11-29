@@ -87,6 +87,7 @@ fn render_report(path: &str) -> RenderReport {
         fps: 60.0,
         encoder_name: "test".to_string(),
         amf_stats: None,
+        stage_profile: None,
         warnings: Vec::new(),
         parallel: None,
         smart_render: None,
