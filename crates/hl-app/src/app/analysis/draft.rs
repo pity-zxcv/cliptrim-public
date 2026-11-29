@@ -178,7 +178,7 @@ impl HlAppView {
         let payload = self
             .auto_draft
             .as_ref()
-            .and_then(|state| serde_json::to_string_pretty(&state.plan().edit).ok());
+            .and_then(|state| serde_json::to_string_pretty(state.draft_edit()).ok());
         let Some(edit_json) = payload else {
             self.notice = "先に下書きを作ってください".into();
             return;
@@ -203,8 +203,9 @@ impl HlAppView {
             self.notice = "採用前に最後までプレビューを確認してください".into();
             return;
         }
-        let plan = state.plan();
-        match self.model.adopt_auto_draft(plan.edit.clone()) {
+        let edit = state.draft_edit().clone();
+        let clip_count = state.clip_count();
+        match self.model.adopt_auto_draft(edit) {
             Ok(()) => {
                 if self.playing {
                     self.stop_playback();
@@ -216,7 +217,7 @@ impl HlAppView {
                 self.request_preview();
                 self.notice = format!(
                     "下書きを採用しました・{} クリップ・Undo で戻せます",
-                    plan.clips.len()
+                    clip_count
                 );
             }
             Err(error) => {
@@ -247,7 +248,7 @@ impl HlAppView {
         self.rebuild_auto_draft_with_mods(
             excluded,
             state.force_event_keys.clone(),
-            state.style_overrides(),
+            state.style_overrides_snapshot(),
             state.hero_overrides.clone(),
         );
     }
@@ -261,7 +262,7 @@ impl HlAppView {
         self.rebuild_auto_draft_with_mods(
             state.excluded_cluster_keys.clone(),
             forced,
-            state.style_overrides(),
+            state.style_overrides_snapshot(),
             state.hero_overrides.clone(),
         );
     }
@@ -279,20 +280,13 @@ impl HlAppView {
         if ids.is_empty() {
             return;
         }
-        let current = state
-            .plan()
-            .clips
-            .iter()
-            .find(|clip| clip.cluster_key == cluster_key)
-            .map(|clip| clip.style_id.clone())
-            .or_else(|| state.style_overrides().get(&cluster_key).cloned());
+        let current = state.cluster_style(&cluster_key);
         let next = current
             .as_deref()
             .and_then(|current| ids.iter().position(|id| id == current))
             .map(|index| ids[(index + 1) % ids.len()].clone())
             .unwrap_or_else(|| ids[0].clone());
-        let mut overrides = state.style_overrides();
-        overrides.insert(cluster_key, next);
+        let overrides = state.style_overrides_with(cluster_key, next);
         self.rebuild_auto_draft_with_mods(
             state.excluded_cluster_keys.clone(),
             state.force_event_keys.clone(),
@@ -305,39 +299,22 @@ impl HlAppView {
         let Some(state) = self.auto_draft.as_ref() else {
             return;
         };
-        let plan = state.plan();
-        let mut events = plan
-            .candidates
-            .iter()
-            .filter(|candidate| {
-                candidate.cluster_key.as_deref() == Some(cluster_key.as_str())
-                    && matches!(
-                        candidate.status,
-                        hl_editlist::AutoDraftCandidateStatus::AdoptedHero
-                            | hl_editlist::AutoDraftCandidateStatus::AdoptedCluster
-                    )
-            })
-            .collect::<Vec<_>>();
-        events.sort_by(|a, b| a.source_time.total_cmp(&b.source_time));
+        let events = state.cluster_hero_choices(&cluster_key);
         if events.len() < 2 {
             return;
         }
-        let current = plan
-            .clips
-            .iter()
-            .find(|clip| clip.cluster_key == cluster_key)
-            .map(|clip| clip.hero_event_key.clone());
+        let current = state.cluster_hero(&cluster_key);
         let next = current
             .as_deref()
-            .and_then(|current| events.iter().position(|candidate| candidate.key == current))
-            .map(|index| events[(index + 1) % events.len()].key.clone())
-            .unwrap_or_else(|| events[0].key.clone());
+            .and_then(|current| events.iter().position(|key| key == current))
+            .map(|index| events[(index + 1) % events.len()].clone())
+            .unwrap_or_else(|| events[0].clone());
         let mut overrides = state.hero_overrides.clone();
         overrides.insert(cluster_key, next);
         self.rebuild_auto_draft_with_mods(
             state.excluded_cluster_keys.clone(),
             state.force_event_keys.clone(),
-            state.style_overrides(),
+            state.style_overrides_snapshot(),
             overrides,
         );
     }
