@@ -375,3 +375,40 @@ holdout では w4 baseline より rows TP +6・FP -6・FN -2、own TP +3・FP -3
 - 11-01 には uncertain 行がないため、この劣化はラベル除外の影響ではない。
 
 残件は、密集同時行の exact count/tracking、性能 telemetry との重なり、長い player name による行幅変化、出現アニメーション中の ±0.5s timing、そして own attribution の recall である。次に直す場合は test の数値で逐次調整せず、新しい開発集合と独立 test を用意し直す必要がある。
+
+
+## 2026-11-30: 画面操作の詰まり・アイドル負荷・部分書き出し再試行（hl-x1）
+
+hl-x1 では next-neon/next-sol の画面側項目を実装した。対象は `crates/hl-app` と、下書き除外の回帰試験に必要な `crates/hl-editlist` だけである。
+
+### アイドル負荷
+
+- `ExternalWatchTick` はこれまで毎秒 EditList 全体を読み、さらにイベント処理の末尾で無条件に `cx.notify()` していた。これを、更新時刻とサイズの stamp が変わった時だけ内容 fingerprint を読む形に変えた。stamp が変わらない限り外部変更フラグの再描画もせず、tick では analysis queue も回さない。サイズと更新時刻を保ったまま内容だけを書き換える攻撃的な更新までは検知しないが、要求どおり監視自体は metadata だけになった。
+- `amf_runtime_available` は hl-render 側の runtime probe なので hl-render は変えず、hl-app の preflight 呼び出し側で `OnceLock` cache した。next-neon の指摘どおり probe は hl-render にあったが、変更範囲内では呼び出し側 cache が必要最小だった。
+- 計測は shared target の exe を直接使わず、`%LOCALAPPDATA%/ClipTrim-dev-artifacts/hl-x1/bin/` に copy した。空の EditList に約 64 MB の JSON 空白 padding を足した fixture を開き、tools/measure-footprint.ps1 の `idle_cpu_percent_all_cores` を見た。before（修正前 exe）の smoke 値は 2.86%、after は 0.76% だった。大きな EditListで内容再読込が支配的な worst case を作るための fixture であり、通常の小さな EditList では差はこれより小さい。
+
+### 自動下書き
+
+- 下書きプレビューは playback generation と結び付け、少なくとも 1 frame 表示されたうえで自然終了した時だけ confirmation を作る。先頭 frame が出ただけ、停止、error、別 generation の終了では採用できない。next-neon が指摘した「最初の RingReady で previewed になる」事実はコードどおりだった。
+- プレビュー中に cluster 除外・hero/style 変更をすると、旧 playback を止めて再生成し、成功時は新しい下書きのプレビューを自動で始める。操作が「停止だけ」になり再度押し直しが必要だった詰まりをなくした。
+- 全 cluster を除外して `NoUsableKills` になっても、除外集合は UI state に残し、確認済み状態だけを無効化する。従来は失敗時に新しい除外集合が state へ反映されず、表示中の古い下書きから同じ除外を繰り返すだけで 5 件目以降を戻せなかった。hl-editlist 側には全除外が `NoUsableKills` になる再現試験を追加した。
+- 下書きには draft id・生成時の `project_generation`・`EditorModel::revision` を持たせ、preview 完了時の confirmation にも同じ世代を記録する。採用時に現在値と合わなければ「下書きの元の編集が変わっています・作り直してください」として拒否する。next-sol §2-1 の token 方式そのものではないが、GUI 内では draft id + edit generation + preview completion が同じ役割を果たす。MCP 側には既に baseHash/draftHash による previewToken がある。
+
+### 2 形式書き出し
+
+- export worker は 1 件目が失敗しても残りの job を続行し、job ごとの成功 report / error を返す。表示は成功した出力の経路・frames・速度を残し、失敗件数と format label を添える。
+- 失敗した job だけを `retry_jobs` に保持し、toolbar の「失敗分を再試行」でその job だけを再実行する。成功済みのもう一方の出力は再描画しない。next-sol §2-2 の指摘どおり、従来は先の失敗で後続 job を止め、成功 report も捨てていた。
+
+### 試験
+
+- `external_watch_reads_contents_only_after_size_or_mtime_changes`
+- `cached_bool_once_runs_probe_only_once`
+- `auto_draft_confirmation_requires_a_frame_and_complete_playback`
+- `auto_draft_confirmation_is_bound_to_the_edit_generation`
+- `failed_rebuild_keeps_modification_state_but_invalidates_confirmation`
+- `excluding_every_cluster_returns_no_usable_kills`
+- `export_outcome_summary_keeps_successes_when_another_format_fails`
+- `export_retry_jobs_keep_only_failed_formats`
+- `export_outcome_summary_reports_failure_when_nothing_succeeded`
+
+rust-check は shared target lock が長時間解放されず、この記録時点では最終完走できていない。production code は shared target の hl-app.exe までリンク済みで、アイドル計測はその copy で行った。

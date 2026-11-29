@@ -36,6 +36,8 @@ impl EditorModel {
             clean_edit,
             file_path: None,
             file_fingerprint: None,
+            file_watch_state: Cell::new(None),
+            external_file_changed: Cell::new(false),
             dirty: false,
             selected_clip: None,
             selected_source: None,
@@ -81,6 +83,8 @@ impl EditorModel {
         model.clean_edit = model.edit.clone();
         model.file_path = Some(path.to_path_buf());
         model.file_fingerprint = Some(fingerprint);
+        model.file_watch_state.set(Some(FileWatchState::read(path)));
+        model.external_file_changed.set(false);
         model.selected_clip = (!model.edit.tracks[0].clips.is_empty()).then_some(0);
         model.view_len = model.timeline_duration().max(1.0);
         model.clamp_view();
@@ -105,10 +109,28 @@ impl EditorModel {
     }
 
     pub fn external_change_detected(&self) -> bool {
+        self.external_change_check().changed
+    }
+
+    fn external_change_check(&self) -> ExternalChangeCheck {
         let (Some(path), Some(expected)) = (&self.file_path, self.file_fingerprint) else {
-            return false;
+            return ExternalChangeCheck::default();
         };
-        FileFingerprint::read(path).is_none_or(|actual| actual != expected)
+        let stamp = FileWatchState::read(path);
+        if self.file_watch_state.get() == Some(stamp) {
+            return ExternalChangeCheck {
+                changed: self.external_file_changed.get(),
+                read_contents: false,
+            };
+        }
+        let actual = FileFingerprint::read(path);
+        let changed = actual != Some(expected);
+        self.file_watch_state.set(Some(stamp));
+        self.external_file_changed.set(changed);
+        ExternalChangeCheck {
+            changed,
+            read_contents: true,
+        }
     }
 
     fn save_to_internal(&mut self, path: &Path, allow_external_overwrite: bool) -> Result<()> {
@@ -143,6 +165,8 @@ impl EditorModel {
         self.edit = write_edit;
         self.file_path = Some(path.to_path_buf());
         self.file_fingerprint = Some(FileFingerprint::of(json.as_bytes()));
+        self.file_watch_state.set(Some(FileWatchState::read(path)));
+        self.external_file_changed.set(false);
         self.dirty = false;
         Ok(())
     }
@@ -183,6 +207,34 @@ mod tests {
         let overwritten: EditList =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(overwritten.project.output.width, 2560);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn external_watch_reads_contents_only_after_size_or_mtime_changes() {
+        let dir = std::env::temp_dir().join(format!(
+            "hl-app-external-watch-metadata-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("project.editlist.json");
+        let mut model = EditorModel::new();
+        model.save_to(&path).unwrap();
+
+        let initial = model.external_change_check();
+        assert!(!initial.changed);
+        assert!(!initial.read_contents);
+
+        std::fs::write(&path, "{}").unwrap();
+        let changed = model.external_change_check();
+        assert!(changed.changed);
+        assert!(changed.read_contents);
+
+        let cached = model.external_change_check();
+        assert!(cached.changed);
+        assert!(!cached.read_contents);
+        assert!(model.external_change_detected());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

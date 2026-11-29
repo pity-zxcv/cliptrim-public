@@ -15,7 +15,7 @@ impl HlAppView {
         start_time: f64,
         loop_range: Option<(f64, f64)>,
         audition: Option<(String, f64)>,
-    ) {
+    ) -> u64 {
         self.playback_generation += 1;
         let generation = self.playback_generation;
         let base = self.model.base_dir();
@@ -58,6 +58,7 @@ impl HlAppView {
                 av_sync_log_path: None,
             });
         });
+        generation
     }
 
     pub(in crate::app) fn stop_playback(&mut self) {
@@ -66,7 +67,7 @@ impl HlAppView {
         self.playback_started_at = None;
         self.playback_audition = None;
         if let Some(state) = &mut self.auto_draft {
-            state.previewing = false;
+            state.cancel_preview();
         }
         if let Some(stop) = self.playback_stop.take() {
             stop.store(true, Ordering::Relaxed);

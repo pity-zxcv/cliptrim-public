@@ -58,6 +58,17 @@ impl HlAppView {
         self.start_export(pending.jobs);
     }
 
+    pub(in crate::app) fn retry_failed_export(&mut self) {
+        let Some(export) = &self.export else {
+            return;
+        };
+        if export.running || export.retry_jobs.is_empty() {
+            return;
+        }
+        let jobs = export.retry_jobs.clone();
+        self.start_export(jobs);
+    }
+
     pub(in crate::app) fn start_export(&mut self, jobs: Vec<ExportJobPlan>) {
         if self.export.as_ref().is_some_and(|e| e.running) || jobs.is_empty() {
             return;
@@ -67,28 +78,29 @@ impl HlAppView {
             .map(|job| hl_editlist::timeline_frame_layout(&job.edit).total_frames)
             .collect::<Vec<_>>();
         let total = frame_counts.iter().sum();
-        let frames_per_job = frame_counts.first().copied().unwrap_or(0);
         let job_count = jobs.len();
         self.export = Some(ExportState {
             done: 0,
             total,
-            frames_per_job,
+            frame_counts,
             status: "書き出しを準備しています".into(),
             running: true,
             stage: Some(RenderStage::Preparation),
             job_index: 0,
             job_count,
             job_label: jobs[0].label.clone(),
+            attempt_jobs: jobs.clone(),
+            retry_jobs: Vec::new(),
         });
         let base = self.model.base_dir();
         let tx = self.wake_tx.clone();
         std::thread::spawn(move || {
-            let mut reports = Vec::new();
-            let mut failure = None;
+            let mut outcomes = Vec::new();
             for (job_index, job) in jobs.into_iter().enumerate() {
+                let label = job.label.clone();
                 let _ = tx.send_blocking(WorkEvent::ExportJobStarted {
                     job_index,
-                    label: job.label.clone(),
+                    label: label.clone(),
                 });
                 let progress_tx = tx.clone();
                 let stage_tx = tx.clone();
@@ -111,20 +123,9 @@ impl HlAppView {
                     .map_err(|e| format!("{e:#}"))
                 }))
                 .unwrap_or_else(|_| Err("書き出し worker が途中で終了しました".to_string()));
-                match result {
-                    Ok(report) => reports.push(report),
-                    Err(error) => {
-                        failure = Some(format!("{}・{}", job.label, error));
-                        break;
-                    }
-                }
+                outcomes.push(ExportJobOutcome { label, result });
             }
-            let result = if let Some(error) = failure {
-                Err(error)
-            } else {
-                Ok(reports)
-            };
-            let _ = tx.send_blocking(WorkEvent::ExportDone { result });
+            let _ = tx.send_blocking(WorkEvent::ExportDone { outcomes });
         });
     }
 }

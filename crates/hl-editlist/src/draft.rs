@@ -1319,6 +1319,25 @@ mod tests {
     }
 
     #[test]
+    fn excluding_every_cluster_returns_no_usable_kills() {
+        let base = edit(&[("a.mp4", 30.0)]);
+        let analyses = [analysis("a.mp4", &[(8.0, 0.8)])];
+        let mut options = AutoDraftOptions::default();
+        options
+            .excluded_cluster_keys
+            .insert(cluster_key("source-1", 8.0, 8.0));
+        let error = build_auto_draft(
+            &base,
+            &analyses,
+            &beats(),
+            &builtin_style_library(),
+            &options,
+        )
+        .expect_err("all clusters excluded");
+        assert_eq!(error, AutoDraftError::NoUsableKills);
+    }
+
+    #[test]
     fn density_budget_thins_supplementary_impacts() {
         let base = edit(&[("a.mp4", 40.0), ("b.mp4", 40.0)]);
         let analyses = [

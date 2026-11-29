@@ -1,4 +1,5 @@
 use std::path::Path;
+use std::sync::OnceLock;
 
 use hl_editlist::{Codec, EncoderKind, OutputTransfer, resolve_editlist_path};
 
@@ -53,6 +54,18 @@ fn missing_paths(base: &Path, raws: &[String]) -> Vec<String> {
         .filter(|raw| !resolve_editlist_path(base, raw).is_file())
         .map(|raw| path_line(base, raw))
         .collect()
+}
+
+fn cached_bool_once(cell: &OnceLock<bool>, probe: impl FnOnce() -> bool) -> bool {
+    *cell.get_or_init(probe)
+}
+
+fn amf_runtime_available_cached() -> bool {
+    static AMF_RUNTIME_AVAILABLE: OnceLock<bool> = OnceLock::new();
+    cached_bool_once(
+        &AMF_RUNTIME_AVAILABLE,
+        hl_render::render::amf_runtime_available,
+    )
 }
 
 fn summarize_paths(base: &Path, raws: &[String], noun: &str) -> (String, PreflightSeverity) {
@@ -173,7 +186,7 @@ pub(in crate::app) fn build_export_preflight_multi(
         && settings.bit_depth == 8
         && settings.transfer == OutputTransfer::Sdr
         && settings.encoder == EncoderKind::Hardware;
-    let amf_runtime = hl_render::render::amf_runtime_available();
+    let amf_runtime = amf_runtime_available_cached();
     let (amf_text, severity) = if !amf_shape {
         (
             "対象外（形式またはソフトウェア指定）".to_string(),
@@ -219,6 +232,21 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn cached_bool_once_runs_probe_only_once() {
+        let cell = OnceLock::new();
+        let probes = std::sync::atomic::AtomicUsize::new(0);
+        assert!(cached_bool_once(&cell, || {
+            probes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            true
+        }));
+        assert!(cached_bool_once(&cell, || {
+            probes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            true
+        }));
+        assert_eq!(probes.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[test]
