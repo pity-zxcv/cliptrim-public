@@ -21,6 +21,7 @@ fn main() -> Result<()> {
             sample_width: 480,
             evidence_dir: Some(evidence.clone()),
             source_type: Some("replayPov".into()),
+            killfeed_mode: Default::default(),
         },
     )?;
     let analysis_path = out.join("replay-analysis.json");

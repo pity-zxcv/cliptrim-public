@@ -1,4 +1,4 @@
-use crate::app::analysis::kill_row_label;
+use crate::app::analysis::{KillCandidateRowLike, kill_row_label, needs_review_lane};
 use crate::app::*;
 
 impl HlAppView {
@@ -85,8 +85,41 @@ impl HlAppView {
         }
         rows = self.filtered_kill_rows(&rows);
         let visible_count = rows.len();
+        let mut primary_rows = Vec::new();
+        let mut review_rows = Vec::new();
+        for row in rows {
+            let review = needs_review_lane(&KillCandidateRowLike {
+                own: row.own,
+                confidence: row.confidence,
+                status: row.status,
+                manual: row.manual,
+            });
+            if review {
+                review_rows.push(row);
+            } else {
+                primary_rows.push(row);
+            }
+        }
+        let review_count = review_rows.len();
+        let display_rows = primary_rows
+            .into_iter()
+            .map(|row| (false, row))
+            .chain(review_rows.into_iter().map(|row| (true, row)))
+            .collect::<Vec<_>>();
         let mut row_elements: Vec<AnyElement> = Vec::new();
-        for (row_index, row) in rows.iter().cloned().enumerate() {
+        let mut review_heading_added = false;
+        for (candidate_index, (salvage, row)) in display_rows.into_iter().enumerate() {
+            if salvage && !review_heading_added {
+                review_heading_added = true;
+                row_elements.push(
+                    div()
+                        .text_size(theme::T12)
+                        .text_color(p.label_3)
+                        .child(format!("要確認 {review_count} 件・採用は利用者が決めます"))
+                        .into_any_element(),
+                );
+            }
+            let row_index = candidate_index + 1;
             let click_row = row.clone();
             let active = self.selected_kill.as_ref().is_some_and(|selected| {
                 selected.source_index == row.source_index
@@ -96,7 +129,12 @@ impl HlAppView {
                 .output_time
                 .map(|time| format!("出力 {time:.2}s"))
                 .unwrap_or_else(|| "未配置".to_string());
-            let label = kill_row_label(row.manual, row.own, row.cluster_size);
+            let base_label = kill_row_label(row.manual, row.own, row.cluster_size);
+            let label = if salvage {
+                format!("要確認・{base_label}")
+            } else {
+                base_label.to_string()
+            };
             let source_stable_id = self
                 .model
                 .source_id(row.source_index)
@@ -133,7 +171,13 @@ impl HlAppView {
                     .items_center()
                     .justify_between()
                     .cursor_pointer()
-                    .bg(if active { p.fill_3 } else { p.bg })
+                    .bg(if active {
+                        p.fill_3
+                    } else if salvage {
+                        p.glass_2
+                    } else {
+                        p.bg
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.stop_playback_for_seek();
                         this.select_kill_candidate(click_row.clone());
@@ -191,6 +235,19 @@ impl HlAppView {
             })
             .unwrap_or_else(|| "キルと拍マーカーを選ぶとずれを表示します".to_string());
         let has_kill = self.selected_kill.is_some();
+        let selected_needs_review = self.selected_kill.as_ref().is_some_and(|row| {
+            needs_review_lane(&KillCandidateRowLike {
+                own: row.own,
+                confidence: row.confidence,
+                status: row.status,
+                manual: row.manual,
+            })
+        });
+        let confirm_label = if selected_needs_review {
+            "採用"
+        } else {
+            "確認済み"
+        };
         let auditioning = self.playing && self.playback_audition.is_some();
         let cluster_count = self.selected_kill_cluster().len();
         let can_import = !self.audio_output_beats().is_empty();
@@ -285,7 +342,7 @@ impl HlAppView {
                     ))
                     .child(self.mini_button(
                         "kill-confirm",
-                        "確認済み",
+                        confirm_label,
                         has_kill,
                         cx,
                         |this, _, cx| {
