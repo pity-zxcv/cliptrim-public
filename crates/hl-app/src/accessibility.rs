@@ -6,7 +6,7 @@ pub fn automation_key(text: &str) -> String {
     let mut out = String::new();
     let mut last_dash = false;
     for ch in text.chars().flat_map(char::to_lowercase) {
-        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+        if ch.is_alphanumeric() || ch == '-' || ch == '_' {
             out.push(ch);
             last_dash = false;
         } else if !last_dash && !out.is_empty() {
@@ -101,7 +101,8 @@ mod tests {
     fn automation_key_is_stable_and_safe() {
         assert_eq!(automation_key("Clean Impact"), "clean-impact");
         assert_eq!(automation_key("Frost Velocity"), "frost-velocity");
-        assert_eq!(automation_key("型 / A+B"), "a-b");
+        assert_eq!(automation_key("型 / A+B"), "型-a-b");
+        assert_eq!(automation_key("速度 重視"), "速度-重視");
         assert_eq!(automation_key(""), "item");
     }
 

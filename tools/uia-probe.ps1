@@ -11,6 +11,8 @@ param(
     [double]$NumericValue = 0,
     [string]$Value = "",
     [string]$OutPath = "",
+    [ValidateSet("control", "raw")]
+    [string]$View = "control",
     [int]$MaxDepth = 14,
     [int]$MaxNodes = 1200
 )
@@ -113,14 +115,19 @@ $window = Find-HighlightWindow
 if ($Operation -eq "tree") {
     $nodes = New-Object System.Collections.Generic.List[object]
     $count = 0
+    $walker = if ($View -eq "raw") {
+        [System.Windows.Automation.TreeWalker]::RawViewWalker
+    } else {
+        [System.Windows.Automation.TreeWalker]::ControlViewWalker
+    }
     function Walk($element, [int]$depth) {
         if ($depth -gt $MaxDepth -or $script:count -ge $MaxNodes) { return }
         $script:count++
         $script:nodes.Add((Node-Info $element $depth)) | Out-Null
-        $child = [System.Windows.Automation.TreeWalker]::RawViewWalker.GetFirstChild($element)
+        $child = $walker.GetFirstChild($element)
         while ($null -ne $child -and $script:count -lt $MaxNodes) {
             Walk $child ($depth + 1)
-            $child = [System.Windows.Automation.TreeWalker]::RawViewWalker.GetNextSibling($child)
+            $child = $walker.GetNextSibling($child)
         }
     }
     Walk $window 0
