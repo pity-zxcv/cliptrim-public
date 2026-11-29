@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
@@ -114,11 +114,20 @@ fn path_index(records: &[SavedRecord]) -> HashMap<String, usize> {
     index
 }
 
+/// path 単位の書き込み排他を保持している印。参照できる間だけ、同じ録画の
+/// `upsert` / `update` は待たされる。削除はこの印を使って、照合から削除済みの
+/// 記録までを 1 つの臨界区間にする。
+pub(crate) struct PathLockHeld {
+    path: PathBuf,
+    _private: (),
+}
+
 /// 控えの読み書き。書き込みは原子的（一時ファイル → 置き換え）。
 pub struct Ledger {
     file: PathBuf,
     plans: PathBuf,
     records: Mutex<LedgerState>,
+    path_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     load_problem: Option<String>,
 }
 
@@ -177,6 +186,7 @@ impl Ledger {
             file,
             plans: dir.join("plans"),
             records: Mutex::new(LedgerState::new(records)),
+            path_locks: Mutex::new(HashMap::new()),
             load_problem,
         }
     }
@@ -235,20 +245,48 @@ impl Ledger {
         self.records.lock().unwrap().records.clone()
     }
 
-    /// 控えを足す・置き換える（同じ録画の古い控えは消す）。世代は前の控えより必ず進める。
-    /// 書き込めたときだけメモリへ反映する（画面と再起動後の履歴が食い違わないように）。
-    pub fn upsert(&self, mut record: SavedRecord) -> io::Result<SavedRecord> {
+    fn path_mutex(&self, path: &Path) -> Arc<Mutex<()>> {
+        self.path_locks
+            .lock()
+            .unwrap()
+            .entry(path_key(path))
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
+    /// 同じ録画の書き込みを直列にする。長い待ち（削除の共有違反の再試行）は
+    /// この外に置き、待っている間も他の更新を止めない。
+    pub(crate) fn with_path_lock<R>(&self, path: &Path, f: impl FnOnce(&PathLockHeld) -> R) -> R {
+        let lock = self.path_mutex(path);
+        let _guard = lock.lock().unwrap();
+        let held = PathLockHeld {
+            path: path.to_path_buf(),
+            _private: (),
+        };
+        f(&held)
+    }
+
+    pub(crate) fn update_while_locked(
+        &self,
+        held: &PathLockHeld,
+        f: impl FnOnce(&mut SavedRecord),
+    ) -> io::Result<Option<SavedRecord>> {
+        self.update_inner(&held.path, f)
+    }
+
+    fn upsert_inner(&self, mut record: SavedRecord) -> io::Result<SavedRecord> {
         self.ensure_writable()?;
         let mut state = self.records.lock().unwrap();
         let mut next = state.records.clone();
         let path = PathBuf::from(&record.source_path);
-        let prev = next
-            .iter()
-            .filter(|r| same_path(&r.source_path, &path))
-            .map(|r| r.generation)
-            .max()
-            .unwrap_or(0);
+        let mut prev = 0;
+        let mut was_deleted = false;
+        for r in next.iter().filter(|r| same_path(&r.source_path, &path)) {
+            prev = prev.max(r.generation);
+            was_deleted |= r.deleted;
+        }
         record.generation = record.generation.max(prev + 1);
+        record.deleted |= was_deleted;
         next.retain(|r| !same_path(&r.source_path, &path));
         next.push(record.clone());
         self.save(&next)?;
@@ -256,9 +294,7 @@ impl Ledger {
         Ok(record)
     }
 
-    /// 控えを書き換える。見つからなければ何もしない。
-    /// 書き込めたときだけメモリへ反映する。
-    pub fn update(
+    fn update_inner(
         &self,
         path: &Path,
         f: impl FnOnce(&mut SavedRecord),
@@ -274,6 +310,23 @@ impl Ledger {
         self.save(&next)?;
         state.replace_records(next);
         Ok(Some(out))
+    }
+
+    /// 控えを足す・置き換える（同じ録画の古い控えは消す）。世代は前の控えより必ず進める。
+    /// 書き込めたときだけメモリへ反映する（画面と再起動後の履歴が食い違わないように）。
+    pub fn upsert(&self, record: SavedRecord) -> io::Result<SavedRecord> {
+        let path = PathBuf::from(&record.source_path);
+        self.with_path_lock(&path, |_| self.upsert_inner(record))
+    }
+
+    /// 控えを書き換える。見つからなければ何もしない。
+    /// 書き込めたときだけメモリへ反映する。
+    pub fn update(
+        &self,
+        path: &Path,
+        f: impl FnOnce(&mut SavedRecord),
+    ) -> io::Result<Option<SavedRecord>> {
+        self.with_path_lock(path, |_| self.update_inner(path, f))
     }
 }
 
@@ -337,6 +390,24 @@ mod tests {
         let paths = ClipTrimPaths::from_root(&dir);
         std::fs::create_dir_all(paths.base_directory().join("app")).unwrap();
         (dir, paths)
+    }
+
+    #[test]
+    fn upsert_after_delete_keeps_deleted_marker() {
+        let (dir, paths) = temp_paths("deleted-resave");
+        let ledger = Ledger::open(&paths);
+        let path = Path::new(r"D:\obs\a.mp4");
+        ledger.upsert(record(r"D:\obs\a.mp4")).unwrap();
+        ledger.update(path, |r| r.deleted = true).unwrap();
+
+        let mut resaved = record(r"D:\obs\a.mp4");
+        resaved.plan_id = "resaved".into();
+        let written = ledger.upsert(resaved).unwrap();
+
+        assert!(written.deleted, "削除済みの実体を未削除へ戻さない");
+        assert_eq!(written.generation, 2);
+        assert!(ledger.get_by_path(path).unwrap().deleted);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
