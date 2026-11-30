@@ -143,6 +143,44 @@ impl HlAppView {
             _tasks: Vec::new(),
         };
         this.populate_bin_from_model();
+        // EditList の analysisRef を先に読む。実データを開いたときに同じ解析を
+        // 毎回やり直さず、キル候補と拍をすぐ画面へ出す。
+        for clip in this.model.video_clips() {
+            let Some(analysis_ref) = &clip.analysis_ref else {
+                continue;
+            };
+            let Some(source_path) = this.model.source_path_by_id(&clip.source_id) else {
+                continue;
+            };
+            let key = media_key_for_path(Path::new(source_path));
+            if this.analysis.contains_key(&key) {
+                continue;
+            }
+            let cache_path = PathBuf::from(&analysis_ref.path);
+            if let Some((document, review_store)) =
+                hl_analysis::read_analysis_cache_file(&cache_path)
+            {
+                this.analysis.insert(
+                    key.clone(),
+                    AnalysisEntry {
+                        document,
+                        cache_path,
+                        from_cache: true,
+                        review_store,
+                    },
+                );
+                this.analysis_status.insert(
+                    key,
+                    AnalysisStatus {
+                        queued: false,
+                        active: false,
+                        elapsed_seconds: 0.0,
+                        progress: 1.0,
+                        error: None,
+                    },
+                );
+            }
+        }
         if !this.opts.background {
             this.focus.focus(window, cx);
         }

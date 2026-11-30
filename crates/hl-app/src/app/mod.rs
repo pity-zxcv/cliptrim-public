@@ -39,9 +39,9 @@ use crate::model::{
 };
 use crate::theme::{self, Palette};
 use crate::ui::{
-    self, AUDIO_H, AUDIO_Y, AnalysisPointKind, AnalysisPointPaint, AudioTrackPaint, CLIP_H, CLIP_Y,
-    ImpactPaint, MarkerPaint, PreviewScrubPaint, SpeedKeyPaint, SpeedPaint, TimelineClipPaint,
-    TimelinePaint,
+    self, AUDIO_H, AUDIO_Y, AnalysisPointKind, AnalysisPointPaint, AudioTrackPaint, BEAT_H, BEAT_Y,
+    BGM_H, BGM_Y, CLIP_H, CLIP_Y, ImpactPaint, KILL_H, KILL_Y, MarkerPaint, PreviewScrubPaint,
+    SpeedKeyPaint, SpeedPaint, TimelineClipPaint, TimelinePaint,
 };
 
 mod analysis;

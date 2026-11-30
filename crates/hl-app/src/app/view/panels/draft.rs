@@ -68,6 +68,40 @@ impl HlAppView {
             })
             .count();
         let skipped = plan.candidates.len().saturating_sub(adopted);
+        let duration = plan
+            .clips
+            .iter()
+            .map(|clip| clip.output_end)
+            .fold(0.0f64, f64::max);
+        let stat = |value: String, label: &'static str| {
+            v_flex()
+                .flex_1()
+                .h(px(56.))
+                .rounded(theme::R12)
+                .bg(p.fill)
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .font_family(theme::MONO)
+                        .text_size(theme::T16)
+                        .font_weight(theme::W500)
+                        .child(value),
+                )
+                .child(
+                    div()
+                        .text_size(theme::T12)
+                        .text_color(p.label_3)
+                        .child(label),
+                )
+        };
+        body = body.child(
+            h_flex()
+                .gap(px(8.))
+                .child(stat(plan.clips.len().to_string(), "クリップ"))
+                .child(stat(skipped.to_string(), "見送り"))
+                .child(stat(format!("{duration:.0}s"), "長さ")),
+        );
         body = body.child(
             h_flex()
                 .gap(px(4.))
@@ -315,16 +349,18 @@ impl HlAppView {
                     .into_any_element(),
             );
         }
-        body = body.child(
-            div()
-                .id("draft-candidate-list")
-                .role(Role::List)
-                .accessibility_id("hl.draft-candidate-list")
-                .aria_label("自動下書き候補")
-                .max_h(px(280.))
-                .overflow_y_scroll()
-                .child(v_flex().gap(px(4.)).children(rows)),
-        );
+        if previewed {
+            body = body.child(
+                div()
+                    .id("draft-candidate-list")
+                    .role(Role::List)
+                    .accessibility_id("hl.draft-candidate-list")
+                    .aria_label("自動下書き候補")
+                    .max_h(px(280.))
+                    .overflow_y_scroll()
+                    .child(v_flex().gap(px(4.)).children(rows)),
+            );
+        }
         if !plan.warnings.is_empty() {
             body = body.child(
                 div()

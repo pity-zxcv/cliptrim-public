@@ -82,3 +82,36 @@
 - モックのレーン見出し列・小節番号の完全な再現
 - ガラスあり/なしの性能差の再測定（解析が走らない済み素材で複数回）
 - ライト/ダーク切り替えを OS 設定変更へ実行時追従させるかどうか（現在は起動時のシステム既定 + 明示保存）
+
+## 追従修正: 実データとモック差分（2026-12-01）
+
+前回の指摘を受け、空に近い `--demo` ではなく `%LOCALAPPDATA%\ClipTrim-dev-artifacts\dogfood-2\dogfood2-edit-corrected.json`（4 素材・8 クリップ・BGM・マーカー）を `--editlist` で開いて確認した。EditList の `analysisRef` が指す解析 cache を起動時に読むようにし、実データのキル候補・拍・シーンが初回表示から出るようにした。無い候補や拍は作っていない。
+
+### 画面の変更
+
+- タイムラインをモックの固定レーンへ寄せた。左 96px に `クリップ` / `キル / シーン` / `ビート` / `BGM` の見出しと色印を置き、描画側は 24px 目盛り、76px クリップ、28px キル/シーン、28px ビート、40px BGM。従来の可変マーカーレーンはビートレーンへ統合し、クリップ trim/move、マーカー選択、音声選択、解析キル選択、zoom/pan は残した。
+- クリップは実ソース縮小画像を全長へ敷き、下端にクリップ名と長さ、`timeMap` から計算した速度曲線、選択中の取っ手を重ねる。キルはひし形、シーンは細い棒、小節頭は長い tick、BGM は再生済み部分を濃くする。再生位置の上に時刻 pill を描く。
+- 編集タブを segmented control にした。自動下書きカードにはクリップ数/見送り/長さの 3 タイル、実フレームの帯、作り直す/プレビュー/採用を置く。詳細な候補操作はプレビュー後だけ開くようにし、生成直後はカードを畳む。キル操作と拍操作は候補一覧の下の文脈側へ移し、上部のボタン羅列を減らした。キル行の証拠画像を大きくした。
+- プレビューは 16:9・角丸 12 の枠へ収め、中央の丸い反転再生ボタン、左の時刻、下のクリップ境界/キル位置つきシークバーにした。`停止フレームは hl-render の合成です` は出さず、fps 表示を短くした。クリップ名/速度チップは映像の左下にある。
+- 上バーでは新規/開くを ghost、保存を通常、書き出しだけ primary にし、明暗は月/日の文字ではなく記号アイコンへ変えた。
+- 素材行は縮小画像へ長さを重ね、ファイル名から拡張子と `Replay ` を除いた日時を主表示にした。`さらに読む` と `タイムラインに追加` は必要なときだけ出し、下にドロップ領域を置いた。
+
+### 実データの画面証拠
+
+作業用フォルダーへコピーした exe を `--editlist %LOCALAPPDATA%\ClipTrim-dev-artifacts\dogfood-2\dogfood2-edit-corrected.json --size 1440x900 --panel analysis` で起動し、PrintWindow で撮った。Narrator は起動していない。キル候補、拍、キル印、BGM レーン、自動下書きカードが見える状態。
+
+- `%LOCALAPPDATA%\ClipTrim-dev-artifacts\hl-frost\shots\dark-glass.png`
+- `%LOCALAPPDATA%\ClipTrim-dev-artifacts\hl-frost\shots\dark-flat.png`
+- `%LOCALAPPDATA%\ClipTrim-dev-artifacts\hl-frost\shots\light-glass.png`
+- `%LOCALAPPDATA%\ClipTrim-dev-artifacts\hl-frost\shots\light-flat.png`
+
+モックの同じ 4 状態を headless Edge で撮り、app/mock を左右に並べた比較も保存した。
+
+- `%LOCALAPPDATA%\ClipTrim-dev-artifacts\hl-frost\mock\dark-glass.png` ほか 3 枚
+- `%LOCALAPPDATA%\ClipTrim-dev-artifacts\hl-frost\comparisons\dark-glass-compare.png` ほか 3 枚
+
+残る視覚差: 実アプリは実データの映像色を背景に滲ませるためモックの青灰より暖色に見える。キル候補行は証拠画像を大きくしたが、モックほど情報密度の高い 3 段組版にはなっていない。小節番号は実の downbeat から出すため、データに downbeat が無い場所には番号を作らない。
+
+### 検証
+
+最終確認は `powershell -File tools/rust-check.ps1` を完走し、`OK: build / clippy / fmt / deslop / test all passed` を得た。ログは `%LOCALAPPDATA%\ClipTrim-dev-artifacts\hl-frost\rust-check-followup.log`。

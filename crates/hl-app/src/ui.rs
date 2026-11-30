@@ -9,23 +9,23 @@ use crate::media::WaveformPeaks;
 use crate::model::MarkerDeviationLevel;
 use crate::theme::{self, Palette};
 
-pub const TIMELINE_H: f32 = 268.0;
+pub const TIMELINE_H: f32 = 248.0;
 pub const TL_HEADER_H: f32 = 32.0;
-pub const RULER_H: f32 = 20.0;
-pub const CLIP_Y: f32 = 20.0;
-pub const CLIP_H: f32 = 64.0;
-pub const WAVE_Y: f32 = 86.0;
-pub const WAVE_H: f32 = 22.0;
-pub const AUDIO_Y: f32 = 110.0;
-pub const AUDIO_H: f32 = 34.0;
-pub const MARKER_Y: f32 = 146.0;
-pub const MARKER_H: f32 = 20.0;
-pub const ANALYSIS_Y: f32 = 168.0;
-pub const ANALYSIS_H: f32 = 20.0;
-pub const BEAT_Y: f32 = 190.0;
-pub const BEAT_H: f32 = 20.0;
-pub const SCROLL_Y: f32 = 214.0;
+pub const RULER_H: f32 = 24.0;
+pub const CLIP_Y: f32 = 24.0;
+pub const CLIP_H: f32 = 76.0;
+pub const KILL_Y: f32 = 100.0;
+pub const KILL_H: f32 = 28.0;
+pub const BEAT_Y: f32 = 128.0;
+pub const BEAT_H: f32 = 28.0;
+pub const BGM_Y: f32 = 156.0;
+pub const BGM_H: f32 = 40.0;
+pub const SCROLL_Y: f32 = 196.0;
+pub const LANES_END: f32 = 196.0;
 pub const SPEED_H: f32 = 168.0;
+// 旧い hit test が参照する名前。新しい固定レーンでは BGM レーンへ写す。
+pub const AUDIO_Y: f32 = BGM_Y;
+pub const AUDIO_H: f32 = BGM_H;
 
 #[derive(Clone, Copy, Debug)]
 pub struct TimelineLayout {
@@ -39,20 +39,17 @@ pub struct TimelineLayout {
     pub scroll_y: f32,
 }
 
-pub fn timeline_layout(expanded_markers: bool) -> TimelineLayout {
-    let marker_h = if expanded_markers { 56.0 } else { MARKER_H };
-    let analysis_y = MARKER_Y + marker_h + 2.0;
-    let beat_y = analysis_y + ANALYSIS_H + 2.0;
-    let scroll_y = beat_y + BEAT_H + 4.0;
+pub fn timeline_layout(_expanded_markers: bool) -> TimelineLayout {
+    // highlight-frost モックの固定レーン。見出し列を含めず、描画領域だけの位置。
     TimelineLayout {
-        timeline_h: TIMELINE_H + marker_h - MARKER_H,
-        marker_y: MARKER_Y,
-        marker_h,
-        analysis_y,
-        analysis_h: ANALYSIS_H,
-        beat_y,
+        timeline_h: TIMELINE_H,
+        marker_y: BEAT_Y,
+        marker_h: BEAT_H,
+        analysis_y: KILL_Y,
+        analysis_h: KILL_H,
+        beat_y: BEAT_Y,
         beat_h: BEAT_H,
-        scroll_y,
+        scroll_y: SCROLL_Y,
     }
 }
 
@@ -223,47 +220,148 @@ fn rect(x: f32, y: f32, w: f32, h: f32, origin: Point<Pixels>) -> Bounds<Pixels>
     )
 }
 
+pub fn timeline_ruler_step(view_len: f64, width: f32) -> f64 {
+    let target_px = 96.0f32;
+    let steps = [0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0];
+    steps
+        .iter()
+        .copied()
+        .find(|s| ((*s / view_len.max(0.001)) as f32) * width >= target_px)
+        .unwrap_or(120.0)
+}
+
+fn diamond(window: &mut Window, origin: Point<Pixels>, x: f32, y: f32, r: f32, color: Hsla) {
+    let mut pb = PathBuilder::fill();
+    pb.move_to(point(origin.x + px(x), origin.y + px(y - r)));
+    pb.line_to(point(origin.x + px(x + r), origin.y + px(y)));
+    pb.line_to(point(origin.x + px(x), origin.y + px(y + r)));
+    pb.line_to(point(origin.x + px(x - r), origin.y + px(y)));
+    pb.close();
+    if let Ok(path) = pb.build() {
+        window.paint_path(path, color);
+    }
+}
+
 pub fn paint_timeline(window: &mut Window, b: Bounds<Pixels>, d: &TimelinePaint, p: &Palette) {
     let layout = d.layout;
-    let marker_y = layout.marker_y;
-    let marker_h = layout.marker_h;
-    let analysis_y = layout.analysis_y;
-    let analysis_h = layout.analysis_h;
-    let beat_y = layout.beat_y;
-    let beat_h = layout.beat_h;
-    let scroll_y = layout.scroll_y;
     let w = f32::from(b.size.width);
     if w <= 0.0 {
         return;
     }
-    let x_of = |t: f64| (((t - d.view_start) / d.view_len) as f32) * w;
-    // 目盛り線。間隔は表示幅から粗く選ぶ。
-    let target_px = 96.0f32;
-    let steps = [0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0];
-    let step = steps
-        .iter()
-        .copied()
-        .find(|s| ((*s / d.view_len) as f32) * w >= target_px)
-        .unwrap_or(120.0);
+    let lane_w = 96.0f32;
+    let graph_w = (w - lane_w).max(1.0);
+    let x_of = |t: f64| lane_w + (((t - d.view_start) / d.view_len) as f32) * graph_w;
+
+    // レーンの地。モックではキル/シーンと BGM だけ薄い面を持つ。
+    for (y, h) in [
+        (layout.analysis_y, layout.analysis_h),
+        (layout.beat_y, layout.beat_h),
+        (BGM_Y, BGM_H),
+    ] {
+        window.paint_quad(
+            fill(rect(lane_w, y, graph_w, h, b.origin), p.lane).corner_radii(theme::R8),
+        );
+    }
+
+    // 目盛り。数字は canvas の外の要素で重ねる。
+    let step = timeline_ruler_step(d.view_len, w);
     let first = (d.view_start / step).floor() as i64;
     let last = ((d.view_start + d.view_len) / step).ceil() as i64;
     for k in first..=last {
         let x = x_of(k as f64 * step);
         if x >= 0.0 && x <= w {
-            window.paint_quad(fill(rect(x, 0.0, 1.0, RULER_H, b.origin), p.sep));
+            let major = k % 5 == 0;
+            window.paint_quad(fill(
+                rect(
+                    x,
+                    if major { 14.0 } else { 18.0 },
+                    1.0,
+                    if major { 10.0 } else { 6.0 },
+                    b.origin,
+                ),
+                if major { p.label_3 } else { p.sep },
+            ));
         }
     }
-    window.paint_quad(fill(rect(0.0, RULER_H - 1.0, w, 1.0, b.origin), p.sep));
 
-    // クリップ本体。選択だけが黄色（Frost のしるし）。
+    // クリップ。実ソースの縮小画像を全長へ敷き、速度曲線と下端の陰を重ねる。
     for clip in &d.clips {
         let x0 = x_of(clip.start);
         let x1 = x_of(clip.start + clip.duration);
         let cw = (x1 - x0).max(4.0);
-        let body = rect(x0, CLIP_Y, cw, CLIP_H, b.origin);
-        window.paint_quad(
-            fill(body, if clip.selected { p.fill_3 } else { p.fill_2 }).corner_radii(theme::R8),
-        );
+        let cy = CLIP_Y + 4.0;
+        let ch = CLIP_H - 8.0;
+        let body = rect(x0 + 1.0, cy, cw - 2.0, ch, b.origin);
+        window.paint_quad(fill(body, p.fill_2).corner_radii(theme::R8));
+        if let Some(img) = &clip.thumbnail {
+            let inset = rect(x0 + 2.0, cy + 1.0, (cw - 4.0).max(1.0), ch - 2.0, b.origin);
+            window.with_content_mask(Some(ContentMask { bounds: inset }), |window| {
+                let tile_w = 96.0f32;
+                let mut tx = x0 + 2.0;
+                let end = x0 + cw - 2.0;
+                while tx < end {
+                    let tw = tile_w.min(end - tx);
+                    if tw > 1.0 {
+                        let target = rect(tx, cy + 1.0, tw, ch - 2.0, b.origin);
+                        let _ = window.paint_image(
+                            target,
+                            target,
+                            Corners::default(),
+                            img.clone(),
+                            0,
+                            false,
+                        );
+                    }
+                    tx += tile_w;
+                }
+                // 下辺の文字を読むための陰。画像そのものはいじらない。
+                window.paint_quad(fill(
+                    rect(x0 + 2.0, cy + ch - 25.0, cw - 4.0, 24.0, b.origin),
+                    linear_gradient(
+                        180.,
+                        linear_color_stop(theme::rgba(0, 0, 0, 0.0), 0.),
+                        linear_color_stop(theme::rgba(0, 0, 0, 0.62), 1.),
+                    ),
+                ));
+                if !clip.selected {
+                    window.paint_quad(fill(
+                        rect(x0 + 2.0, cy + 1.0, cw - 4.0, ch - 2.0, b.origin),
+                        theme::rgba(0, 0, 0, 0.18),
+                    ));
+                }
+            });
+        }
+
+        // timeMap の速度曲線。映像の上で読めるよう、モックと同じく白系で描く。
+        if cw >= 28.0 {
+            let graph_x0 = x0 + 2.0;
+            let graph_w = cw - 4.0;
+            let graph_y = cy + 8.0;
+            let graph_h = 30.0;
+            let mut pb = PathBuilder::stroke(px(if clip.selected { 2.0 } else { 1.25 }));
+            for step_i in 0..=48 {
+                let u = step_i as f64 / 48.0;
+                let local = clip.duration * u;
+                let speed = clip.time_map.speed_at(local).clamp(0.05, 8.0);
+                let norm = ((speed.log2() + 2.0) / 4.0).clamp(0.0, 1.0) as f32;
+                let pt = point(
+                    b.origin.x + px(graph_x0 + graph_w * step_i as f32 / 48.0),
+                    b.origin.y + px(graph_y + graph_h * (1.0 - norm)),
+                );
+                if step_i == 0 {
+                    pb.move_to(pt);
+                } else {
+                    pb.line_to(pt);
+                }
+            }
+            if let Ok(path) = pb.build() {
+                window.paint_path(
+                    path,
+                    theme::rgba(255, 255, 255, if clip.selected { 0.95 } else { 0.42 }),
+                );
+            }
+        }
+
         window.paint_quad(quad(
             body,
             theme::R8,
@@ -272,54 +370,14 @@ pub fn paint_timeline(window: &mut Window, b: Bounds<Pixels>, d: &TimelinePaint,
             if clip.selected {
                 p.accent
             } else {
-                p.glass_line
+                theme::rgba(255, 255, 255, 0.10)
             },
             BorderStyle::Solid,
         ));
-        if let Some(img) = &clip.thumbnail {
-            let tw = 64.0f32.min((cw - 8.0).max(0.0));
-            if tw >= 20.0 {
-                let target = rect(x0 + 4.0, CLIP_Y + 4.0, tw, 32.0, b.origin);
-                let _ = window.paint_image(
-                    target,
-                    target,
-                    Corners::all(theme::R8),
-                    img.clone(),
-                    0,
-                    false,
-                );
-            }
-        }
-        // timeMap の速度曲線をクリップの下辺へ薄く重ねる。
-        if cw >= 28.0 {
-            let graph_x0 = x0 + 4.0;
-            let graph_w = cw - 8.0;
-            let graph_y = CLIP_Y + CLIP_H - 13.0;
-            let graph_h = 9.0;
-            let mut pb = PathBuilder::stroke(px(1.));
-            for step in 0..=16 {
-                let local = clip.duration * step as f64 / 16.0;
-                let speed = clip.time_map.speed_at(local).clamp(0.05, 8.0);
-                let norm = ((speed.log2() + 2.0) / 4.0).clamp(0.0, 1.0) as f32;
-                let pt = point(
-                    b.origin.x + px(graph_x0 + graph_w * step as f32 / 16.0),
-                    b.origin.y + px(graph_y + graph_h * (1.0 - norm)),
-                );
-                if step == 0 {
-                    pb.move_to(pt);
-                } else {
-                    pb.line_to(pt);
-                }
-            }
-            if let Ok(path) = pb.build() {
-                window.paint_path(path, theme::alpha(p.accent, 0.72));
-            }
-        }
-        // 端のつまみ。選択中だけ示す。
         if clip.selected {
-            for x in [x0, x1 - 4.0] {
+            for x in [x0 - 1.0, x0 + cw - 3.0] {
                 window.paint_quad(
-                    fill(rect(x, CLIP_Y, 4.0, CLIP_H, b.origin), p.accent).corner_radii(px(2.)),
+                    fill(rect(x, cy + 20.0, 4.0, 28.0, b.origin), p.accent).corner_radii(px(2.)),
                 );
             }
         }
@@ -328,225 +386,18 @@ pub fn paint_timeline(window: &mut Window, b: Bounds<Pixels>, d: &TimelinePaint,
                 continue;
             }
             let ix = x0 + ((impact.t / clip.duration).clamp(0.0, 1.0) as f32) * cw;
-            let color = if impact.selected { p.trim } else { p.label };
-            window.paint_quad(
-                fill(
-                    rect(ix - 1.0, CLIP_Y + 5.0, 2.0, CLIP_H - 10.0, b.origin),
-                    color,
-                )
-                .corner_radii(px(1.)),
-            );
-            let radius = if impact.selected { 5.0 } else { 4.0 };
-            window.paint_quad(
-                fill(
-                    rect(
-                        ix - radius,
-                        CLIP_Y + 18.0 - radius,
-                        radius * 2.0,
-                        radius * 2.0,
-                        b.origin,
-                    ),
-                    theme::alpha(color, (0.35 + impact.intensity * 0.65) as f32),
-                )
-                .corner_radii(px(radius)),
+            diamond(
+                window,
+                b.origin,
+                ix,
+                layout.analysis_y + layout.analysis_h * 0.5,
+                if impact.selected { 5.0 } else { 4.0 },
+                if impact.selected { p.warn } else { p.kill },
             );
         }
     }
 
-    // 波形。各クリップの参照するソース区間を、そのクリップ幅へ写す。
-    window.paint_quad(fill(
-        rect(0.0, WAVE_Y + WAVE_H / 2.0, w, 1.0, b.origin),
-        p.sep,
-    ));
-    for clip in &d.clips {
-        let Some(peaks) = &clip.peaks else { continue };
-        if clip.source_duration <= 0.0 {
-            continue;
-        }
-        let x0 = x_of(clip.start);
-        let x1 = x_of(clip.start + clip.duration);
-        let cw = x1 - x0;
-        if cw < 2.0 {
-            continue;
-        }
-        let col = 3.0f32;
-        let mut x = x0;
-        while x < x1.min(w) {
-            if x + col < 0.0 {
-                x += col;
-                continue;
-            }
-            let u0 = ((x - x0) / cw).clamp(0.0, 1.0) as f64;
-            let u1 = ((x + col - x0) / cw).clamp(0.0, 1.0) as f64;
-            let st0 = clip.source_start + clip.time_map.map_output_time(u0 * clip.duration);
-            let st1 = clip.source_start + clip.time_map.map_output_time(u1 * clip.duration);
-            if let Some(a) = peaks.peak_range(st0, st1) {
-                let hh = (a * (WAVE_H - 8.0)).max(2.0);
-                window.paint_quad(
-                    fill(
-                        rect(x, WAVE_Y + WAVE_H / 2.0 - hh / 2.0, 2.0, hh, b.origin),
-                        p.wave_in,
-                    )
-                    .corner_radii(px(1.)),
-                );
-            }
-            x += col;
-        }
-    }
-
-    let audio_lane = rect(0.0, AUDIO_Y, w, AUDIO_H, b.origin);
-    window.paint_quad(fill(audio_lane, theme::alpha(p.fill, 0.65)).corner_radii(theme::R8));
-    window.paint_quad(fill(
-        rect(0.0, AUDIO_Y + AUDIO_H / 2.0, w, 1.0, b.origin),
-        p.sep,
-    ));
-    for track in &d.audio_tracks {
-        let x0 = x_of(track.start);
-        let x1 = x_of(track.start + track.duration);
-        let tw = (x1 - x0).max(4.0);
-        let body = rect(x0, AUDIO_Y + 4.0, tw, AUDIO_H - 8.0, b.origin);
-        window.paint_quad(
-            fill(body, if track.selected { p.fill_3 } else { p.fill_2 }).corner_radii(theme::R8),
-        );
-        window.paint_quad(quad(
-            body,
-            theme::R8,
-            theme::alpha(p.trim, 0.0),
-            px(if track.selected { 2.0 } else { 1.0 }),
-            if track.selected { p.trim } else { p.sep },
-            BorderStyle::Solid,
-        ));
-        if let Some(peaks) = &track.peaks
-            && track.source_duration > 0.0
-            && tw > 2.0
-        {
-            let col = 3.0f32;
-            let mut x = x0;
-            while x < x1.min(w) {
-                if x + col < 0.0 {
-                    x += col;
-                    continue;
-                }
-                let u0 = ((x - x0) / tw).clamp(0.0, 1.0) as f64;
-                let u1 = ((x + col - x0) / tw).clamp(0.0, 1.0) as f64;
-                let st0 = track.source_start + u0 * track.duration;
-                let st1 = track.source_start + u1 * track.duration;
-                if let Some(a) = peaks.peak_range(st0, st1) {
-                    let hh = (a * (AUDIO_H - 14.0)).max(2.0);
-                    window.paint_quad(
-                        fill(
-                            rect(x, AUDIO_Y + AUDIO_H / 2.0 - hh / 2.0, 2.0, hh, b.origin),
-                            p.wave,
-                        )
-                        .corner_radii(px(1.)),
-                    );
-                }
-                x += col;
-            }
-        }
-        for (start, duration, gain) in &track.ducking {
-            let dx0 = x_of(*start).max(x0);
-            let dx1 = x_of(*start + *duration).min(x1);
-            if dx1 > dx0 {
-                window.paint_quad(fill(
-                    rect(dx0, AUDIO_Y + 4.0, dx1 - dx0, AUDIO_H - 8.0, b.origin),
-                    theme::alpha(p.trim, (0.08 + (1.0 - gain) * 0.16) as f32),
-                ));
-            }
-        }
-    }
-
-    let marker = rect(0.0, marker_y, w, marker_h, b.origin);
-    window.paint_quad(fill(marker, p.fill).corner_radii(theme::R8));
-    window.paint_quad(quad(
-        marker,
-        theme::R8,
-        theme::alpha(p.sep, 0.0),
-        px(1.),
-        p.sep,
-        BorderStyle::Solid,
-    ));
-    for onset in &d.onset_candidates {
-        let x = x_of(*onset);
-        if x >= 0.0 && x <= w {
-            window.paint_quad(fill(
-                rect(x, marker_y + marker_h - 9.0, 1.0, 7.0, b.origin),
-                theme::alpha(p.label_3, 0.65),
-            ));
-        }
-    }
-    for marker in &d.markers {
-        let x = x_of(marker.time);
-        if x < -8.0 || x > w + 8.0 {
-            continue;
-        }
-        let color = match marker.deviation_level {
-            Some(MarkerDeviationLevel::Green) => p.green,
-            Some(MarkerDeviationLevel::Yellow) => p.trim,
-            Some(MarkerDeviationLevel::Red) => p.red,
-            None => p.label_2,
-        };
-        let height = match marker.kind {
-            MarkerKind::Downbeat => 24.0,
-            MarkerKind::Snare => 18.0,
-            MarkerKind::BassDrop => 21.0,
-            MarkerKind::Manual => 14.0,
-        };
-        let height = if marker_h > MARKER_H {
-            height + 20.0
-        } else {
-            height
-        };
-        let width = if marker.selected { 3.0 } else { 2.0 };
-        if marker.nearest {
-            window.paint_quad(
-                fill(rect(x - 5.0, marker_y + 2.0, 10.0, 5.0, b.origin), p.trim)
-                    .corner_radii(px(2.)),
-            );
-        }
-        window.paint_quad(
-            fill(
-                rect(
-                    x - width / 2.0,
-                    marker_y + marker_h - height - 2.0,
-                    width,
-                    height,
-                    b.origin,
-                ),
-                color,
-            )
-            .corner_radii(px(1.)),
-        );
-        if marker.kind == MarkerKind::BassDrop {
-            window.paint_quad(fill(
-                rect(x + 3.0, marker_y + 6.0, 2.0, height - 4.0, b.origin),
-                theme::alpha(color, 0.65),
-            ));
-        }
-        if marker.selected {
-            window.paint_quad(quad(
-                rect(x - 5.0, marker_y + 1.0, 10.0, 10.0, b.origin),
-                px(5.),
-                theme::alpha(p.trim, 0.0),
-                px(1.5),
-                p.trim,
-                BorderStyle::Solid,
-            ));
-        }
-    }
-
-    // 映像解析層（キル候補とシーンチェンジ）。キルは赤、自分のキルは Frost の黄色、
-    // シーンチェンジは弱い文字色に分ける。
-    let analysis = rect(0.0, analysis_y, w, analysis_h, b.origin);
-    window.paint_quad(fill(analysis, theme::alpha(p.fill, 0.78)).corner_radii(theme::R8));
-    window.paint_quad(quad(
-        analysis,
-        theme::R8,
-        theme::alpha(p.sep, 0.0),
-        px(1.),
-        p.sep,
-        BorderStyle::Solid,
-    ));
+    // キル / シーン。キルはひし形、シーンの切り替わりは細い棒。
     for point in &d.analysis_points {
         if !matches!(
             point.kind,
@@ -555,106 +406,180 @@ pub fn paint_timeline(window: &mut Window, b: Bounds<Pixels>, d: &TimelinePaint,
             continue;
         }
         let x = x_of(point.time);
-        if x < -8.0 || x > w + 8.0 {
+        if x < -10.0 || x > w + 10.0 {
             continue;
         }
-        let (color, width, height) = match point.kind {
-            AnalysisPointKind::OwnKill => (p.trim, 3.0, 23.0),
-            AnalysisPointKind::Kill => (p.red, 2.0, 19.0),
-            AnalysisPointKind::Scene => (p.label_2, 1.0, 13.0),
-            _ => unreachable!(),
-        };
+        match point.kind {
+            AnalysisPointKind::Kill | AnalysisPointKind::OwnKill => {
+                let y = layout.analysis_y + layout.analysis_h * 0.5;
+                window.paint_quad(
+                    fill(rect(x - 9.0, y - 9.0, 18.0, 18.0, b.origin), p.kill_soft)
+                        .corner_radii(px(9.)),
+                );
+                diamond(
+                    window,
+                    b.origin,
+                    x,
+                    y,
+                    if point.selected { 5.5 } else { 4.5 },
+                    if point.kind == AnalysisPointKind::OwnKill {
+                        p.kill
+                    } else {
+                        theme::alpha(p.kill, 0.72)
+                    },
+                );
+            }
+            AnalysisPointKind::Scene => {
+                window.paint_quad(
+                    fill(
+                        rect(x - 1.0, layout.analysis_y + 8.0, 2.0, 12.0, b.origin),
+                        p.label_3,
+                    )
+                    .corner_radii(px(1.)),
+                );
+            }
+            _ => {}
+        }
+    }
+
+    // ビート。小節頭を長くし、確定マーカーはずれの色を優先する。
+    for point in &d.analysis_points {
+        if !matches!(
+            point.kind,
+            AnalysisPointKind::Beat | AnalysisPointKind::Downbeat
+        ) {
+            continue;
+        }
+        let x = x_of(point.time);
+        if x < -6.0 || x > w + 6.0 {
+            continue;
+        }
+        let bar = point.kind == AnalysisPointKind::Downbeat;
         window.paint_quad(
             fill(
                 rect(
-                    x - width / 2.0,
-                    analysis_y + analysis_h - height - 2.0,
-                    width,
-                    height,
+                    x - 0.75,
+                    layout.beat_y + if bar { 6.0 } else { 10.0 },
+                    1.5,
+                    if bar { 16.0 } else { 8.0 },
+                    b.origin,
+                ),
+                if bar { p.beat_bar } else { p.beat },
+            )
+            .corner_radii(px(0.75)),
+        );
+    }
+    for marker in &d.markers {
+        let x = x_of(marker.time);
+        if x < -6.0 || x > w + 6.0 {
+            continue;
+        }
+        let color = match marker.deviation_level {
+            Some(MarkerDeviationLevel::Green) => p.ok,
+            Some(MarkerDeviationLevel::Yellow) => p.warn,
+            Some(MarkerDeviationLevel::Red) => p.kill,
+            None => p.beat_bar,
+        };
+        let bar = marker.kind == MarkerKind::Downbeat;
+        window.paint_quad(
+            fill(
+                rect(
+                    x - if marker.selected { 1.5 } else { 0.75 },
+                    layout.beat_y + if bar { 5.0 } else { 10.0 },
+                    if marker.selected { 3.0 } else { 1.5 },
+                    if bar { 18.0 } else { 8.0 },
                     b.origin,
                 ),
                 color,
             )
-            .corner_radii(px(1.)),
+            .corner_radii(px(0.75)),
         );
-        if point.selected {
+    }
+
+    // BGM。波形の再生済み部分だけを濃くする。
+    window.paint_quad(fill(
+        rect(lane_w, BGM_Y + BGM_H / 2.0, graph_w, 1.0, b.origin),
+        theme::alpha(p.sep, 0.65),
+    ));
+    for track in &d.audio_tracks {
+        let x0 = x_of(track.start);
+        let x1 = x_of(track.start + track.duration);
+        let tw = x1 - x0;
+        if tw < 2.0 {
+            continue;
+        }
+        let col = 3.0f32;
+        let mut x = x0.max(0.0);
+        while x < x1.min(w) {
+            let u0 = ((x - x0) / tw).clamp(0.0, 1.0) as f64;
+            let u1 = ((x + col - x0) / tw).clamp(0.0, 1.0) as f64;
+            let st0 = track.source_start + u0 * track.duration;
+            let st1 = track.source_start + u1 * track.duration;
+            let amp = track
+                .peaks
+                .as_ref()
+                .and_then(|peaks| peaks.peak_range(st0, st1))
+                .unwrap_or(0.08);
+            let hh = (amp * (BGM_H - 10.0)).max(1.5);
+            let output_t = track.start + u0 * track.duration;
+            window.paint_quad(
+                fill(
+                    rect(x, BGM_Y + BGM_H / 2.0 - hh / 2.0, 2.0, hh, b.origin),
+                    if output_t <= d.playhead {
+                        p.wave_on
+                    } else {
+                        p.wave
+                    },
+                )
+                .corner_radii(px(1.)),
+            );
+            x += col;
+        }
+        if track.selected {
             window.paint_quad(quad(
-                rect(x - 5.0, analysis_y + 2.0, 10.0, 10.0, b.origin),
-                px(5.),
+                rect(x0, BGM_Y + 3.0, tw, BGM_H - 6.0, b.origin),
+                theme::R8,
                 theme::alpha(p.trim, 0.0),
                 px(1.5),
-                p.trim,
+                p.accent,
                 BorderStyle::Solid,
             ));
         }
     }
 
-    // 音楽解析層（オンセットとビート）。確定マーカーとは別に、解析の生の拍を薄く残す。
-    let beats = rect(0.0, beat_y, w, beat_h, b.origin);
-    window.paint_quad(fill(beats, theme::alpha(p.fill, 0.78)).corner_radii(theme::R8));
-    window.paint_quad(quad(
-        beats,
-        theme::R8,
-        theme::alpha(p.sep, 0.0),
-        px(1.),
-        p.sep,
-        BorderStyle::Solid,
-    ));
-    for point in &d.analysis_points {
-        if !matches!(
-            point.kind,
-            AnalysisPointKind::Beat | AnalysisPointKind::Downbeat | AnalysisPointKind::Onset
-        ) {
-            continue;
-        }
-        let x = x_of(point.time);
-        if x < -8.0 || x > w + 8.0 {
-            continue;
-        }
-        let (color, width, height) = match point.kind {
-            AnalysisPointKind::Downbeat => (p.green, 2.0, 23.0),
-            AnalysisPointKind::Beat => (theme::alpha(p.green, 0.78), 1.5, 17.0),
-            AnalysisPointKind::Onset => (theme::alpha(p.label_3, 0.65), 1.0, 8.0),
-            _ => unreachable!(),
-        };
+    // 表示範囲のスクロールバー。
+    let sb = rect(lane_w, SCROLL_Y + 4.0, graph_w, 6.0, b.origin);
+    window.paint_quad(fill(sb, p.fill).corner_radii(px(3.)));
+    let dur = d.duration.max(0.001);
+    if d.view_len < dur - 1e-6 {
+        let sx = lane_w + ((d.view_start / dur) as f32) * graph_w;
+        let sw = (((d.view_len / dur) as f32) * graph_w).max(24.0);
         window.paint_quad(
-            fill(
-                rect(
-                    x - width / 2.0,
-                    beat_y + beat_h - height - 2.0,
-                    width,
-                    height,
-                    b.origin,
-                ),
-                color,
-            )
-            .corner_radii(px(1.)),
+            fill(rect(sx, SCROLL_Y + 4.0, sw, 6.0, b.origin), p.fill_3).corner_radii(px(3.)),
         );
     }
 
-    // スクロールバー。
-    let sb = rect(0.0, scroll_y, w, 8.0, b.origin);
-    window.paint_quad(fill(sb, p.fill).corner_radii(px(4.)));
-    let dur = d.duration.max(0.001);
-    if d.view_len < dur - 1e-6 {
-        let sx = ((d.view_start / dur) as f32) * w;
-        let sw = (((d.view_len / dur) as f32) * w).max(24.0);
-        window
-            .paint_quad(fill(rect(sx, scroll_y, sw, 8.0, b.origin), p.fill_3).corner_radii(px(4.)));
-    }
-
-    // 再生位置（線 2px、頭 12px）。
+    // 再生位置。時刻の pill だけ描き、数字は要素側で中央に載せる。
     let xp = x_of(d.playhead);
     if xp >= -8.0 && xp <= w + 8.0 {
         window.paint_quad(
-            fill(rect(xp - 1.0, 8.0, 2.0, scroll_y - 8.0, b.origin), p.label).corner_radii(px(1.)),
+            fill(
+                rect(
+                    xp - 1.0,
+                    RULER_H - 4.0,
+                    2.0,
+                    LANES_END - RULER_H + 4.0,
+                    b.origin,
+                ),
+                p.accent,
+            )
+            .corner_radii(px(1.)),
         );
-        window.paint_quad(
-            fill(rect(xp - 6.0, 4.0, 12.0, 12.0, b.origin), p.label).corner_radii(px(6.)),
-        );
+        let lx = (xp - 32.0).clamp(lane_w, (w - 64.0).max(lane_w));
+        window
+            .paint_quad(fill(rect(lx, 0.0, 64.0, 20.0, b.origin), p.accent).corner_radii(px(10.)));
     }
 }
-
 pub fn speed_to_y(speed: f64, height: f32) -> f32 {
     let min = SPEED_MIN.log2();
     let max = SPEED_MAX.log2();

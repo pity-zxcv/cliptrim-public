@@ -839,13 +839,14 @@ fn batch_beat_alignment_uses_one_undo_and_lands_on_zero_ms() {
 }
 
 #[test]
-fn expanded_marker_lane_layout_moves_lower_lanes_down() {
-    let compact = hl_app::ui::timeline_layout(false);
-    let expanded = hl_app::ui::timeline_layout(true);
-    assert!(expanded.marker_h > compact.marker_h);
-    assert!(expanded.analysis_y > compact.analysis_y);
-    assert!(expanded.scroll_y > compact.scroll_y);
-    assert!(expanded.timeline_h > compact.timeline_h);
+fn frost_timeline_layout_uses_the_mock_lane_positions() {
+    let layout = hl_app::ui::timeline_layout(false);
+    assert_eq!(layout.analysis_y, 100.0);
+    assert_eq!(layout.analysis_h, 28.0);
+    assert_eq!(layout.marker_y, 128.0);
+    assert_eq!(layout.marker_h, 28.0);
+    assert_eq!(layout.scroll_y, 196.0);
+    assert_eq!(layout.timeline_h, 248.0);
 }
 
 #[test]

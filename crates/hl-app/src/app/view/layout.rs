@@ -42,6 +42,43 @@ impl HlAppView {
         el
     }
 
+    pub(in crate::app) fn ghost_button(
+        &self,
+        id: &'static str,
+        label: impl Into<SharedString>,
+        enabled: bool,
+        cx: &mut Context<Self>,
+        on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> Stateful<Div> {
+        let p = self.pal;
+        let label = label.into();
+        let mut el = div()
+            .id(id)
+            .role(Role::Button)
+            .accessibility_id(format!("hl.{id}"))
+            .aria_label(label.clone())
+            .h(px(28.))
+            .px(px(12.))
+            .rounded(theme::R16)
+            .flex()
+            .items_center()
+            .justify_center()
+            .flex_shrink_0()
+            .text_size(theme::T12)
+            .text_color(p.label_2)
+            .child(label);
+        if enabled {
+            el = el
+                .focusable()
+                .tab_stop(true)
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)));
+        } else {
+            el = el.opacity(0.4);
+        }
+        el
+    }
+
     pub(in crate::app) fn choice_button(
         &self,
         id: impl Into<ElementId>,
@@ -394,14 +431,14 @@ impl HlAppView {
         );
         let dark_active = self.pal.dark;
         let theme_dark =
-            self.choice_button("theme-dark", "月", dark_active, true, cx, |this, _, cx| {
+            self.choice_button("theme-dark", "☾", dark_active, true, cx, |this, _, cx| {
                 this.pal = Palette::dark();
                 crate::ui_prefs::set_theme_dark(Some(true));
                 cx.notify();
             });
         let theme_light = self.choice_button(
             "theme-light",
-            "日",
+            "☀",
             !dark_active,
             true,
             cx,
@@ -504,13 +541,13 @@ impl HlAppView {
                 .into_any_element()
             }))
             .child(
-                self.button("new", "新規", false, true, cx, |this, window, cx| {
+                self.ghost_button("new", "新規", true, cx, |this, window, cx| {
                     this.confirm_unsaved_then(PendingProjectAction::New, window, cx);
                     cx.notify();
                 }),
             )
             .child(
-                self.button("open", "開く", false, true, cx, |this, window, cx| {
+                self.ghost_button("open", "開く", true, cx, |this, window, cx| {
                     this.confirm_unsaved_then(PendingProjectAction::Open, window, cx)
                 }),
             )
@@ -593,9 +630,10 @@ impl HlAppView {
                 );
                 let name = meta
                     .path
-                    .file_name()
+                    .file_stem()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| meta.path.display().to_string());
+                let name = name.strip_prefix("Replay ").unwrap_or(&name).to_string();
                 let source_stable_id = self
                     .source_index_for_path(&meta.path.to_string_lossy())
                     .and_then(|source_index| self.model.source_id(source_index))
@@ -634,6 +672,7 @@ impl HlAppView {
                     }))
                     .child(
                         div()
+                            .relative()
                             .h(px(52.))
                             .w_full()
                             .rounded(theme::R8)
@@ -658,7 +697,23 @@ impl HlAppView {
                                     .text_color(if selected { p.inv_fg } else { p.label_3 })
                                     .child("読込中")
                                     .into_any_element()
-                            })),
+                            }))
+                            .child(
+                                div()
+                                    .absolute()
+                                    .right(px(4.))
+                                    .bottom(px(4.))
+                                    .px(px(4.))
+                                    .h(px(16.))
+                                    .rounded(px(4.))
+                                    .bg(theme::rgba(0, 0, 0, 0.56))
+                                    .flex()
+                                    .items_center()
+                                    .font_family(theme::MONO)
+                                    .text_size(theme::T12)
+                                    .text_color(theme::hex(0xffffff))
+                                    .child(format_time(meta.duration_seconds, false)),
+                            ),
                     )
                     .child(
                         div()
@@ -791,28 +846,47 @@ impl HlAppView {
                         .min_h_0()
                         .children(rows),
                 )
-                .child(div().px(px(12.)).pb(px(8.)).child(self.button(
-                    "scan-more",
-                    format!("さらに読む・{} 件", self.scan_pending.len()),
-                    false,
-                    !self.scanning && !self.scan_pending.is_empty(),
-                    cx,
-                    |this, _, cx| {
-                        this.load_more_scanned_media();
-                        cx.notify();
-                    },
-                )))
-                .child(div().p(px(12.)).child(self.button(
-                    "add-clip",
-                    "タイムラインに追加",
-                    true,
-                    self.selected_bin.is_some(),
-                    cx,
-                    |this, _, cx| {
-                        this.add_selected_clip();
-                        cx.notify();
-                    },
-                )))
+                .children((!self.scanning && !self.scan_pending.is_empty()).then(|| {
+                    div().px(px(12.)).pb(px(8.)).child(self.button(
+                        "scan-more",
+                        format!("さらに読む・{} 件", self.scan_pending.len()),
+                        false,
+                        true,
+                        cx,
+                        |this, _, cx| {
+                            this.load_more_scanned_media();
+                            cx.notify();
+                        },
+                    ))
+                }))
+                .children(self.selected_bin.is_some().then(|| {
+                    div().px(px(12.)).pb(px(4.)).child(self.button(
+                        "add-clip",
+                        "タイムラインに追加",
+                        true,
+                        true,
+                        cx,
+                        |this, _, cx| {
+                            this.add_selected_clip();
+                            cx.notify();
+                        },
+                    ))
+                }))
+                .child(
+                    div().p(px(12.)).child(
+                        div()
+                            .h(px(56.))
+                            .rounded(theme::R16)
+                            .border_1()
+                            .border_color(p.sep)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(theme::T12)
+                            .text_color(p.label_3)
+                            .child("録画をここにドロップ"),
+                    ),
+                )
                 .into_any_element(),
         )
     }
@@ -860,9 +934,9 @@ impl HlAppView {
         } else if let Some(e) = &self.preview_error {
             format!("合成プレビュー: {e}")
         } else if !self.preview_queue.has_pending() {
-            "停止フレームは hl-render の合成です".to_string()
+            "".to_string()
         } else {
-            "合成プレビューを作っています".to_string()
+            "プレビューを作っています".to_string()
         };
         let time = format_time(self.model.playhead(), true);
         let total = format_time(self.model.timeline_duration(), true);
@@ -902,10 +976,9 @@ impl HlAppView {
             .accessibility_id("hl.preview-video")
             .aria_label("プレビュー")
             .relative()
-            .flex_1()
-            .min_h_0()
-            .m(px(12.))
-            .rounded(theme::R16)
+            .w_full()
+            .aspect_ratio(16.0 / 9.0)
+            .rounded(theme::R12)
             .overflow_hidden()
             .bg(p.video_bg)
             .child(
@@ -1007,7 +1080,7 @@ impl HlAppView {
                 div()
                     .absolute()
                     .left(px(12.))
-                    .top(px(12.))
+                    .bottom(px(12.))
                     .px(px(8.))
                     .h(px(24.))
                     .rounded(theme::R8)
@@ -1019,28 +1092,43 @@ impl HlAppView {
                     .text_color(p.label)
                     .child(label)
                     .into_any_element()
-            }))
-            .child(
-                div()
-                    .absolute()
-                    .left(px(12.))
-                    .bottom(px(12.))
-                    .px(px(8.))
-                    .h(px(24.))
-                    .rounded(theme::R8)
-                    .bg(theme::alpha(p.glass_2, 0.85))
-                    .flex()
-                    .items_center()
-                    .font_family(theme::MONO)
-                    .text_size(theme::T12)
-                    .text_color(p.label)
-                    .child(format!("{time} / {total}")),
-            );
+            }));
         let play_label = if self.playing { "停止" } else { "再生" };
+        let play_glyph = if self.playing { "⏸" } else { "▶" };
+        let play_button = div()
+            .id("play")
+            .role(Role::Button)
+            .accessibility_id("hl.play")
+            .aria_label(play_label)
+            .w(px(40.))
+            .h(px(40.))
+            .rounded(px(20.))
+            .bg(p.inv)
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(theme::T16)
+            .font_weight(theme::W500)
+            .text_color(p.inv_fg)
+            .cursor_pointer()
+            .child(play_glyph)
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.toggle_play();
+                cx.notify();
+            }));
         self.panel(
             v_flex()
                 .size_full()
-                .child(video.into_any_element())
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .px(px(12.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(video.into_any_element()),
+                )
                 .child(
                     div()
                         .id("preview-scrub")
@@ -1081,17 +1169,23 @@ impl HlAppView {
                         .pb(px(12.))
                         .gap(px(8.))
                         .items_center()
-                        .child(self.button(
-                            "play",
-                            play_label,
-                            false,
-                            !self.model.video_clips().is_empty(),
-                            cx,
-                            |this, _, cx| {
-                                this.toggle_play();
-                                cx.notify();
-                            },
-                        ))
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .items_center()
+                                .font_family(theme::MONO)
+                                .text_size(theme::T16)
+                                .font_weight(theme::W500)
+                                .child(format!("{time} "))
+                                .child(
+                                    div()
+                                        .text_size(theme::T12)
+                                        .font_weight(theme::W400)
+                                        .text_color(p.label_3)
+                                        .child(format!("/ {total}")),
+                                ),
+                        )
+                        .child(play_button)
                         .child(
                             div()
                                 .text_size(theme::T12)
@@ -1147,7 +1241,7 @@ impl HlAppView {
             match self.model.effective_fps_at(clip, local) {
                 Some(fps) => {
                     let warn = self.model.low_fps_at(clip, local);
-                    format!("実効 {:.1} fps{}", fps, if warn { "・低い" } else { "" })
+                    format!("{:.0} fps{}", fps, if warn { "・低" } else { "" })
                 }
                 None => "実効 fps なし".into(),
             }

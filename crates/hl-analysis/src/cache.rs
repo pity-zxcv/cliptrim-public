@@ -84,6 +84,17 @@ pub fn cache_file_path(cache_dir: &Path, key: &str) -> PathBuf {
     cache_dir.join(format!("analysis-{key}.json"))
 }
 
+/// EditList の analysisRef が指す cache ファイルをそのまま読む。
+/// key 検証は呼び出し側が素材実体を持たない参照解決で使うため行わない。
+pub fn read_analysis_cache_file(path: &Path) -> Option<(AnalysisDocument, crate::KillReviewStore)> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let envelope: CacheEnvelope = serde_json::from_str(&text).ok()?;
+    if envelope.cache_version != CACHE_VERSION {
+        return None;
+    }
+    Some((envelope.document, crate::load_kill_review(path)))
+}
+
 fn read_cache(path: &Path, key: &str) -> Option<AnalysisDocument> {
     let text = std::fs::read_to_string(path).ok()?;
     let envelope: CacheEnvelope = serde_json::from_str(&text).ok()?;
