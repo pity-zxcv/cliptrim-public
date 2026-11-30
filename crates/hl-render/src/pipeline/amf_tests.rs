@@ -309,6 +309,9 @@ fn harness(behavior: MockBehavior, writer_fails: bool, queue_depth: usize) -> Ha
         writer,
         path.clone(),
         AmfEncoderSettings {
+            codec: crate::amf::AmfCodec::H264,
+            bit_depth: 8,
+            transfer: hl_editlist::OutputTransfer::Sdr,
             width: 2,
             height: 2,
             fps_num: 60,

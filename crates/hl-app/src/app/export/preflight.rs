@@ -182,10 +182,9 @@ pub(in crate::app) fn build_export_preflight_multi(
     items.push(output_item);
 
     let settings = model.output_settings();
-    let amf_shape = settings.codec == Codec::H264
-        && settings.bit_depth == 8
-        && settings.transfer == OutputTransfer::Sdr
-        && settings.encoder == EncoderKind::Hardware;
+    let amf_shape = settings.encoder == EncoderKind::Hardware
+        && (settings.codec != Codec::H264
+            || (settings.bit_depth == 8 && settings.transfer == OutputTransfer::Sdr));
     let amf_runtime = amf_runtime_available_cached();
     let (amf_text, severity) = if !amf_shape {
         (

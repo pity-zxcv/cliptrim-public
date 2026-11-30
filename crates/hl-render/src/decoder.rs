@@ -27,6 +27,7 @@ impl Decoder {
         let media_foundation = MediaFoundationLease::acquire()?;
         unsafe {
             let subtype = match codec {
+                CodecConfig::Av1 { .. } => MFVideoFormat_AV1,
                 CodecConfig::Hevc { .. } => MFVideoFormat_HEVC,
                 CodecConfig::H264 { .. } => MFVideoFormat_H264,
             };

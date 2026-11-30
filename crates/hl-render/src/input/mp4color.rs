@@ -7,7 +7,7 @@ use hl_editlist::OutputTransfer;
 
 const COLR_BOX_SIZE: u64 = 19;
 const NCLX_BT709_LIMITED: [u8; 11] = [b'n', b'c', b'l', b'x', 0, 1, 0, 1, 0, 1, 0];
-const VIDEO_SAMPLE_ENTRIES: [[u8; 4]; 3] = [*b"avc1", *b"hev1", *b"hvc1"];
+const VIDEO_SAMPLE_ENTRIES: [[u8; 4]; 4] = [*b"avc1", *b"hev1", *b"hvc1", *b"av01"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ColorTagReport {

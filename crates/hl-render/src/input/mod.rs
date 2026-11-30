@@ -33,6 +33,12 @@ impl InputColorimetry {
 
 #[derive(Clone, Debug)]
 pub enum CodecConfig {
+    Av1 {
+        width: u32,
+        height: u32,
+        profile: String,
+        bit_depth: u8,
+    },
     Hevc {
         parameter_sets: Vec<u8>,
         length_size: usize,
@@ -50,6 +56,7 @@ pub enum CodecConfig {
 impl CodecConfig {
     pub fn name(&self) -> &'static str {
         match self {
+            Self::Av1 { .. } => "av1",
             Self::Hevc { .. } => "hevc",
             Self::H264 { .. } => "h264",
         }
@@ -57,25 +64,31 @@ impl CodecConfig {
 
     pub fn parameter_sets(&self) -> &[u8] {
         match self {
+            Self::Av1 { .. } => &[],
             Self::Hevc { parameter_sets, .. } | Self::H264 { parameter_sets, .. } => parameter_sets,
         }
     }
 
     pub fn length_size(&self) -> usize {
         match self {
+            Self::Av1 { .. } => 0,
             Self::Hevc { length_size, .. } | Self::H264 { length_size, .. } => *length_size,
         }
     }
 
     pub fn profile(&self) -> &str {
         match self {
-            Self::Hevc { profile, .. } | Self::H264 { profile, .. } => profile,
+            Self::Av1 { profile, .. } | Self::Hevc { profile, .. } | Self::H264 { profile, .. } => {
+                profile
+            }
         }
     }
 
     pub fn bit_depth(&self) -> u8 {
         match self {
-            Self::Hevc { bit_depth, .. } | Self::H264 { bit_depth, .. } => *bit_depth,
+            Self::Av1 { bit_depth, .. }
+            | Self::Hevc { bit_depth, .. }
+            | Self::H264 { bit_depth, .. } => *bit_depth,
         }
     }
 }
@@ -338,7 +351,11 @@ impl VideoInput {
         if sample.is_key {
             out.extend_from_slice(self.codec.parameter_sets());
         }
-        length_prefixed_to_annexb(read_buffer, self.codec.length_size(), out)?;
+        if matches!(&self.codec, CodecConfig::Av1 { .. }) {
+            out.extend_from_slice(read_buffer);
+        } else {
+            length_prefixed_to_annexb(read_buffer, self.codec.length_size(), out)?;
+        }
         Ok((sample.pts, i64::from(sample.duration)))
     }
 
@@ -451,8 +468,29 @@ fn parse_codec(entry: &SampleEntry) -> Result<CodecConfig> {
         SampleEntry::Hev1(b) => parse_hevc(&b.hvcc_box),
         SampleEntry::Hvc1(b) => parse_hevc(&b.hvcc_box),
         SampleEntry::Avc1(b) => parse_h264(&b.avcc_box),
+        SampleEntry::Av01(b) => parse_av1(b),
         other => bail!("unsupported video sample entry: {other:?}"),
     }
+}
+
+fn parse_av1(av01: &shiguredo_mp4::boxes::Av01Box) -> Result<CodecConfig> {
+    let bit_depth = if av01.av1c_box.high_bitdepth.get() == 0 {
+        8
+    } else if av01.av1c_box.twelve_bit.get() != 0 {
+        12
+    } else {
+        10
+    };
+    Ok(CodecConfig::Av1 {
+        width: u32::from(av01.visual.width),
+        height: u32::from(av01.visual.height),
+        profile: format!(
+            "profile {} level {}",
+            av01.av1c_box.seq_profile.get(),
+            av01.av1c_box.seq_level_idx_0.get()
+        ),
+        bit_depth,
+    })
 }
 
 fn parse_hevc(hvcc: &shiguredo_mp4::boxes::HvccBox) -> Result<CodecConfig> {
@@ -506,6 +544,7 @@ fn parse_h264(avcc: &shiguredo_mp4::boxes::AvccBox) -> Result<CodecConfig> {
 
 fn codec_dimensions(codec: &CodecConfig) -> Result<(u32, u32)> {
     match codec {
+        CodecConfig::Av1 { width, height, .. } => Ok((*width, *height)),
         CodecConfig::Hevc { parameter_sets, .. } => {
             let sps = find_start_code_nal(parameter_sets, 33, true)
                 .ok_or_else(|| anyhow!("HEVC parameter sets have no SPS"))?;

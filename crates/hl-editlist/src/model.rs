@@ -123,6 +123,8 @@ pub enum Codec {
     H264,
     #[serde(rename = "hevc")]
     Hevc,
+    #[serde(rename = "av1")]
+    Av1,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

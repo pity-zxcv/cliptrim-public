@@ -721,6 +721,7 @@ pub(crate) fn probe_output_profile(gpu: &Gpu, edit: &EditList, work_dir: &Path) 
             codec: match output.codec {
                 hl_editlist::Codec::H264 => "h264",
                 hl_editlist::Codec::Hevc => "hevc",
+                hl_editlist::Codec::Av1 => "av1",
             }
             .into(),
             width: output.width,
@@ -755,6 +756,7 @@ fn probe_reencode_parameters(
             codec: match output.codec {
                 hl_editlist::Codec::H264 => "h264",
                 hl_editlist::Codec::Hevc => "hevc",
+                hl_editlist::Codec::Av1 => "av1",
             }
             .into(),
             width: output.width,

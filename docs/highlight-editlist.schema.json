@@ -168,7 +168,8 @@
       "type": "string",
       "enum": [
         "h264",
-        "hevc"
+        "hevc",
+        "av1"
       ]
     },
     "EncoderKind": {

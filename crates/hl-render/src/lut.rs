@@ -113,55 +113,61 @@ impl CubeLut {
         text
     }
 
-    /// CPU trilinear sample used by tests and validation. GPU rendering uses
-    /// the same red-fastest layout in a Texture3D with hardware trilinear filtering.
+    /// CPU tetrahedral sample used by tests and validation. GPU rendering uses
+    /// the same red-fastest Texture3D layout and evaluates the same simplex in
+    /// the blend shader rather than hardware trilinear interpolation.
     pub fn sample(&self, color: [f32; 3]) -> [f32; 3] {
         let max_index = self.size - 1;
-        let mut coords = [[0.0f32; 2]; 3];
-        let mut fracs = [0.0f32; 3];
+        let mut base = [0usize; 3];
+        let mut frac = [0.0f32; 3];
         for axis in 0..3 {
             let scaled = color[axis].clamp(0.0, 1.0) * max_index as f32;
-            let lo = scaled.floor().min((max_index - 1) as f32).max(0.0) as usize;
-            let hi = (lo + 1).min(max_index);
-            coords[axis] = [lo as f32, hi as f32];
-            fracs[axis] = if hi == lo { 0.0 } else { scaled - lo as f32 };
+            let lo = scaled.floor().clamp(0.0, (max_index - 1) as f32) as usize;
+            base[axis] = lo;
+            frac[axis] = scaled - lo as f32;
         }
-        let lo = [
-            coords[0][0] as usize,
-            coords[1][0] as usize,
-            coords[2][0] as usize,
-        ];
-        let hi = [
-            coords[0][1] as usize,
-            coords[1][1] as usize,
-            coords[2][1] as usize,
-        ];
+        let at = |r: usize, g: usize, b: usize, channel: usize| {
+            self.colors[(base[0] + r) + self.size * ((base[1] + g) + self.size * (base[2] + b))]
+                [channel]
+        };
         let mut out = [0.0f32; 3];
         for (channel, output) in out.iter_mut().enumerate() {
-            let mut value = 0.0;
-            for z in 0..2 {
-                for y in 0..2 {
-                    for x in 0..2 {
-                        let index = [x, y, z];
-                        let r = if index[0] == 0 { lo[0] } else { hi[0] };
-                        let g = if index[1] == 0 { lo[1] } else { hi[1] };
-                        let b = if index[2] == 0 { lo[2] } else { hi[2] };
-                        let weight = [x, y, z]
-                            .iter()
-                            .enumerate()
-                            .map(|(axis, side)| {
-                                if *side == 0 {
-                                    1.0 - fracs[axis]
-                                } else {
-                                    fracs[axis]
-                                }
-                            })
-                            .product::<f32>();
-                        value += weight * self.colors[r + self.size * (g + self.size * b)][channel];
-                    }
+            let c000 = at(0, 0, 0, channel);
+            let c111 = at(1, 1, 1, channel);
+            let [fr, fg, fb] = frac;
+            *output = if fr >= fg {
+                if fg >= fb {
+                    c000 * (1.0 - fr)
+                        + at(1, 0, 0, channel) * (fr - fg)
+                        + at(1, 1, 0, channel) * (fg - fb)
+                        + c111 * fb
+                } else if fr >= fb {
+                    c000 * (1.0 - fr)
+                        + at(1, 0, 0, channel) * (fr - fb)
+                        + at(1, 0, 1, channel) * (fb - fg)
+                        + c111 * fg
+                } else {
+                    c000 * (1.0 - fb)
+                        + at(0, 0, 1, channel) * (fb - fr)
+                        + at(1, 0, 1, channel) * (fr - fg)
+                        + c111 * fg
                 }
-            }
-            *output = value;
+            } else if fb >= fg {
+                c000 * (1.0 - fb)
+                    + at(0, 0, 1, channel) * (fb - fg)
+                    + at(0, 1, 1, channel) * (fg - fr)
+                    + c111 * fr
+            } else if fr >= fb {
+                c000 * (1.0 - fg)
+                    + at(0, 1, 0, channel) * (fg - fr)
+                    + at(1, 1, 0, channel) * (fr - fb)
+                    + c111 * fb
+            } else {
+                c000 * (1.0 - fg)
+                    + at(0, 1, 0, channel) * (fg - fb)
+                    + at(0, 1, 1, channel) * (fb - fr)
+                    + c111 * fr
+            };
         }
         out
     }
@@ -282,6 +288,20 @@ mod tests {
         assert!((mid[0] - 0.5).abs() < 1e-6);
         assert!((mid[1] - 0.25).abs() < 1e-6);
         assert!((mid[2] - 0.75).abs() < 1e-6);
+    }
+
+    #[test]
+    fn tetrahedral_sampling_uses_only_the_containing_simplex() {
+        let mut colors = vec![[0.0; 3]; 8];
+        // r + size * (g + size * b), so this is c001. A point in the
+        // x >= y >= z simplex must not be contaminated by that opposite corner;
+        // hardware trilinear sampling would give it a positive weight.
+        colors[4] = [1.0, 1.0, 1.0];
+        let lut = CubeLut { size: 2, colors };
+        assert_eq!(lut.sample([0.8, 0.5, 0.2]), [0.0, 0.0, 0.0]);
+        // In the z >= y >= x simplex c001 has weight z-y = 0.4.
+        let sample = lut.sample([0.2, 0.4, 0.8]);
+        assert!((sample[0] - 0.4).abs() < 1e-6, "{sample:?}");
     }
 
     #[test]

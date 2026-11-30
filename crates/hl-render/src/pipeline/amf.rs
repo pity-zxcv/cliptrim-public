@@ -1,8 +1,8 @@
-//! Direct AMD AMF H.264 encoder.
+//! Direct AMD AMF video encoder.
 //!
-//! Compressed Annex-B access units are converted directly to length-prefixed
-//! MP4 samples as they arrive. No ffmpeg or donor elementary-stream pass is
-//! part of the production AMF path.
+//! Compressed H.264/HEVC Annex-B access units and AV1 temporal units are
+//! converted directly to MP4 samples as they arrive. No ffmpeg or donor
+//! elementary-stream pass is part of the production AMF path.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -14,6 +14,8 @@ use amffi::components::colorspace::{
     AMFColorPrimaries, AMFColorTransferCharacteristics, AMFVideoConvertColorProfileEnum,
 };
 use amffi::components::component::AMFComponent;
+use amffi::components::video_encoder_av1 as av1;
+use amffi::components::video_encoder_hevc as hevc;
 use amffi::components::video_encoder_vce::*;
 use amffi::core::buffer::AMFBuffer;
 use amffi::core::context::AMFContext;
@@ -27,12 +29,18 @@ use amffi::core::version::AMF_VERSION;
 use anyhow::{Context as _, Result, anyhow, bail};
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 
+use hl_editlist::OutputTransfer;
+
 use crate::gpu::Gpu;
-use crate::pipeline::avcmux::H264Mp4Muxer;
+pub use crate::pipeline::codecmux::AmfCodec;
+use crate::pipeline::codecmux::VideoMp4Muxer;
 pub use crate::render_types::{AmfEncoderStats, AmfPreset};
 
 #[derive(Clone, Debug)]
 pub struct AmfEncoderSettings {
+    pub codec: AmfCodec,
+    pub bit_depth: u8,
+    pub transfer: OutputTransfer,
     pub width: u32,
     pub height: u32,
     pub fps_num: u32,
@@ -82,6 +90,8 @@ unsafe impl Send for FfiInputSurface {}
 #[derive(Clone)]
 struct FfiAmfComponent {
     component: AMFComponent,
+    codec: AmfCodec,
+    io_lock: Arc<Mutex<()>>,
 }
 
 impl AmfComponentIo for FfiAmfComponent {
@@ -89,18 +99,38 @@ impl AmfComponentIo for FfiAmfComponent {
     type Output = AMFData;
 
     fn submit_input(&self, surface: &Self::Surface) -> Result<(), AMFError> {
+        let _guard = self.io_lock.lock().expect("AMF component lock poisoned");
         self.component.submit_input(&surface.inner)
     }
 
     fn query_output(&self) -> Result<Self::Output, AMFError> {
-        self.component.query_output()
+        let _guard = self.io_lock.lock().expect("AMF component lock poisoned");
+        let output = match self.component.query_output() {
+            Ok(output) => output,
+            // FFmpeg treats any no-buffer HEVC/AV1 query as output-not-ready.
+            // AMF 1.5.3 indeed returns InvalidArg while those components are
+            // priming instead of the documented Repeat used by H.264.
+            Err(AMFError::InvalidArg) if self.codec != AmfCodec::H264 => {
+                return Err(AMFError::Repeat);
+            }
+            Err(error) => return Err(error),
+        };
+        // The same components can return OK with a null output while still
+        // priming. amffi assumes OK implies a valid interface and would
+        // otherwise dereference null.
+        if output.as_raw_interface().is_null() {
+            return Err(AMFError::Repeat);
+        }
+        Ok(output)
     }
 
     fn drain(&self) -> Result<(), AMFError> {
+        let _guard = self.io_lock.lock().expect("AMF component lock poisoned");
         self.component.drain()
     }
 
     fn terminate(&self) -> Result<(), AMFError> {
+        let _guard = self.io_lock.lock().expect("AMF component lock poisoned");
         self.component.terminate()
     }
 }
@@ -108,6 +138,7 @@ impl AmfComponentIo for FfiAmfComponent {
 struct FfiAmfInputContext {
     context: AMFContext,
     idr_period_frames: i64,
+    codec: AmfCodec,
 }
 
 impl AmfInputContext<ID3D11Texture2D> for FfiAmfInputContext {
@@ -126,21 +157,50 @@ impl AmfInputContext<ID3D11Texture2D> for FfiAmfInputContext {
         surface.set_pts(pts);
         surface.set_duration(duration);
         if duration > 0 && pts % (duration * self.idr_period_frames.max(1)) == 0 {
-            // FFmpeg's AMF path pairs forced IDRs with sequence headers. Some
-            // AMD drivers otherwise emit a non-random-access I slice despite
-            // accepting ForcePictureType.
-            surface
-                .set_property(AMF_VIDEO_ENCODER_INSERT_SPS, true)
-                .context("force AMF IDR SPS insertion")?;
-            surface
-                .set_property(AMF_VIDEO_ENCODER_INSERT_PPS, true)
-                .context("force AMF IDR PPS insertion")?;
-            surface
-                .set_property(
-                    AMF_VIDEO_ENCODER_FORCE_PICTURE_TYPE,
-                    AMFVideoEncoderPictureType::Idr as i64,
-                )
-                .context("force AMF IDR picture type")?;
+            match self.codec {
+                AmfCodec::H264 => {
+                    // FFmpeg's AMF path pairs forced IDRs with sequence headers. Some
+                    // AMD drivers otherwise emit a non-random-access I slice despite
+                    // accepting ForcePictureType.
+                    surface
+                        .set_property(AMF_VIDEO_ENCODER_INSERT_SPS, true)
+                        .context("force AMF IDR SPS insertion")?;
+                    surface
+                        .set_property(AMF_VIDEO_ENCODER_INSERT_PPS, true)
+                        .context("force AMF IDR PPS insertion")?;
+                    surface
+                        .set_property(
+                            AMF_VIDEO_ENCODER_FORCE_PICTURE_TYPE,
+                            AMFVideoEncoderPictureType::Idr as i64,
+                        )
+                        .context("force AMF IDR picture type")?;
+                }
+                AmfCodec::Hevc => {
+                    surface
+                        .set_property(hevc::AMF_VIDEO_ENCODER_HEVC_INSERT_HEADER, true)
+                        .context("force AMF HEVC header insertion")?;
+                    surface
+                        .set_property(
+                            hevc::AMF_VIDEO_ENCODER_HEVC_FORCE_PICTURE_TYPE,
+                            hevc::AMFVideoEncoderHevcPictureType::Idr as i64,
+                        )
+                        .context("force AMF HEVC IDR picture type")?;
+                }
+                AmfCodec::Av1 => {
+                    surface
+                        .set_property(
+                            av1::AMF_VIDEO_ENCODER_AV1_FORCE_INSERT_SEQUENCE_HEADER,
+                            true,
+                        )
+                        .context("force AMF AV1 sequence header insertion")?;
+                    surface
+                        .set_property(
+                            av1::AMF_VIDEO_ENCODER_AV1_FORCE_FRAME_TYPE,
+                            av1::AMFVideoEncoderAv1ForceFrameType::Key as i64,
+                        )
+                        .context("force AMF AV1 key frame type")?;
+                }
+            }
         }
         Ok(FfiInputSurface { inner: surface })
     }
@@ -151,7 +211,7 @@ impl AmfInputContext<ID3D11Texture2D> for FfiAmfInputContext {
 }
 
 struct Mp4OutputWriter {
-    muxer: H264Mp4Muxer,
+    muxer: VideoMp4Muxer,
 }
 
 impl AmfOutputWriter for Mp4OutputWriter {
@@ -281,63 +341,89 @@ impl AmfH264Encoder {
         context
             .init_dx11(Some(gpu.device()), amffi::core::data::AMFDXVersion::DX11_0)
             .context("AMF InitDX11")?;
+        if settings.bit_depth != 8 && settings.codec == AmfCodec::H264 {
+            bail!("direct AMF H.264 output supports only 8-bit NV12 input");
+        }
+        let component_id = match settings.codec {
+            AmfCodec::H264 => AMF_VIDEO_ENCODER_VCE_AVC,
+            AmfCodec::Hevc => hevc::AMF_VIDEO_ENCODER_HEVC,
+            AmfCodec::Av1 => av1::AMF_VIDEO_ENCODER_AV1,
+        };
         let component = factory
-            .create_component(&context, AMF_VIDEO_ENCODER_VCE_AVC)
-            .context("AMF create H.264 encoder")?;
+            .create_component(&context, component_id)
+            .context("AMF create video encoder")?;
         configure(&component, &settings)?;
         component
             .init(
-                AMFSurfaceFormat::Nv12,
+                if settings.bit_depth > 8 {
+                    AMFSurfaceFormat::P010
+                } else {
+                    AMFSurfaceFormat::Nv12
+                },
                 settings.width as i32,
                 settings.height as i32,
             )
             .context("AMF encoder Init")?;
         // Keep automatic insertion disabled after Init as well. Usage/Init can
-        // restore the million-frame default; forcing is done per input surface.
-        set_i64(&component, AMF_VIDEO_ENCODER_IDR_PERIOD, 0)?;
-
-        let mut readback = BTreeMap::new();
-        for (key, name) in [
-            ("usage", AMF_VIDEO_ENCODER_USAGE),
-            ("quality_preset", AMF_VIDEO_ENCODER_QUALITY_PRESET),
-            ("rate_control_method", AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD),
-            ("target_bitrate", AMF_VIDEO_ENCODER_TARGET_BITRATE),
-            ("peak_bitrate", AMF_VIDEO_ENCODER_PEAK_BITRATE),
-            ("vbv_buffer_size", AMF_VIDEO_ENCODER_VBV_BUFFER_SIZE),
-            ("max_num_ref_frames", AMF_VIDEO_ENCODER_MAX_NUM_REFRAMES),
-            ("b_pic_pattern", AMF_VIDEO_ENCODER_B_PIC_PATTERN),
-            (
-                "max_consecutive_b_pictures",
-                AMF_VIDEO_ENCODER_MAX_CONSECUTIVE_BPICTURES,
-            ),
-            ("pre_analysis", AMF_VIDEO_ENCODER_PRE_ANALYSIS_ENABLE),
-            ("preencode", AMF_VIDEO_ENCODER_PREENCODE_ENABLE),
-            ("vbaq", AMF_VIDEO_ENCODER_ENABLE_VBAQ),
-            (
-                "high_motion_quality_boost",
-                AMF_VIDEO_ENCODER_HIGH_MOTION_QUALITY_BOOST_ENABLE,
-            ),
-            ("cabac", AMF_VIDEO_ENCODER_CABAC_ENABLE),
-            ("adaptive_minigop", AMF_VIDEO_ENCODER_ADAPTIVE_MINIGOP),
-            ("profile", AMF_VIDEO_ENCODER_PROFILE),
-            ("profile_level", AMF_VIDEO_ENCODER_PROFILE_LEVEL),
-            ("idr_period", AMF_VIDEO_ENCODER_IDR_PERIOD),
-            (
-                "num_hw_instances",
-                AMF_VIDEO_ENCODER_CAP_NUM_OF_HW_INSTANCES,
-            ),
-            ("max_throughput", AMF_VIDEO_ENCODER_CAP_MAX_THROUGHPUT),
-            (
-                "requested_throughput",
-                AMF_VIDEO_ENCODER_CAP_REQUESTED_THROUGHPUT,
-            ),
-        ] {
-            if let Ok(value) = component.get_property(name) {
-                readback.insert(key.to_string(), variant_string(&value));
-            }
+        // restore defaults; forcing is done per input surface.
+        match settings.codec {
+            AmfCodec::H264 => set_i64(&component, AMF_VIDEO_ENCODER_IDR_PERIOD, 0)?,
+            // HEVC/AV1 use codec-specific GOP properties whose zero semantics
+            // differ between AMF releases. Leave the automatic cadence in
+            // place; per-input forced keyframes below are authoritative for
+            // the two-second random-access cadence.
+            AmfCodec::Hevc | AmfCodec::Av1 => {}
         }
 
-        let muxer = H264Mp4Muxer::create(path, settings.fps_num, settings.fps_den)?;
+        let mut readback = BTreeMap::new();
+        readback.insert(
+            "codec".into(),
+            format!("{:?}", settings.codec).to_lowercase(),
+        );
+        readback.insert("bit_depth".into(), settings.bit_depth.to_string());
+        if settings.codec == AmfCodec::H264 {
+            for (key, name) in [
+                ("usage", AMF_VIDEO_ENCODER_USAGE),
+                ("quality_preset", AMF_VIDEO_ENCODER_QUALITY_PRESET),
+                ("rate_control_method", AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD),
+                ("target_bitrate", AMF_VIDEO_ENCODER_TARGET_BITRATE),
+                ("peak_bitrate", AMF_VIDEO_ENCODER_PEAK_BITRATE),
+                ("vbv_buffer_size", AMF_VIDEO_ENCODER_VBV_BUFFER_SIZE),
+                ("max_num_ref_frames", AMF_VIDEO_ENCODER_MAX_NUM_REFRAMES),
+                ("b_pic_pattern", AMF_VIDEO_ENCODER_B_PIC_PATTERN),
+                (
+                    "max_consecutive_b_pictures",
+                    AMF_VIDEO_ENCODER_MAX_CONSECUTIVE_BPICTURES,
+                ),
+                ("pre_analysis", AMF_VIDEO_ENCODER_PRE_ANALYSIS_ENABLE),
+                ("preencode", AMF_VIDEO_ENCODER_PREENCODE_ENABLE),
+                ("vbaq", AMF_VIDEO_ENCODER_ENABLE_VBAQ),
+                (
+                    "high_motion_quality_boost",
+                    AMF_VIDEO_ENCODER_HIGH_MOTION_QUALITY_BOOST_ENABLE,
+                ),
+                ("cabac", AMF_VIDEO_ENCODER_CABAC_ENABLE),
+                ("adaptive_minigop", AMF_VIDEO_ENCODER_ADAPTIVE_MINIGOP),
+                ("profile", AMF_VIDEO_ENCODER_PROFILE),
+                ("profile_level", AMF_VIDEO_ENCODER_PROFILE_LEVEL),
+                ("idr_period", AMF_VIDEO_ENCODER_IDR_PERIOD),
+                (
+                    "num_hw_instances",
+                    AMF_VIDEO_ENCODER_CAP_NUM_OF_HW_INSTANCES,
+                ),
+                ("max_throughput", AMF_VIDEO_ENCODER_CAP_MAX_THROUGHPUT),
+                (
+                    "requested_throughput",
+                    AMF_VIDEO_ENCODER_CAP_REQUESTED_THROUGHPUT,
+                ),
+            ] {
+                if let Ok(value) = component.get_property(name) {
+                    readback.insert(key.to_string(), variant_string(&value));
+                }
+            }
+        }
+        let muxer =
+            VideoMp4Muxer::create(path, settings.codec, settings.fps_num, settings.fps_den)?;
         let stats = AmfEncoderStats {
             runtime_version: format!(
                 "{}.{}.{}.{}",
@@ -355,8 +441,13 @@ impl AmfH264Encoder {
                 idr_period_frames: ((settings.fps_num as f64 / settings.fps_den as f64) * 2.0)
                     .round()
                     .max(1.0) as i64,
+                codec: settings.codec,
             },
-            FfiAmfComponent { component },
+            FfiAmfComponent {
+                component,
+                codec: settings.codec,
+                io_lock: Arc::new(Mutex::new(())),
+            },
             Mp4OutputWriter { muxer },
             path.to_path_buf(),
             settings,
@@ -628,7 +719,7 @@ where
         }
         self.stats.output_empty_polls = shared.output_empty_polls;
         drop(shared);
-        crate::input::mp4color::ensure_output_colr(&self.path, hl_editlist::OutputTransfer::Sdr)
+        crate::input::mp4color::ensure_output_colr(&self.path, self.settings.transfer)
             .context("write AMF output color metadata")?;
         self.finalize_stage = FinalizeStage::OutputFinalized;
         Ok((self.frame_index as usize, self.stats.clone()))
@@ -705,6 +796,14 @@ fn usage_quality(preset: AmfPreset) -> (i64, i64) {
 }
 
 fn configure(component: &AMFComponent, settings: &AmfEncoderSettings) -> Result<()> {
+    match settings.codec {
+        AmfCodec::H264 => configure_h264(component, settings),
+        AmfCodec::Hevc => configure_hevc(component, settings),
+        AmfCodec::Av1 => configure_av1(component, settings),
+    }
+}
+
+fn configure_h264(component: &AMFComponent, settings: &AmfEncoderSettings) -> Result<()> {
     let (usage, quality) = usage_quality(settings.preset);
     set_i64(component, AMF_VIDEO_ENCODER_USAGE, usage)?;
     set_i64(component, AMF_VIDEO_ENCODER_QUALITY_PRESET, quality)?;
@@ -866,6 +965,429 @@ fn configure(component: &AMFComponent, settings: &AmfEncoderSettings) -> Result<
     if matches!(settings.preset, AmfPreset::LowLatencySpeed) {
         set_bool(component, AMF_VIDEO_ENCODER_LOWLATENCY_MODE, true)?;
     }
+    Ok(())
+}
+
+fn matrix_coefficients(settings: &AmfEncoderSettings) -> i64 {
+    if matches!(settings.transfer, OutputTransfer::Sdr) {
+        1 // BT.709
+    } else {
+        9 // BT.2020 non-constant luminance
+    }
+}
+
+fn color_values(settings: &AmfEncoderSettings) -> (i64, i64, i64) {
+    let hdr = !matches!(settings.transfer, OutputTransfer::Sdr);
+    (
+        if hdr {
+            AMFVideoConvertColorProfileEnum::_2020 as i64
+        } else {
+            AMFVideoConvertColorProfileEnum::_709 as i64
+        },
+        if hdr {
+            AMFColorPrimaries::BT2020 as i64
+        } else {
+            AMFColorPrimaries::BT709 as i64
+        },
+        match settings.transfer {
+            OutputTransfer::Sdr => AMFColorTransferCharacteristics::BT709 as i64,
+            OutputTransfer::Pq => AMFColorTransferCharacteristics::SMPTE2084 as i64,
+            OutputTransfer::Hlg => AMFColorTransferCharacteristics::ARIB_STD_B67 as i64,
+        },
+    )
+}
+
+fn configure_hevc(component: &AMFComponent, settings: &AmfEncoderSettings) -> Result<()> {
+    let quality_priority = matches!(settings.preset, AmfPreset::TranscodingQuality);
+    // Keep the measured ffmpeg configuration: even the quality preset uses
+    // Transcoding usage. HighQuality usage enables a much deeper RDNA4
+    // encoder pipeline and does not produce output in the direct DX11 path.
+    set_i64(
+        component,
+        hevc::AMF_VIDEO_ENCODER_HEVC_USAGE,
+        hevc::AMFVideoEncoderHevcUsage::Transcoding as i64,
+    )?;
+    set_i64(
+        component,
+        hevc::AMF_VIDEO_ENCODER_HEVC_QUALITY_PRESET,
+        match settings.preset {
+            AmfPreset::TranscodingQuality => hevc::AMFVideoEncoderHevcQualityPreset::Quality as i64,
+            AmfPreset::TranscodingBalanced => {
+                hevc::AMFVideoEncoderHevcQualityPreset::Balanced as i64
+            }
+            _ => hevc::AMFVideoEncoderHevcQualityPreset::Speed as i64,
+        },
+    )?;
+    component
+        .set_property(
+            hevc::AMF_VIDEO_ENCODER_HEVC_FRAMESIZE,
+            AMFSize::new(settings.width as i32, settings.height as i32),
+        )
+        .context("set HEVC FrameSize")?;
+    component
+        .set_property(
+            hevc::AMF_VIDEO_ENCODER_HEVC_FRAMERATE,
+            AMFRate::new(settings.fps_num, settings.fps_den),
+        )
+        .context("set HEVC FrameRate")?;
+    set_i64(
+        component,
+        hevc::AMF_VIDEO_ENCODER_HEVC_PROFILE,
+        if settings.bit_depth > 8 {
+            hevc::AMFVideoEncoderHevcProfile::Main10 as i64
+        } else {
+            hevc::AMFVideoEncoderHevcProfile::Main as i64
+        },
+    )?;
+    set_i64(
+        component,
+        hevc::AMF_VIDEO_ENCODER_HEVC_TIER,
+        hevc::AMFVideoEncoderHevcTier::Main as i64,
+    )?;
+    set_i64(
+        component,
+        hevc::AMF_VIDEO_ENCODER_HEVC_PROFILE_LEVEL,
+        hevc::AMFVideoEncoderLevel::_5_1 as i64,
+    )?;
+    set_i64(
+        component,
+        hevc::AMF_VIDEO_ENCODER_HEVC_COLOR_BIT_DEPTH,
+        i64::from(settings.bit_depth),
+    )?;
+    set_i64(
+        component,
+        hevc::AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD,
+        if quality_priority {
+            hevc::AMFVideoEncoderHevcRateControlMethod::PeakConstrainedVbr as i64
+        } else {
+            hevc::AMFVideoEncoderHevcRateControlMethod::Cbr as i64
+        },
+    )?;
+    set_i64(
+        component,
+        hevc::AMF_VIDEO_ENCODER_HEVC_TARGET_BITRATE,
+        i64::from(settings.bitrate),
+    )?;
+    set_i64(
+        component,
+        hevc::AMF_VIDEO_ENCODER_HEVC_PEAK_BITRATE,
+        if quality_priority {
+            i64::from(settings.bitrate.saturating_mul(3) / 2)
+        } else {
+            i64::from(settings.bitrate)
+        },
+    )?;
+    set_i64(
+        component,
+        hevc::AMF_VIDEO_ENCODER_HEVC_VBV_BUFFER_SIZE,
+        if quality_priority {
+            i64::from(settings.bitrate.saturating_mul(2))
+        } else {
+            i64::from(settings.bitrate)
+        },
+    )?;
+    set_i64(
+        component,
+        hevc::AMF_VIDEO_ENCODER_HEVC_INITIAL_VBV_BUFFER_FULLNESS,
+        64,
+    )?;
+    set_bool(
+        component,
+        hevc::AMF_VIDEO_ENCODER_HEVC_PRE_ANALYSIS_ENABLE,
+        false,
+    )?;
+    set_i64(
+        component,
+        hevc::AMF_VIDEO_ENCODER_HEVC_PREENCODE_ENABLE,
+        AMFVideoEncoderPreencodeMode::Disable as i64,
+    )?;
+    set_bool(
+        component,
+        hevc::AMF_VIDEO_ENCODER_HEVC_ENABLE_VBAQ,
+        quality_priority,
+    )?;
+    set_bool(
+        component,
+        hevc::AMF_VIDEO_ENCODER_HEVC_HIGH_MOTION_QUALITY_BOOST_ENABLE,
+        quality_priority,
+    )?;
+    set_bool(
+        component,
+        hevc::AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_SKIP_FRAME_ENABLE,
+        false,
+    )?;
+    set_bool(
+        component,
+        hevc::AMF_VIDEO_ENCODER_HEVC_FILLER_DATA_ENABLE,
+        !quality_priority,
+    )?;
+    set_bool(
+        component,
+        hevc::AMF_VIDEO_ENCODER_HEVC_ENFORCE_HRD,
+        !quality_priority,
+    )?;
+    set_i64(
+        component,
+        hevc::AMF_VIDEO_ENCODER_HEVC_MAX_NUM_REFRAMES,
+        if quality_priority { 2 } else { 1 },
+    )?;
+    set_i64(component, hevc::AMF_VIDEO_ENCODER_HEVC_MAX_LTR_FRAMES, 0)?;
+    set_i64(component, hevc::AMF_VIDEO_ENCODER_HEVC_SLICES_PER_FRAME, 1)?;
+    set_i64(
+        component,
+        hevc::AMF_VIDEO_ENCODER_HEVC_OUTPUT_MODE,
+        hevc::AMFVideoEncoderHevcOutputMode::Frame as i64,
+    )?;
+    set_i64(
+        component,
+        hevc::AMF_VIDEO_ENCODER_HEVC_HEADER_INSERTION_MODE,
+        hevc::AMFVideoHeaderInsertionMode::IdrAligned as i64,
+    )?;
+    let (profile, primaries, transfer) = color_values(settings);
+    set_i64(
+        component,
+        hevc::AMF_VIDEO_ENCODER_HEVC_INPUT_COLOR_PROFILE,
+        profile,
+    )?;
+    set_i64(
+        component,
+        hevc::AMF_VIDEO_ENCODER_HEVC_OUTPUT_COLOR_PROFILE,
+        profile,
+    )?;
+    set_i64(
+        component,
+        hevc::AMF_VIDEO_ENCODER_HEVC_INPUT_COLOR_PRIMARIES,
+        primaries,
+    )?;
+    set_i64(
+        component,
+        hevc::AMF_VIDEO_ENCODER_HEVC_OUTPUT_COLOR_PRIMARIES,
+        primaries,
+    )?;
+    set_i64(
+        component,
+        hevc::AMF_VIDEO_ENCODER_HEVC_INPUT_TRANSFER_CHARACTERISTIC,
+        transfer,
+    )?;
+    set_i64(
+        component,
+        hevc::AMF_VIDEO_ENCODER_HEVC_OUTPUT_TRANSFER_CHARACTERISTIC,
+        transfer,
+    )?;
+    let matrix = matrix_coefficients(settings);
+    set_i64(
+        component,
+        hevc::AMF_VIDEO_ENCODER_HEVC_INPUT_MATRIX_COEFF,
+        matrix,
+    )?;
+    set_i64(
+        component,
+        hevc::AMF_VIDEO_ENCODER_HEVC_OUTPUT_MATRIX_COEFF,
+        matrix,
+    )?;
+    set_bool(
+        component,
+        hevc::AMF_VIDEO_ENCODER_HEVC_INPUT_FULL_RANGE_COLOR,
+        false,
+    )?;
+    set_bool(
+        component,
+        hevc::AMF_VIDEO_ENCODER_HEVC_OUTPUT_FULL_RANGE_COLOR,
+        false,
+    )?;
+    Ok(())
+}
+
+fn configure_av1(component: &AMFComponent, settings: &AmfEncoderSettings) -> Result<()> {
+    let quality_priority = matches!(settings.preset, AmfPreset::TranscodingQuality);
+    set_i64(
+        component,
+        av1::AMF_VIDEO_ENCODER_AV1_USAGE,
+        // Match ffmpeg's measured encoder configuration. HighQuality usage is
+        // not equivalent to the Quality preset on RDNA4 and stalls direct
+        // DX11 submission; Quality/Balanced/Speed remain controlled below.
+        av1::AMFVideoEncoderAv1Usage::Transcoding as i64,
+    )?;
+    set_i64(
+        component,
+        av1::AMF_VIDEO_ENCODER_AV1_QUALITY_PRESET,
+        match settings.preset {
+            AmfPreset::TranscodingQuality => av1::AMFVideoEncoderAv1QualityPreset::Quality as i64,
+            AmfPreset::TranscodingBalanced => av1::AMFVideoEncoderAv1QualityPreset::Balanced as i64,
+            _ => av1::AMFVideoEncoderAv1QualityPreset::Speed as i64,
+        },
+    )?;
+    component
+        .set_property(
+            av1::AMF_VIDEO_ENCODER_AV1_FRAMESIZE,
+            AMFSize::new(settings.width as i32, settings.height as i32),
+        )
+        .context("set AV1 FrameSize")?;
+    component
+        .set_property(
+            av1::AMF_VIDEO_ENCODER_AV1_FRAMERATE,
+            AMFRate::new(settings.fps_num, settings.fps_den),
+        )
+        .context("set AV1 FrameRate")?;
+    set_i64(
+        component,
+        av1::AMF_VIDEO_ENCODER_AV1_PROFILE,
+        av1::AMFVideoEncoderAv1Profile::Main as i64,
+    )?;
+    set_i64(
+        component,
+        av1::AMF_VIDEO_ENCODER_AV1_COLOR_BIT_DEPTH,
+        i64::from(settings.bit_depth),
+    )?;
+    set_i64(
+        component,
+        av1::AMF_VIDEO_ENCODER_AV1_RATE_CONTROL_METHOD,
+        if quality_priority {
+            av1::AMFVideoEncoderAv1RateControlMethod::PeakConstrainedVbr as i64
+        } else {
+            av1::AMFVideoEncoderAv1RateControlMethod::Cbr as i64
+        },
+    )?;
+    set_i64(
+        component,
+        av1::AMF_VIDEO_ENCODER_AV1_TARGET_BITRATE,
+        i64::from(settings.bitrate),
+    )?;
+    set_i64(
+        component,
+        av1::AMF_VIDEO_ENCODER_AV1_PEAK_BITRATE,
+        if quality_priority {
+            i64::from(settings.bitrate.saturating_mul(3) / 2)
+        } else {
+            i64::from(settings.bitrate)
+        },
+    )?;
+    set_i64(
+        component,
+        av1::AMF_VIDEO_ENCODER_AV1_VBV_BUFFER_SIZE,
+        if quality_priority {
+            i64::from(settings.bitrate.saturating_mul(2))
+        } else {
+            i64::from(settings.bitrate)
+        },
+    )?;
+    set_i64(
+        component,
+        av1::AMF_VIDEO_ENCODER_AV1_INITIAL_VBV_BUFFER_FULLNESS,
+        64,
+    )?;
+    set_bool(
+        component,
+        av1::AMF_VIDEO_ENCODER_AV1_PRE_ANALYSIS_ENABLE,
+        false,
+    )?;
+    set_bool(
+        component,
+        av1::AMF_VIDEO_ENCODER_AV1_RATE_CONTROL_PREENCODE,
+        false,
+    )?;
+    set_bool(
+        component,
+        av1::AMF_VIDEO_ENCODER_AV1_HIGH_MOTION_QUALITY_BOOST,
+        quality_priority,
+    )?;
+    set_i64(
+        component,
+        av1::AMF_VIDEO_ENCODER_AV1_AQ_MODE,
+        if quality_priority {
+            av1::AMFVideoEncoderAv1AqMode::Caq as i64
+        } else {
+            av1::AMFVideoEncoderAv1AqMode::None as i64
+        },
+    )?;
+    set_bool(
+        component,
+        av1::AMF_VIDEO_ENCODER_AV1_RATE_CONTROL_SKIP_FRAME,
+        false,
+    )?;
+    set_bool(
+        component,
+        av1::AMF_VIDEO_ENCODER_AV1_FILLER_DATA,
+        !quality_priority,
+    )?;
+    set_bool(
+        component,
+        av1::AMF_VIDEO_ENCODER_AV1_ENFORCE_HRD,
+        !quality_priority,
+    )?;
+    set_i64(
+        component,
+        av1::AMF_VIDEO_ENCODER_AV1_MAX_NUM_REFRAMES,
+        if quality_priority { 2 } else { 1 },
+    )?;
+    set_i64(component, av1::AMF_VIDEO_ENCODER_AV1_MAX_LTR_FRAMES, 0)?;
+    set_i64(
+        component,
+        av1::AMF_VIDEO_ENCODER_AV1_HEADER_INSERTION_MODE,
+        av1::AMFVideoEncoderAv1HeaderInsertionMode::KeyFrameAligned as i64,
+    )?;
+    set_i64(
+        component,
+        av1::AMF_VIDEO_ENCODER_AV1_OUTPUT_MODE,
+        av1::AMFVideoEncoderAv1OutputMode::Frame as i64,
+    )?;
+    set_i64(
+        component,
+        av1::AMF_VIDEO_ENCODER_AV1_ALIGNMENT_MODE,
+        av1::AMFVideoEncoderAv1AlignmentMode::NoRestrictions as i64,
+    )?;
+    let (profile, primaries, transfer) = color_values(settings);
+    set_i64(
+        component,
+        av1::AMF_VIDEO_ENCODER_AV1_INPUT_COLOR_PROFILE,
+        profile,
+    )?;
+    set_i64(
+        component,
+        av1::AMF_VIDEO_ENCODER_AV1_OUTPUT_COLOR_PROFILE,
+        profile,
+    )?;
+    set_i64(
+        component,
+        av1::AMF_VIDEO_ENCODER_AV1_INPUT_COLOR_PRIMARIES,
+        primaries,
+    )?;
+    set_i64(
+        component,
+        av1::AMF_VIDEO_ENCODER_AV1_OUTPUT_COLOR_PRIMARIES,
+        primaries,
+    )?;
+    set_i64(
+        component,
+        av1::AMF_VIDEO_ENCODER_AV1_INPUT_TRANSFER_CHARACTERISTIC,
+        transfer,
+    )?;
+    set_i64(
+        component,
+        av1::AMF_VIDEO_ENCODER_AV1_OUTPUT_TRANSFER_CHARACTERISTIC,
+        transfer,
+    )?;
+    let matrix = matrix_coefficients(settings);
+    set_i64(
+        component,
+        av1::AMF_VIDEO_ENCODER_AV1_INPUT_MATRIX_COEFF,
+        matrix,
+    )?;
+    set_i64(
+        component,
+        av1::AMF_VIDEO_ENCODER_AV1_OUTPUT_MATRIX_COEFF,
+        matrix,
+    )?;
+    set_bool(
+        component,
+        av1::AMF_VIDEO_ENCODER_AV1_INPUT_FULL_RANGE_COLOR,
+        false,
+    )?;
+    set_bool(
+        component,
+        av1::AMF_VIDEO_ENCODER_AV1_OUTPUT_FULL_RANGE_COLOR,
+        false,
+    )?;
     Ok(())
 }
 

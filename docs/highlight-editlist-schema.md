@@ -16,7 +16,7 @@ EditList は、ハイライト編集の「編集内容そのもの」を表す J
 
 ### 出力 bit depth / transfer
 
-`project.output.bitDepth` は `8` または `10`。省略時は `8` で、version 1 の既存 EditList は従来どおり 8bit SDR BT.709 出力として読める。`project.output.transfer` は `sdr` / `pq` / `hlg` で、省略時は `sdr`。10bit 出力は HEVC Main10 を使うため `codec` は `hevc` が必須で、`pq` / `hlg` は BT.2020 HDR の 10bit 出力として扱う。`sdr` の 10bit HEVC も指定できるが、色域・transfer は BT.709 のままである。
+`project.output.bitDepth` は `8` または `10`。省略時は `8` で、version 1 の既存 EditList は従来どおり 8bit SDR BT.709 出力として読める。`project.output.transfer` は `sdr` / `pq` / `hlg` で、省略時は `sdr`。10bit 出力は HEVC Main10 または 10bit AV1 を使うため `codec` は `hevc` / `av1` が必須で、`pq` / `hlg` は BT.2020 HDR の 10bit 出力として扱う。`sdr` の 10bit HEVC も指定できるが、色域・transfer は BT.709 のままである。
 
 ## timeMap
 
@@ -95,9 +95,9 @@ blur_frames が偶数なら +1
 
 ## output.codec / bitDepth / transfer
 
-`project.output.codec` は `"h264"` または `"hevc"`。`project.output.bitDepth` は省略時 8 で、8 または 10 を指定できる。10bit は HEVC Main10（P010）だけなので `codec: "hevc"` が必須である。
+`project.output.codec` は `"h264"` / `"hevc"` / `"av1"`。`project.output.bitDepth` は省略時 8 で、8 または 10 を指定できる。10bit は HEVC Main10（P010）または 10bit AV1 なので `codec: "hevc"` / `"av1"` が必須である。
 
-`project.output.transfer` は省略時 `"sdr"` で、`"sdr"` / `"pq"` / `"hlg"` を指定できる。`"sdr"` は BT.709 limited、`"pq"` / `"hlg"` は BT.2020 limited の HDR 出力で、10bit が必須である。renderer は container `colr` と encoder media type / bitstream VUI に同じ色タグを書く。HDR PQ/HLG 入力を SDR 出力へ変換する場合は reference white を保ち highlight を clip する簡易トーンマップで、report warning に明示される。parallel encode は HW H.264 + software H.264 の対構成なので、`hevc` では serial path に fallback する。10bit/HDR 出力では compressed packet copy smart render は使わず全再エンコードになる。
+`project.output.transfer` は省略時 `"sdr"` で、`"sdr"` / `"pq"` / `"hlg"` を指定できる。`"sdr"` は BT.709 limited、`"pq"` / `"hlg"` は BT.2020 limited の HDR 出力で、10bit が必須である。renderer は container `colr` と encoder media type / bitstream VUI に同じ色タグを書く。HDR PQ/HLG 入力を SDR 出力へ変換する場合は reference white を保ち highlight を clip する簡易トーンマップで、report warning に明示される。parallel encode は HW H.264 + software H.264 の対構成なので、`hevc` では serial path に fallback する。10bit/HDR 出力では compressed packet copy smart render は使わず全再エンコードになる。AV1 出力でも packet copy は未実装なので全再エンコードになる。
 
 ## smartRender
 
