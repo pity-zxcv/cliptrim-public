@@ -375,7 +375,8 @@ fn prepare_av1_unit(temporal_unit: &[u8]) -> Result<PreparedAv1Unit> {
                     parse_sequence_header(obu.payload)
                         .map_err(|error| anyhow!("parse AMF AV1 sequence header: {error}"))?,
                 );
-                continue;
+                // AV1-ISOBMFF §2.4 requires an in-band sequence header
+                // before the first frame header of a sync sample.
             }
             Av1ObuType::Frame | Av1ObuType::FrameHeader => {
                 saw_frame = true;

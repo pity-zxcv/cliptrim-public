@@ -468,3 +468,39 @@ HEVC/AV1 直結は実装したが RX 9070 XT / AMF 1.5.3.0 では完成せず、
 - HEVC/AV1 用 mux 自体は unit test で VPS/SPS/PPS → hvcC、Sequence Header OBU → av1C、length-prefixed sample、sync sample を検証している。失敗は mux 前の encoder output 取得段階である。
 
 次に疑う点（coordinator メモを反映）: HEVC は output data type/property と AMFBuffer IID/キャストまわり、AV1 は必須 property（`ALIGNMENT_MODE`、`USAGE`、`ENCODING_LATENCY_MODE`）・入力 surface alignment（64x16 等）・Drain 扱い。ffmpeg `amfenc.c` は output buffer property `AMF_VIDEO_ENCODER_AV1_OUTPUT_FRAME_TYPE` も参照できるため、OBU parse ではなく driver metadata も keyframe 判定候補になる。再現ログは `%LOCALAPPDATA%\ClipTrim-dev-artifacts\hl-y1\hevc-usagefix.log`、`*.serial.log`、`*.patched.log`、`av1-isolated-current.log`。
+
+## 2026-11-30: AMF 直結 HEVC / AV1 の復旧（hl-y4）
+
+RX 9070 XT（ドライバー 32.0.32029.2010、AMF 1.5.3.0）で、`amffi 0.1.0` の `QueryOutput` 呼び出しを SDK と同じく null 初期化した出力スロットに差し替えると、HEVC のクラッシュと AV1 の入力キュー停止が解消した。amffi は出力スロットに `MaybeUninit` を使い、`AMF_OK` なら書き込み済みとみなしていた。公式 SDK の `AMFBuffer` IID は amffi と同じで、出力種別の設定・AV1 の Transcoding usage と `NoRestrictions` alignment は現行値で動いた。既存の QueryInterface、入力サーフェス、Drain は利用できた。このバージョンに限定する vtable 回避策を採用し、出力先初期化が upstream で直った時点で標準の呼び出しに戻せる。依存のフォークやレジストリの改変は不要だった。[AMF Component ABI](https://github.com/GPUOpen-LibrariesAndSDKs/AMF/blob/v1.5.0/amf/public/include/components/Component.h) / [AMF SimpleEncoder](https://github.com/GPUOpen-LibrariesAndSDKs/AMF/blob/v1.5.0/amf/public/samples/CPPSamples/SimpleEncoder/SimpleEncoder.cpp) / [FFmpeg AMF](https://github.com/FFmpeg/FFmpeg/blob/master/libavcodec/amfenc.c)
+
+AV1 は出力取得後にも、`av1C` のみに Sequence Header OBU を置くと libdav1d と libaom がサンプルをデコードできない問題があった。ISO BMFF の AV1 バインディングは各同期サンプルの先頭フレームより前に Sequence Header OBU を要求する。AMF が出した Sequence Header OBU をサンプルにも残し、Temporal Delimiter と Padding は除いた。回帰試験では 2 秒の GOP 境界をまたぐ HEVC / AV1 の出力を検査し、全編とシーク後を FFmpeg でデコードする。HEVC Main10 PQ の試験では BT.2020 / PQ / limited のタグも確認する。[AV1 ISO BMFF §2.4](https://aomediacodec.github.io/av1-isobmff/#sampleformat)
+
+映像のみの AV1 MP4 には互換ブランド `av01` が入る一方、AAC を追加する packet mux は `ftyp` を作り直す際に落としていた。AV1 の sample entry があるときに `av01` を付け、音声付きの通常出力を回帰試験に含めた。[AV1 ISO BMFF §2.1](https://aomediacodec.github.io/av1-isobmff/#brands)
+
+実 OBS Edit の 1920×1080p60・4.1 秒を AAC 付きで HEVC / AV1 の SDR 8-bit と PQ 10-bit に書き出した。4 本とも 246 映像パケット、同期 PTS は 0 / 120 / 240。FFmpeg で映像と音声の全編デコード、および 2.05 秒と 4.02 秒からのシーク後デコードが通った。SDR の両コーデックは `playback_bench` の Fast / Full プレビューで 246 フレーム（初期化で 1、ループで 245）を描画した。PQ はビット深度・色タグの確認に SDR 録画を使っており、HDR 実素材での測色は残っている。ログは `%LOCALAPPDATA%\ClipTrim-dev-artifacts\hl-y4\` の `smoke-final.log`、`final-*.probe.json`、`playback-*.log`。
+
+### 実 Edit の比較
+
+u11 / y1 と同じ実 OBS 240fps 素材の 4 シーンを、windowed ブレンドで 2560×1440p60・64 秒・3,840 フレームにした。24 Mbps 指定、音声なし、直結 AMF の直列書き出し。VMAF は u11 の NV12 参照に対して全フレームを採点した。初回は並行ビルドの影響があったため、rust-check 終了後に速度を再計測した。各方式の MP4 は初回と再計測で SHA-256 が一致した。HEVC と AV1 はそれぞれ 3,840 パケット、PTS と DTS が一致し、同期サンプルは 2 秒間隔で 32 個あった。ffprobe の結果は `stream-check.log`、初回と再計測は `pipeline-summary.json` と `timing-repeat/` にある。
+
+| コーデック / 設定 | 秒数 初回 / 再計測 | 実時間比 初回 / 再計測 | 実ビットレート | VMAF 平均 / 最低 |
+|---|---:|---:|---:|---:|
+| H.264 quality PCVBR | 52.52 / 56.12 | 1.22× / 1.14× | 24.19 Mbps | 94.583 / 0.000 |
+| H.264 speed CBR | 34.94 / 34.68 | 1.83× / 1.85× | 24.01 Mbps | 92.906 / 0.000 |
+| HEVC speed CBR | 31.36 / 30.77 | 2.04× / 2.08× | 24.01 Mbps | 94.208 / 0.000 |
+| AV1 speed CBR | 33.43 / 34.20 | 1.91× / 1.87× | 21.85 Mbps | 94.784 / 0.000 |
+
+全 4 出力で killfeed シーンの同じ 26 フレームが VMAF 30 未満になった。全件を表に含めた。参考としてその 26 フレームを全方式から除いても、AV1 speed 95.347、H.264 quality 95.144、HEVC speed 94.768、H.264 speed 93.459 の順序だった。今回の AV1 speed は H.264 quality より平均 +0.201、ビットレート −9.7% で、書き出しは 1.57～1.64 倍速かった。H.264 speed と比べた速度差は 1～5% だった。VMAF の差は素材と参照を増やして追試できるまでは小差として扱う。
+
+投稿共通の既定は H.264 quality を提案する。AV1 speed は取り込み対応が確認できる投稿先向けの明示選択に適する。HEVC は HEVC 指定や HDR 配信先の候補とする。実機検証は RX 9070 XT の 1 構成で、サービスへの投稿と異なる AMF 世代での検証が残る。UI と自動選択は現行の opt-in を維持する。
+
+### 投稿先
+
+- **YouTube** は通常投稿の推奨が H.264、対応形式に HEVC があり、HDR アップロードでは AV1 と HEVC が推奨される。SDR の横断プリセットは H.264 を使い、YouTube 専用で AV1 を選ぶ場合は取り込み後の再生まで確認する。[推奨アップロード設定](https://support.google.com/youtube/answer/1722171) / [対応形式](https://support.google.com/youtube/troubleshooter/2888402) / [HDR 動画](https://support.google.com/youtube/answer/7126552)
+- **X** は Media Studio の投稿仕様が H.264。通常の Web 投稿ヘルプには AV1 / HEVC の受け入れが明記されていないため、H.264 を選ぶ。[Media Studio の投稿仕様](https://help.x.com/en/using-x/media-studio-faqs) / [Web 投稿](https://help.x.com/en/using-x/x-videos)
+- **TikTok** の Content Posting API は H.264 を推奨し、H.265 にも対応する。AV1 は対応一覧に含まれない。[Media Transfer Guide](https://developers.tiktok.com/docs/en/content-posting-api-media-transfer-guide)
+- **Discord** は MP4 添付で H.264 / HEVC / AV1 を列挙している。受け手の再生環境まで広く考える場合は H.264 を選び、対応環境では容量上限に収める候補として AV1 を選ぶ。[添付ファイルの仕様](https://support.discord.com/hc/en-us/articles/25444343291031-File-Attachments-FAQ) / [Windows のコーデック](https://support.discord.com/hc/en-us/articles/37976724130711-Microsoft-Store-Codecs-for-Discord)
+
+### 回帰試験
+
+`powershell -File tools/rust-check.ps1` は警告・エラー 0 で完走。1,174 件成功、失敗 0、既存ベンチマーク 1 件のみ ignore。y1 で ignore した直結 3 件はすべて有効化して成功し、`render_color_hevc` の 2 件も成功した。末尾は `OK: build / clippy / fmt / deslop / test all passed`。ログは `%LOCALAPPDATA%\ClipTrim-dev-artifacts\hl-y4\rust-check-resume.log`。
