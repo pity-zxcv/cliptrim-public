@@ -301,6 +301,46 @@ fn auto_encoder_falls_back_to_mf_when_amf_initialization_fails() {
     assert_eq!(probe.color_space(), Some(ColorSpace::Bt709Limited));
 }
 
+fn render_experimental_amf(edit: &EditList, dir: &Path) -> (PathBuf, RenderReport) {
+    let edit_path = dir.join("out.json");
+    std::fs::write(&edit_path, serde_json::to_string_pretty(edit).unwrap()).unwrap();
+    let output_path = dir.join("out.mp4");
+    let result = std::process::Command::new(env!("CARGO_BIN_EXE_hl-render"))
+        .env("CLIPTRIM_EXPERIMENTAL_AMF_CODECS", "1")
+        .arg(&edit_path)
+        .arg("--output")
+        .arg(&output_path)
+        .args(["--encoder", "amf"])
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "direct AMF render failed ({}): {}",
+        result.status,
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let stdout = String::from_utf8(result.stdout).unwrap();
+    let report = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("report-json: "))
+        .unwrap();
+    (output_path, serde_json::from_str(report).unwrap())
+}
+
+fn assert_decodes(path: &Path, seek: &str) {
+    let result = std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-xerror", "-ss", seek, "-i"])
+        .arg(path)
+        .args(["-map", "0:v:0", "-f", "null", "-"])
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "ffmpeg decode from {seek}s failed: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
 fn direct_amf_codec_output(codec: Codec, expected_name: &str, name: &str) {
     if ci_skip::should_skip_amf() {
         return;
@@ -310,45 +350,54 @@ fn direct_amf_codec_output(codec: Codec, expected_name: &str, name: &str) {
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let dir = test_dir(name);
     let input = dir.join("input.mp4");
-    write_synthetic_video(&input, 640, 352, 60, 60).unwrap();
-    let mut edit = editlist(&input, AudioPolicy::Mute);
-    edit.sources[0].width = 640;
-    edit.sources[0].height = 352;
+    const FRAMES: usize = 126;
+    let duration = RationalTime::new(FRAMES as i64, 60);
+    write_synthetic_av_video(&input, 320, 192, 60, FRAMES).unwrap();
+    let mut edit = editlist(&input, AudioPolicy::Keep);
+    edit.sources[0].duration = duration;
+    edit.tracks[0].clips[0].source_range.duration = duration;
     edit.project.output.codec = codec;
-    let (output, report) = render(
-        &edit,
-        &dir,
-        "out",
-        &RenderOptions {
-            output_size_override: Some((640, 352)),
-            video_encoder_backend: VideoEncoderBackend::Amf,
-            ..RenderOptions::default()
-        },
-    );
-    assert_eq!(report.frames, 60);
+    let (output, report) = render_experimental_amf(&edit, &dir);
+    assert_eq!(report.frames, FRAMES);
     assert!(
         report.amf_stats.is_some(),
         "{expected_name} did not use AMF"
     );
     let probe = VideoInput::open(&output).unwrap();
     assert_eq!(probe.codec().name(), expected_name);
-    assert_eq!(probe.frame_count, 60);
+    assert_eq!(probe.frame_count, FRAMES);
+    assert_eq!(probe.audio_track_count, 1);
+    if codec == Codec::Av1 {
+        let header = cliptrim_media::native::mp4::read_header(&output).unwrap();
+        assert!(
+            header
+                .ftyp
+                .unwrap()
+                .compatible_brands
+                .contains(&shiguredo_mp4::boxes::Brand::AV01)
+        );
+    }
+    let table = sample_table::try_read(&output.to_string_lossy()).unwrap();
+    let video = table.video_tracks().pop().unwrap();
+    let sync_samples: Vec<_> = (0..video.sample_count())
+        .filter(|&index| video.sample_at(index).is_key)
+        .collect();
+    assert_eq!(sync_samples, [0, 120]);
+    assert_decodes(&output, "0");
+    assert_decodes(&output, "2.02");
 }
 
 #[test]
-#[ignore = "RDNA4 AMF 1.5.3 HEVC direct output aborts in amffi QueryInterface/cast; experimental codec path is disabled by default"]
 fn direct_amf_hevc_output_probes_as_hevc() {
     direct_amf_codec_output(Codec::Hevc, "hevc", "amf-hevc-output");
 }
 
 #[test]
-#[ignore = "RDNA4 AMF 1.5.3 AV1 direct output never produces packets and stalls the input queue; experimental codec path is disabled by default"]
 fn direct_amf_av1_output_probes_as_av1() {
     direct_amf_codec_output(Codec::Av1, "av1", "amf-av1-output");
 }
 
 #[test]
-#[ignore = "depends on the RDNA4 AMF HEVC direct path, which currently aborts in amffi QueryInterface/cast"]
 fn direct_amf_hevc_10bit_pq_output_has_hdr_color_metadata() {
     if ci_skip::should_skip_amf() {
         return;
@@ -358,23 +407,12 @@ fn direct_amf_hevc_10bit_pq_output_has_hdr_color_metadata() {
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let dir = test_dir("amf-hevc-10bit-pq-output");
     let input = dir.join("input.mp4");
-    write_synthetic_video(&input, 640, 352, 60, 60).unwrap();
+    write_synthetic_video(&input, 320, 192, 60, 60).unwrap();
     let mut edit = editlist(&input, AudioPolicy::Mute);
-    edit.sources[0].width = 640;
-    edit.sources[0].height = 352;
     edit.project.output.codec = Codec::Hevc;
     edit.project.output.bit_depth = 10;
     edit.project.output.transfer = hl_editlist::OutputTransfer::Pq;
-    let (output, report) = render(
-        &edit,
-        &dir,
-        "out",
-        &RenderOptions {
-            output_size_override: Some((640, 352)),
-            video_encoder_backend: VideoEncoderBackend::Amf,
-            ..RenderOptions::default()
-        },
-    );
+    let (output, report) = render_experimental_amf(&edit, &dir);
     assert_eq!(report.frames, 60);
     assert!(report.amf_stats.is_some(), "HEVC 10-bit did not use AMF");
     let probe = VideoInput::open(&output).unwrap();
@@ -390,4 +428,5 @@ fn direct_amf_hevc_10bit_pq_output_has_hdr_color_metadata() {
         stream["color_range"].as_str(),
         Some("tv") | Some("limited")
     ));
+    assert_decodes(&output, "0");
 }
