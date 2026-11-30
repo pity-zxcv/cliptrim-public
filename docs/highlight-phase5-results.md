@@ -504,3 +504,7 @@ u11 / y1 と同じ実 OBS 240fps 素材の 4 シーンを、windowed ブレン�
 ### 回帰試験
 
 `powershell -File tools/rust-check.ps1` は警告・エラー 0 で完走。1,174 件成功、失敗 0、既存ベンチマーク 1 件のみ ignore。y1 で ignore した直結 3 件はすべて有効化して成功し、`render_color_hevc` の 2 件も成功した。末尾は `OK: build / clippy / fmt / deslop / test all passed`。ログは `%LOCALAPPDATA%\ClipTrim-dev-artifacts\hl-y4\rust-check-resume.log`。
+
+### HEVC / AV1 を通常の選択肢に（2026-12-01）
+
+y4 で AMF 直結の HEVC / AV1 が RX 9070 XT で書き出し・デコード・シークまで通ったため、利用者の判断で `CLIPTRIM_EXPERIMENTAL_AMF_CODECS` の制限を外し、書き出し設定で H.264 / HEVC / AV1 を常に選べるようにした。既定は H.264 のまま。投稿先での取り込み、別世代の AMF、HDR 実素材での測色は未確認。

@@ -557,19 +557,7 @@ pub(crate) fn load_lut_binding(
     })
 }
 
-/// Direct AMF HEVC/AV1 is still unstable on RX 9070 XT (HEVC output crashes,
-/// AV1 stalls), so it is opt-in until fixed; otherwise those codecs use MF.
-fn experimental_amf_codecs_enabled() -> bool {
-    std::env::var_os("CLIPTRIM_EXPERIMENTAL_AMF_CODECS").is_some()
-}
-
 fn amf_unsupported_reason(output: &OutputSettings) -> Option<String> {
-    if output.codec != Codec::H264 && !experimental_amf_codecs_enabled() {
-        return Some(format!(
-            "{:?} output uses Media Foundation (direct AMF HEVC/AV1 is experimental)",
-            output.codec
-        ));
-    }
     if output.codec == Codec::H264
         && (output.bit_depth != 8 || output.transfer != OutputTransfer::Sdr)
     {

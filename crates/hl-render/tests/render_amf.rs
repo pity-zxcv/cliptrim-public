@@ -306,7 +306,6 @@ fn render_experimental_amf(edit: &EditList, dir: &Path) -> (PathBuf, RenderRepor
     std::fs::write(&edit_path, serde_json::to_string_pretty(edit).unwrap()).unwrap();
     let output_path = dir.join("out.mp4");
     let result = std::process::Command::new(env!("CARGO_BIN_EXE_hl-render"))
-        .env("CLIPTRIM_EXPERIMENTAL_AMF_CODECS", "1")
         .arg(&edit_path)
         .arg("--output")
         .arg(&output_path)

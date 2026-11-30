@@ -8,9 +8,7 @@ impl HlAppView {
         let clip_target = self.model.selected_clip().map(LutTarget::Clip);
         let fps = output.fps.fps();
         let mbps = output.bitrate as f64 / 1_000_000.0;
-        let experimental_amf_codecs =
-            std::env::var_os("CLIPTRIM_EXPERIMENTAL_AMF_CODECS").is_some();
-        let mut codec_buttons = vec![
+        let codec_buttons = vec![
             self.choice_button(
                 ("codec", 0usize),
                 "H.264",
@@ -23,37 +21,31 @@ impl HlAppView {
                 },
             )
             .into_any_element(),
+            self.choice_button(
+                ("codec", 1usize),
+                "HEVC",
+                output.codec == hl_editlist::Codec::Hevc,
+                true,
+                cx,
+                |this, _, cx| {
+                    this.model.set_output_codec(hl_editlist::Codec::Hevc);
+                    cx.notify();
+                },
+            )
+            .into_any_element(),
+            self.choice_button(
+                ("codec", 2usize),
+                "AV1",
+                output.codec == hl_editlist::Codec::Av1,
+                true,
+                cx,
+                |this, _, cx| {
+                    this.model.set_output_codec(hl_editlist::Codec::Av1);
+                    cx.notify();
+                },
+            )
+            .into_any_element(),
         ];
-        if experimental_amf_codecs {
-            codec_buttons.push(
-                self.choice_button(
-                    ("codec", 1usize),
-                    "HEVC",
-                    output.codec == hl_editlist::Codec::Hevc,
-                    true,
-                    cx,
-                    |this, _, cx| {
-                        this.model.set_output_codec(hl_editlist::Codec::Hevc);
-                        cx.notify();
-                    },
-                )
-                .into_any_element(),
-            );
-            codec_buttons.push(
-                self.choice_button(
-                    ("codec", 2usize),
-                    "AV1",
-                    output.codec == hl_editlist::Codec::Av1,
-                    true,
-                    cx,
-                    |this, _, cx| {
-                        this.model.set_output_codec(hl_editlist::Codec::Av1);
-                        cx.notify();
-                    },
-                )
-                .into_any_element(),
-            );
-        }
 
         let delivery_mode = self.model.delivery_mode();
         let resolution_buttons = [
