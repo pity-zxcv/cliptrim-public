@@ -2,11 +2,14 @@ use crate::app::*;
 
 impl HlAppView {
     pub fn new(opts: Options, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let pal = match opts.dark {
+        let prefs = crate::ui_prefs::load();
+        let theme_dark = opts.dark.or(prefs.theme_dark);
+        let pal = match theme_dark {
             Some(true) => Palette::dark(),
             Some(false) => Palette::light(),
             None => Palette::for_appearance(window.appearance()),
         };
+        let glass = opts.glass.unwrap_or(prefs.glass);
         let mut model = if let Some(path) = &opts.editlist {
             EditorModel::open(path).unwrap_or_else(|e| {
                 eprintln!("hl-app: EditList を開けません: {e:#}");
@@ -56,6 +59,8 @@ impl HlAppView {
         let mut this = Self {
             model,
             pal,
+            glass,
+            ambient: crate::background::Ambient::default(),
             focus: cx.focus_handle(),
             opts,
             bin: Vec::new(),
@@ -67,6 +72,9 @@ impl HlAppView {
             waveforms: HashMap::new(),
             waveform_jobs: HashMap::new(),
             audio_beds: HashMap::new(),
+            thumbnails: HashMap::new(),
+            thumbnail_jobs: std::collections::HashSet::new(),
+            thumbnail_failed: std::collections::HashSet::new(),
             media_keys: HashMap::new(),
             audio_bed_pending: HashMap::new(),
             next_audio_bed_job: 0,
@@ -127,6 +135,7 @@ impl HlAppView {
             clip_lut_bounds: Rc::new(Cell::new(Bounds::default())),
             project_lut_bounds: Rc::new(Cell::new(Bounds::default())),
             tl_bounds: Rc::new(Cell::new(Bounds::default())),
+            preview_scrub_bounds: Rc::new(Cell::new(Bounds::default())),
             speed_bounds: Rc::new(Cell::new(Bounds::default())),
             preview_generation: 0,
             wake_tx,

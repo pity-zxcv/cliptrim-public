@@ -1,6 +1,12 @@
 use crate::app::*;
 
 impl HlAppView {
+    pub(in crate::app) fn preview_scrub_time_at(&self, x: f32) -> f64 {
+        let b = self.preview_scrub_bounds.get();
+        let w = f32::from(b.size.width).max(1.0) as f64;
+        ((x as f64 / w).clamp(0.0, 1.0)) * self.model.timeline_duration()
+    }
+
     pub(in crate::app) fn timeline_time_at(&self, x: f32) -> f64 {
         let b = self.tl_bounds.get();
         let w = f32::from(b.size.width).max(1.0) as f64;

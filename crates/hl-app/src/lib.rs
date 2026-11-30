@@ -6,6 +6,7 @@
 pub mod accessibility;
 pub mod analysis;
 pub mod app;
+pub mod background;
 pub mod frame;
 pub mod kill_review;
 #[path = "media/media.rs"]
@@ -18,4 +19,5 @@ pub mod preview_audio;
 pub mod startup;
 pub mod theme;
 pub mod ui;
+pub mod ui_prefs;
 mod util;

@@ -9,22 +9,22 @@ use crate::media::WaveformPeaks;
 use crate::model::MarkerDeviationLevel;
 use crate::theme::{self, Palette};
 
-pub const TIMELINE_H: f32 = 340.0;
+pub const TIMELINE_H: f32 = 268.0;
 pub const TL_HEADER_H: f32 = 32.0;
-pub const RULER_H: f32 = 24.0;
-pub const CLIP_Y: f32 = 32.0;
-pub const CLIP_H: f32 = 44.0;
-pub const WAVE_Y: f32 = 84.0;
-pub const WAVE_H: f32 = 40.0;
-pub const AUDIO_Y: f32 = 132.0;
-pub const AUDIO_H: f32 = 40.0;
-pub const MARKER_Y: f32 = 180.0;
-pub const MARKER_H: f32 = 28.0;
-pub const ANALYSIS_Y: f32 = 216.0;
-pub const ANALYSIS_H: f32 = 28.0;
-pub const BEAT_Y: f32 = 248.0;
-pub const BEAT_H: f32 = 28.0;
-pub const SCROLL_Y: f32 = 284.0;
+pub const RULER_H: f32 = 20.0;
+pub const CLIP_Y: f32 = 20.0;
+pub const CLIP_H: f32 = 64.0;
+pub const WAVE_Y: f32 = 86.0;
+pub const WAVE_H: f32 = 22.0;
+pub const AUDIO_Y: f32 = 110.0;
+pub const AUDIO_H: f32 = 34.0;
+pub const MARKER_Y: f32 = 146.0;
+pub const MARKER_H: f32 = 20.0;
+pub const ANALYSIS_Y: f32 = 168.0;
+pub const ANALYSIS_H: f32 = 20.0;
+pub const BEAT_Y: f32 = 190.0;
+pub const BEAT_H: f32 = 20.0;
+pub const SCROLL_Y: f32 = 214.0;
 pub const SPEED_H: f32 = 168.0;
 
 #[derive(Clone, Copy, Debug)]
@@ -41,9 +41,9 @@ pub struct TimelineLayout {
 
 pub fn timeline_layout(expanded_markers: bool) -> TimelineLayout {
     let marker_h = if expanded_markers { 56.0 } else { MARKER_H };
-    let analysis_y = MARKER_Y + marker_h + 8.0;
-    let beat_y = analysis_y + ANALYSIS_H + 4.0;
-    let scroll_y = beat_y + BEAT_H + 8.0;
+    let analysis_y = MARKER_Y + marker_h + 2.0;
+    let beat_y = analysis_y + ANALYSIS_H + 2.0;
+    let scroll_y = beat_y + BEAT_H + 4.0;
     TimelineLayout {
         timeline_h: TIMELINE_H + marker_h - MARKER_H,
         marker_y: MARKER_Y,
@@ -77,6 +77,7 @@ pub struct TimelineClipPaint {
     pub selected: bool,
     pub label: String,
     pub peaks: Option<WaveformPeaks>,
+    pub thumbnail: Option<Arc<RenderImage>>,
     pub time_map: TimeMap,
     pub impacts: Vec<ImpactPaint>,
 }
@@ -176,8 +177,8 @@ fn paint_glass_surface(
             bounds,
             corners,
             BackdropFilter {
-                blur: 34.0,
-                saturation: 1.3,
+                blur: 40.0,
+                saturation: 1.4,
                 ..Default::default()
             },
         );
@@ -196,11 +197,7 @@ fn paint_glass_surface(
     let inset = (r * 0.8).min(w / 3.0);
     let lw = w - inset * 2.0;
     if lw > 2.0 {
-        let hi = if p.dark {
-            theme::rgba(255, 255, 255, 0.22)
-        } else {
-            theme::rgba(255, 255, 255, 0.95)
-        };
+        let hi = p.rim;
         window.paint_quad(PaintQuad {
             bounds: Bounds::new(
                 point(bounds.origin.x + px(inset), bounds.origin.y + px(0.5)),
@@ -272,14 +269,57 @@ pub fn paint_timeline(window: &mut Window, b: Bounds<Pixels>, d: &TimelinePaint,
             theme::R8,
             theme::alpha(p.trim, 0.0),
             px(if clip.selected { 2.0 } else { 1.0 }),
-            if clip.selected { p.trim } else { p.sep },
+            if clip.selected {
+                p.accent
+            } else {
+                p.glass_line
+            },
             BorderStyle::Solid,
         ));
+        if let Some(img) = &clip.thumbnail {
+            let tw = 64.0f32.min((cw - 8.0).max(0.0));
+            if tw >= 20.0 {
+                let target = rect(x0 + 4.0, CLIP_Y + 4.0, tw, 32.0, b.origin);
+                let _ = window.paint_image(
+                    target,
+                    target,
+                    Corners::all(theme::R8),
+                    img.clone(),
+                    0,
+                    false,
+                );
+            }
+        }
+        // timeMap の速度曲線をクリップの下辺へ薄く重ねる。
+        if cw >= 28.0 {
+            let graph_x0 = x0 + 4.0;
+            let graph_w = cw - 8.0;
+            let graph_y = CLIP_Y + CLIP_H - 13.0;
+            let graph_h = 9.0;
+            let mut pb = PathBuilder::stroke(px(1.));
+            for step in 0..=16 {
+                let local = clip.duration * step as f64 / 16.0;
+                let speed = clip.time_map.speed_at(local).clamp(0.05, 8.0);
+                let norm = ((speed.log2() + 2.0) / 4.0).clamp(0.0, 1.0) as f32;
+                let pt = point(
+                    b.origin.x + px(graph_x0 + graph_w * step as f32 / 16.0),
+                    b.origin.y + px(graph_y + graph_h * (1.0 - norm)),
+                );
+                if step == 0 {
+                    pb.move_to(pt);
+                } else {
+                    pb.line_to(pt);
+                }
+            }
+            if let Ok(path) = pb.build() {
+                window.paint_path(path, theme::alpha(p.accent, 0.72));
+            }
+        }
         // 端のつまみ。選択中だけ示す。
         if clip.selected {
             for x in [x0, x1 - 4.0] {
                 window.paint_quad(
-                    fill(rect(x, CLIP_Y, 4.0, CLIP_H, b.origin), p.trim).corner_radii(px(2.)),
+                    fill(rect(x, CLIP_Y, 4.0, CLIP_H, b.origin), p.accent).corner_radii(px(2.)),
                 );
             }
         }
@@ -627,6 +667,77 @@ pub fn y_to_speed(y: f32, height: f32) -> f64 {
     let max = SPEED_MAX.log2();
     let k = (1.0 - (y / height.max(1.0)).clamp(0.0, 1.0)) as f64;
     2f64.powf(min + k * (max - min))
+}
+
+/// 0..1 に正規化済みの小さな線。演出型の速度曲線など、実データから作った系列を描く。
+pub fn paint_sparkline(window: &mut Window, b: Bounds<Pixels>, samples: &[f32], color: Hsla) {
+    let w = f32::from(b.size.width);
+    let h = f32::from(b.size.height);
+    if samples.len() < 2 || w <= 1.0 || h <= 1.0 {
+        return;
+    }
+    window.paint_quad(fill(
+        rect(0.0, h * 0.5, w, 1.0, b.origin),
+        theme::alpha(color, 0.22),
+    ));
+    let mut pb = PathBuilder::stroke(px(1.5));
+    for (index, value) in samples.iter().enumerate() {
+        let x = w * index as f32 / (samples.len() - 1) as f32;
+        let y = h - 2.0 - value.clamp(0.0, 1.0) * (h - 4.0);
+        let pt = point(b.origin.x + px(x), b.origin.y + px(y));
+        if index == 0 {
+            pb.move_to(pt);
+        } else {
+            pb.line_to(pt);
+        }
+    }
+    if let Ok(path) = pb.build() {
+        window.paint_path(path, color);
+    }
+}
+
+/// プレビュー下の薄いシークバー。クリップ境界・キル位置・再生位置だけを持つ。
+pub struct PreviewScrubPaint {
+    pub duration: f64,
+    pub spans: Vec<(f64, f64)>,
+    pub kills: Vec<f64>,
+    pub playhead: f64,
+}
+
+pub fn paint_preview_scrub(
+    window: &mut Window,
+    b: Bounds<Pixels>,
+    d: &PreviewScrubPaint,
+    p: &Palette,
+) {
+    let w = f32::from(b.size.width);
+    let h = f32::from(b.size.height);
+    if w <= 0.0 || h <= 0.0 || d.duration <= 0.0 {
+        return;
+    }
+    let x_of = |t: f64| ((t / d.duration).clamp(0.0, 1.0) as f32) * w;
+    let y = h * 0.5 - 1.5;
+    window.paint_quad(fill(rect(0.0, y, w, 3.0, b.origin), p.fill_2).corner_radii(px(1.5)));
+    for (start, dur) in &d.spans {
+        let x = x_of(*start);
+        window.paint_quad(fill(rect(x, y - 3.0, 1.0, 9.0, b.origin), p.label_3));
+        let end = x_of(*start + *dur);
+        window.paint_quad(fill(rect(end, y - 3.0, 1.0, 9.0, b.origin), p.label_3));
+    }
+    for t in &d.kills {
+        let x = x_of(*t);
+        let mut pb = PathBuilder::fill();
+        pb.move_to(point(b.origin.x + px(x), b.origin.y + px(y - 5.0)));
+        pb.line_to(point(b.origin.x + px(x + 4.0), b.origin.y + px(y - 1.0)));
+        pb.line_to(point(b.origin.x + px(x), b.origin.y + px(y + 3.0)));
+        pb.line_to(point(b.origin.x + px(x - 4.0), b.origin.y + px(y - 1.0)));
+        pb.close();
+        if let Ok(path) = pb.build() {
+            window.paint_path(path, p.kill);
+        }
+    }
+    let x = x_of(d.playhead);
+    window.paint_quad(fill(rect(x - 1.0, 1.0, 2.0, h - 2.0, b.origin), p.accent));
 }
 
 pub fn paint_speed_graph(window: &mut Window, b: Bounds<Pixels>, d: &SpeedPaint, p: &Palette) {

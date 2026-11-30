@@ -16,6 +16,7 @@ fn parse_args() -> Options {
     while let Some(a) = args.next() {
         match a.as_str() {
             "--theme" => o.dark = args.next().map(|v| v != "light"),
+            "--glass" => o.glass = args.next().map(|v| v != "off" && v != "false"),
             "--background" => o.background = true,
             "--size" => {
                 if let Some((w, h)) = args.next().and_then(|s| {

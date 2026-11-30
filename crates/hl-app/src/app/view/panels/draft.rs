@@ -121,6 +121,53 @@ impl HlAppView {
                 }),
         );
 
+        // モックの下書き帯。主キルの実フレームだけを使い、無いソースには空の面を出す。
+        let mut strip = Vec::new();
+        for clip in &plan.clips {
+            let thumb_key = format!("draft:{}:{:.3}", clip.clip_id, clip.hero_source_time);
+            if let Some(path) = self.model.source_path_by_id(&clip.source_id) {
+                self.ensure_thumbnail(
+                    thumb_key.clone(),
+                    PathBuf::from(path),
+                    clip.hero_source_time,
+                    112,
+                );
+            }
+            let image = self.thumbnail(&thumb_key);
+            strip.push(
+                div()
+                    .w(px(56.))
+                    .h(px(32.))
+                    .rounded(theme::R8)
+                    .overflow_hidden()
+                    .border_1()
+                    .border_color(p.glass_line)
+                    .bg(p.fill_2)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .children(image.map(|image| {
+                        img(image)
+                            .size_full()
+                            .object_fit(ObjectFit::Cover)
+                            .into_any_element()
+                    }))
+                    .into_any_element(),
+            );
+        }
+        if !strip.is_empty() {
+            body = body.child(
+                h_flex()
+                    .id("draft-strip")
+                    .accessibility_id("hl.draft-strip")
+                    .aria_label("自動下書きの縮小画像")
+                    .h(px(32.))
+                    .gap(px(4.))
+                    .overflow_hidden()
+                    .children(strip),
+            );
+        }
+
         let mut rows = Vec::new();
         for (index, clip) in plan.clips.iter().enumerate() {
             let cluster_key = clip.cluster_key.clone();

@@ -144,6 +144,11 @@ impl HlAppView {
                 selected: self.model.selected_clip() == Some(index),
                 label: clip.id.clone(),
                 peaks,
+                thumbnail: self.thumbnail(&format!(
+                    "clip:{}:{:.3}",
+                    clip.id,
+                    clip.source_range.start.seconds()
+                )),
                 time_map: clip.time_map.clone(),
                 impacts,
             });
@@ -230,6 +235,25 @@ impl HlAppView {
         let p = self.pal;
         let spans = self.model.clip_spans();
         self.ensure_visible_waveform_chunks(&spans);
+        let thumb_requests = self
+            .model
+            .video_clips()
+            .iter()
+            .enumerate()
+            .filter_map(|(index, clip)| {
+                let source = self.model.source_of(index)?;
+                Some((
+                    format!("clip:{}:{:.3}", clip.id, clip.source_range.start.seconds()),
+                    source.path.clone(),
+                    clip.source_range.start.seconds()
+                        + (clip.source_range.end_seconds() - clip.source_range.start.seconds())
+                            * 0.5,
+                ))
+            })
+            .collect::<Vec<_>>();
+        for (key, path, time) in thumb_requests {
+            self.ensure_thumbnail(key, PathBuf::from(path), time, 128);
+        }
         let data = self.timeline_paint_data(&spans);
         let layout = data.layout;
         let label_data = data.clips.clone();
@@ -404,7 +428,7 @@ impl HlAppView {
                         .absolute()
                         .left(relative(f0.max(0.0)))
                         .top(px(CLIP_Y + 12.0))
-                        .ml(px(12.))
+                        .ml(px(76.))
                         .text_size(theme::T12)
                         .font_family(theme::MONO)
                         .text_color(p.label)
