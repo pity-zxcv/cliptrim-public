@@ -1910,6 +1910,7 @@ fn required_cache_slots(
     Ok(required + reorder_margin)
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn playback_cache_plan(
     clip: &Clip,

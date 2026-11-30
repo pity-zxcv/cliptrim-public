@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::ops::Deref;
 
@@ -39,6 +39,7 @@ pub struct ClipFrameStream<'a> {
     next_decode: usize,
     timestamp_to_decode: BTreeMap<i64, usize>,
     cache: BTreeMap<usize, u32>,
+    cache_filter: Option<BTreeSet<usize>>,
     drop_before: usize,
     drain_started: bool,
     drained: bool,
@@ -85,6 +86,7 @@ fn create_stream<'a>(
         next_decode: key_decode,
         timestamp_to_decode: BTreeMap::new(),
         cache: BTreeMap::new(),
+        cache_filter: None,
         // Frames decoded while walking forward from a keyframe to the clip
         // start can never be referenced by the edit: taps are clamped to
         // the clip range. Dropping them avoids overflowing the fixed-size
@@ -139,6 +141,22 @@ impl<'a> ClipFrameStream<'a> {
 
     pub fn continue_from(&mut self, start_presentation: usize) {
         self.drop_before = self.drop_before.max(start_presentation);
+    }
+
+    /// Restrict retained output frames to a precomputed forward-demand set.
+    /// Compressed packets still decode in order; frames outside the set are
+    /// dropped immediately so their decoder surfaces return to the pool.
+    pub fn set_cache_filter(&mut self, presentations: BTreeSet<usize>) {
+        self.cache_filter = Some(presentations);
+    }
+
+    /// First frame that can actually be retained at or after `presentation`.
+    /// Dense lookahead targets often land between sparse preview taps.
+    pub fn cache_target_at_or_after(&self, presentation: usize) -> Option<usize> {
+        match &self.cache_filter {
+            Some(filter) => filter.range(presentation..).next().copied(),
+            None => Some(presentation),
+        }
     }
 
     pub fn ensure(&mut self, gpu: &Gpu, store: &mut FrameStore, presentation: usize) -> Result<()> {
@@ -414,6 +432,11 @@ impl<'a> ClipFrameStream<'a> {
             return Ok(());
         }
         if presentation < self.drop_before {
+            return Ok(());
+        }
+        if let Some(filter) = &self.cache_filter
+            && !filter.contains(&presentation)
+        {
             return Ok(());
         }
         if self.cache.contains_key(&presentation) {

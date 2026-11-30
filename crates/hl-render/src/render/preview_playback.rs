@@ -5,6 +5,7 @@
 //! GPUI. Decode order, timeMap evaluation, temporal tap selection, per-tap
 //! effect transforms, and LUT application are shared with the renderer.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
 
@@ -27,8 +28,8 @@ use crate::framestore::{FrameStore, YuvPixelFormat};
 use crate::gpu::Gpu;
 use crate::input::VideoInput;
 use crate::render::{
-    PreviewFrame, clip_output_frame_count, effective_colorimetry, load_lut_binding,
-    playback_cache_plan, resolve_source_path, tap_indices, tap_transforms,
+    PreviewFrame, TapSpan, clip_output_frame_count, effective_colorimetry, load_lut_binding,
+    resolve_source_path, tap_indices, tap_transforms,
 };
 
 const BGRA_SHADER: &str = r#"
@@ -397,7 +398,11 @@ impl ClipPlayback {
         // frame exactly when the compositor needs it.
         if let Some(max_index) = indices.iter().copied().max() {
             let predecode = (max_index + self.decode_ahead_input_frames).min(self.end_frame);
-            self.stream.ensure(gpu, &mut self.store, predecode)?;
+            if let Some(target) = self.stream.cache_target_at_or_after(predecode)
+                && target <= self.end_frame
+            {
+                self.stream.ensure(gpu, &mut self.store, target)?;
+            }
         }
         self.next_local_frame += 1;
         Ok(())
@@ -917,15 +922,17 @@ impl TimelinePreviewRenderer {
                 let warm_target = (state.start_frame + CLIP_PREFETCH_WARM_INPUT_FRAMES)
                     .min(state.end_frame)
                     .min(state.start_frame + state.store.slot_count.saturating_sub(1) as usize);
-                let _ = state
-                    .stream
-                    .slots_releasing(
-                        input.gpu(),
-                        &mut state.store,
-                        &[warm_target],
-                        state.start_frame,
-                    )
-                    .map_err(|error| format!("warm next clip: {error:#}"))?;
+                if let Some(cache_target) = state.stream.cache_target_at_or_after(warm_target) {
+                    let _ = state
+                        .stream
+                        .slots_releasing(
+                            input.gpu(),
+                            &mut state.store,
+                            &[cache_target],
+                            state.start_frame,
+                        )
+                        .map_err(|error| format!("warm next clip: {error:#}"))?;
+                }
                 Ok(SendClipPlayback(state))
             })();
             let _ = sender.send(result);
@@ -983,22 +990,25 @@ fn build_clip_playback(
     let mapped_seconds = clip.time_map.map_output_time(output_time);
     let source_time = clip.source_range.start.seconds() + mapped_seconds;
     let speed = clip.time_map.speed_at(output_time);
-    let initial = tap_indices(
-        &clip.frame_synthesis,
-        source_time * input_fps,
-        speed,
-        input_fps,
-        output_fps,
-        start_frame,
-        end_frame,
-    )?;
+    let initial = thin_taps(
+        tap_indices(
+            &clip.frame_synthesis,
+            source_time * input_fps,
+            speed,
+            input_fps,
+            output_fps,
+            start_frame,
+            end_frame,
+        )?,
+        quality.max_taps,
+    );
     let decode_start = initial
         .iter()
         .map(|(index, _)| *index)
         .min()
         .unwrap_or(start_frame);
     let input_color = effective_colorimetry(source, &input, None);
-    let (planned_slots, decode_ahead_input_frames) = playback_cache_plan(
+    let (planned_slots, decode_ahead_input_frames, cache_filter) = playback_quality_cache_plan(
         &clip,
         clip_frames,
         input_fps,
@@ -1007,10 +1017,12 @@ fn build_clip_playback(
         end_frame,
         decode_lookahead_output_frames,
         input.max_reorder_ahead(),
+        quality.max_taps,
     )?;
     let cache_slots = planned_slots as u32;
     let input_bit_depth = input.codec().bit_depth();
-    let stream = ClipFrameStream::new_owned(gpu, input, decode_start, cache_slots + 1)?;
+    let mut stream = ClipFrameStream::new_owned(gpu, input, decode_start, cache_slots + 1)?;
+    stream.set_cache_filter(cache_filter);
     let store = FrameStore::new_with_format(
         gpu,
         input_width,
@@ -1059,6 +1071,67 @@ fn build_clip_playback(
         blend_width,
         blend_height,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn playback_quality_cache_plan(
+    clip: &Clip,
+    clip_frames: usize,
+    input_fps: f64,
+    output_fps: f64,
+    start_frame: usize,
+    end_frame: usize,
+    lookahead_output_frames: usize,
+    reorder_margin: usize,
+    max_taps: usize,
+) -> Result<(usize, usize, BTreeSet<usize>)> {
+    let mut spans = Vec::with_capacity(clip_frames.max(1));
+    let mut cache_filter = BTreeSet::new();
+    let mut max_source_step = 0.0f64;
+    for frame in 0..clip_frames.max(1) {
+        let output_time = frame as f64 / output_fps;
+        let mapped_seconds = clip.time_map.map_output_time(output_time);
+        let source_time = clip.source_range.start.seconds() + mapped_seconds;
+        let source_position = source_time * input_fps;
+        let speed = clip.time_map.speed_at(output_time);
+        max_source_step = max_source_step.max(input_fps * speed.max(0.0) / output_fps);
+        let wanted = thin_taps(
+            tap_indices(
+                &clip.frame_synthesis,
+                source_position,
+                speed,
+                input_fps,
+                output_fps,
+                start_frame,
+                end_frame,
+            )?,
+            max_taps,
+        );
+        let min = wanted
+            .iter()
+            .map(|(index, _)| *index)
+            .min()
+            .unwrap_or(start_frame);
+        let max = wanted.iter().map(|(index, _)| *index).max().unwrap_or(min);
+        cache_filter.extend(wanted.iter().map(|(index, _)| *index));
+        spans.push(TapSpan { min, max });
+    }
+    let window_slots = spans
+        .iter()
+        .map(|span| span.max.saturating_sub(span.min) + 1)
+        .max()
+        .unwrap_or(1);
+    let decode_ahead = (lookahead_output_frames as f64 * max_source_step).ceil() as usize;
+    let dense_slots = window_slots + decode_ahead + reorder_margin;
+    // A thinned preview cannot need more retained frames than the selected
+    // taps in the current output frame plus the output-frame lookahead. This
+    // is an upper bound because adjacent thinned windows often share taps.
+    let thinned_slots = max_taps.max(1) * (lookahead_output_frames + 1) + reorder_margin;
+    Ok((
+        dense_slots.min(thinned_slots).max(1),
+        decode_ahead,
+        cache_filter,
+    ))
 }
 
 fn scaled_dimension(value: u32, denominator: u32) -> u32 {
@@ -1130,5 +1203,36 @@ mod tests {
         );
         let sum: f64 = thinned.iter().map(|(_, weight)| *weight).sum();
         assert!((sum - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn thinned_playback_cache_plan_uses_sparse_preview_demand() {
+        let clip = Clip {
+            id: "clip".into(),
+            source_id: "src".into(),
+            source_range: hl_editlist::TimeRange {
+                start: hl_editlist::RationalTime::ZERO,
+                duration: hl_editlist::RationalTime::new(10, 1),
+            },
+            time_map: hl_editlist::TimeMap::constant(4.0),
+            frame_synthesis: hl_editlist::FrameSynthesis::Windowed {
+                blur_amount: 2.0,
+                weighting: hl_editlist::Weighting::Equal,
+            },
+            effects: Vec::new(),
+            interpolate: None,
+            lut: None,
+            analysis_ref: None,
+        };
+        let (slots, decode_ahead, filter) =
+            playback_quality_cache_plan(&clip, 75, 240.0, 30.0, 0, 2400, 2, 0, 3).unwrap();
+        assert_eq!(slots, 9);
+        assert_eq!(decode_ahead, 64);
+        assert!(filter.contains(&32));
+        assert!(
+            filter.len() < 600,
+            "filter retained {} frames",
+            filter.len()
+        );
     }
 }

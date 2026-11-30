@@ -91,7 +91,6 @@ unsafe impl Send for FfiInputSurface {}
 struct FfiAmfComponent {
     component: AMFComponent,
     codec: AmfCodec,
-    io_lock: Arc<Mutex<()>>,
 }
 
 impl AmfComponentIo for FfiAmfComponent {
@@ -99,12 +98,12 @@ impl AmfComponentIo for FfiAmfComponent {
     type Output = AMFData;
 
     fn submit_input(&self, surface: &Self::Surface) -> Result<(), AMFError> {
-        let _guard = self.io_lock.lock().expect("AMF component lock poisoned");
+        // AMF components are thread-safe and explicitly support querying
+        // output on a separate thread while input submission continues.
         self.component.submit_input(&surface.inner)
     }
 
     fn query_output(&self) -> Result<Self::Output, AMFError> {
-        let _guard = self.io_lock.lock().expect("AMF component lock poisoned");
         let output = match self.component.query_output() {
             Ok(output) => output,
             // FFmpeg treats any no-buffer HEVC/AV1 query as output-not-ready.
@@ -125,12 +124,10 @@ impl AmfComponentIo for FfiAmfComponent {
     }
 
     fn drain(&self) -> Result<(), AMFError> {
-        let _guard = self.io_lock.lock().expect("AMF component lock poisoned");
         self.component.drain()
     }
 
     fn terminate(&self) -> Result<(), AMFError> {
-        let _guard = self.io_lock.lock().expect("AMF component lock poisoned");
         self.component.terminate()
     }
 }
@@ -317,7 +314,7 @@ enum FinalizeStage {
     OutputFinalized,
 }
 
-const WAIT_SLICE: Duration = Duration::from_millis(10);
+const WAIT_SLICE: Duration = Duration::from_millis(1);
 const STALL_TIMEOUT: Duration = Duration::from_secs(10);
 const WORKER_JOIN_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -385,6 +382,7 @@ impl AmfH264Encoder {
             for (key, name) in [
                 ("usage", AMF_VIDEO_ENCODER_USAGE),
                 ("quality_preset", AMF_VIDEO_ENCODER_QUALITY_PRESET),
+                ("query_timeout", AMF_VIDEO_ENCODER_QUERY_TIMEOUT),
                 ("rate_control_method", AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD),
                 ("target_bitrate", AMF_VIDEO_ENCODER_TARGET_BITRATE),
                 ("peak_bitrate", AMF_VIDEO_ENCODER_PEAK_BITRATE),
@@ -446,7 +444,6 @@ impl AmfH264Encoder {
             FfiAmfComponent {
                 component,
                 codec: settings.codec,
-                io_lock: Arc::new(Mutex::new(())),
             },
             Mp4OutputWriter { muxer },
             path.to_path_buf(),
@@ -807,6 +804,9 @@ fn configure_h264(component: &AMFComponent, settings: &AmfEncoderSettings) -> Re
     let (usage, quality) = usage_quality(settings.preset);
     set_i64(component, AMF_VIDEO_ENCODER_USAGE, usage)?;
     set_i64(component, AMF_VIDEO_ENCODER_QUALITY_PRESET, quality)?;
+    // Let the output worker wait inside QueryOutput instead of waking once
+    // per millisecond while the VCN queue is busy.
+    set_i64(component, AMF_VIDEO_ENCODER_QUERY_TIMEOUT, 50)?;
     component
         .set_property(
             AMF_VIDEO_ENCODER_FRAMESIZE,
@@ -1018,6 +1018,7 @@ fn configure_hevc(component: &AMFComponent, settings: &AmfEncoderSettings) -> Re
             _ => hevc::AMFVideoEncoderHevcQualityPreset::Speed as i64,
         },
     )?;
+    set_i64(component, hevc::AMF_VIDEO_ENCODER_HEVC_QUERY_TIMEOUT, 50)?;
     component
         .set_property(
             hevc::AMF_VIDEO_ENCODER_HEVC_FRAMESIZE,
@@ -1217,6 +1218,7 @@ fn configure_av1(component: &AMFComponent, settings: &AmfEncoderSettings) -> Res
             _ => av1::AMFVideoEncoderAv1QualityPreset::Speed as i64,
         },
     )?;
+    set_i64(component, av1::AMF_VIDEO_ENCODER_AV1_QUERY_TIMEOUT, 50)?;
     component
         .set_property(
             av1::AMF_VIDEO_ENCODER_AV1_FRAMESIZE,
