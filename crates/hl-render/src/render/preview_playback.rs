@@ -1010,7 +1010,7 @@ fn build_clip_playback(
     )?;
     let cache_slots = planned_slots as u32;
     let input_bit_depth = input.codec().bit_depth();
-    let stream = ClipFrameStream::new_owned(gpu, input, decode_start)?;
+    let stream = ClipFrameStream::new_owned(gpu, input, decode_start, cache_slots + 1)?;
     let store = FrameStore::new_with_format(
         gpu,
         input_width,

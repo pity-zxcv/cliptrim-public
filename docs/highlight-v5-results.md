@@ -138,3 +138,28 @@ frame extraction harness: sparse 4点 0.382s、dense 714 samples 48.656s、spars
 killfeed equality: validation/holdout/test の 16 本について、evaluation・eventCounts・event 検出値は before/after で完全一致した。証跡 PNG pathと x2 で追加された contactStripPath は artifact 出力先が違うため比較から除いたが、検出結果に差はない。
 
 検証: `powershell -File tools/rust-check.ps1` は build / clippy / fmt / deslop / test all passed。
+
+## y3 デコード済みフレーム入力のゼロコピー（2026-11-30）
+
+### 実装
+
+- decoder には `MF_SA_D3D11_BINDFLAGS` で `D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_DECODER` を要求し、temporal window より大きい output sample 数を `MF_SA_MINIMUM_OUTPUT_SAMPLE_COUNT(_PROGRESSIVE)` で要求する。`HEVCVideoExtension` の実出力は bind flags `0x208` になり、NV12 plane 用 R8/R8G8 SRV を decoder surface 上に直接作れることを `inspect_decoder_surfaces` で確認した
+- frame store は atlas をやめ、slot ごとに decoder surface への plane SRV か renderer-owned copy surface を持つ。zero-copy では `IMFSample` ごと `DecodedFrame` を slot に保持し、window から外れた時点で decoder pool へ返す。copy surface は fallback が必要な slot だけ lazy に作る
+- decoder pool が大きな temporal window より小さい実装でも停止しないよう、入力 backpressure が続いた時は保持中の decoder-backed frame を 1 枚ずつ renderer-owned surface へ materialize して sample を解放する。小さな window は zero-copy のまま、極端な window だけ従来 copy へ段階的に退避する
+- blend shader は tap ごとの 1-slice `Texture2DArray` SRV を bind する構成にし、8 tap/pass の batch shader + FP16 accumulate で 65 tap window を維持する。radial blur / chromatic aberration を持つ tap は従来どおり単 tap shader に分ける
+- length-prefixed H.264/HEVC sample の Annex-B 変換は非 keyframe で in-place にし、解析・render の入力 packet copy を 1 回減らした
+
+### 計測（同一 after binary、`HL_RENDER_DISABLE_ZERO_COPY` で A/B）
+
+| 対象 | copy fallback | zero-copy | 変化 |
+|---|---:|---:|---:|
+| 実 Edit 4 clips (`u11`, AMF q8) | 34.320s / 1.865x | 34.378s / 1.862x | wall 差なし |
+| heavy synthetic (`w1-heavy`, AMF q8) | 32.100s / 0.330x | 29.476s / 0.360x | 8.2% 短縮 |
+| heavy preview fast | 9.29fps | 11.25fps | 21% 向上 |
+| heavy preview full | 9.13fps | 11.82fps | 29% 向上 |
+
+u11 では AMF `queue_blocked_seconds` が copy 12.318s / zero 14.134s で、入力 copy を外しても encoder backpressure が wall-clock を支配するため伸びなかった。heavy と preview は改善したが 60fps には遠い。次の支配項目は 240fps 入力を speed 4 で消費する decode 自体（60 output fps には 240 input fps が必要）と、1440p temporal window blend である。
+
+画質: zero/copy 出力は u11・heavy とも SSIM All 1.000000・PSNR inf（bit-identical）。y2 before 出力との比較でも u11 SSIM 0.992003 / PSNR 45.996dB、heavy SSIM 0.990352 / PSNR 43.744dB で同等だった。
+
+解析: cold analysis は before 47.354s → after 45.416s、kill candidates 29・events 173 で一致。in-place packet 変換の効果は小さい。4fps target 以外の delta frame を independent に decode せず落とす thinning は、対象素材が B frame なし（P frame が後続参照を持つ）では画質・検出値を変えずに行えない。keyframe-only thinning は 4fps 解析に不足するため不採用とし、decode 間引きではなく packet copy 削減に留めた。

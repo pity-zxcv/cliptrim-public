@@ -348,6 +348,11 @@ impl VideoInput {
         file.seek(SeekFrom::Start(sample.position as u64))?;
         file.read_exact(read_buffer)?;
         out.clear();
+        if !sample.is_key && self.codec.length_size() == 4 {
+            length_prefixed_to_annexb_in_place(read_buffer)?;
+            std::mem::swap(read_buffer, out);
+            return Ok((sample.pts, i64::from(sample.duration)));
+        }
         if sample.is_key {
             out.extend_from_slice(self.codec.parameter_sets());
         }
@@ -613,4 +618,44 @@ fn length_prefixed_to_annexb(data: &[u8], length_size: usize, out: &mut Vec<u8>)
         bail!("trailing bytes in video sample");
     }
     Ok(())
+}
+
+fn length_prefixed_to_annexb_in_place(data: &mut [u8]) -> Result<()> {
+    let mut offset = 0usize;
+    while offset + 4 <= data.len() {
+        let length = u32::from_be_bytes([
+            data[offset],
+            data[offset + 1],
+            data[offset + 2],
+            data[offset + 3],
+        ]) as usize;
+        data[offset..offset + 4].copy_from_slice(&[0, 0, 0, 1]);
+        offset += 4;
+        if length == 0 || offset + length > data.len() {
+            bail!("malformed length-prefixed NAL");
+        }
+        offset += length;
+    }
+    if offset != data.len() {
+        bail!("trailing bytes in video sample");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::length_prefixed_to_annexb_in_place;
+
+    #[test]
+    fn annexb_in_place_rewrites_four_byte_lengths() {
+        let mut data = [0, 0, 0, 3, 1, 2, 3, 0, 0, 0, 2, 4, 5];
+        length_prefixed_to_annexb_in_place(&mut data).unwrap();
+        assert_eq!(data, [0, 0, 0, 1, 1, 2, 3, 0, 0, 0, 1, 4, 5]);
+    }
+
+    #[test]
+    fn annexb_in_place_rejects_truncated_nal() {
+        let mut data = [0, 0, 0, 5, 1, 2];
+        assert!(length_prefixed_to_annexb_in_place(&mut data).is_err());
+    }
 }
