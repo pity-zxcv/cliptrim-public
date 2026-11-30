@@ -206,8 +206,52 @@ float2 transformed_point(uint tap, float2 pixel, float2 dimensions) {
     return source_pixel / dimensions;
 }
 
-float3 lut_coordinates(float3 color, float size) {
-    return saturate(color) * ((size - 1.0) / size) + 0.5 / size;
+float3 lut_texel(Texture3D lut, int3 base, int3 offset) {
+    return lut.Load(int4(base + offset, 0)).rgb;
+}
+
+// Tetrahedral interpolation interpolates the four corners of the simplex that
+// contains the point. Hardware 3D linear sampling is trilinear instead and can
+// tint saturated colors by pulling in corners outside that simplex.
+float3 sample_lut_tetrahedral(Texture3D lut, float3 color, float size) {
+    float3 scaled = saturate(color) * (size - 1.0);
+    int3 base = (int3)floor(scaled);
+    base = clamp(base, int3(0, 0, 0), int3((int)size - 2, (int)size - 2, (int)size - 2));
+    float3 f = scaled - (float3)base;
+    float3 c000 = lut_texel(lut, base, int3(0, 0, 0));
+    float3 c111 = lut_texel(lut, base, int3(1, 1, 1));
+    if (f.x >= f.y) {
+        if (f.y >= f.z) {
+            return c000 * (1.0 - f.x)
+                + lut_texel(lut, base, int3(1, 0, 0)) * (f.x - f.y)
+                + lut_texel(lut, base, int3(1, 1, 0)) * (f.y - f.z)
+                + c111 * f.z;
+        } else if (f.x >= f.z) {
+            return c000 * (1.0 - f.x)
+                + lut_texel(lut, base, int3(1, 0, 0)) * (f.x - f.z)
+                + lut_texel(lut, base, int3(1, 0, 1)) * (f.z - f.y)
+                + c111 * f.y;
+        }
+        return c000 * (1.0 - f.z)
+            + lut_texel(lut, base, int3(0, 0, 1)) * (f.z - f.x)
+            + lut_texel(lut, base, int3(1, 0, 1)) * (f.x - f.y)
+            + c111 * f.y;
+    }
+    if (f.z >= f.y) {
+        return c000 * (1.0 - f.z)
+            + lut_texel(lut, base, int3(0, 0, 1)) * (f.z - f.y)
+            + lut_texel(lut, base, int3(0, 1, 1)) * (f.y - f.x)
+            + c111 * f.x;
+    } else if (f.x >= f.z) {
+        return c000 * (1.0 - f.y)
+            + lut_texel(lut, base, int3(0, 1, 0)) * (f.y - f.x)
+            + lut_texel(lut, base, int3(1, 1, 0)) * (f.x - f.z)
+            + c111 * f.z;
+    }
+    return c000 * (1.0 - f.y)
+        + lut_texel(lut, base, int3(0, 1, 0)) * (f.y - f.z)
+        + lut_texel(lut, base, int3(0, 1, 1)) * (f.z - f.x)
+        + c111 * f.x;
 }
 
 [numthreads(8, 8, 1)]
@@ -233,11 +277,11 @@ void main(uint3 id : SV_DispatchThreadID) {
     }
     if (pass_control.y > 0.5) {
         if (clip_lut_enabled > 0.5) {
-            float3 mapped = clip_lut.SampleLevel(linear_sampler, lut_coordinates(acc, lut_params1.x), 0).rgb;
+            float3 mapped = sample_lut_tetrahedral(clip_lut, acc, lut_params1.x);
             acc = lerp(acc, mapped, lut_params0.y);
         }
         if (lut_params0.x > 0.5) {
-            float3 mapped = project_lut.SampleLevel(linear_sampler, lut_coordinates(acc, lut_params1.y), 0).rgb;
+            float3 mapped = sample_lut_tetrahedral(project_lut, acc, lut_params1.y);
             acc = lerp(acc, mapped, lut_params0.z);
         }
     }

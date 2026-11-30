@@ -42,18 +42,29 @@ RWTexture2D<float> dst_y : register(u0);
 RWTexture2D<float2> dst_uv : register(u1);
 SamplerState linear_sampler : register(s0);
 
-float quantize_code(float code) {
-    return floor(code + 0.5) * encode2.y;
+float hash_noise(uint2 pos, uint channel) {
+    uint h = pos.x * 1664525u + pos.y * 1013904223u + channel * 2246822519u;
+    h ^= h >> 16;
+    h *= 2246822519u;
+    h ^= h >> 13;
+    return float(h & 0x00ffffffu) / 16777216.0;
 }
-float3 rgb_to_output_limited(float3 rgb) {
+
+// Triangular dither of half an output code. It is deterministic by output
+// pixel/channel and reduces quantization banding without temporal crawling.
+float quantize_code(float code, uint2 pos, uint channel) {
+    float noise = (hash_noise(pos, channel) + hash_noise(pos, channel + 17u)) * 0.5 - 0.5;
+    return floor(code + noise + 0.5) * encode2.y;
+}
+float3 rgb_to_output_limited(float3 rgb, uint2 pos) {
     rgb = saturate(rgb);
     float y = dot(rgb, encode1.xyz);
     float cb = (rgb.b - y) / encode1.w;
     float cr = (rgb.r - y) / encode2.x;
     return float3(
-        quantize_code(encode0.x + encode0.y * y),
-        quantize_code(encode0.z + encode0.w * cb),
-        quantize_code(encode0.z + encode0.w * cr));
+        quantize_code(encode0.x + encode0.y * y, pos, 0u),
+        quantize_code(encode0.z + encode0.w * cb, pos, 1u),
+        quantize_code(encode0.z + encode0.w * cr, pos, 2u));
 }
 
 float3 sample_bilinear(float2 normalized) {
@@ -64,10 +75,47 @@ float overlap1(float a0, float a1, float b0, float b1) {
     return max(min(a1, b1) - max(a0, b0), 0.0);
 }
 
+float sinc(float x) {
+    return abs(x) < 0.0001 ? 1.0 : sin(3.14159265 * x) / (3.14159265 * x);
+}
+
+float lanczos2(float x) {
+    x = abs(x);
+    return x >= 2.0 ? 0.0 : sinc(x) * sinc(x * 0.5);
+}
+
+float3 sample_lanczos(float2 normalized) {
+    if (dst_size.z <= 1.01 && dst_size.w <= 1.01) {
+        return sample_bilinear(normalized);
+    }
+    float2 scale = max(dst_size.zw, float2(1.0, 1.0));
+    float2 center = normalized * src_size.xy;
+    float radius_x = min(2.0 * scale.x, 8.0);
+    float radius_y = min(2.0 * scale.y, 8.0);
+    int x0 = max((int)floor(center.x - radius_x), 0);
+    int y0 = max((int)floor(center.y - radius_y), 0);
+    int x1 = min((int)ceil(center.x + radius_x), (int)src_size.x - 1);
+    int y1 = min((int)ceil(center.y + radius_y), (int)src_size.y - 1);
+    float3 acc = float3(0.0, 0.0, 0.0);
+    float weight_sum = 0.0;
+    [loop]
+    for (int y = y0; y <= y1; y++) {
+        float wy = lanczos2(((float)y + 0.5 - center.y) / scale.y);
+        [loop]
+        for (int x = x0; x <= x1; x++) {
+            float wx = lanczos2(((float)x + 0.5 - center.x) / scale.x);
+            float w = wx * wy;
+            acc += src_texture.Load(int3(x, y, 0)).rgb * w;
+            weight_sum += w;
+        }
+    }
+    return weight_sum > 0.0001 ? acc / weight_sum : sample_bilinear(normalized);
+}
+
 float3 sample_area(float2 normalized) {
     float2 scale = dst_size.zw;
-    if (scale.x <= 1.0 && scale.y <= 1.0) {
-        return sample_bilinear(normalized);
+    if (scale.x <= 2.5 && scale.y <= 2.5) {
+        return sample_lanczos(normalized);
     }
     float2 center = normalized * src_size.xy;
     float2 lo = center - 0.5 * scale;
@@ -99,7 +147,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     dst_y.GetDimensions(width, height);
     if (id.x < width && id.y < height) {
         float2 normalized = (float2(id.xy) + 0.5) / float2(width, height);
-        float3 yuv = rgb_to_output_limited(sample_area(normalized));
+        float3 yuv = rgb_to_output_limited(sample_area(normalized), id.xy);
         dst_y[id.xy] = yuv.x;
     }
     uint uv_width;
@@ -111,7 +159,7 @@ void main(uint3 id : SV_DispatchThreadID) {
         float2 normalized = float2(
             (2.0 * id.x + 0.5) / width,
             (2.0 * id.y + 1.0) / height);
-        float3 yuv = rgb_to_output_limited(sample_area(normalized));
+        float3 yuv = rgb_to_output_limited(sample_area(normalized), id.xy);
         dst_uv[id.xy] = yuv.yz;
     }
 }

@@ -74,6 +74,16 @@ impl EditorModel {
         true
     }
 
+    pub fn set_output_codec(&mut self, codec: Codec) -> bool {
+        if self.edit.project.output.codec == codec {
+            return false;
+        }
+        self.record_undo();
+        self.edit.project.output.codec = codec;
+        self.after_edit_restore();
+        true
+    }
+
     pub fn set_audio_policy(&mut self, policy: AudioPolicy) -> bool {
         self.record_undo();
         self.edit.project.audio_policy = policy;

@@ -12,7 +12,7 @@ use hl_editlist::{
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
-use crate::amf::{AmfEncoderSettings, AmfH264Encoder, AmfPreset};
+use crate::amf::{AmfCodec, AmfEncoderSettings, AmfH264Encoder, AmfPreset};
 use crate::audio::{AAC_BITRATE, AUDIO_CHANNELS, AUDIO_SAMPLE_RATE, AudioTimeline};
 use crate::blend::{Blender, LutBinding};
 use crate::color::InputColorimetry;
@@ -306,6 +306,7 @@ fn render_serial_inner(
     // copy machinery to the dGPU later.
     let mut early_cross_encoder = if matches!(options.encoder_adapter, EncoderAdapter::Igpu)
         && !matches!(options.video_encoder_backend, VideoEncoderBackend::Mf)
+        && edit.project.output.codec == Codec::H264
         && amf_unsupported_reason(&edit.project.output).is_none()
         && !options.amf_force_init_failure
     {
@@ -390,6 +391,7 @@ fn render_serial_inner(
         codec: match output.codec {
             Codec::H264 => "h264",
             Codec::Hevc => "hevc",
+            Codec::Av1 => "av1",
         }
         .into(),
         width: output.width,
@@ -541,15 +543,11 @@ pub(crate) fn load_lut_binding(
 }
 
 fn amf_unsupported_reason(output: &OutputSettings) -> Option<String> {
-    if output.codec != Codec::H264 {
-        return Some(format!(
-            "{:?} output is not supported by the direct H.264 AMF encoder",
-            output.codec
-        ));
-    }
-    if output.bit_depth != 8 || output.transfer != OutputTransfer::Sdr {
+    if output.codec == Codec::H264
+        && (output.bit_depth != 8 || output.transfer != OutputTransfer::Sdr)
+    {
         return Some(
-            "10-bit/HDR output is not supported by the direct H.264 AMF encoder".to_string(),
+            "10-bit/HDR H.264 output is not supported by the direct AMF encoder".to_string(),
         );
     }
     if output.encoder != EncoderKind::Hardware {
@@ -585,6 +583,13 @@ fn mf_render_encoder(
 
 fn amf_encoder_settings(output: &OutputSettings, options: &RenderOptions) -> AmfEncoderSettings {
     AmfEncoderSettings {
+        codec: match output.codec {
+            Codec::H264 => AmfCodec::H264,
+            Codec::Hevc => AmfCodec::Hevc,
+            Codec::Av1 => AmfCodec::Av1,
+        },
+        bit_depth: output.bit_depth,
+        transfer: output.transfer,
         width: output.width,
         height: output.height,
         fps_num: output.fps.num,
@@ -615,7 +620,12 @@ fn amf_render_encoder(
     }
     let settings = amf_encoder_settings(output, options);
     let preset = settings.preset;
-    let video = if matches!(options.encoder_adapter, EncoderAdapter::Igpu) {
+    let video = if settings.codec != AmfCodec::H264
+        && matches!(options.encoder_adapter, EncoderAdapter::Igpu)
+    {
+        warnings.push("iGPU cross-adapter encoding is H.264-only; using dGPU AMF encoding".into());
+        AmfVideoEncoder::Direct(AmfH264Encoder::new(gpu, output_path, settings)?)
+    } else if matches!(options.encoder_adapter, EncoderAdapter::Igpu) {
         let cross = match early_cross_encoder {
             Some(Ok(init)) => match init.attach_dgpu(gpu) {
                 Ok(encoder) => Some(encoder),

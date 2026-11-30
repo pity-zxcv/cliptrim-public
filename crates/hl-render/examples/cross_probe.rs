@@ -221,6 +221,9 @@ fn main() -> Result<()> {
             &gpu,
             &output,
             AmfEncoderSettings {
+                codec: hl_render::amf::AmfCodec::H264,
+                bit_depth: 8,
+                transfer: hl_editlist::OutputTransfer::Sdr,
                 width: args.width,
                 height: args.height,
                 fps_num: 60,

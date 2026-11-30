@@ -86,6 +86,9 @@ pub fn run_encode_only(
                 &gpu,
                 output,
                 AmfEncoderSettings {
+                    codec: crate::amf::AmfCodec::H264,
+                    bit_depth: 8,
+                    transfer: hl_editlist::OutputTransfer::Sdr,
                     width,
                     height,
                     fps_num: fps,

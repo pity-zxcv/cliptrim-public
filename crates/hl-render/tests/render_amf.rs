@@ -300,3 +300,94 @@ fn auto_encoder_falls_back_to_mf_when_amf_initialization_fails() {
     assert_eq!(probe.frame_count, 60);
     assert_eq!(probe.color_space(), Some(ColorSpace::Bt709Limited));
 }
+
+fn direct_amf_codec_output(codec: Codec, expected_name: &str, name: &str) {
+    if ci_skip::should_skip_amf() {
+        return;
+    }
+    let _guard = gpu_test_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let dir = test_dir(name);
+    let input = dir.join("input.mp4");
+    write_synthetic_video(&input, 640, 352, 60, 60).unwrap();
+    let mut edit = editlist(&input, AudioPolicy::Mute);
+    edit.sources[0].width = 640;
+    edit.sources[0].height = 352;
+    edit.project.output.codec = codec;
+    let (output, report) = render(
+        &edit,
+        &dir,
+        "out",
+        &RenderOptions {
+            output_size_override: Some((640, 352)),
+            video_encoder_backend: VideoEncoderBackend::Amf,
+            ..RenderOptions::default()
+        },
+    );
+    assert_eq!(report.frames, 60);
+    assert!(
+        report.amf_stats.is_some(),
+        "{expected_name} did not use AMF"
+    );
+    let probe = VideoInput::open(&output).unwrap();
+    assert_eq!(probe.codec().name(), expected_name);
+    assert_eq!(probe.frame_count, 60);
+}
+
+#[test]
+#[ignore = "RDNA4 AMF 1.5.3 HEVC direct output aborts in amffi QueryInterface/cast; experimental codec path is disabled by default"]
+fn direct_amf_hevc_output_probes_as_hevc() {
+    direct_amf_codec_output(Codec::Hevc, "hevc", "amf-hevc-output");
+}
+
+#[test]
+#[ignore = "RDNA4 AMF 1.5.3 AV1 direct output never produces packets and stalls the input queue; experimental codec path is disabled by default"]
+fn direct_amf_av1_output_probes_as_av1() {
+    direct_amf_codec_output(Codec::Av1, "av1", "amf-av1-output");
+}
+
+#[test]
+#[ignore = "depends on the RDNA4 AMF HEVC direct path, which currently aborts in amffi QueryInterface/cast"]
+fn direct_amf_hevc_10bit_pq_output_has_hdr_color_metadata() {
+    if ci_skip::should_skip_amf() {
+        return;
+    }
+    let _guard = gpu_test_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let dir = test_dir("amf-hevc-10bit-pq-output");
+    let input = dir.join("input.mp4");
+    write_synthetic_video(&input, 640, 352, 60, 60).unwrap();
+    let mut edit = editlist(&input, AudioPolicy::Mute);
+    edit.sources[0].width = 640;
+    edit.sources[0].height = 352;
+    edit.project.output.codec = Codec::Hevc;
+    edit.project.output.bit_depth = 10;
+    edit.project.output.transfer = hl_editlist::OutputTransfer::Pq;
+    let (output, report) = render(
+        &edit,
+        &dir,
+        "out",
+        &RenderOptions {
+            output_size_override: Some((640, 352)),
+            video_encoder_backend: VideoEncoderBackend::Amf,
+            ..RenderOptions::default()
+        },
+    );
+    assert_eq!(report.frames, 60);
+    assert!(report.amf_stats.is_some(), "HEVC 10-bit did not use AMF");
+    let probe = VideoInput::open(&output).unwrap();
+    assert_eq!(probe.codec().name(), "hevc");
+    assert_eq!(probe.codec().bit_depth(), 10);
+    assert_eq!(probe.frame_count, 60);
+    let color = ffprobe_video_color(&output);
+    let stream = &color["streams"][0];
+    assert_eq!(stream["color_space"].as_str(), Some("bt2020nc"));
+    assert_eq!(stream["color_transfer"].as_str(), Some("smpte2084"));
+    assert_eq!(stream["color_primaries"].as_str(), Some("bt2020"));
+    assert!(matches!(
+        stream["color_range"].as_str(),
+        Some("tv") | Some("limited")
+    ));
+}

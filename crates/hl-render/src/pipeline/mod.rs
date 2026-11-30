@@ -1,6 +1,7 @@
 pub mod amf;
 pub mod amfbench;
 pub(crate) mod avcmux;
+pub(crate) mod codecmux;
 pub mod crossamf;
 pub(crate) mod jobtemp;
 pub mod packetmux;

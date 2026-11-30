@@ -412,3 +412,59 @@ hl-x1 では next-neon/next-sol の画面側項目を実装した。対象は `c
 - `export_outcome_summary_reports_failure_when_nothing_succeeded`
 
 rust-check は shared target lock が長時間解放されず、この記録時点では最終完走できていない。production code は shared target の hl-app.exe までリンク済みで、アイドル計測はその copy で行った。
+
+## 2026-11-30: エンコード/描画品質（hl-y1）
+
+### 実装
+
+- direct AMF encoder を H.264 専用から H.264 / HEVC / AV1 に拡張した。HEVC は VPS/SPS/PPS、AV1 は Sequence Header OBU から `hvc1`/`av01` sample entry を作り、length-prefixed sample へ変換しながら従来どおり ffmpeg を介さず MP4 に書く。AV1 は sequence header と temporal delimiter を sample から外し、key frame を frame header の RAP 判定で sync sample にする。出力 `colr` は `avc1`/`hev1`/`hvc1`/`av01` すべてに書けるようにした。
+- `Codec::Av1` を editlist schema / validation / smart-render match / GUI 出力設定に追加した。10-bit output は HEVC/AV1 のみ有効で、direct AMF は 10-bit 時に P010 surface、HEVC Main10、BT.2020 primaries + PQ/HLG transfer を使う。H.264 の 10-bit/HDR は拒否する。iGPU cross-adapter path は H.264 専用なので HEVC/AV1 では warning 付きで dGPU AMF に落とす。
+- LUT 補間を hardware trilinear から tetrahedral に変えた。GPU blend shader と CPU validation sample に同じ simplex 判定を実装し、`c001` が混入しないこと・simplex 内の重みを unit test で確認する。
+- FP16 intermediate から NV12/P010 への変換で、縮小率 2.5x までは Lanczos2、それ以上は従来の area filter を使う。量子化前に deterministic triangular dither（半 output code）を入れ、8-bit/10-bit 両方で banding を抑える。
+- AV1 MP4 input は sample entry metadata と frame count を読めるようにし、decoder には raw OBU sample を渡す。主目的は direct AV1 出力の probe/回帰試験であり、汎用 AV1 編集対応を保証するものではない。
+
+### 実素材 encoder matrix
+
+条件: u11 と同じ 4 シーン 64 秒・3840 フレーム、2560x1440p60、target 24 Mbps、raw NV12 reference に対する ffmpeg/libvmaf。encoder 単体を ffmpeg AMF で測り、アプリ render 時間や GPU copy は含まない。成果物は `%LOCALAPPDATA%\ClipTrim-dev-artifacts\hl-y1\encoder-matrix\`。速度は共有マシン上の wall clock で数 % 以上の誤差があり、特に後半は別 rust-check と重なった。VRAM は 10/30 秒 encode を `%GPU Process Memory%` counter で見たプロセス帰属値で、フルアプリ render pipeline ではない。
+
+| variant | realtime | bitrate | VMAF mean / min | VRAM avg / max |
+|---|---:|---:|---:|---:|
+| h264 speed CBR | 2.80x | 24.01 Mbps | 97.554 / 62.367 | 28.6 / 57.1 MiB |
+| h264 quality PCVBR base | 2.81x | 23.52 Mbps | 98.017 / 86.629 | 39.6 / 79.1 MiB |
+| h264 quality + HMQB | 3.13x | 23.52 Mbps | 98.015 / 86.629 | 未測定 |
+| h264 quality + VBAQ | 3.12x | 23.51 Mbps | 97.006 / 79.104 | 未測定 |
+| h264 quality + VBAQ + HMQB | 2.10x | 23.51 Mbps | 97.006 / 79.104 | 未測定 |
+| h264 quality + B-frame x2 | 1.69x | 24.36 Mbps | 98.031 / 87.934 | 未測定 |
+| hevc speed CBR | 1.76x | 24.01 Mbps | 97.749 / 81.262 | 27.7 / 57.1 MiB |
+| hevc quality PCVBR | 1.14x | 23.91 Mbps | 98.424 / 90.589 | 235.6 / 472.1 MiB |
+| av1 speed CBR | 2.84x | 21.77 Mbps | 98.258 / 89.280 | 27.7 / 57.1 MiB |
+| av1 quality PCVBR | 0.98x | 24.05 Mbps | 98.493 / 91.062 | 236.2 / 473.6 MiB |
+
+HMQB は base と bitstream が byte 同一、VBAQ+HMQB は VBAQ と byte 同一だった。したがって HMQB はこの材料/設定では効いていない。VBAQ は bitstream を変えるが VMAF mean -1.01・min -7.53 と明確に悪い。B-frame x2 は mean +0.014・min +1.30 だけで速度は 2.81x から 1.69x へ落ちるため既定に入れる価値はない。PA は 1440p60 実素材で ONNX Runtime 初期化後に出力が 13 MiB で停止し、プロセスを終了するまで進まなかった（小さい probe では動く）。RX 9070 XT / AMF 1.5.3.0 では採用できない。
+
+QVBR/HQVBR も試したが、target 24 Mbps に対して AV1 speed QVBR 7.33 Mbps / VMAF 88.997、HQVBR 15.82 Mbps / 95.032、HEVC quality QVBR 6.00 Mbps / 87.660・HQVBR 13.68 Mbps / 95.586 と bitrate を大きく下回り、同ビットレート比較にできない。固定ビットレート出力の既定には使わず、PCVBR/CBR を維持する。CQP は bitrate 制御ではなく投稿向け既定にできないため採用しなかった。
+
+### 既定と投稿先の提案
+
+- H.264 quality の現行構成（PCVBR・VBAQ/HMQB/B-frame/PA なし）はこの matrix でも妥当で、今回新たに既定を変える根拠はなかった。app 互換性と制御性のため既定 codec は H.264 のままにする。
+- AV1 speed CBR は H.264 quality より速く、bitrate が低く、VMAF mean/min も高い。YouTube 向けで AV1 対応が分かっている運用なら第一候補。av1 quality は最高品質だが 1x を切るため高画質プリセット専用。
+- X/TikTok 向けは ingest 互換性優先で H.264 quality を推す。HEVC quality は AV1 quality に近い VMAFだが 1.14x で quality memory も大きく、互換性の利点が限定的なので明示選択に留める。
+- 10-bit/HDR は HEVC/AV1 のみを許す実装とした。実 HDR 素材での end-to-end VMAF/色確認はまだ残っている。
+
+### direct AMF HEVC/AV1 の現状（experimental）
+
+HEVC/AV1 直結は実装したが RX 9070 XT / AMF 1.5.3.0 では完成せず、UI の選択肢から外して `CLIPTRIM_EXPERIMENTAL_AMF_CODECS=1` 設定時だけ出すようにした。schema/editlist には codec を残し、統合試験 `direct_amf_hevc_output_probes_as_hevc` / `direct_amf_av1_output_probes_as_av1` / `direct_amf_hevc_10bit_pq_output_has_hdr_color_metadata` は理由付き `#[ignore]` にしている。H.264 direct AMF と従来の MF fallback は有効なまま。
+
+分かっている症状:
+
+- HEVC: 640x352 NV12・速度/品質どちらでも output worker が `amffi-0.1.0 src/core/interface.rs:74` で null pointer dereference abort になる。test process は `STATUS_STACK_BUFFER_OVERRUN` で落ちる。最初は 320x192 で `set HEVC FrameSize / OutOfRange` が出たが、ffmpeg `hevc_amf` も 320x192 では開けず、640x352 以上では encoder 自体は開けるため、アプリ側 property 名の問題ではない。現行試験は 640x352 に揃えてある。
+- AV1: `QueryOutput` が初期化中に `AMF_OK` + null output や `InvalidArg` を返す。null/InvalidArg を not-ready として扱うと abort は避けられるが、最後まで compressed packet が出ず、10 秒間 input queue が進まず `AMF input queue made no progress` になる。
+- ffmpeg の `hevc_amf` / `av1_amf` は同じ材料で正常に encode できる。ffmpeg は QueryOutput で data 有無を result code と独立に見て、no-buffer error を EAGAIN 相当として扱い、buffer interface を C で QueryInterface する。
+
+試して解かなかったもの:
+
+- output object null guard、`InvalidArg` の HEVC/AV1 not-ready 化、SubmitInput/QueryOutput/Drain/Terminate の mutex 直列化、amffi QueryInterface cast を避けた AMFBuffer 直接解釈、HEVC/AV1 の HighQuality usage を ffmpeg matrix と同じ Transcoding usage に揃える変更。
+- forced keyframe は H.264 と同じく per-input surface property にし、HEVC header / AV1 sequence header 挿入を付けた。HEVC/AV1 の automatic GOP property は AMF release ごとの zero semantics が違うため残してある。
+- HEVC/AV1 用 mux 自体は unit test で VPS/SPS/PPS → hvcC、Sequence Header OBU → av1C、length-prefixed sample、sync sample を検証している。失敗は mux 前の encoder output 取得段階である。
+
+次に疑う点（coordinator メモを反映）: HEVC は output data type/property と AMFBuffer IID/キャストまわり、AV1 は必須 property（`ALIGNMENT_MODE`、`USAGE`、`ENCODING_LATENCY_MODE`）・入力 surface alignment（64x16 等）・Drain 扱い。ffmpeg `amfenc.c` は output buffer property `AMF_VIDEO_ENCODER_AV1_OUTPUT_FRAME_TYPE` も参照できるため、OBU parse ではなく driver metadata も keyframe 判定候補になる。再現ログは `%LOCALAPPDATA%\ClipTrim-dev-artifacts\hl-y1\hevc-usagefix.log`、`*.serial.log`、`*.patched.log`、`av1-isolated-current.log`。

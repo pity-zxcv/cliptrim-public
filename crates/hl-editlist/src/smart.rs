@@ -198,6 +198,7 @@ pub fn evaluate_smart_render(
         let output_codec = match output.codec {
             Codec::H264 => "h264",
             Codec::Hevc => "hevc",
+            Codec::Av1 => "av1",
         };
         if !probe.codec.eq_ignore_ascii_case(output_codec) {
             push_block(
@@ -207,6 +208,13 @@ pub fn evaluate_smart_render(
                     "source codec '{}' does not match output codec '{output_codec}'",
                     probe.codec
                 ),
+            );
+        }
+        if output.codec == Codec::Av1 {
+            push_block(
+                &mut blocks,
+                SmartRenderBlockReason::CodecMismatch,
+                "AV1 compressed packet copy is not implemented; AV1 output uses full re-encode",
             );
         }
         // Profile and SPS/PPS differences between copied and re-encoded

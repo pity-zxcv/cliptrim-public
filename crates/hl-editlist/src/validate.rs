@@ -118,10 +118,10 @@ fn validate_output(edit: &EditList, report: &mut ValidationReport) {
     if !matches!(output.bit_depth, 8 | 10) {
         report.error("project.output.bitDepth", "output bitDepth must be 8 or 10");
     }
-    if output.bit_depth == 10 && !matches!(output.codec, crate::Codec::Hevc) {
+    if output.bit_depth == 10 && !matches!(output.codec, crate::Codec::Hevc | crate::Codec::Av1) {
         report.error(
             "project.output.bitDepth",
-            "10bit output requires codec 'hevc' (HEVC Main10)",
+            "10bit output requires codec 'hevc' or 'av1'",
         );
     }
     if !matches!(output.transfer, crate::OutputTransfer::Sdr) && output.bit_depth != 10 {
@@ -977,6 +977,11 @@ mod tests {
         let report = validate_editlist(&edit);
         assert!(report.errors.is_empty(), "{:?}", report.errors);
 
+        edit.project.output.codec = Codec::Av1;
+        let report = validate_editlist(&edit);
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+
+        edit.project.output.codec = Codec::Hevc;
         edit.project.output.bit_depth = 8;
         let report = validate_editlist(&edit);
         assert!(
