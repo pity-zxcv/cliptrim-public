@@ -138,3 +138,73 @@ frame extraction harness: sparse 4点 0.382s、dense 714 samples 48.656s、spars
 killfeed equality: validation/holdout/test の 16 本について、evaluation・eventCounts・event 検出値は before/after で完全一致した。証跡 PNG pathと x2 で追加された contactStripPath は artifact 出力先が違うため比較から除いたが、検出結果に差はない。
 
 検証: `powershell -File tools/rust-check.ps1` は build / clippy / fmt / deslop / test all passed。
+
+## y3 デコード済みフレーム入力のゼロコピー（2026-11-30）
+
+### 実装
+
+- decoder には `MF_SA_D3D11_BINDFLAGS` で `D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_DECODER` を要求し、temporal window より大きい output sample 数を `MF_SA_MINIMUM_OUTPUT_SAMPLE_COUNT(_PROGRESSIVE)` で要求する。`HEVCVideoExtension` の実出力は bind flags `0x208` になり、NV12 plane 用 R8/R8G8 SRV を decoder surface 上に直接作れることを `inspect_decoder_surfaces` で確認した
+- frame store は atlas をやめ、slot ごとに decoder surface への plane SRV か renderer-owned copy surface を持つ。zero-copy では `IMFSample` ごと `DecodedFrame` を slot に保持し、window から外れた時点で decoder pool へ返す。copy surface は fallback が必要な slot だけ lazy に作る
+- decoder pool が大きな temporal window より小さい実装でも停止しないよう、入力 backpressure が続いた時は保持中の decoder-backed frame を 1 枚ずつ renderer-owned surface へ materialize して sample を解放する。小さな window は zero-copy のまま、極端な window だけ従来 copy へ段階的に退避する
+- blend shader は tap ごとの 1-slice `Texture2DArray` SRV を bind する構成にし、8 tap/pass の batch shader + FP16 accumulate で 65 tap window を維持する。radial blur / chromatic aberration を持つ tap は従来どおり単 tap shader に分ける
+- length-prefixed H.264/HEVC sample の Annex-B 変換は非 keyframe で in-place にし、解析・render の入力 packet copy を 1 回減らした
+
+### 計測（同一 after binary、`HL_RENDER_DISABLE_ZERO_COPY` で A/B）
+
+| 対象 | copy fallback | zero-copy | 変化 |
+|---|---:|---:|---:|
+| 実 Edit 4 clips (`u11`, AMF q8) | 34.320s / 1.865x | 34.378s / 1.862x | wall 差なし |
+| heavy synthetic (`w1-heavy`, AMF q8) | 32.100s / 0.330x | 29.476s / 0.360x | 8.2% 短縮 |
+| heavy preview fast | 9.29fps | 11.25fps | 21% 向上 |
+| heavy preview full | 9.13fps | 11.82fps | 29% 向上 |
+
+u11 では AMF `queue_blocked_seconds` が copy 12.318s / zero 14.134s で、入力 copy を外しても encoder backpressure が wall-clock を支配するため伸びなかった。heavy と preview は改善したが 60fps には遠い。次の支配項目は 240fps 入力を speed 4 で消費する decode 自体（60 output fps には 240 input fps が必要）と、1440p temporal window blend である。
+
+画質: zero/copy 出力は u11・heavy とも SSIM All 1.000000・PSNR inf（bit-identical）。y2 before 出力との比較でも u11 SSIM 0.992003 / PSNR 45.996dB、heavy SSIM 0.990352 / PSNR 43.744dB で同等だった。
+
+解析: cold analysis は before 47.354s → after 45.416s、kill candidates 29・events 173 で一致。in-place packet 変換の効果は小さい。4fps target 以外の delta frame を independent に decode せず落とす thinning は、対象素材が B frame なし（P frame が後続参照を持つ）では画質・検出値を変えずに行えない。keyframe-only thinning は 4fps 解析に不足するため不採用とし、decode 間引きではなく packet copy 削減に留めた。
+
+## y5 プレビューのフレーム保持と AMF の待機（2026-11-30）
+
+- プレビューは各出力フレームの合成タップから先読み先とキャッシュ容量を決める。速度変化で時間窓が広がる場合も、後続フレームが参照する入力の保持を続ける。合成に不要なサンプルは時刻を照合した時点で解放し、DXGI テクスチャと SRV は保持対象のフレームだけ取得する。
+- プレビューの軽量段階では最大重みの 5% 未満のタップを外し、残したタップの重みを正規化する。1 タップ段階では重み付き中央値を使う。完成フレームのリングを 3 枚から 5 枚に、前方の先読みを 2 枚から 3 枚に拡張した。次クリップの先読みワーカーも実際に必要な最初の時間窓を温める。
+- クリップ境界では先読み中のデコーダーを引き継ぎ、同じキーフレームからのデコードを重複させない。合成シェーダーはバイトコードをプロセス内で再利用する。
+- デコーダーのサンプルは最大 8 枚を保持し、それを超える時間窓は最古のデコーダー所有スロットを先にレンダラー所有のサーフェスへコピーする。65 タップの書き出しで出力プールが枯渇して停止する問題を解消した。
+- AMF は出力専用ワーカーの `QueryOutput` と入力の `SubmitInput` を並行実行する。対応ランタイムでは出力 API の 50ms タイムアウトを使い、入力が空の間は条件変数で待つ。アプリ側キューが満杯のときは出力通知で再開する。AMF 自体の `InputFull` では出力通知か 1ms 後に再試行する。[AMD AMF API Reference](https://github.com/GPUOpen-LibrariesAndSDKs/AMF/blob/master/amf/doc/AMF_API_Reference.md)・[AMD AMF Video Encode API](https://github.com/GPUOpen-LibrariesAndSDKs/AMF/blob/master/amf/doc/AMF_Video_Encode_API.md)
+- 240fps 素材を 4 倍速で 60fps に出すには、出力 1 フレームあたり入力 16 枚分進む。対象 HEVC の P フレームは後続フレームから参照されるため、圧縮入力は順にすべて供給する。縮小はプレビュー合成で行う。使用中の Media Foundation MFT が DXVA デコーダーを所有するため、直接の DXVA ダウンサンプリングは未実装。[Microsoft HEVC MFT](https://learn.microsoft.com/en-us/windows/win32/medfound/h-265---hevc-video-decoder)・[Microsoft D3D11 デコーダーのダウンサンプリング API](https://learn.microsoft.com/en-us/windows/win32/api/d3d11_1/nf-d3d11_1-id3d11videocontext1-decoderupdatedownsampling)
+
+AMF transcoding-speed のキュー深さは、待機処理を変更した時点の実 Edit（`u11`、64 秒・1440p60）で比較した。アプリ側の同時保持上限は設定した深さまで到達し、AMF 側の `InputFull` は全試行で 0。q16 はアプリ側の待機を減らすが書き出し時間は q8 と同等で、既定値は q8 とした。
+
+| キュー深さ | 書き出し時間 / 実時間比 | アプリ側キュー待ち | 空の出力問い合わせ |
+|---|---:|---:|---:|
+| 4 | 32.167s / 1.990x | 19.594s | 16 |
+| 8 | 30.501s / 2.098x | 18.642s | 21 |
+| 16 | 30.588s / 2.092x | 16.731s | 34 |
+
+### 修正前後の計測
+
+RX 9070 XT / AMF 1.5.3。共有 target lock を保持し、作業ディレクトリの外へコピーした exe を使用した。プレビューは y3 と y5 を同じ `playback_bench` 条件で計測し、初回フレームを除いた先頭 119 枚の平均を比較した。60fps 版は同じ Edit の出力 fps のみ変更した。これはプレビュー画像を生成する速度の計測。
+
+| プレビュー | y3 | y5 |
+|---|---:|---:|
+| 重い演出 30fps・軽量 | 14.07fps | 28.73fps |
+| 重い演出 30fps・全品質 | 17.37fps | 24.62fps |
+| 重い演出 60fps・軽量 | 34.97fps | 55.05fps |
+| 重い演出 60fps・全品質 | 27.94fps | 51.24fps |
+| 重い演出 60fps 全編・軽量（635 枚） | 34.28fps | 60.83fps |
+| 重い演出 60fps 全編・全品質（635 枚） | 27.38fps | 55.26fps |
+
+軽量段階は全編平均で 60fps に到達した。先頭 119 枚の区間と全品質では 60fps を下回った。画面の提示間隔と AV 同期の実測はこの計測の対象外。
+
+書き出しは y3 の保存済み AMF q8 ログと、同じ Edit・設定での y5 最終計測を比較した。
+
+| 書き出し | y3 時間 / 実時間比 | y5 時間 / 実時間比 | キュー待ち y3 → y5 | 空の出力問い合わせ y3 → y5 |
+|---|---:|---:|---:|---:|
+| 実 Edit `u11`・1440p60・3,840 枚 | 34.378s / 1.862x | 30.487s / 2.099x | 14.134s → 17.981s | 20,855 → 20 |
+| 重い演出・1080p30・318 枚 | 29.476s / 0.360x | 28.392s / 0.373x | 約 0s → 約 0s | 23,753 → 56 |
+
+`u11` は y2 の 1.935x / 33.077s に対しても 7.8% 短縮した。空の問い合わせは大幅に減ったが、`u11` のキュー待ちは引き続き支配的。重い演出では全区間でエンコーダーの入力上限に達しなかった。
+
+同じフレーム数の q8 出力を FFmpeg で比較した。`u11` は SSIM All **0.997805**・PSNR 平均 **51.469dB**、重い演出は **0.991109**・**44.405dB**。書き出しの合成タップ・エンコーダーの画質設定は従来どおりで、デコード後の画素は完全一致には至らなかった。
+
+`powershell -File tools/rust-check.ps1` は `OK: build / clippy / fmt / deslop / test all passed` まで完走。疎なキャッシュ計画、軽量タップの重み、プレビューと静止画の一致、65 タップの書き出し、AMF の H.264 / HEVC / AV1 を確認した。ログ・比較用動画は `%LOCALAPPDATA%\ClipTrim-dev-artifacts\hl-y5-decode-amf\verified-results\`、検証ログは同作業ディレクトリの `verify-and-measure-release.log`。

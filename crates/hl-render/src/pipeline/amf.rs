@@ -91,7 +91,7 @@ unsafe impl Send for FfiInputSurface {}
 #[derive(Clone)]
 struct FfiAmfComponent {
     component: AMFComponent,
-    io_lock: Arc<Mutex<()>>,
+    codec: AmfCodec,
 }
 
 // AMFComponent's Windows vtable prefix through QueryOutput (Component.h).
@@ -111,12 +111,12 @@ impl AmfComponentIo for FfiAmfComponent {
     type Output = AMFData;
 
     fn submit_input(&self, surface: &Self::Surface) -> Result<(), AMFError> {
-        let _guard = self.io_lock.lock().expect("AMF component lock poisoned");
+        // AMF components are thread-safe and explicitly support querying
+        // output on a separate thread while input submission continues.
         self.component.submit_input(&surface.inner)
     }
 
     fn query_output(&self) -> Result<Self::Output, AMFError> {
-        let _guard = self.io_lock.lock().expect("AMF component lock poisoned");
         let raw = self.component.as_raw();
         // SAFETY: AMFData is a transparent wrapper around the interface
         // pointer. A null pointer is safe to drop. QueryOutput transfers an
@@ -131,17 +131,19 @@ impl AmfComponentIo for FfiAmfComponent {
         }
         match result.into_error() {
             Ok(()) => Err(AMFError::Repeat),
+            // FFmpeg treats any no-buffer HEVC/AV1 query as output-not-ready.
+            // AMF 1.5.3 indeed returns InvalidArg while those components are
+            // priming instead of the documented Repeat used by H.264.
+            Err(AMFError::InvalidArg) if self.codec != AmfCodec::H264 => Err(AMFError::Repeat),
             Err(error) => Err(error),
         }
     }
 
     fn drain(&self) -> Result<(), AMFError> {
-        let _guard = self.io_lock.lock().expect("AMF component lock poisoned");
         self.component.drain()
     }
 
     fn terminate(&self) -> Result<(), AMFError> {
-        let _guard = self.io_lock.lock().expect("AMF component lock poisoned");
         self.component.terminate()
     }
 }
@@ -328,7 +330,8 @@ enum FinalizeStage {
     OutputFinalized,
 }
 
-const WAIT_SLICE: Duration = Duration::from_millis(10);
+const INPUT_FULL_RETRY: Duration = Duration::from_millis(1);
+const QUERY_TIMEOUT_MS: i64 = 50;
 const STALL_TIMEOUT: Duration = Duration::from_secs(10);
 const WORKER_JOIN_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -396,6 +399,7 @@ impl AmfH264Encoder {
             for (key, name) in [
                 ("usage", AMF_VIDEO_ENCODER_USAGE),
                 ("quality_preset", AMF_VIDEO_ENCODER_QUALITY_PRESET),
+                ("query_timeout", AMF_VIDEO_ENCODER_QUERY_TIMEOUT),
                 ("rate_control_method", AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD),
                 ("target_bitrate", AMF_VIDEO_ENCODER_TARGET_BITRATE),
                 ("peak_bitrate", AMF_VIDEO_ENCODER_PEAK_BITRATE),
@@ -456,7 +460,7 @@ impl AmfH264Encoder {
             },
             FfiAmfComponent {
                 component,
-                io_lock: Arc::new(Mutex::new(())),
+                codec: settings.codec,
             },
             Mp4OutputWriter { muxer },
             path.to_path_buf(),
@@ -608,12 +612,20 @@ where
         }
         let mut input_full_since: Option<Instant> = None;
         loop {
-            if let Err(error) = self.check_input_side() {
-                self.rollback_unsubmitted(pts);
-                return Err(error);
-            }
+            let output_frames = {
+                let state = self.shared.lock();
+                if let Err(error) = self.check_input_side_state(&state) {
+                    drop(state);
+                    self.rollback_unsubmitted(pts);
+                    return Err(error);
+                }
+                state.output_frames
+            };
             match self.component.submit_input(&surface) {
-                Ok(()) => break,
+                Ok(()) => {
+                    self.shared.changed.notify_one();
+                    break;
+                }
                 Err(AMFError::InputFull) => {
                     let since = input_full_since.get_or_insert_with(Instant::now);
                     if since.elapsed() > self.stall_timeout {
@@ -626,7 +638,11 @@ where
                     let _ = self
                         .shared
                         .changed
-                        .wait_timeout(state, WAIT_SLICE)
+                        .wait_timeout_while(state, INPUT_FULL_RETRY, |state| {
+                            state.output_frames == output_frames
+                                && state.output_error.is_none()
+                                && !state.worker_exited
+                        })
                         .expect("poisoned AMF state");
                     self.stats.input_full_wait_seconds += wait.elapsed().as_secs_f64();
                 }
@@ -659,7 +675,8 @@ where
                 self.stats.queue_blocked_seconds += started.elapsed().as_secs_f64();
                 return Ok(());
             }
-            if started.elapsed() > self.stall_timeout {
+            let remaining = self.stall_timeout.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
                 bail!(
                     "AMF input queue made no progress for {:?}",
                     self.stall_timeout
@@ -668,7 +685,7 @@ where
             let (state, _) = self
                 .shared
                 .changed
-                .wait_timeout(state, WAIT_SLICE)
+                .wait_timeout(state, remaining)
                 .expect("poisoned AMF state");
             drop(state);
         }
@@ -817,6 +834,7 @@ fn configure_h264(component: &AMFComponent, settings: &AmfEncoderSettings) -> Re
     let (usage, quality) = usage_quality(settings.preset);
     set_i64(component, AMF_VIDEO_ENCODER_USAGE, usage)?;
     set_i64(component, AMF_VIDEO_ENCODER_QUALITY_PRESET, quality)?;
+    set_query_timeout(component, AMF_VIDEO_ENCODER_QUERY_TIMEOUT);
     component
         .set_property(
             AMF_VIDEO_ENCODER_FRAMESIZE,
@@ -1028,6 +1046,7 @@ fn configure_hevc(component: &AMFComponent, settings: &AmfEncoderSettings) -> Re
             _ => hevc::AMFVideoEncoderHevcQualityPreset::Speed as i64,
         },
     )?;
+    set_query_timeout(component, hevc::AMF_VIDEO_ENCODER_HEVC_QUERY_TIMEOUT);
     component
         .set_property(
             hevc::AMF_VIDEO_ENCODER_HEVC_FRAMESIZE,
@@ -1227,6 +1246,7 @@ fn configure_av1(component: &AMFComponent, settings: &AmfEncoderSettings) -> Res
             _ => av1::AMFVideoEncoderAv1QualityPreset::Speed as i64,
         },
     )?;
+    set_query_timeout(component, av1::AMF_VIDEO_ENCODER_AV1_QUERY_TIMEOUT);
     component
         .set_property(
             av1::AMF_VIDEO_ENCODER_AV1_FRAMESIZE,
@@ -1413,12 +1433,29 @@ fn set_bool(component: &AMFComponent, name: &widestring::WideCStr, value: bool) 
         .with_context(|| format!("set {}", name.to_string_lossy()))
 }
 
+fn set_query_timeout(component: &AMFComponent, name: &widestring::WideCStr) {
+    // Runtime support varies. The output worker still handles a nonblocking
+    // QueryOutput when the property is unavailable.
+    let _ = set_i64(component, name, QUERY_TIMEOUT_MS);
+}
+
 fn output_loop<C, W, T, S>(component: C, shared: Arc<Shared<T, S>>, mut writer: W) -> Result<()>
 where
     C: AmfComponentIo<Surface = S>,
     W: AmfOutputWriter,
 {
     loop {
+        {
+            let guard = shared
+                .changed
+                .wait_while(shared.lock(), |state| {
+                    state.in_flight == 0 && !state.drain_requested && state.output_error.is_none()
+                })
+                .expect("poisoned AMF state");
+            if let Some(error) = &guard.output_error {
+                bail!("{error}");
+            }
+        }
         match component.query_output() {
             Ok(data) => {
                 let pts = data.pts();

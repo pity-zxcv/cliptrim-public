@@ -1,5 +1,7 @@
 use anyhow::{Context, Result, anyhow, bail};
-use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_BIND_DECODER, D3D11_BIND_SHADER_RESOURCE, ID3D11Texture2D,
+};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::core::Interface;
@@ -24,6 +26,17 @@ pub struct DecodedFrame {
 
 impl Decoder {
     pub fn new(gpu: &Gpu, codec: &CodecConfig, width: u32, height: u32, fps: u32) -> Result<Self> {
+        Self::new_with_output_sample_count(gpu, codec, width, height, fps, 0)
+    }
+
+    pub fn new_with_output_sample_count(
+        gpu: &Gpu,
+        codec: &CodecConfig,
+        width: u32,
+        height: u32,
+        fps: u32,
+        minimum_output_samples: u32,
+    ) -> Result<Self> {
         let media_foundation = MediaFoundationLease::acquire()?;
         unsafe {
             let subtype = match codec {
@@ -95,6 +108,7 @@ impl Decoder {
                 let _ = activate.ShutdownObject();
                 bail!("{name} did not accept the D3D11 device manager");
             }
+            configure_output_surfaces(&mft, minimum_output_samples);
 
             let input_type = MFCreateMediaType().context("MFCreateMediaType")?;
             input_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
@@ -111,6 +125,7 @@ impl Decoder {
             mft.SetInputType(0, &input_type, 0)
                 .context("decoder SetInputType")?;
             negotiate_output_format(&mft, output_format)?;
+            configure_output_surfaces(&mft, minimum_output_samples);
             mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
             mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
             Ok(Self {
@@ -158,6 +173,12 @@ impl Decoder {
     }
 
     pub fn receive(&self) -> Result<Option<DecodedFrame>> {
+        self.receive_sample()?
+            .map(DecodedFrame::from_sample)
+            .transpose()
+    }
+
+    pub(crate) fn receive_sample(&self) -> Result<Option<IMFSample>> {
         unsafe {
             loop {
                 let info = self
@@ -182,7 +203,7 @@ impl Decoder {
                     Ok(()) => {
                         let sample =
                             sample.ok_or_else(|| anyhow!("decoder output had no sample"))?;
-                        return frame_from_sample(sample).map(Some);
+                        return Ok(Some(sample));
                     }
                     Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(None),
                     Err(e)
@@ -206,6 +227,27 @@ impl Decoder {
     }
 }
 
+fn configure_output_surfaces(mft: &IMFTransform, minimum_output_samples: u32) {
+    unsafe {
+        if minimum_output_samples > 0
+            && let Ok(attributes) = mft.GetAttributes()
+        {
+            let _ =
+                attributes.SetUINT32(&MF_SA_MINIMUM_OUTPUT_SAMPLE_COUNT, minimum_output_samples);
+            let _ = attributes.SetUINT32(
+                &MF_SA_MINIMUM_OUTPUT_SAMPLE_COUNT_PROGRESSIVE,
+                minimum_output_samples,
+            );
+        }
+        if let Ok(attributes) = mft.GetOutputStreamAttributes(0) {
+            let _ = attributes.SetUINT32(
+                &MF_SA_D3D11_BINDFLAGS,
+                (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_DECODER.0) as u32,
+            );
+        }
+    }
+}
+
 fn negotiate_output_format(mft: &IMFTransform, wanted: windows::core::GUID) -> Result<()> {
     unsafe {
         for i in 0.. {
@@ -222,26 +264,29 @@ fn negotiate_output_format(mft: &IMFTransform, wanted: windows::core::GUID) -> R
     }
 }
 
-fn frame_from_sample(sample: IMFSample) -> Result<DecodedFrame> {
-    unsafe {
-        let buffer = sample
-            .GetBufferByIndex(0)
-            .context("decoded sample has no buffer")?;
-        let dxgi: IMFDXGIBuffer = buffer
-            .cast()
-            .context("decoded output is not a DXGI buffer; refusing CPU output")?;
-        let mut texture: Option<ID3D11Texture2D> = None;
-        dxgi.GetResource(&ID3D11Texture2D::IID, &mut texture as *mut _ as *mut _)
-            .context("decoded DXGI buffer has no Texture2D")?;
-        let texture = texture.ok_or_else(|| anyhow!("decoded DXGI buffer returned no texture"))?;
-        let subresource = dxgi
-            .GetSubresourceIndex()
-            .context("decoded texture subresource")?;
-        Ok(DecodedFrame {
-            sample,
-            texture,
-            subresource,
-        })
+impl DecodedFrame {
+    pub(crate) fn from_sample(sample: IMFSample) -> Result<Self> {
+        unsafe {
+            let buffer = sample
+                .GetBufferByIndex(0)
+                .context("decoded sample has no buffer")?;
+            let dxgi: IMFDXGIBuffer = buffer
+                .cast()
+                .context("decoded output is not a DXGI buffer; refusing CPU output")?;
+            let mut texture: Option<ID3D11Texture2D> = None;
+            dxgi.GetResource(&ID3D11Texture2D::IID, &mut texture as *mut _ as *mut _)
+                .context("decoded DXGI buffer has no Texture2D")?;
+            let texture =
+                texture.ok_or_else(|| anyhow!("decoded DXGI buffer returned no texture"))?;
+            let subresource = dxgi
+                .GetSubresourceIndex()
+                .context("decoded texture subresource")?;
+            Ok(Self {
+                sample,
+                texture,
+                subresource,
+            })
+        }
     }
 }
 

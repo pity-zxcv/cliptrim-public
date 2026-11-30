@@ -10,9 +10,7 @@ use hl_render::preview_playback::{
 
 use crate::preview_audio::{AudioClockAnchor, PlaybackSyncControl, PreviewAudioPlayer};
 
-use super::ring::{
-    PLAYBACK_RING_AHEAD_FRAMES, PLAYBACK_RING_CAPACITY, PlaybackFrameRing, PlaybackRingFrame,
-};
+use super::ring::{PLAYBACK_RING_AHEAD_FRAMES, PlaybackFrameRing, PlaybackRingFrame};
 use crate::app::WorkEvent;
 
 // At 60 fps twelve misses are a visible fifth-of-a-second hitch before the
@@ -259,15 +257,9 @@ pub(crate) fn run_playback_worker(params: &PlaybackWorkerParams) -> anyhow::Resu
     let mut degrade_threshold = INITIAL_DEGRADE_SKIPPED_FRAMES;
     let mut produced_times = std::collections::VecDeque::new();
     let mut av_sync_samples: Vec<(f64, f64, f64, f64, f64)> = Vec::new();
-    // Keep the completed-frame ring shallow. Two frames of forward lookahead
-    // cover the scanout prediction without letting producer throughput turn
-    // into a queue of stale images; the oldest slot is replaced as soon as
-    // a newer lookahead frame is ready.
-    // Decoder creation, shader compilation, and the first compressed-frame
-    // walk are pipeline startup costs rather than playback latency. Prime the
-    // first frame and the small lookahead before starting the output clock so
-    // they do not appear as spurious dropped frames.
-    let prime_count = if prefetch { PLAYBACK_RING_CAPACITY } else { 1 };
+    // Prime the first frame and two following frames before starting the output
+    // clock. The producer fills the remaining ring capacity during playback.
+    let prime_count = if prefetch { 3 } else { 1 };
     for _ in 0..prime_count {
         let Some(frame) = renderer.render_next()? else {
             break;
