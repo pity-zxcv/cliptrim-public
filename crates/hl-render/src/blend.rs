@@ -1,3 +1,5 @@
+use std::sync::OnceLock;
+
 use anyhow::{Context, Result, anyhow, bail};
 use windows::Win32::Graphics::Direct3D::{D3D_SHADER_MACRO, Fxc::D3DCompile};
 use windows::Win32::Graphics::Direct3D11::*;
@@ -782,6 +784,24 @@ fn compile_compute_shader(
     device: &ID3D11Device,
     batch_resources: bool,
 ) -> Result<ID3D11ComputeShader> {
+    // The bytecode is independent of clip dimensions and D3D11 device.
+    // Reuse it across prefetch, active playback and export clip boundaries.
+    static SINGLE: OnceLock<Result<Vec<u8>, String>> = OnceLock::new();
+    static BATCH: OnceLock<Result<Vec<u8>, String>> = OnceLock::new();
+    let cache = if batch_resources { &BATCH } else { &SINGLE };
+    let bytes = cache
+        .get_or_init(|| {
+            compile_blend_bytecode(batch_resources).map_err(|error| format!("{error:#}"))
+        })
+        .as_ref()
+        .map_err(|error| anyhow!("{error}"))?;
+    let mut shader = None;
+    unsafe { device.CreateComputeShader(bytes, None, Some(&mut shader)) }
+        .context("CreateComputeShader")?;
+    shader.ok_or_else(|| anyhow!("CreateComputeShader returned none"))
+}
+
+fn compile_blend_bytecode(batch_resources: bool) -> Result<Vec<u8>> {
     unsafe {
         let mut code = None;
         let mut errors = None;
@@ -825,11 +845,7 @@ fn compile_compute_shader(
         let code = code.ok_or_else(|| anyhow!("shader compiler returned no bytecode"))?;
         let bytes =
             std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
-        let mut shader = None;
-        device
-            .CreateComputeShader(bytes, None, Some(&mut shader))
-            .context("CreateComputeShader")?;
-        shader.ok_or_else(|| anyhow!("CreateComputeShader returned none"))
+        Ok(bytes.to_vec())
     }
 }
 

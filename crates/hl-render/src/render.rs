@@ -1074,6 +1074,7 @@ impl ClipPipeline {
             input.clone(),
             decode_start,
             cache_slots.saturating_add(1).min(u32::MAX as usize) as u32,
+            None,
         )?;
         Ok(Self {
             key,
@@ -1187,6 +1188,7 @@ fn render_clip(
                 input.clone(),
                 decode_start,
                 pipeline.store.slot_count + 1,
+                None,
             )?;
         }
     } else {
@@ -1576,6 +1578,7 @@ fn open_active_clip(
                 input.clone(),
                 start_frame,
                 pipeline.store.slot_count + 1,
+                None,
             )?;
         }
         pipeline

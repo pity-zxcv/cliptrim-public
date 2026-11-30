@@ -211,6 +211,13 @@ impl FrameStore {
         Ok(true)
     }
 
+    pub fn decoder_backed_count(&self) -> usize {
+        self.slots
+            .iter()
+            .filter(|slot| matches!(&slot.backing, SlotBacking::Decoder(_)))
+            .count()
+    }
+
     pub fn release(&mut self, slot: u32) {
         if slot >= self.slot_count || self.free_slots.contains(&slot) {
             return;

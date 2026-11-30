@@ -173,6 +173,12 @@ impl Decoder {
     }
 
     pub fn receive(&self) -> Result<Option<DecodedFrame>> {
+        self.receive_sample()?
+            .map(DecodedFrame::from_sample)
+            .transpose()
+    }
+
+    pub(crate) fn receive_sample(&self) -> Result<Option<IMFSample>> {
         unsafe {
             loop {
                 let info = self
@@ -197,7 +203,7 @@ impl Decoder {
                     Ok(()) => {
                         let sample =
                             sample.ok_or_else(|| anyhow!("decoder output had no sample"))?;
-                        return frame_from_sample(sample).map(Some);
+                        return Ok(Some(sample));
                     }
                     Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(None),
                     Err(e)
@@ -258,26 +264,29 @@ fn negotiate_output_format(mft: &IMFTransform, wanted: windows::core::GUID) -> R
     }
 }
 
-fn frame_from_sample(sample: IMFSample) -> Result<DecodedFrame> {
-    unsafe {
-        let buffer = sample
-            .GetBufferByIndex(0)
-            .context("decoded sample has no buffer")?;
-        let dxgi: IMFDXGIBuffer = buffer
-            .cast()
-            .context("decoded output is not a DXGI buffer; refusing CPU output")?;
-        let mut texture: Option<ID3D11Texture2D> = None;
-        dxgi.GetResource(&ID3D11Texture2D::IID, &mut texture as *mut _ as *mut _)
-            .context("decoded DXGI buffer has no Texture2D")?;
-        let texture = texture.ok_or_else(|| anyhow!("decoded DXGI buffer returned no texture"))?;
-        let subresource = dxgi
-            .GetSubresourceIndex()
-            .context("decoded texture subresource")?;
-        Ok(DecodedFrame {
-            sample,
-            texture,
-            subresource,
-        })
+impl DecodedFrame {
+    pub(crate) fn from_sample(sample: IMFSample) -> Result<Self> {
+        unsafe {
+            let buffer = sample
+                .GetBufferByIndex(0)
+                .context("decoded sample has no buffer")?;
+            let dxgi: IMFDXGIBuffer = buffer
+                .cast()
+                .context("decoded output is not a DXGI buffer; refusing CPU output")?;
+            let mut texture: Option<ID3D11Texture2D> = None;
+            dxgi.GetResource(&ID3D11Texture2D::IID, &mut texture as *mut _ as *mut _)
+                .context("decoded DXGI buffer has no Texture2D")?;
+            let texture =
+                texture.ok_or_else(|| anyhow!("decoded DXGI buffer returned no texture"))?;
+            let subresource = dxgi
+                .GetSubresourceIndex()
+                .context("decoded texture subresource")?;
+            Ok(Self {
+                sample,
+                texture,
+                subresource,
+            })
+        }
     }
 }
 

@@ -3,11 +3,18 @@ use std::fs::File;
 use std::ops::Deref;
 
 use anyhow::{Context, Result, anyhow, bail};
+use windows::Win32::Media::MediaFoundation::IMFSample;
 
-use crate::decoder::Decoder;
+use crate::decoder::{DecodedFrame, Decoder};
 use crate::framestore::FrameStore;
 use crate::gpu::Gpu;
 use crate::input::VideoInput;
+
+// Hardware decoders can stop accepting input instead of returning
+// MF_E_NOTACCEPTING when too many output surfaces stay pinned. Keep only a
+// small zero-copy working set; older frames in large temporal windows are
+// materialized into renderer-owned surfaces before that blocking point.
+const ZERO_COPY_DECODER_SLOT_LIMIT: usize = 8;
 
 /// Forward-only decode stream for one clip.
 ///
@@ -50,6 +57,7 @@ fn create_stream<'a>(
     input: StreamInput<'a>,
     start_presentation: usize,
     minimum_output_samples: u32,
+    cache_filter: Option<BTreeSet<usize>>,
 ) -> Result<ClipFrameStream<'a>> {
     let target_decode = input.presentation_to_decode(start_presentation);
     // Open-GOP leading pictures appear after the next random-access keyframe
@@ -86,7 +94,7 @@ fn create_stream<'a>(
         next_decode: key_decode,
         timestamp_to_decode: BTreeMap::new(),
         cache: BTreeMap::new(),
-        cache_filter: None,
+        cache_filter,
         // Frames decoded while walking forward from a keyframe to the clip
         // start can never be referenced by the edit: taps are clamped to
         // the clip range. Dropping them avoids overflowing the fixed-size
@@ -109,23 +117,27 @@ impl<'a> ClipFrameStream<'a> {
             StreamInput::Borrowed(input),
             start_presentation,
             minimum_output_samples,
+            None,
         )
     }
 
     /// Own the probed input inside the stream. Playback preview uses this so a
     /// clip decoder, its metadata, and its forward-only cache move together;
-    /// rendering keeps the borrowed constructor above.
+    /// rendering keeps the borrowed constructor above. Samples outside the
+    /// demand set still decode but return to the decoder pool immediately.
     pub fn new_owned(
         gpu: &Gpu,
         input: VideoInput,
         start_presentation: usize,
         minimum_output_samples: u32,
+        presentations: Option<BTreeSet<usize>>,
     ) -> Result<ClipFrameStream<'static>> {
         create_stream(
             gpu,
             StreamInput::Owned(Box::new(input)),
             start_presentation,
             minimum_output_samples,
+            presentations,
         )
     }
 
@@ -141,22 +153,6 @@ impl<'a> ClipFrameStream<'a> {
 
     pub fn continue_from(&mut self, start_presentation: usize) {
         self.drop_before = self.drop_before.max(start_presentation);
-    }
-
-    /// Restrict retained output frames to a precomputed forward-demand set.
-    /// Compressed packets still decode in order; frames outside the set are
-    /// dropped immediately so their decoder surfaces return to the pool.
-    pub fn set_cache_filter(&mut self, presentations: BTreeSet<usize>) {
-        self.cache_filter = Some(presentations);
-    }
-
-    /// First frame that can actually be retained at or after `presentation`.
-    /// Dense lookahead targets often land between sparse preview taps.
-    pub fn cache_target_at_or_after(&self, presentation: usize) -> Option<usize> {
-        match &self.cache_filter {
-            Some(filter) => filter.range(presentation..).next().copied(),
-            None => Some(presentation),
-        }
     }
 
     pub fn ensure(&mut self, gpu: &Gpu, store: &mut FrameStore, presentation: usize) -> Result<()> {
@@ -332,9 +328,9 @@ impl<'a> ClipFrameStream<'a> {
             return Ok(());
         }
         for _ in 0..4096 {
-            match self.decoder.receive()? {
-                Some(frame) => {
-                    self.insert_frame(gpu, store, frame)?;
+            match self.decoder.receive_sample()? {
+                Some(sample) => {
+                    self.insert_sample(gpu, store, sample)?;
                     if self.cache.contains_key(&needed_presentation) {
                         return Ok(());
                     }
@@ -356,9 +352,9 @@ impl<'a> ClipFrameStream<'a> {
     ) -> Result<usize> {
         let mut received = 0usize;
         for _ in 0..64 {
-            match self.decoder.receive()? {
-                Some(frame) => {
-                    self.insert_frame(gpu, store, frame)?;
+            match self.decoder.receive_sample()? {
+                Some(sample) => {
+                    self.insert_sample(gpu, store, sample)?;
                     received += 1;
                     // Leave frames after the requested time window inside the
                     // decoder. Pulling a whole hardware-decoder burst into the
@@ -416,13 +412,13 @@ impl<'a> ClipFrameStream<'a> {
             .map(|(_, decode)| *decode)
     }
 
-    fn insert_frame(
+    fn insert_sample(
         &mut self,
         gpu: &Gpu,
         store: &mut FrameStore,
-        frame: crate::decoder::DecodedFrame,
+        sample: IMFSample,
     ) -> Result<()> {
-        let timestamp = unsafe { frame.sample.GetSampleTime() }
+        let timestamp = unsafe { sample.GetSampleTime() }
             .map_err(|e| anyhow!("decoded frame has no sample time: {e}"))?;
         let decode = self.decode_for_timestamp(timestamp).ok_or_else(|| {
             anyhow!("decoded frame timestamp {timestamp} does not match an input packet")
@@ -442,8 +438,11 @@ impl<'a> ClipFrameStream<'a> {
         if self.cache.contains_key(&presentation) {
             return Ok(());
         }
-        let slot = store.allocate_decoded(gpu, frame)?;
+        let slot = store.allocate_decoded(gpu, DecodedFrame::from_sample(sample)?)?;
         self.cache.insert(presentation, slot);
+        if store.decoder_backed_count() > ZERO_COPY_DECODER_SLOT_LIMIT {
+            self.materialize_oldest_decoder_slot(gpu, store)?;
+        }
         Ok(())
     }
 }

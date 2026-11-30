@@ -6,8 +6,8 @@ use gpui_kit::RenderImage;
 
 use crate::preview_audio::{AudioClockAnchor, PlaybackSyncControl};
 
-pub(crate) const PLAYBACK_RING_CAPACITY: usize = 3;
-pub(crate) const PLAYBACK_RING_AHEAD_FRAMES: usize = 2;
+pub(crate) const PLAYBACK_RING_CAPACITY: usize = 5;
+pub(crate) const PLAYBACK_RING_AHEAD_FRAMES: usize = 3;
 const RETIRED_IMAGES_RETAINED: usize = 16;
 const SELECTED_FRAMES_RETAINED: usize = 32;
 
@@ -37,7 +37,7 @@ struct PlaybackRingInner {
     stats: PlaybackRingStats,
 }
 
-/// Small triple-buffered queue of fully composited playback frames. The
+/// Small queue of fully composited playback frames. The
 /// producer owns decode/composition; the UI only chooses the completed frame
 /// nearest to the scanout time it is about to present for.
 pub(crate) struct PlaybackFrameRing {
