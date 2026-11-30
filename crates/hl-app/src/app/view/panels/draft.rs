@@ -19,30 +19,10 @@ impl HlAppView {
 
         let mut body = v_flex().gap(px(8.));
         body = body.child(
-            h_flex()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .text_size(theme::T13)
-                        .font_weight(theme::W500)
-                        .child("自動下書き"),
-                )
-                .child(self.button(
-                    "draft-generate",
-                    if snapshot.is_some() {
-                        "作り直す"
-                    } else {
-                        "下書きを作る"
-                    },
-                    false,
-                    can_generate,
-                    cx,
-                    |this, _, cx| {
-                        this.generate_auto_draft();
-                        cx.notify();
-                    },
-                )),
+            div()
+                .text_size(theme::T13)
+                .font_weight(theme::W500)
+                .child("自動下書き"),
         );
 
         let Some((plan, previewed, previewing, excluded)) = snapshot else {
@@ -53,6 +33,17 @@ impl HlAppView {
                         .text_color(p.label_3)
                         .child("キル解析と拍があると使えます"),
                 )
+                .child(self.button(
+                    "draft-generate",
+                    "下書きを作る",
+                    false,
+                    can_generate,
+                    cx,
+                    |this, _, cx| {
+                        this.generate_auto_draft();
+                        cx.notify();
+                    },
+                ))
                 .into_any_element();
         };
 
@@ -102,9 +93,83 @@ impl HlAppView {
                 .child(stat(skipped.to_string(), "見送り"))
                 .child(stat(format!("{duration:.0}s"), "長さ")),
         );
+        let mut strip = Vec::new();
+        for clip in &plan.clips {
+            let thumb_key = format!("draft:{}:{:.3}", clip.clip_id, clip.hero_source_time);
+            if let Some(path) = self.model.source_path_by_id(&clip.source_id) {
+                self.ensure_thumbnail(
+                    thumb_key.clone(),
+                    PathBuf::from(path),
+                    clip.hero_source_time,
+                    112,
+                );
+            }
+            let image = self.thumbnail(&thumb_key);
+            let clip_duration = (clip.output_end - clip.output_start).max(0.1);
+            let hero_fraction = ((clip.target_beat_time - clip.output_start) / clip_duration)
+                .clamp(0.0, 1.0) as f32;
+            strip.push(
+                div()
+                    .relative()
+                    .h(px(32.))
+                    .flex_basis(relative(0.))
+                    .flex_grow(clip_duration as f32)
+                    .flex_shrink(1.)
+                    .min_w_0()
+                    .rounded(theme::R8)
+                    .overflow_hidden()
+                    .border_1()
+                    .border_color(p.glass_line)
+                    .bg(p.fill_2)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .children(image.map(|image| {
+                        img(image)
+                            .size_full()
+                            .object_fit(ObjectFit::Cover)
+                            .into_any_element()
+                    }))
+                    .child(
+                        div()
+                            .absolute()
+                            .left(relative(hero_fraction))
+                            .top(px(0.))
+                            .w(px(1.))
+                            .h_full()
+                            .bg(p.kill),
+                    )
+                    .into_any_element(),
+            );
+        }
+        if !strip.is_empty() {
+            body = body.child(
+                h_flex()
+                    .id("draft-strip")
+                    .accessibility_id("hl.draft-strip")
+                    .aria_label("自動下書きの縮小画像")
+                    .h(px(32.))
+                    .gap(px(2.))
+                    .overflow_hidden()
+                    .children(strip),
+            );
+        }
+
         body = body.child(
             h_flex()
                 .gap(px(4.))
+                .items_center()
+                .child(self.button(
+                    "draft-generate",
+                    "作り直す",
+                    false,
+                    can_generate,
+                    cx,
+                    |this, _, cx| {
+                        this.generate_auto_draft();
+                        cx.notify();
+                    },
+                ))
                 .child(self.button(
                     "draft-preview",
                     if previewing {
@@ -131,76 +196,14 @@ impl HlAppView {
                         cx.notify();
                     },
                 ))
+                .child(div().flex_1())
                 .child(
-                    self.button("draft-discard", "破棄", false, true, cx, |this, _, cx| {
+                    self.mini_button("draft-discard", "破棄", true, cx, |this, _, cx| {
                         this.discard_auto_draft();
                         cx.notify();
                     }),
                 ),
         );
-        body = body.child(
-            div()
-                .text_size(theme::T12)
-                .text_color(if previewed { p.green } else { p.label_3 })
-                .child(if previewed {
-                    format!(
-                        "{} クリップ・見送り {skipped} 件・確認済み",
-                        plan.clips.len()
-                    )
-                } else {
-                    format!(
-                        "{} クリップ・見送り {skipped} 件・プレビュー後に採用できます",
-                        plan.clips.len()
-                    )
-                }),
-        );
-
-        // モックの下書き帯。主キルの実フレームだけを使い、無いソースには空の面を出す。
-        let mut strip = Vec::new();
-        for clip in &plan.clips {
-            let thumb_key = format!("draft:{}:{:.3}", clip.clip_id, clip.hero_source_time);
-            if let Some(path) = self.model.source_path_by_id(&clip.source_id) {
-                self.ensure_thumbnail(
-                    thumb_key.clone(),
-                    PathBuf::from(path),
-                    clip.hero_source_time,
-                    112,
-                );
-            }
-            let image = self.thumbnail(&thumb_key);
-            strip.push(
-                div()
-                    .w(px(56.))
-                    .h(px(32.))
-                    .rounded(theme::R8)
-                    .overflow_hidden()
-                    .border_1()
-                    .border_color(p.glass_line)
-                    .bg(p.fill_2)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .children(image.map(|image| {
-                        img(image)
-                            .size_full()
-                            .object_fit(ObjectFit::Cover)
-                            .into_any_element()
-                    }))
-                    .into_any_element(),
-            );
-        }
-        if !strip.is_empty() {
-            body = body.child(
-                h_flex()
-                    .id("draft-strip")
-                    .accessibility_id("hl.draft-strip")
-                    .aria_label("自動下書きの縮小画像")
-                    .h(px(32.))
-                    .gap(px(4.))
-                    .overflow_hidden()
-                    .children(strip),
-            );
-        }
 
         let mut rows = Vec::new();
         for (index, clip) in plan.clips.iter().enumerate() {
@@ -365,7 +368,7 @@ impl HlAppView {
             body = body.child(
                 div()
                     .text_size(theme::T12)
-                    .text_color(p.trim_text)
+                    .text_color(p.label_3)
                     .child(plan.warnings[0].clone()),
             );
         }

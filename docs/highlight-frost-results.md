@@ -115,3 +115,33 @@
 ### 検証
 
 最終確認は `powershell -File tools/rust-check.ps1` を完走し、`OK: build / clippy / fmt / deslop / test all passed` を得た。ログは `%LOCALAPPDATA%\ClipTrim-dev-artifacts\hl-frost\rust-check-followup.log`。
+
+## Frost 仕上げ 2 回目（2026-12-01）
+
+`design/mock/highlight-frost.html` と dogfood2 実データの残差分を詰めた。対象は `crates/hl-app` のみで、既存の AutomationId と操作経路は残した。
+
+### 画面の変更
+
+- キル候補行を透明行へ変え、ホバー/選択だけ面を出す。左に 112x40・角丸 8 のキルフィード切り出し、右に状態チップ、タイトルは「3 連続キル」「自分のキル」「味方のキル」などの表記にした。サブ行は `0:41.20・素材 1・0.97` 形式。自分のキルだけ赤い点、それ以外は赤い輪にし、偏差の文字色は無彩色へ戻した。選択行だけ前/後ステッパー・試聴・クリップ化を展開し、一覧下端に 32px のフェードを置いた。
+- タイムラインのビートは通常/小節頭とも無彩色へ戻し、BGM 波形は平方根で振幅を持たせて未再生 `--wave` / 再生済み `--wave-on` で描く。再生位置の時刻 pill は左右端で内側へ寄せ、目盛りの数字は要素側で配置して pill と端との衝突を避ける。下端に重なっていた通知はタイムライン上部へ移し、標準時はクリップ数と拍数だけを示す。
+- 素材一覧はスクロール領域、ドロップ領域は一覧の下に固定した。行は 88x52・角丸の縮小画像、右下の長さ、状態の小さな点、キル数を持ち、進行バーは解析中だけ出る。
+- 上バーの月/太陽と undo/redo、プレビューの再生/停止/前のキル/次のキルを 16px グリッドのベクターアイコンへ変えた。月はモックの SVG アークを円弧サンプリングで再現し、選択中のテーマは白黒反転にする。
+- プレビューの前/次キルボタンは採用済みキルの output time へ wrap しながら移動し、停止して候補行も選択する。速度チップは 1.0x 付近では隠し、fps は通常 `60 fps` の出力 cadence だけを示し、実測が低下したときだけ実測値へ変える。
+- 自動下書きカードは 3 つの数字タイル、クリップ長比の縮小画像帯、キル位置の赤線、作り直す/プレビュー/採用の 3 ボタンへ並べ替えた。破棄は右端の控えめなボタンにし、採用はプレビュー後だけ有効なままにした。
+- 映像以外の色はキルの赤と再生位置に限定し、緑/オレンジは状態チップの小さな点だけに使う。偏差や解析状態の本文は無彩色に戻した。
+
+### 画面証拠
+
+dogfood2-edit-corrected.json を `--editlist` で開き、自動下書き生成後に先頭のキル候補を選択した状態で撮った。exe は shared target から `%LOCALAPPDATA%\ClipTrim-dev-artifacts\hl-frost2\bin\hl-app.exe` へコピーして実行し、Narrator は起動していない。
+
+- `%LOCALAPPDATA%\ClipTrim-dev-artifacts\hl-frost2\shots\dark-glass.png`
+- `%LOCALAPPDATA%\ClipTrim-dev-artifacts\hl-frost2\shots\dark-flat.png`
+- `%LOCALAPPDATA%\ClipTrim-dev-artifacts\hl-frost2\shots\light-glass.png`
+- `%LOCALAPPDATA%\ClipTrim-dev-artifacts\hl-frost2\shots\light-flat.png`
+- 比較画像: `%LOCALAPPDATA%\ClipTrim-dev-artifacts\hl-frost2\comparisons\dark-glass-compare.png` ほか 3 枚
+
+モックと実データでは映像色・素材内容が違うため、背景に滲む色と縮小画像そのものは一致しない。採用ボタンはプレビュー前では無効なため、モックの静的な有効表示とは状態が違う。自動下書きが 13 クリップある実データでは帯の各クリップが細く、モックの 8 クリップより赤線と画像が密に見える。
+
+### 検証
+
+最終確認は `powershell -File tools/rust-check.ps1` を完走し、`OK: build / clippy / fmt / deslop / test all passed` を得た。ログは `%LOCALAPPDATA%\ClipTrim-dev-artifacts\hl-frost2\rust-check-final.log`。 UIA smoke ではキル候補 21 行、素材 4 行、前/後ステッパーの RangeValue、試聴/クリップ化/下書きボタン、前/次キル、タイムライン、パネルタブを確認した。生データは `%LOCALAPPDATA%\ClipTrim-dev-artifacts\hl-frost2\uia-smoke-final.json`。

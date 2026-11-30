@@ -125,15 +125,6 @@ impl Render for HlAppView {
                 )
                 .child(self.render_export_confirm(cx))
                 .child(
-                    div()
-                        .absolute()
-                        .left(px(312.))
-                        .bottom(px(4.))
-                        .text_size(theme::T12)
-                        .text_color(p.label_3)
-                        .child(self.notice.clone()),
-                )
-                .child(
                     canvas(
                         |_, _, _| {},
                         move |_, _, _, _| startup.borrow_mut().on_paint_end(),
