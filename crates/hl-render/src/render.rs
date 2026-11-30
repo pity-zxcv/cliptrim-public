@@ -1057,7 +1057,12 @@ impl ClipPipeline {
         } else {
             None
         };
-        let stream = ClipFrameStream::new_owned(gpu, input.clone(), decode_start)?;
+        let stream = ClipFrameStream::new_owned(
+            gpu,
+            input.clone(),
+            decode_start,
+            cache_slots.saturating_add(1).min(u32::MAX as usize) as u32,
+        )?;
         Ok(Self {
             key,
             store,
@@ -1165,7 +1170,12 @@ fn render_clip(
                 .release_below(&mut pipeline.store, decode_start);
         } else {
             pipeline.store.reset();
-            pipeline.stream = ClipFrameStream::new_owned(gpu, input.clone(), decode_start)?;
+            pipeline.stream = ClipFrameStream::new_owned(
+                gpu,
+                input.clone(),
+                decode_start,
+                pipeline.store.slot_count + 1,
+            )?;
         }
     } else {
         *pipeline_slot = Some(ClipPipeline::new(
@@ -1549,7 +1559,12 @@ fn open_active_clip(
                 .release_below(&mut pipeline.store, start_frame);
         } else {
             pipeline.store.reset();
-            pipeline.stream = ClipFrameStream::new_owned(gpu, input.clone(), start_frame)?;
+            pipeline.stream = ClipFrameStream::new_owned(
+                gpu,
+                input.clone(),
+                start_frame,
+                pipeline.store.slot_count + 1,
+            )?;
         }
         pipeline
     } else {
@@ -2118,14 +2133,15 @@ pub fn render_preview_frame(
         Some(lut) => Some(load_lut_binding(&gpu, base_dir, lut)?),
         None => None,
     };
+    let cache_slots = (indices.iter().copied().max().unwrap_or(start_frame)
+        - indices.iter().copied().min().unwrap_or(start_frame)
+        + 1
+        + input.max_reorder_ahead()) as u32;
     let mut store = FrameStore::new_with_format(
         &gpu,
         input.width,
         input.height,
-        (indices.iter().copied().max().unwrap_or(start_frame)
-            - indices.iter().copied().min().unwrap_or(start_frame)
-            + 1
-            + input.max_reorder_ahead()) as u32,
+        cache_slots,
         YuvPixelFormat::for_bit_depth(input.codec().bit_depth()),
     )?;
     let input_color = effective_colorimetry(source, &input, None);
@@ -2144,7 +2160,7 @@ pub fn render_preview_frame(
         (input.width, input.height),
         (output.width, output.height),
     )?;
-    let mut stream = ClipFrameStream::new(&gpu, &input, start_frame)?;
+    let mut stream = ClipFrameStream::new(&gpu, &input, start_frame, cache_slots + 1)?;
     let minimum = indices.iter().copied().min().unwrap_or(start_frame);
     let slots = stream.slots_releasing(&gpu, &mut store, &indices, minimum)?;
     let taps: Vec<(u32, f64)> = slots
