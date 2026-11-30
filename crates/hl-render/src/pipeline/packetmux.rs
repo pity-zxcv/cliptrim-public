@@ -1055,10 +1055,19 @@ fn write_file(
         .open(output_path)
         .with_context(|| format!("create packet mux output {}", output_path.display()))?;
 
+    let mut compatible_brands = vec![Brand::ISOM, Brand::ISO2, Brand::MP41];
+    if tracks
+        .iter()
+        .flat_map(|track| &track.entries)
+        .any(|entry| matches!(entry.entry, SampleEntry::Av01(_)))
+    {
+        // AV1-ISOBMFF §2.1 requires this brand even after adding audio.
+        compatible_brands.push(Brand::AV01);
+    }
     let ftyp = FtypBox {
         major_brand: Brand::ISOM,
         minor_version: 512,
-        compatible_brands: vec![Brand::ISOM, Brand::ISO2, Brand::MP41],
+        compatible_brands,
     };
     let ftyp_bytes = ftyp
         .encode_to_vec()

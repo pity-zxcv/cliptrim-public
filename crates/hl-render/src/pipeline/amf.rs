@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use amffi::components::colorspace::{
     AMFColorPrimaries, AMFColorTransferCharacteristics, AMFVideoConvertColorProfileEnum,
 };
-use amffi::components::component::AMFComponent;
+use amffi::components::component::{AMFComponent, AMFComponentVtbl};
 use amffi::components::video_encoder_av1 as av1;
 use amffi::components::video_encoder_hevc as hevc;
 use amffi::components::video_encoder_vce::*;
@@ -22,7 +22,8 @@ use amffi::core::context::AMFContext;
 use amffi::core::data::AMFData;
 use amffi::core::interface::Interface;
 use amffi::core::platform::{AMFRate, AMFSize};
-use amffi::core::result::AMFError;
+use amffi::core::property_storage_ext::AMFPropertyStorageExVtbl;
+use amffi::core::result::{AMFError, AMFResult};
 use amffi::core::surface::{AMFSurface, AMFSurfaceFormat};
 use amffi::core::variant::AMFVariants;
 use amffi::core::version::AMF_VERSION;
@@ -90,8 +91,19 @@ unsafe impl Send for FfiInputSurface {}
 #[derive(Clone)]
 struct FfiAmfComponent {
     component: AMFComponent,
-    codec: AmfCodec,
     io_lock: Arc<Mutex<()>>,
+}
+
+// AMFComponent's Windows vtable prefix through QueryOutput (Component.h).
+// amffi 0.1.0 passes an uninitialized output slot to QueryOutput and assumes
+// it has been written whenever AMF returns OK.
+#[repr(C)]
+struct QueryOutputVtbl {
+    base: AMFPropertyStorageExVtbl,
+    // Init, ReInit, Terminate, Drain, Flush, SubmitInput.
+    methods_before_query: [unsafe extern "system" fn(); 6],
+    query_output:
+        unsafe extern "system" fn(*mut *const AMFComponentVtbl, *mut AMFData) -> AMFResult,
 }
 
 impl AmfComponentIo for FfiAmfComponent {
@@ -105,23 +117,22 @@ impl AmfComponentIo for FfiAmfComponent {
 
     fn query_output(&self) -> Result<Self::Output, AMFError> {
         let _guard = self.io_lock.lock().expect("AMF component lock poisoned");
-        let output = match self.component.query_output() {
-            Ok(output) => output,
-            // FFmpeg treats any no-buffer HEVC/AV1 query as output-not-ready.
-            // AMF 1.5.3 indeed returns InvalidArg while those components are
-            // priming instead of the documented Repeat used by H.264.
-            Err(AMFError::InvalidArg) if self.codec != AmfCodec::H264 => {
-                return Err(AMFError::Repeat);
-            }
-            Err(error) => return Err(error),
-        };
-        // The same components can return OK with a null output while still
-        // priming. amffi assumes OK implies a valid interface and would
-        // otherwise dereference null.
-        if output.as_raw_interface().is_null() {
-            return Err(AMFError::Repeat);
+        let raw = self.component.as_raw();
+        // SAFETY: AMFData is a transparent wrapper around the interface
+        // pointer. A null pointer is safe to drop. QueryOutput transfers an
+        // owned reference when it writes a non-null pointer to this slot.
+        let mut output: AMFData = unsafe { std::mem::zeroed() };
+        // SAFETY: raw points to the live AMFComponent. The repr(C) prefix
+        // preserves the SDK's QueryOutput slot and Windows calling convention.
+        let result =
+            unsafe { ((**raw.cast::<*const QueryOutputVtbl>()).query_output)(raw, &mut output) };
+        if !output.as_raw_interface().is_null() {
+            return Ok(output);
         }
-        Ok(output)
+        match result.into_error() {
+            Ok(()) => Err(AMFError::Repeat),
+            Err(error) => Err(error),
+        }
     }
 
     fn drain(&self) -> Result<(), AMFError> {
@@ -445,7 +456,6 @@ impl AmfH264Encoder {
             },
             FfiAmfComponent {
                 component,
-                codec: settings.codec,
                 io_lock: Arc::new(Mutex::new(())),
             },
             Mp4OutputWriter { muxer },
