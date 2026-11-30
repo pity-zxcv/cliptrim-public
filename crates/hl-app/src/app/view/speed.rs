@@ -179,7 +179,7 @@ impl HlAppView {
                 )
                 .into_any_element()
         };
-        self.panel(content)
+        div().size_full().child(content)
     }
 
     pub(in crate::app) fn ease_buttons(&self, cx: &mut Context<Self>) -> Vec<Stateful<Div>> {

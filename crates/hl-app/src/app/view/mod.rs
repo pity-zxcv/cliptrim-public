@@ -5,27 +5,6 @@ mod timeline;
 
 use crate::app::*;
 
-impl HlAppView {
-    pub(in crate::app) fn render_center(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        v_flex()
-            .size_full()
-            .gap(px(12.))
-            .child(div().flex_1().min_h_0().child(self.render_preview(cx)))
-            .child(
-                div()
-                    .h(px(SPEED_H))
-                    .flex_shrink_0()
-                    .child(self.render_speed(cx)),
-            )
-            .child(
-                div()
-                    .h(px(ui::timeline_layout(self.marker_lane_expanded).timeline_h))
-                    .flex_shrink_0()
-                    .child(self.render_timeline(cx)),
-            )
-    }
-}
-
 impl Render for HlAppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         for img in self.retired_images.drain(..) {
@@ -42,7 +21,49 @@ impl Render for HlAppView {
             // ここでは行わず、再描画自体は表示系の垂直同期に合わせる。
             window.request_animation_frame();
         }
+        self.ambient.flush(window);
         let p = self.pal;
+        let ambient_source = if self.playing {
+            self.player_img
+                .as_ref()
+                .or(self.preview_img.as_ref())
+                .cloned()
+        } else {
+            self.preview_img
+                .as_ref()
+                .or(self.player_img.as_ref())
+                .cloned()
+        };
+        let real = ambient_source.as_ref().and_then(|img| {
+            let size = img.size(0);
+            img.as_bytes(0).map(|bytes| {
+                (
+                    i32::from(size.width).max(0) as u32,
+                    i32::from(size.height).max(0) as u32,
+                    bytes,
+                )
+            })
+        });
+        let still_revision = self
+            .preview_key
+            .map(|key| {
+                key.project_generation
+                    .wrapping_mul(31)
+                    .wrapping_add(key.frame)
+                    .wrapping_mul(31)
+                    .wrapping_add(key.revision)
+                    .wrapping_mul(31)
+                    .wrapping_add(key.clip as u64)
+            })
+            .unwrap_or(0);
+        let ambient_img = self.ambient.get(
+            self.model.playhead(),
+            1,
+            real,
+            &p,
+            self.glass,
+            if self.playing { 0 } else { still_revision },
+        );
         let startup = self.startup.clone();
         crate::frame::client_frame(p.dark).child(
             div()
@@ -59,36 +80,48 @@ impl Render for HlAppView {
                 .line_height(px(20.))
                 .track_focus(&self.focus)
                 .on_key_down(cx.listener(Self::on_key))
+                .child(crate::background::layer(ambient_img))
                 .child(
-                    v_flex().size_full().child(self.render_toolbar(cx)).child(
-                        h_flex()
-                            .flex_1()
-                            .min_h_0()
-                            .gap(px(12.))
-                            .px(px(12.))
-                            .pb(px(12.))
-                            .child(
-                                div()
-                                    .w(px(288.))
-                                    .h_full()
-                                    .flex_shrink_0()
-                                    .child(self.render_bin(cx)),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .h_full()
-                                    .child(self.render_center(cx)),
-                            )
-                            .child(
-                                div()
-                                    .w(px(300.))
-                                    .h_full()
-                                    .flex_shrink_0()
-                                    .child(self.render_side_panel(cx)),
-                            ),
-                    ),
+                    v_flex()
+                        .size_full()
+                        .child(self.render_toolbar(cx))
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .min_h_0()
+                                .gap(px(12.))
+                                .px(px(12.))
+                                .child(
+                                    div()
+                                        .w(px(272.))
+                                        .h_full()
+                                        .flex_shrink_0()
+                                        .child(self.render_bin(cx)),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .h_full()
+                                        .child(self.render_preview(cx)),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(368.))
+                                        .h_full()
+                                        .flex_shrink_0()
+                                        .child(self.render_side_panel(cx)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .h(px(ui::timeline_layout(self.marker_lane_expanded).timeline_h))
+                                .flex_shrink_0()
+                                .px(px(12.))
+                                .pt(px(12.))
+                                .pb(px(12.))
+                                .child(self.render_timeline(cx)),
+                        ),
                 )
                 .child(self.render_export_confirm(cx))
                 .child(

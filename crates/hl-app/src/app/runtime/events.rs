@@ -219,6 +219,9 @@ impl HlAppView {
                     }
                 }
             }
+            WorkEvent::Thumbnail { key, result } => {
+                self.finish_thumbnail(key, result);
+            }
             WorkEvent::Preview {
                 key,
                 generation,

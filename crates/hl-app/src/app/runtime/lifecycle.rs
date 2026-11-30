@@ -2,11 +2,14 @@ use crate::app::*;
 
 impl HlAppView {
     pub fn new(opts: Options, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let pal = match opts.dark {
+        let prefs = crate::ui_prefs::load();
+        let theme_dark = opts.dark.or(prefs.theme_dark);
+        let pal = match theme_dark {
             Some(true) => Palette::dark(),
             Some(false) => Palette::light(),
             None => Palette::for_appearance(window.appearance()),
         };
+        let glass = opts.glass.unwrap_or(prefs.glass);
         let mut model = if let Some(path) = &opts.editlist {
             EditorModel::open(path).unwrap_or_else(|e| {
                 eprintln!("hl-app: EditList を開けません: {e:#}");
@@ -56,6 +59,8 @@ impl HlAppView {
         let mut this = Self {
             model,
             pal,
+            glass,
+            ambient: crate::background::Ambient::default(),
             focus: cx.focus_handle(),
             opts,
             bin: Vec::new(),
@@ -67,6 +72,9 @@ impl HlAppView {
             waveforms: HashMap::new(),
             waveform_jobs: HashMap::new(),
             audio_beds: HashMap::new(),
+            thumbnails: HashMap::new(),
+            thumbnail_jobs: std::collections::HashSet::new(),
+            thumbnail_failed: std::collections::HashSet::new(),
             media_keys: HashMap::new(),
             audio_bed_pending: HashMap::new(),
             next_audio_bed_job: 0,
@@ -127,6 +135,7 @@ impl HlAppView {
             clip_lut_bounds: Rc::new(Cell::new(Bounds::default())),
             project_lut_bounds: Rc::new(Cell::new(Bounds::default())),
             tl_bounds: Rc::new(Cell::new(Bounds::default())),
+            preview_scrub_bounds: Rc::new(Cell::new(Bounds::default())),
             speed_bounds: Rc::new(Cell::new(Bounds::default())),
             preview_generation: 0,
             wake_tx,
@@ -134,6 +143,44 @@ impl HlAppView {
             _tasks: Vec::new(),
         };
         this.populate_bin_from_model();
+        // EditList の analysisRef を先に読む。実データを開いたときに同じ解析を
+        // 毎回やり直さず、キル候補と拍をすぐ画面へ出す。
+        for clip in this.model.video_clips() {
+            let Some(analysis_ref) = &clip.analysis_ref else {
+                continue;
+            };
+            let Some(source_path) = this.model.source_path_by_id(&clip.source_id) else {
+                continue;
+            };
+            let key = media_key_for_path(Path::new(source_path));
+            if this.analysis.contains_key(&key) {
+                continue;
+            }
+            let cache_path = PathBuf::from(&analysis_ref.path);
+            if let Some((document, review_store)) =
+                hl_analysis::read_analysis_cache_file(&cache_path)
+            {
+                this.analysis.insert(
+                    key.clone(),
+                    AnalysisEntry {
+                        document,
+                        cache_path,
+                        from_cache: true,
+                        review_store,
+                    },
+                );
+                this.analysis_status.insert(
+                    key,
+                    AnalysisStatus {
+                        queued: false,
+                        active: false,
+                        elapsed_seconds: 0.0,
+                        progress: 1.0,
+                        error: None,
+                    },
+                );
+            }
+        }
         if !this.opts.background {
             this.focus.focus(window, cx);
         }

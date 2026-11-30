@@ -144,6 +144,11 @@ impl HlAppView {
                 selected: self.model.selected_clip() == Some(index),
                 label: clip.id.clone(),
                 peaks,
+                thumbnail: self.thumbnail(&format!(
+                    "clip:{}:{:.3}",
+                    clip.id,
+                    clip.source_range.start.seconds()
+                )),
                 time_map: clip.time_map.clone(),
                 impacts,
             });
@@ -230,6 +235,25 @@ impl HlAppView {
         let p = self.pal;
         let spans = self.model.clip_spans();
         self.ensure_visible_waveform_chunks(&spans);
+        let thumb_requests = self
+            .model
+            .video_clips()
+            .iter()
+            .enumerate()
+            .filter_map(|(index, clip)| {
+                let source = self.model.source_of(index)?;
+                Some((
+                    format!("clip:{}:{:.3}", clip.id, clip.source_range.start.seconds()),
+                    source.path.clone(),
+                    clip.source_range.start.seconds()
+                        + (clip.source_range.end_seconds() - clip.source_range.start.seconds())
+                            * 0.5,
+                ))
+            })
+            .collect::<Vec<_>>();
+        for (key, path, time) in thumb_requests {
+            self.ensure_thumbnail(key, PathBuf::from(path), time, 128);
+        }
         let data = self.timeline_paint_data(&spans);
         let layout = data.layout;
         let label_data = data.clips.clone();
@@ -391,7 +415,38 @@ impl HlAppView {
         .absolute()
         .size_full();
 
-        let labels: Vec<AnyElement> = label_data
+        let lane_row = |label: &'static str, color: Hsla, y: f32, h: f32| {
+            h_flex()
+                .absolute()
+                .left(px(0.))
+                .top(px(y))
+                .h(px(h))
+                .w(px(96.))
+                .items_center()
+                .gap(px(8.))
+                .child(if color == p.label_3 {
+                    div().w(px(8.))
+                } else {
+                    div().w(px(8.)).h(px(8.)).rounded(px(2.)).bg(color)
+                })
+                .child(
+                    div()
+                        .text_size(theme::T12)
+                        .text_color(p.label_3)
+                        .child(label),
+                )
+        };
+        let lane_head = div()
+            .absolute()
+            .left(px(0.))
+            .top(px(0.))
+            .w(px(96.))
+            .h(px(204.))
+            .child(lane_row("クリップ", p.label_3, CLIP_Y, CLIP_H))
+            .child(lane_row("キル / シーン", p.kill, KILL_Y, KILL_H))
+            .child(lane_row("ビート", p.beat_bar, BEAT_Y, BEAT_H))
+            .child(lane_row("BGM", p.wave_on, BGM_Y, BGM_H));
+        let clip_text: Vec<AnyElement> = label_data
             .iter()
             .filter_map(|clip| {
                 let f0 = ((clip.start - view_start) / view_len) as f32;
@@ -399,45 +454,67 @@ impl HlAppView {
                 if f1 < 0.0 || f0 > 1.0 {
                     return None;
                 }
+                let f = f0.clamp(0.0, 1.0);
                 Some(
                     div()
                         .absolute()
-                        .left(relative(f0.max(0.0)))
-                        .top(px(CLIP_Y + 12.0))
-                        .ml(px(12.))
+                        .left(relative(f))
+                        .ml(px(96.0 - f * 96.0 + 8.0))
+                        .top(px(CLIP_Y + CLIP_H - 21.0))
                         .text_size(theme::T12)
-                        .font_family(theme::MONO)
-                        .text_color(p.label)
-                        .child(clip.label.clone())
+                        .font_weight(theme::W500)
+                        .text_color(theme::rgba(255, 255, 255, 0.95))
+                        .child(format!("{}・{:.1}s", clip.label, clip.duration))
                         .into_any_element(),
                 )
             })
             .collect();
+        let playhead_f = ((self.model.playhead() - view_start) / view_len).clamp(0.0, 1.0) as f32;
+        let playhead_label = div()
+            .absolute()
+            .left(relative(playhead_f))
+            .ml(px(96.0 - playhead_f * 96.0 - 32.0))
+            .top(px(0.))
+            .w(px(64.))
+            .h(px(20.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .font_family(theme::MONO)
+            .text_size(theme::T12)
+            .font_weight(theme::W500)
+            .text_color(p.inv_fg)
+            .child(format_time(self.model.playhead(), true))
+            .into_any_element();
+        let mut measure_label_elements = Vec::new();
+        let mut measure_index = 0usize;
+        for marker in self
+            .model
+            .markers()
+            .iter()
+            .filter(|marker| marker.kind == hl_editlist::MarkerKind::Downbeat)
+        {
+            measure_index += 1;
+            if measure_index % 4 != 1 {
+                continue;
+            }
+            let f = ((marker.at.seconds() - view_start) / view_len) as f32;
+            if (0.0..=1.0).contains(&f) {
+                measure_label_elements.push(
+                    div()
+                        .absolute()
+                        .left(relative(f))
+                        .ml(px(96.0 - f * 96.0 + 4.0))
+                        .top(px(BEAT_Y + 8.0))
+                        .font_family(theme::MONO)
+                        .text_size(theme::T12)
+                        .text_color(p.label_3)
+                        .child(measure_index.to_string())
+                        .into_any_element(),
+                );
+            }
+        }
 
-        let marker_label = div()
-            .absolute()
-            .left(px(12.))
-            .top(px(layout.marker_y + 5.0))
-            .text_size(theme::T12)
-            .text_color(p.label_3)
-            .child("オンセット / マーカー")
-            .into_any_element();
-        let analysis_label = div()
-            .absolute()
-            .left(px(12.))
-            .top(px(layout.analysis_y + 5.0))
-            .text_size(theme::T12)
-            .text_color(p.label_3)
-            .child("キル / シーン")
-            .into_any_element();
-        let beat_label = div()
-            .absolute()
-            .left(px(12.))
-            .top(px(layout.beat_y + 5.0))
-            .text_size(theme::T12)
-            .text_color(p.label_3)
-            .child("ビート / オンセット")
-            .into_any_element();
         let header = h_flex()
             .h(px(32.))
             .px(px(12.))
@@ -551,11 +628,11 @@ impl HlAppView {
                                 }),
                             )
                             .child(canvas_el)
-                            .children(labels)
+                            .child(lane_head)
+                            .children(clip_text)
+                            .child(playhead_label)
+                            .children(measure_label_elements)
                             .children(timeline_a11y_elements)
-                            .child(marker_label)
-                            .child(analysis_label)
-                            .child(beat_label)
                             .into_any_element(),
                     ),
                 )

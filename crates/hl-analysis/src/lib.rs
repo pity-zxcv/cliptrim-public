@@ -22,7 +22,7 @@ pub use beatmap::{audio_track_marker_beats, audio_track_output_beats};
 pub use cache::{
     CachedAnalysis, analyze_cached, analyze_cached_with_cancel,
     analyze_cached_with_cancel_and_progress, cache_file_path, cache_key, cache_path_text,
-    default_cache_dir, is_kill_event, normalized_path,
+    default_cache_dir, is_kill_event, normalized_path, read_analysis_cache_file,
 };
 pub use eval::{
     AudioEvaluationWindow, AudioEventEvaluation, AudioLabel, AudioLabelDocument,

@@ -39,8 +39,9 @@ use crate::model::{
 };
 use crate::theme::{self, Palette};
 use crate::ui::{
-    self, AUDIO_H, AUDIO_Y, AnalysisPointKind, AnalysisPointPaint, AudioTrackPaint, CLIP_H, CLIP_Y,
-    ImpactPaint, MarkerPaint, SPEED_H, SpeedKeyPaint, SpeedPaint, TimelineClipPaint, TimelinePaint,
+    self, AUDIO_H, AUDIO_Y, AnalysisPointKind, AnalysisPointPaint, AudioTrackPaint, BEAT_H, BEAT_Y,
+    BGM_H, BGM_Y, CLIP_H, CLIP_Y, ImpactPaint, KILL_H, KILL_Y, MarkerPaint, PreviewScrubPaint,
+    SpeedKeyPaint, SpeedPaint, TimelineClipPaint, TimelinePaint,
 };
 
 mod analysis;
@@ -51,6 +52,7 @@ mod preview;
 mod project;
 mod runtime;
 mod scan;
+mod thumbnails;
 mod view;
 
 use crate::preview_audio::{AudioClockAnchor, PlaybackSyncControl};
@@ -71,6 +73,7 @@ use project::PendingProjectAction;
 #[derive(Clone, Debug, Default)]
 pub struct Options {
     pub dark: Option<bool>,
+    pub glass: Option<bool>,
     pub background: bool,
     pub size: (f32, f32),
     pub pos: Option<(f32, f32)>,
@@ -385,6 +388,10 @@ enum WorkEvent {
         key: String,
         result: Result<Box<AnalysisSuccess>, String>,
     },
+    Thumbnail {
+        key: String,
+        result: Result<hl_analysis::TimedRgbFrame, String>,
+    },
     Preview {
         key: PreviewKey,
         generation: u64,
@@ -518,6 +525,8 @@ impl PlaybackAudition {
 pub struct HlAppView {
     model: EditorModel,
     pal: Palette,
+    glass: bool,
+    ambient: crate::background::Ambient,
     focus: FocusHandle,
     opts: Options,
     bin: Vec<SourceMeta>,
@@ -529,6 +538,9 @@ pub struct HlAppView {
     waveforms: HashMap<String, WaveformPeaks>,
     waveform_jobs: HashMap<String, WaveformJobState>,
     audio_beds: HashMap<String, AudioBedInfo>,
+    thumbnails: HashMap<String, Arc<RenderImage>>,
+    thumbnail_jobs: std::collections::HashSet<String>,
+    thumbnail_failed: std::collections::HashSet<String>,
     media_keys: HashMap<String, String>,
     audio_bed_pending: HashMap<String, u64>,
     next_audio_bed_job: u64,
@@ -589,6 +601,7 @@ pub struct HlAppView {
     clip_lut_bounds: Rc<Cell<Bounds<Pixels>>>,
     project_lut_bounds: Rc<Cell<Bounds<Pixels>>>,
     tl_bounds: Rc<Cell<Bounds<Pixels>>>,
+    preview_scrub_bounds: Rc<Cell<Bounds<Pixels>>>,
     speed_bounds: Rc<Cell<Bounds<Pixels>>>,
     preview_generation: u64,
     wake_tx: async_channel::Sender<WorkEvent>,

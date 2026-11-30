@@ -130,6 +130,45 @@ impl HlAppView {
                     .child("設定"),
             )
             .child(
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(theme::T12)
+                            .text_color(p.label_2)
+                            .child("すりガラスを使う"),
+                    )
+                    .child(
+                        h_flex()
+                            .gap(px(4.))
+                            .child(self.choice_button(
+                                "glass-on",
+                                "あり",
+                                self.glass,
+                                true,
+                                cx,
+                                |this, _, cx| {
+                                    this.glass = true;
+                                    crate::ui_prefs::set_glass(true);
+                                    cx.notify();
+                                },
+                            ))
+                            .child(self.choice_button(
+                                "glass-off",
+                                "なし",
+                                !self.glass,
+                                true,
+                                cx,
+                                |this, _, cx| {
+                                    this.glass = false;
+                                    crate::ui_prefs::set_glass(false);
+                                    cx.notify();
+                                },
+                            )),
+                    ),
+            )
+            .child(
                 div()
                     .text_size(theme::T12)
                     .text_color(p.label_3)

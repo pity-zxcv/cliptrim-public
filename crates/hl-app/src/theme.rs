@@ -1,30 +1,26 @@
-//! デザイントークン（design/mock/index.html v3 の CSS 変数をそのまま写したもの）。
+//! ハイライトエディタの Frost デザイントークン。
 //!
-//! - 色は [`Palette`] のフィールドだけを使う。フィールド名は CSS 変数名と同じ
-//!   （`--label-2` → `label_2`）。ダーク / ライトで同じ名前を持つ
-//! - 余白・角丸・高さは 4 の倍数（モックどおり、小さな部品の 2・6・10 だけ例外）
-//! - 文字は 12/13/14/16/20、ウェイトは 400/500
-//! - 動きは cubic-bezier(.22,1,.36,1)、150ms（色・面）/ 180ms（浮く部品）
-//! - ダークは影を使わない（面の段差と 1px の線）。ライトの浮く部品だけ薄い影
+//! 正本は `design/mock/highlight-frost.html` の `.mock`（ダーク）と
+//! `.mock[data-theme="light"]`（ライト）。CSS 変数名をそのままフィールド名へ写す
+//! （`--label-2` → `label_2`）。余白・角丸・高さは 4 の倍数、文字は 12/13/14/16、
+//! ウェイトは 400/500。動きは色/面の変化だけを 120–180ms に留める。
 //!
 //! GPUI に依存するのは色の型（`Hsla`）だけ。描画しない試験からも使える。
 
 use gpui_kit::{FontWeight, Hsla, Pixels, Rgba, WindowAppearance, px};
 
-/// 画面の配色。frost-v2.html の `.mock` / `.mock[data-theme="light"]` の CSS 変数。
+/// 画面の配色。highlight-frost.html の CSS 変数。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Palette {
     pub dark: bool,
-    // Frost の CSS 変数（`--glass-2` → `glass_2`）
     pub bg: Hsla,
     pub amb_opacity: f32,
     pub glass: Hsla,
     pub glass_2: Hsla,
+    pub glass_deep: Hsla,
     pub glass_hi: Hsla,
-    pub inv: Hsla,
-    pub inv_fg: Hsla,
-    pub orb_a: Hsla,
-    pub orb_b: Hsla,
+    /// 160° の縁の光のいちばん強い色。GPUI では上辺の短い光として近似する。
+    pub rim: Hsla,
     pub glass_line: Hsla,
     pub fill: Hsla,
     pub fill_2: Hsla,
@@ -33,6 +29,29 @@ pub struct Palette {
     pub label: Hsla,
     pub label_2: Hsla,
     pub label_3: Hsla,
+    pub inv: Hsla,
+    pub inv_fg: Hsla,
+    pub inv_hover: Hsla,
+    pub accent: Hsla,
+    pub kill: Hsla,
+    pub kill_soft: Hsla,
+    pub beat: Hsla,
+    pub beat_bar: Hsla,
+    pub ok: Hsla,
+    pub warn: Hsla,
+    pub wave: Hsla,
+    pub wave_on: Hsla,
+    pub lane: Hsla,
+    pub grain_opacity: f32,
+    // グラデーション・影など CSS 変数 1 つに写せないもの。
+    pub panel_shadow: Hsla,
+    pub float_shadow: Hsla,
+    pub float_line: Hsla,
+    pub video_bg: Hsla,
+    pub close_hover: Hsla,
+    pub on_color: Hsla,
+    pub playhead_ring: Hsla,
+    // 既存の描画コードとの橋渡し。新しい画面部分は上の Frost トークンを直接使う。
     pub primary_bg: Hsla,
     pub primary_fg: Hsla,
     pub primary_hover: Hsla,
@@ -41,30 +60,12 @@ pub struct Palette {
     pub green: Hsla,
     pub red: Hsla,
     pub dim: Hsla,
-    pub wave: Hsla,
     pub wave_in: Hsla,
-    pub grain_opacity: f32,
-    // グラデーション・影など CSS 変数 1 つに写せないもの
     pub trim_fg: Hsla,
-    /// ガラス面の下影（`.glass` の `0 12px 32px`）。
-    pub panel_shadow: Hsla,
-    /// 浮く部品の影（`--float`）。
-    pub float_shadow: Hsla,
-    /// `--float` / `--frame` の 1px 線。
-    pub float_line: Hsla,
-    /// 映像の下地（`.video { background: #000 }`）。
-    pub video_bg: Hsla,
-    /// 閉じるボタンのホバー（`#c42b1c`）。
-    pub close_hover: Hsla,
-    /// 色の上の文字（`#fff`）。
-    pub on_color: Hsla,
-    /// 選んでいない範囲の枠。
     pub ring_other: Hsla,
-    /// 端のつまみの溝（`rgba(0,0,0,.5)`）。
     pub grip: Hsla,
-    /// 再生位置の縁（ガラス面の色）。
-    pub playhead_ring: Hsla,
-    // 旧モック v3 の名前。残っている参照を Frost の対応トークンへ橋渡しする。
+    pub orb_a: Hsla,
+    pub orb_b: Hsla,
     pub window: Hsla,
     pub sidebar: Hsla,
     pub elevated: Hsla,
@@ -95,50 +96,69 @@ pub fn rgba(r: u8, g: u8, b: u8, a: f32) -> Hsla {
 
 impl Palette {
     pub fn dark() -> Self {
-        let bg = hex(0x08080a);
-        let glass = rgba(24, 24, 27, 0.52);
-        let glass_2 = rgba(40, 40, 44, 0.62);
+        let bg = hex(0x07070a);
+        let glass = rgba(20, 20, 24, 0.50);
+        let glass_2 = rgba(36, 36, 41, 0.70);
         let sep = rgba(255, 255, 255, 0.07);
+        let inv = hex(0xf4f4f6);
+        let inv_fg = hex(0x0a0a0b);
+        let kill = hex(0xff5a5f);
+        let warn = hex(0xf5b800);
+        let ok = hex(0x4cc38a);
+        let accent = hex(0xffffff);
+        let wave_on = rgba(255, 255, 255, 0.74);
         Self {
             dark: true,
             bg,
-            amb_opacity: 0.75,
+            amb_opacity: 0.78,
             glass,
             glass_2,
-            glass_hi: rgba(255, 255, 255, 0.16),
-            inv: hex(0xf5f5f7),
-            inv_fg: hex(0x0a0a0b),
-            orb_a: rgba(255, 255, 255, 0.10),
-            orb_b: rgba(255, 255, 255, 0.05),
+            glass_deep: rgba(8, 8, 10, 0.40),
+            glass_hi: rgba(255, 255, 255, 0.06),
+            rim: rgba(255, 255, 255, 0.24),
             glass_line: rgba(255, 255, 255, 0.08),
             fill: rgba(255, 255, 255, 0.05),
             fill_2: rgba(255, 255, 255, 0.09),
             fill_3: rgba(255, 255, 255, 0.14),
             sep,
-            label: hex(0xf5f5f7),
-            label_2: rgba(245, 245, 247, 0.64),
-            label_3: rgba(245, 245, 247, 0.42),
-            primary_bg: hex(0xf5f5f7),
-            primary_fg: hex(0x0a0a0b),
-            primary_hover: hex(0xffffff),
-            trim: hex(0xffd60a),
-            trim_text: hex(0xffd60a),
-            green: hex(0x4cc38a),
-            red: hex(0xff5f57),
-            dim: rgba(0, 0, 0, 0.5),
-            wave: rgba(255, 255, 255, 0.18),
-            wave_in: rgba(255, 255, 255, 0.82),
+            label: hex(0xf4f4f6),
+            label_2: rgba(244, 244, 246, 0.66),
+            label_3: rgba(244, 244, 246, 0.40),
+            inv,
+            inv_fg,
+            inv_hover: hex(0xffffff),
+            accent,
+            kill,
+            kill_soft: rgba(255, 90, 95, 0.18),
+            beat: rgba(255, 255, 255, 0.30),
+            beat_bar: rgba(255, 255, 255, 0.62),
+            ok,
+            warn,
+            wave: rgba(255, 255, 255, 0.20),
+            wave_on,
+            lane: rgba(255, 255, 255, 0.025),
             grain_opacity: 0.06,
-            trim_fg: hex(0x1a1400),
-            panel_shadow: rgba(0, 0, 0, 0.10),
-            float_shadow: rgba(0, 0, 0, 0.45),
-            float_line: rgba(255, 255, 255, 0.08),
+            panel_shadow: rgba(0, 0, 0, 0.18),
+            float_shadow: rgba(0, 0, 0, 0.5),
+            float_line: rgba(255, 255, 255, 0.10),
             video_bg: hex(0x000000),
             close_hover: hex(0xc42b1c),
             on_color: hex(0xffffff),
+            playhead_ring: glass_2,
+            primary_bg: inv,
+            primary_fg: inv_fg,
+            primary_hover: hex(0xffffff),
+            trim: warn,
+            trim_text: warn,
+            green: ok,
+            red: kill,
+            dim: rgba(0, 0, 0, 0.5),
+            wave_in: wave_on,
+            trim_fg: hex(0x1a1400),
             ring_other: rgba(255, 255, 255, 0.72),
             grip: rgba(0, 0, 0, 0.5),
-            playhead_ring: glass_2,
+            orb_a: rgba(255, 255, 255, 0.07),
+            orb_b: rgba(255, 255, 255, 0.04),
             window: bg,
             sidebar: glass,
             elevated: glass_2,
@@ -147,50 +167,69 @@ impl Palette {
     }
 
     pub fn light() -> Self {
-        let bg = hex(0xe7e7ea);
-        let glass = rgba(255, 255, 255, 0.52);
-        let glass_2 = rgba(255, 255, 255, 0.78);
+        let bg = hex(0xe4e4e8);
+        let glass = rgba(255, 255, 255, 0.56);
+        let glass_2 = rgba(255, 255, 255, 0.84);
         let sep = rgba(0, 0, 0, 0.07);
+        let inv = hex(0x0b0b0d);
+        let inv_fg = hex(0xffffff);
+        let kill = hex(0xe5484d);
+        let warn = hex(0xb7791f);
+        let ok = hex(0x16a34a);
+        let accent = hex(0x0b0b0d);
+        let wave_on = rgba(0, 0, 0, 0.66);
         Self {
             dark: false,
             bg,
-            amb_opacity: 0.38,
+            amb_opacity: 0.34,
             glass,
             glass_2,
-            glass_hi: rgba(255, 255, 255, 0.95),
-            inv: hex(0x0b0b0c),
-            inv_fg: hex(0xffffff),
-            orb_a: rgba(255, 255, 255, 0.9),
-            orb_b: rgba(255, 255, 255, 0.6),
+            glass_deep: rgba(255, 255, 255, 0.42),
+            glass_hi: rgba(255, 255, 255, 0.70),
+            rim: rgba(255, 255, 255, 1.0),
             glass_line: rgba(0, 0, 0, 0.06),
             fill: rgba(0, 0, 0, 0.035),
             fill_2: rgba(0, 0, 0, 0.06),
-            fill_3: rgba(0, 0, 0, 0.1),
+            fill_3: rgba(0, 0, 0, 0.10),
             sep,
-            label: hex(0x0b0b0c),
-            label_2: rgba(11, 11, 12, 0.6),
-            label_3: rgba(11, 11, 12, 0.42),
-            primary_bg: hex(0x0b0b0c),
-            primary_fg: hex(0xffffff),
-            primary_hover: hex(0x26262a),
-            trim: hex(0xf5b800),
-            trim_text: hex(0x9a6700),
-            green: hex(0x16a34a),
-            red: hex(0xe5484d),
-            dim: rgba(255, 255, 255, 0.55),
+            label: hex(0x0b0b0d),
+            label_2: rgba(11, 11, 13, 0.62),
+            label_3: rgba(11, 11, 13, 0.42),
+            inv,
+            inv_fg,
+            inv_hover: hex(0x26262a),
+            accent,
+            kill,
+            kill_soft: rgba(229, 72, 77, 0.14),
+            beat: rgba(0, 0, 0, 0.22),
+            beat_bar: rgba(0, 0, 0, 0.55),
+            ok,
+            warn,
             wave: rgba(0, 0, 0, 0.16),
-            wave_in: rgba(0, 0, 0, 0.72),
-            grain_opacity: 0.045,
-            trim_fg: hex(0x1a1400),
-            panel_shadow: rgba(0, 0, 0, 0.10),
-            float_shadow: rgba(0, 0, 0, 0.12),
+            wave_on,
+            lane: rgba(0, 0, 0, 0.022),
+            grain_opacity: 0.04,
+            panel_shadow: rgba(0, 0, 0, 0.06),
+            float_shadow: rgba(0, 0, 0, 0.14),
             float_line: rgba(0, 0, 0, 0.06),
             video_bg: hex(0x000000),
             close_hover: hex(0xc42b1c),
             on_color: hex(0xffffff),
+            playhead_ring: glass_2,
+            primary_bg: inv,
+            primary_fg: inv_fg,
+            primary_hover: hex(0x26262a),
+            trim: warn,
+            trim_text: warn,
+            green: ok,
+            red: kill,
+            dim: rgba(255, 255, 255, 0.55),
+            wave_in: wave_on,
+            trim_fg: hex(0x1a1400),
             ring_other: rgba(23, 23, 23, 0.6),
             grip: rgba(0, 0, 0, 0.5),
-            playhead_ring: glass_2,
+            orb_a: rgba(255, 255, 255, 0.95),
+            orb_b: rgba(255, 255, 255, 0.70),
             window: bg,
             sidebar: glass,
             elevated: glass_2,
@@ -353,8 +392,10 @@ mod tests {
         assert!(d.dark && !l.dark);
         assert_ne!(d.window, l.window);
         assert_ne!(d.trim_text, l.trim_text);
-        // 黄色のしるしはどちらも trim。
-        assert!(Rgba::from(d.trim).r > 0.9 && Rgba::from(l.trim).r > 0.9);
+        // highlight-frost の主色は白/黒の反転面で、キルだけが赤い。
+        assert!(Rgba::from(d.accent).r > 0.95 && Rgba::from(l.accent).r < 0.1);
+        assert!(Rgba::from(d.kill).r > 0.9 && Rgba::from(l.kill).r > 0.8);
+        assert!(d.amb_opacity > l.amb_opacity);
     }
 
     #[test]

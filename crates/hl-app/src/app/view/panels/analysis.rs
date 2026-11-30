@@ -192,7 +192,7 @@ impl HlAppView {
                     .aria_size_of_set(visible_count)
                     .focusable()
                     .tab_stop(true)
-                    .h(px(36.))
+                    .min_h(px(64.))
                     .px(px(8.))
                     .rounded(theme::R8)
                     .flex()
@@ -332,6 +332,57 @@ impl HlAppView {
             )
             .children(status_lines)
             .child(self.render_auto_draft_section(cx))
+            .child(
+                h_flex()
+                    .gap(px(4.))
+                    .child(self.choice_button(
+                        "kill-filter-all",
+                        "全部",
+                        self.kill_filter == KillCandidateFilter::All,
+                        true,
+                        cx,
+                        |this, _, cx| {
+                            this.kill_filter = KillCandidateFilter::All;
+                            this.kill_scroll.set_offset(point(px(0.), px(0.)));
+                            cx.notify();
+                        },
+                    ))
+                    .child(self.choice_button(
+                        "kill-filter-own",
+                        "自分だけ",
+                        self.kill_filter == KillCandidateFilter::OwnOnly,
+                        true,
+                        cx,
+                        |this, _, cx| {
+                            this.kill_filter = KillCandidateFilter::OwnOnly;
+                            this.kill_scroll.set_offset(point(px(0.), px(0.)));
+                            cx.notify();
+                        },
+                    ))
+                    .child(self.choice_button(
+                        "kill-filter-unreviewed",
+                        "未確認だけ",
+                        self.kill_filter == KillCandidateFilter::Unreviewed,
+                        true,
+                        cx,
+                        |this, _, cx| {
+                            this.kill_filter = KillCandidateFilter::Unreviewed;
+                            this.kill_scroll.set_offset(point(px(0.), px(0.)));
+                            cx.notify();
+                        },
+                    )),
+            )
+            .child(
+                div()
+                    .id("kill-candidate-list")
+                    .role(Role::List)
+                    .accessibility_id("hl.kill-candidate-list")
+                    .aria_label("キル候補")
+                    .h(px(208.))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.kill_scroll)
+                    .child(v_flex().gap(px(4.)).children(row_elements)),
+            )
             .child(self.stepper_row(
                 "kill-pre",
                 "前の余白",
@@ -503,46 +554,6 @@ impl HlAppView {
             .child(
                 h_flex()
                     .gap(px(4.))
-                    .child(self.choice_button(
-                        "kill-filter-all",
-                        "全部",
-                        self.kill_filter == KillCandidateFilter::All,
-                        true,
-                        cx,
-                        |this, _, cx| {
-                            this.kill_filter = KillCandidateFilter::All;
-                            this.kill_scroll.set_offset(point(px(0.), px(0.)));
-                            cx.notify();
-                        },
-                    ))
-                    .child(self.choice_button(
-                        "kill-filter-own",
-                        "自分だけ",
-                        self.kill_filter == KillCandidateFilter::OwnOnly,
-                        true,
-                        cx,
-                        |this, _, cx| {
-                            this.kill_filter = KillCandidateFilter::OwnOnly;
-                            this.kill_scroll.set_offset(point(px(0.), px(0.)));
-                            cx.notify();
-                        },
-                    ))
-                    .child(self.choice_button(
-                        "kill-filter-unreviewed",
-                        "未確認だけ",
-                        self.kill_filter == KillCandidateFilter::Unreviewed,
-                        true,
-                        cx,
-                        |this, _, cx| {
-                            this.kill_filter = KillCandidateFilter::Unreviewed;
-                            this.kill_scroll.set_offset(point(px(0.), px(0.)));
-                            cx.notify();
-                        },
-                    )),
-            )
-            .child(
-                h_flex()
-                    .gap(px(4.))
                     .child(self.button(
                         "beat-import",
                         "拍をマーカーへ",
@@ -591,17 +602,6 @@ impl HlAppView {
                     .child(format!(
                         "キル候補 {total_count} 件・表示 {visible_count} 件・非表示 {hidden_count} 件"
                     )),
-            )
-            .child(
-                div()
-                    .id("kill-candidate-list")
-                    .role(Role::List)
-                    .accessibility_id("hl.kill-candidate-list")
-                    .aria_label("キル候補")
-                    .h(px(208.))
-                    .overflow_y_scroll()
-                    .track_scroll(&self.kill_scroll)
-                    .child(v_flex().gap(px(4.)).children(row_elements)),
             )
             .into_any_element()
     }

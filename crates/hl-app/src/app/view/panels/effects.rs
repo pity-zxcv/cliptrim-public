@@ -98,23 +98,56 @@ impl HlAppView {
             })
             .collect::<Vec<_>>();
         for pair in style_entries.chunks(2) {
-            let buttons = pair
-                .iter()
-                .map(|(i, name, key)| {
-                    let index = *i;
-                    self.mini_button(
-                        format!("style-apply-{key}"),
-                        name.clone(),
-                        has_target,
-                        cx,
-                        move |this, _, cx| {
-                            this.apply_highlight_style(index);
-                            cx.notify();
-                        },
-                    )
-                    .into_any_element()
-                })
-                .collect::<Vec<_>>();
+            let buttons =
+                pair.iter()
+                    .map(|(i, name, key)| {
+                        let index = *i;
+                        let curve = self
+                            .style_library
+                            .styles
+                            .get(index)
+                            .map(|style| style_curve_samples(&style.speed_curve, 18))
+                            .unwrap_or_default();
+                        let curve_color = p.accent;
+                        let label = name.clone();
+                        let element_id = format!("style-apply-{key}");
+                        let mut el = div()
+                            .id(element_id.clone())
+                            .role(Role::Button)
+                            .accessibility_id(format!("hl.{element_id}"))
+                            .aria_label(label.clone())
+                            .h(px(32.))
+                            .px(px(6.))
+                            .rounded(theme::R8)
+                            .bg(p.fill)
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                div().w(px(48.)).h(px(20.)).child(
+                                    canvas(
+                                        |_, _, _| {},
+                                        move |b, _, window, _| {
+                                            ui::paint_sparkline(window, b, &curve, curve_color);
+                                        },
+                                    )
+                                    .size_full(),
+                                ),
+                            )
+                            .child(div().text_size(theme::T12).child(label));
+                        if has_target {
+                            el = el.focusable().tab_stop(true).cursor_pointer().on_click(
+                                cx.listener(move |this, _, _, cx| {
+                                    this.apply_highlight_style(index);
+                                    cx.notify();
+                                }),
+                            );
+                        } else {
+                            el = el.opacity(0.4);
+                        }
+                        el.into_any_element()
+                    })
+                    .collect::<Vec<_>>();
             style_rows.push(h_flex().gap(px(4.)).children(buttons).into_any_element());
         }
 
@@ -160,6 +193,12 @@ impl HlAppView {
                         density_report.flashes_per_10_seconds,
                         density_report.speed_changes_per_10_seconds
                     )),
+            )
+            .child(
+                div()
+                    .h(px(168.))
+                    .flex_shrink_0()
+                    .child(self.render_speed(cx).into_any_element()),
             )
             .child(
                 div()
@@ -384,5 +423,65 @@ impl HlAppView {
                 },
             ));
         panel.into_any_element()
+    }
+}
+
+/// 型の approach/brake/hold/release 値を 0..1 の表示用系列へ写す。
+/// 実際の編集では timeMap が使われる。ここは型カードの形状表示専用。
+fn style_curve_samples(curve: &hl_editlist::SpeedCurveStyle, count: usize) -> Vec<f32> {
+    if count < 2 {
+        return Vec::new();
+    }
+    let brake = curve.brake_seconds.max(0.0);
+    let hold = curve.hold_seconds.max(0.0);
+    let release = curve.release_seconds.max(0.0);
+    let total = (brake + hold + release).max(0.001);
+    let max_speed = curve
+        .approach_speed
+        .max(curve.slow_speed)
+        .max(curve.exit_speed)
+        .max(0.001);
+    (0..count)
+        .map(|index| {
+            let t = total * index as f64 / (count - 1) as f64;
+            let speed = if t < brake {
+                let u = if brake == 0.0 { 1.0 } else { t / brake };
+                curve.approach_speed + (curve.slow_speed - curve.approach_speed) * u
+            } else if t < brake + hold {
+                curve.slow_speed
+            } else {
+                let u = if release == 0.0 {
+                    1.0
+                } else {
+                    (t - brake - hold) / release
+                };
+                curve.slow_speed + (curve.exit_speed - curve.slow_speed) * u.clamp(0.0, 1.0)
+            };
+            (speed / max_speed).clamp(0.0, 1.0) as f32
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::style_curve_samples;
+
+    #[test]
+    fn style_curve_has_slow_valley_and_exit_recovery() {
+        let curve = hl_editlist::SpeedCurveStyle {
+            approach_speed: 1.0,
+            slow_speed: 0.2,
+            exit_speed: 1.4,
+            brake_seconds: 1.0,
+            hold_seconds: 1.0,
+            release_seconds: 2.0,
+            brake_ease: hl_editlist::Ease::Linear,
+            release_ease: hl_editlist::Ease::EaseOut,
+        };
+        let samples = style_curve_samples(&curve, 17);
+        assert_eq!(samples.len(), 17);
+        assert!(samples[0] > samples[8]);
+        assert!(samples[16] >= samples[8]);
+        assert!(samples.iter().all(|v| (0.0..=1.0).contains(v)));
     }
 }

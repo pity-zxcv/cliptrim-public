@@ -1,14 +1,23 @@
 use crate::app::*;
 
 impl HlAppView {
+    pub(in crate::app) fn preview_scrub_time_at(&self, x: f32) -> f64 {
+        let b = self.preview_scrub_bounds.get();
+        let w = f32::from(b.size.width).max(1.0) as f64;
+        ((x as f64 / w).clamp(0.0, 1.0)) * self.model.timeline_duration()
+    }
+
     pub(in crate::app) fn timeline_time_at(&self, x: f32) -> f64 {
         let b = self.tl_bounds.get();
         let w = f32::from(b.size.width).max(1.0) as f64;
-        self.model.view_start() + (x as f64 / w).clamp(0.0, 1.0) * self.model.view_len()
+        let graph_w = (w - 96.0).max(1.0);
+        self.model.view_start()
+            + (((x - 96.0).max(0.0) as f64) / graph_w).clamp(0.0, 1.0) * self.model.view_len()
     }
 
     pub(in crate::app) fn x_of_timeline(&self, t: f64, w: f32) -> f32 {
-        ((t - self.model.view_start()) / self.model.view_len() * w as f64) as f32
+        96.0 + ((t - self.model.view_start()) / self.model.view_len()
+            * ((w - 96.0).max(1.0)) as f64) as f32
     }
 
     pub(in crate::app) fn hit_clip(&self, x: f32, y: f32, w: f32) -> Option<(usize, bool, bool)> {
@@ -115,7 +124,8 @@ impl HlAppView {
         self.selected_speed_key = None;
         if y >= ui::timeline_layout(self.marker_lane_expanded).scroll_y {
             let d = self.model.timeline_duration();
-            let abs = (x as f64 / w.max(1.0) as f64) * d;
+            let graph_w = (w - 96.0).max(1.0) as f64;
+            let abs = (((x - 96.0).max(0.0) as f64) / graph_w).clamp(0.0, 1.0) * d;
             let inside = abs >= self.model.view_start()
                 && abs <= self.model.view_start() + self.model.view_len();
             let grab = if inside {
