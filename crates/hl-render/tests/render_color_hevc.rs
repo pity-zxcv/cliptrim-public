@@ -115,9 +115,10 @@ fn hevc_hardware_output_is_main_8bit_bt709_limited_and_rate_controlled() {
     write_synthetic_video(&input, 320, 192, 60, 120).unwrap();
     let (output, report) = render(&editlist(&input, Codec::Hevc), &dir, "out-hevc");
 
-    assert!(report.amf_stats.is_none());
+    // HEVC is encoded by direct AMF (same path as H.264), not the MF fallback.
+    assert!(report.amf_stats.is_some());
     assert!(
-        report
+        !report
             .warnings
             .iter()
             .any(|warning| warning.contains("AMF direct encoder skipped")),
