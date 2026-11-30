@@ -1,6 +1,11 @@
 use crate::app::analysis::{KillCandidateRowLike, kill_row_label, needs_review_lane};
 use crate::app::*;
-use gpui_kit::prelude::FluentBuilder;
+
+fn precise_source_time(seconds: f64) -> String {
+    let minutes = (seconds.max(0.0) / 60.0).floor() as u64;
+    let rest = seconds.max(0.0) - minutes as f64 * 60.0;
+    format!("{minutes}:{rest:05.2}")
+}
 
 impl HlAppView {
     pub(in crate::app) fn render_analysis_panel(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -21,7 +26,7 @@ impl HlAppView {
             status_lines.push(
                 div()
                     .text_size(theme::T12)
-                    .text_color(p.trim_text)
+                    .text_color(p.label_3)
                     .child(format!("解析中 {active_count} 件・待ち {queued_count} 件"))
                     .into_any_element(),
             );
@@ -181,6 +186,116 @@ impl HlAppView {
                 .or_else(|| row.evidence_path.clone())
                 .filter(|path| Path::new(path).is_file())
                 .map(PathBuf::from);
+            let fallback_key = format!("kill-thumb:{}:{:.3}", row.source_key, row.source_time);
+            let fallback_image = if evidence_image.is_none()
+                && let Some((path, _, _, _, _)) = self.model.source_info(row.source_index)
+            {
+                self.ensure_thumbnail(
+                    fallback_key.clone(),
+                    PathBuf::from(path),
+                    row.source_time,
+                    176,
+                );
+                self.thumbnail(&fallback_key)
+            } else {
+                None
+            };
+            let thumb_content = if let Some(image) = evidence_image {
+                Some(
+                    div()
+                        .absolute()
+                        .left(px(-293.))
+                        .top(px(-3.))
+                        .w(px(407.))
+                        .h(px(229.))
+                        .child(img(image).size_full().object_fit(ObjectFit::Cover))
+                        .into_any_element(),
+                )
+            } else {
+                fallback_image.map(|image| {
+                    div()
+                        .absolute()
+                        .left(px(-293.))
+                        .top(px(-3.))
+                        .w(px(407.))
+                        .h(px(229.))
+                        .child(img(image).size_full().object_fit(ObjectFit::Cover))
+                        .into_any_element()
+                })
+            };
+            let human_label = if row.manual {
+                "手動のキル".to_string()
+            } else if row.own && row.cluster_size >= 2 {
+                format!("{} 連続キル", row.cluster_size)
+            } else if row.own {
+                "自分のキル".to_string()
+            } else {
+                "味方のキル".to_string()
+            };
+            let (status_text, status_dot) = match row.status {
+                KillReviewStatus::Confirmed => ("採用", p.ok),
+                KillReviewStatus::Hold => ("保留", p.warn),
+                KillReviewStatus::Unreviewed => ("未確認", p.label_3),
+                KillReviewStatus::Rejected => ("却下", p.label_3),
+            };
+            let detail = active.then(|| {
+                v_flex()
+                    .mt(px(8.))
+                    .gap(px(6.))
+                    .child(self.stepper_row(
+                        "kill-pre",
+                        "前",
+                        format!("{:.1}s", self.kill_pad_before),
+                        0.5,
+                        true,
+                        cx,
+                        move |this, delta| {
+                            this.kill_pad_before = (this.kill_pad_before + delta).clamp(0.0, 10.0);
+                        },
+                    ))
+                    .child(self.stepper_row(
+                        "kill-post",
+                        "後",
+                        format!("{:.1}s", self.kill_pad_after),
+                        0.5,
+                        true,
+                        cx,
+                        move |this, delta| {
+                            this.kill_pad_after = (this.kill_pad_after + delta).clamp(0.0, 10.0);
+                        },
+                    ))
+                    .child(
+                        h_flex()
+                            .gap(px(4.))
+                            .child(self.button(
+                                "kill-audition",
+                                if self.playing && self.playback_audition.is_some() {
+                                    "停止"
+                                } else {
+                                    "試聴"
+                                },
+                                false,
+                                true,
+                                cx,
+                                |this, _, cx| {
+                                    this.toggle_kill_audition();
+                                    cx.notify();
+                                },
+                            ))
+                            .child(self.button(
+                                "kill-make-clip",
+                                "クリップにする",
+                                true,
+                                true,
+                                cx,
+                                |this, _, cx| {
+                                    this.create_clip_from_selected_kill();
+                                    cx.notify();
+                                },
+                            )),
+                    )
+                    .into_any_element()
+            });
             row_elements.push(
                 div()
                     .id(format!("kill-row-{row_key}"))
@@ -192,19 +307,27 @@ impl HlAppView {
                     .aria_size_of_set(visible_count)
                     .focusable()
                     .tab_stop(true)
-                    .min_h(px(64.))
                     .px(px(8.))
-                    .rounded(theme::R8)
-                    .flex()
-                    .items_center()
-                    .justify_between()
+                    .py(px(8.))
+                    .rounded(theme::R12)
                     .cursor_pointer()
                     .bg(if active {
-                        p.fill_3
-                    } else if salvage {
-                        p.glass_2
+                        p.fill_2
                     } else {
-                        p.bg
+                        theme::alpha(p.fill, 0.0)
+                    })
+                    .border_1()
+                    .border_color(if active {
+                        p.glass_line
+                    } else {
+                        theme::alpha(p.glass_line, 0.0)
+                    })
+                    .hover(move |style| {
+                        if active {
+                            style.bg(p.fill_2)
+                        } else {
+                            style.bg(p.fill)
+                        }
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.stop_playback_for_seek();
@@ -214,30 +337,103 @@ impl HlAppView {
                         }
                         cx.notify();
                     }))
-                    .when_some(evidence_image, |row, image| {
-                        row.child(
-                            div()
-                                .w(px(92.))
-                                .h(px(28.))
-                                .rounded(theme::R8)
-                                .overflow_hidden()
-                                .child(img(image).size_full().object_fit(ObjectFit::Cover)),
-                        )
-                    })
                     .child(
-                        div()
-                            .font_family(theme::MONO)
-                            .text_size(theme::T12)
-                            .child(format!(
-                                "{label} {:.2}s  {:.2}",
-                                row.source_time, row.confidence
-                            )),
-                    )
-                    .child(
-                        div()
-                            .text_size(theme::T12)
-                            .text_color(p.label_3)
-                            .child(format!("{}・{output}", row.status.label())),
+                        v_flex()
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap(px(12.))
+                                    .child(
+                                        div()
+                                            .relative()
+                                            .w(px(112.))
+                                            .h(px(40.))
+                                            .flex_shrink_0()
+                                            .rounded(theme::R8)
+                                            .overflow_hidden()
+                                            .bg(p.fill_2)
+                                            .children(thumb_content),
+                                    )
+                                    .child(
+                                        v_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(
+                                                h_flex()
+                                                    .items_center()
+                                                    .gap(px(8.))
+                                                    .child(
+                                                        div()
+                                                            .w(px(16.))
+                                                            .h(px(16.))
+                                                            .rounded(px(8.))
+                                                            .bg(theme::alpha(p.kill, 0.20))
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .child(if row.own {
+                                                                div()
+                                                                    .w(px(8.))
+                                                                    .h(px(8.))
+                                                                    .rounded(px(4.))
+                                                                    .bg(p.kill)
+                                                            } else {
+                                                                div()
+                                                                    .w(px(8.))
+                                                                    .h(px(8.))
+                                                                    .rounded(px(4.))
+                                                                    .border_1()
+                                                                    .border_color(p.kill)
+                                                            }),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(theme::T13)
+                                                            .font_weight(theme::W500)
+                                                            .text_ellipsis()
+                                                            .child(human_label),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .mt(px(2.))
+                                                    .font_family(theme::MONO)
+                                                    .text_size(theme::T12)
+                                                    .text_color(p.label_3)
+                                                    .text_ellipsis()
+                                                    .child(format!(
+                                                        "{}・素材 {}・{:.2}",
+                                                        precise_source_time(row.source_time),
+                                                        row.source_index + 1,
+                                                        row.confidence
+                                                    )),
+                                            ),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .px(px(8.))
+                                            .h(px(20.))
+                                            .rounded(theme::R10)
+                                            .items_center()
+                                            .gap(px(4.))
+                                            .bg(p.fill)
+                                            .child(
+                                                div()
+                                                    .w(px(6.))
+                                                    .h(px(6.))
+                                                    .rounded(px(3.))
+                                                    .bg(status_dot),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(theme::T12)
+                                                    .text_color(p.label_2)
+                                                    .whitespace_nowrap()
+                                                    .child(status_text),
+                                            ),
+                                    ),
+                            )
+                            .children(detail),
                     )
                     .into_any_element(),
             );
@@ -253,15 +449,7 @@ impl HlAppView {
         }
 
         let deviation = self.selected_kill_deviation();
-        let deviation_color = deviation
-            .map(
-                |(_, _, ms)| match marker_deviation_level(ms, self.model.output_fps()) {
-                    crate::model::MarkerDeviationLevel::Green => p.green,
-                    crate::model::MarkerDeviationLevel::Yellow => p.trim,
-                    crate::model::MarkerDeviationLevel::Red => p.red,
-                },
-            )
-            .unwrap_or(p.label_3);
+        let deviation_color = p.label_3;
         let deviation_text = deviation
             .map(|(kill, marker, ms)| {
                 let offset = if ms.abs() < 0.05 {
@@ -286,7 +474,6 @@ impl HlAppView {
         } else {
             "確認済み"
         };
-        let auditioning = self.playing && self.playback_audition.is_some();
         let cluster_count = self.selected_kill_cluster().len();
         let can_import = !self.audio_output_beats().is_empty();
         let can_align = self.kill_for_selected_clip().is_some() && !self.model.markers().is_empty();
@@ -331,7 +518,15 @@ impl HlAppView {
                     ),
             )
             .children(status_lines)
-            .child(self.render_auto_draft_section(cx))
+            .child(
+                div()
+                    .p(px(12.))
+                    .rounded(theme::R16)
+                    .bg(p.fill)
+                    .border_1()
+                    .border_color(p.glass_line)
+                    .child(self.render_auto_draft_section(cx)),
+            )
             .child(
                 h_flex()
                     .gap(px(4.))
@@ -374,51 +569,43 @@ impl HlAppView {
             )
             .child(
                 div()
-                    .id("kill-candidate-list")
-                    .role(Role::List)
-                    .accessibility_id("hl.kill-candidate-list")
-                    .aria_label("キル候補")
-                    .h(px(208.))
-                    .overflow_y_scroll()
-                    .track_scroll(&self.kill_scroll)
-                    .child(v_flex().gap(px(4.)).children(row_elements)),
+                    .relative()
+                    .h(px(264.))
+                    .child(
+                        div()
+                            .id("kill-candidate-list")
+                            .role(Role::List)
+                            .accessibility_id("hl.kill-candidate-list")
+                            .aria_label("キル候補")
+                            .h_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.kill_scroll)
+                            .child(v_flex().children(row_elements)),
+                    )
+                    .child(
+                        canvas(
+                            |_, _, _| {},
+                            move |bounds, _, window, _| {
+                                window.paint_quad(fill(
+                                    bounds,
+                                    linear_gradient(
+                                        180.,
+                                        linear_color_stop(theme::alpha(p.glass_2, 0.0), 0.),
+                                        linear_color_stop(theme::alpha(p.glass_2, 0.94), 1.),
+                                    ),
+                                ));
+                            },
+                        )
+                        .absolute()
+                        .left(px(0.))
+                        .right(px(0.))
+                        .bottom(px(0.))
+                        .h(px(32.)),
+                    ),
             )
-            .child(self.stepper_row(
-                "kill-pre",
-                "前の余白",
-                format!("{:.1}s", self.kill_pad_before),
-                0.5,
-                true,
-                cx,
-                move |this, delta| {
-                    this.kill_pad_before = (this.kill_pad_before + delta).clamp(0.0, 10.0);
-                },
-            ))
-            .child(self.stepper_row(
-                "kill-post",
-                "後の余白",
-                format!("{:.1}s", self.kill_pad_after),
-                0.5,
-                true,
-                cx,
-                move |this, delta| {
-                    this.kill_pad_after = (this.kill_pad_after + delta).clamp(0.0, 10.0);
-                },
-            ))
             .child(
                 h_flex()
                     .gap(px(4.))
-                    .child(self.button(
-                        "kill-audition",
-                        if auditioning { "停止" } else { "試聴" },
-                        false,
-                        has_kill,
-                        cx,
-                        |this, _, cx| {
-                            this.toggle_kill_audition();
-                            cx.notify();
-                        },
-                    ))
                     .child(self.button(
                         "kill-manual-add",
                         "再生位置をキルに",
@@ -528,17 +715,6 @@ impl HlAppView {
             .child(
                 h_flex()
                     .gap(px(4.))
-                    .child(self.button(
-                        "kill-make-clip",
-                        "クリップを作る",
-                        true,
-                        has_kill,
-                        cx,
-                        |this, _, cx| {
-                            this.create_clip_from_selected_kill();
-                            cx.notify();
-                        },
-                    ))
                     .child(self.button(
                         "kill-impact",
                         "ここに impact",

@@ -9,6 +9,179 @@ use crate::media::WaveformPeaks;
 use crate::model::MarkerDeviationLevel;
 use crate::theme::{self, Palette};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrostIcon {
+    Moon,
+    Sun,
+    Undo,
+    Redo,
+    PrevKill,
+    NextKill,
+    Play,
+    Pause,
+}
+
+pub fn frost_icon(kind: FrostIcon, color: Hsla) -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| paint_frost_icon(window, bounds, kind, color),
+    )
+    .w(px(16.))
+    .h(px(16.))
+}
+
+fn icon_point(origin: Point<Pixels>, scale: f32, x: f32, y: f32) -> Point<Pixels> {
+    point(origin.x + px(x * scale), origin.y + px(y * scale))
+}
+
+fn circular_arc_points(
+    start: (f32, f32),
+    end: (f32, f32),
+    radius: f32,
+    large_arc: bool,
+    sweep: bool,
+) -> Vec<(f32, f32)> {
+    let (x1, y1) = start;
+    let (x2, y2) = end;
+    let dx = (x1 - x2) * 0.5;
+    let dy = (y1 - y2) * 0.5;
+    let len2 = dx * dx + dy * dy;
+    if len2 <= f32::EPSILON || radius <= f32::EPSILON {
+        return vec![end];
+    }
+    let radius = radius.max(len2.sqrt());
+    let inner = ((radius * radius - len2) / len2).max(0.0).sqrt();
+    let sign = if large_arc == sweep { -1.0 } else { 1.0 };
+    let cx = sign * inner * dy + (x1 + x2) * 0.5;
+    let cy = -sign * inner * dx + (y1 + y2) * 0.5;
+    let start_angle = (y1 - cy).atan2(x1 - cx);
+    let end_angle = (y2 - cy).atan2(x2 - cx);
+    let mut delta = end_angle - start_angle;
+    if sweep && delta < 0.0 {
+        delta += std::f32::consts::TAU;
+    } else if !sweep && delta > 0.0 {
+        delta -= std::f32::consts::TAU;
+    }
+    let steps = (delta.abs() / 0.12).ceil().max(4.0) as usize;
+    (1..=steps)
+        .map(|step| {
+            let angle = start_angle + delta * step as f32 / steps as f32;
+            (cx + radius * angle.cos(), cy + radius * angle.sin())
+        })
+        .collect()
+}
+
+fn paint_frost_icon(window: &mut Window, b: Bounds<Pixels>, kind: FrostIcon, color: Hsla) {
+    let scale = (f32::from(b.size.width) / 16.0).min(f32::from(b.size.height) / 16.0);
+    if scale <= 0.0 {
+        return;
+    }
+    let p = |x: f32, y: f32| icon_point(b.origin, scale, x, y);
+    match kind {
+        FrostIcon::Moon => {
+            let mut pb = PathBuilder::fill();
+            let start = (13.0, 9.6);
+            let middle = (6.4, 3.0);
+            pb.move_to(p(start.0, start.1));
+            for (x, y) in circular_arc_points(start, middle, 5.5, false, true) {
+                pb.line_to(p(x, y));
+            }
+            for (x, y) in circular_arc_points(middle, start, 5.5, true, false) {
+                pb.line_to(p(x, y));
+            }
+            pb.close();
+            if let Ok(path) = pb.build() {
+                window.paint_path(path, color);
+            }
+        }
+        FrostIcon::Sun => {
+            let center = rect(5.4 * scale, 5.4 * scale, 5.2 * scale, 5.2 * scale, b.origin);
+            window.paint_quad(fill(center, color).corner_radii(px(2.6 * scale)));
+            let mut pb = PathBuilder::stroke(px(1.5 * scale));
+            for (x0, y0, x1, y1) in [
+                (8.0, 1.2, 8.0, 2.8),
+                (8.0, 13.2, 8.0, 14.8),
+                (1.2, 8.0, 2.8, 8.0),
+                (13.2, 8.0, 14.8, 8.0),
+                (3.2, 3.2, 4.3, 4.3),
+                (11.7, 11.7, 12.8, 12.8),
+                (3.2, 12.8, 4.3, 11.7),
+                (11.7, 4.3, 12.8, 3.2),
+            ] {
+                pb.move_to(p(x0, y0));
+                pb.line_to(p(x1, y1));
+            }
+            if let Ok(path) = pb.build() {
+                window.paint_path(path, color);
+            }
+        }
+        FrostIcon::Undo | FrostIcon::Redo => {
+            let mirror = kind == FrostIcon::Redo;
+            let x = |v: f32| if mirror { 16.0 - v } else { v };
+            let mut pb = PathBuilder::stroke(px(1.7 * scale));
+            pb.move_to(p(x(5.5), 4.0));
+            pb.line_to(p(x(2.5), 7.0));
+            pb.line_to(p(x(5.5), 10.0));
+            pb.move_to(p(x(3.0), 7.0));
+            pb.line_to(p(x(9.5), 7.0));
+            pb.cubic_bezier_to(p(x(9.5), 14.0), p(x(13.0), 7.0), p(x(13.0), 10.5));
+            pb.line_to(p(x(8.0), 14.0));
+            if let Ok(path) = pb.build() {
+                window.paint_path(path, color);
+            }
+        }
+        FrostIcon::PrevKill | FrostIcon::NextKill => {
+            let mirror = kind == FrostIcon::NextKill;
+            let x = |v: f32| if mirror { 16.0 - v } else { v };
+            let mut pb = PathBuilder::fill();
+            pb.move_to(p(x(3.5), 3.0));
+            pb.line_to(p(x(5.0), 3.0));
+            pb.line_to(p(x(5.0), 13.0));
+            pb.line_to(p(x(3.5), 13.0));
+            pb.close();
+            pb.move_to(p(x(13.0), 3.2));
+            pb.line_to(p(x(13.0), 12.8));
+            pb.line_to(p(x(6.0), 8.0));
+            pb.close();
+            if let Ok(path) = pb.build() {
+                window.paint_path(path, color);
+            }
+        }
+        FrostIcon::Play => {
+            let mut pb = PathBuilder::fill();
+            pb.move_to(p(5.0, 3.0));
+            pb.line_to(p(5.0, 13.0));
+            pb.line_to(p(12.5, 8.0));
+            pb.close();
+            if let Ok(path) = pb.build() {
+                window.paint_path(path, color);
+            }
+        }
+        FrostIcon::Pause => {
+            window.paint_quad(fill(
+                rect(
+                    4.0 * scale,
+                    3.0 * scale,
+                    3.0 * scale,
+                    10.0 * scale,
+                    b.origin,
+                ),
+                color,
+            ));
+            window.paint_quad(fill(
+                rect(
+                    9.0 * scale,
+                    3.0 * scale,
+                    3.0 * scale,
+                    10.0 * scale,
+                    b.origin,
+                ),
+                color,
+            ));
+        }
+    }
+}
+
 pub const TIMELINE_H: f32 = 248.0;
 pub const TL_HEADER_H: f32 = 32.0;
 pub const RULER_H: f32 = 24.0;
@@ -365,7 +538,7 @@ pub fn paint_timeline(window: &mut Window, b: Bounds<Pixels>, d: &TimelinePaint,
         window.paint_quad(quad(
             body,
             theme::R8,
-            theme::alpha(p.trim, 0.0),
+            theme::alpha(p.fill, 0.0),
             px(if clip.selected { 2.0 } else { 1.0 }),
             if clip.selected {
                 p.accent
@@ -392,7 +565,7 @@ pub fn paint_timeline(window: &mut Window, b: Bounds<Pixels>, d: &TimelinePaint,
                 ix,
                 layout.analysis_y + layout.analysis_h * 0.5,
                 if impact.selected { 5.0 } else { 4.0 },
-                if impact.selected { p.warn } else { p.kill },
+                p.kill,
             );
         }
     }
@@ -474,11 +647,10 @@ pub fn paint_timeline(window: &mut Window, b: Bounds<Pixels>, d: &TimelinePaint,
         if x < -6.0 || x > w + 6.0 {
             continue;
         }
-        let color = match marker.deviation_level {
-            Some(MarkerDeviationLevel::Green) => p.ok,
-            Some(MarkerDeviationLevel::Yellow) => p.warn,
-            Some(MarkerDeviationLevel::Red) => p.kill,
-            None => p.beat_bar,
+        let color = if marker.kind == MarkerKind::Downbeat {
+            p.beat_bar
+        } else {
+            p.beat
         };
         let bar = marker.kind == MarkerKind::Downbeat;
         window.paint_quad(
@@ -520,7 +692,8 @@ pub fn paint_timeline(window: &mut Window, b: Bounds<Pixels>, d: &TimelinePaint,
                 .as_ref()
                 .and_then(|peaks| peaks.peak_range(st0, st1))
                 .unwrap_or(0.08);
-            let hh = (amp * (BGM_H - 10.0)).max(1.5);
+            let shaped = amp.sqrt().clamp(0.08, 1.0);
+            let hh = (shaped * (BGM_H - 10.0)).max(2.5);
             let output_t = track.start + u0 * track.duration;
             window.paint_quad(
                 fill(
@@ -539,7 +712,7 @@ pub fn paint_timeline(window: &mut Window, b: Bounds<Pixels>, d: &TimelinePaint,
             window.paint_quad(quad(
                 rect(x0, BGM_Y + 3.0, tw, BGM_H - 6.0, b.origin),
                 theme::R8,
-                theme::alpha(p.trim, 0.0),
+                theme::alpha(p.fill, 0.0),
                 px(1.5),
                 p.accent,
                 BorderStyle::Solid,
@@ -679,7 +852,7 @@ pub fn paint_speed_graph(window: &mut Window, b: Bounds<Pixels>, d: &SpeedPaint,
     if y_threshold < h {
         window.paint_quad(fill(
             rect(0.0, y_threshold, w, h - y_threshold, b.origin),
-            theme::alpha(p.red, 0.12),
+            theme::alpha(p.label_3, 0.10),
         ));
     }
     let y1 = speed_to_y(1.0, h);
@@ -706,7 +879,7 @@ pub fn paint_speed_graph(window: &mut Window, b: Bounds<Pixels>, d: &SpeedPaint,
             }
         }
         if let Ok(path) = pb.build() {
-            window.paint_path(path, p.trim);
+            window.paint_path(path, p.label);
         }
     }
 
@@ -735,7 +908,7 @@ pub fn paint_speed_graph(window: &mut Window, b: Bounds<Pixels>, d: &SpeedPaint,
                     r * 2.0 - 2.0,
                     b.origin,
                 ),
-                if key.selected { p.trim } else { p.label },
+                p.label,
             )
             .corner_radii(px(r - 1.0)),
         );

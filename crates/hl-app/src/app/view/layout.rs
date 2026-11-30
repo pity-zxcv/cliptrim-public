@@ -155,8 +155,8 @@ impl HlAppView {
             .map(|item| {
                 let (mark, color) = match item.severity {
                     PreflightSeverity::Ok => ("確認済み", p.label_3),
-                    PreflightSeverity::Warning => ("注意", p.trim_text),
-                    PreflightSeverity::Error => ("不足", p.red),
+                    PreflightSeverity::Warning => ("注意", p.label_2),
+                    PreflightSeverity::Error => ("不足", p.label),
                 };
                 h_flex()
                     .items_start()
@@ -324,10 +324,11 @@ impl HlAppView {
             .into_any_element()
     }
 
-    pub(in crate::app) fn icon_button(
+    pub(in crate::app) fn vector_icon_button(
         &self,
         id: &'static str,
         label: impl Into<SharedString>,
+        icon: ui::FrostIcon,
         enabled: bool,
         cx: &mut Context<Self>,
         on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
@@ -338,26 +339,67 @@ impl HlAppView {
             .id(id)
             .role(Role::Button)
             .accessibility_id(format!("hl.{id}"))
-            .aria_label(label.clone())
+            .aria_label(label)
             .w(px(32.))
             .h(px(32.))
             .rounded(theme::R16)
             .flex()
             .items_center()
             .justify_center()
-            .text_size(theme::T13)
-            .text_color(p.label_2)
-            .child(label);
+            .child(ui::frost_icon(icon, p.label_2));
         if enabled {
             el = el
                 .focusable()
                 .tab_stop(true)
                 .cursor_pointer()
+                .hover(move |style| style.bg(p.fill_2))
                 .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)));
         } else {
             el = el.opacity(0.32);
         }
         el
+    }
+
+    pub(in crate::app) fn theme_icon_button(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        icon: ui::FrostIcon,
+        active: bool,
+        cx: &mut Context<Self>,
+        on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> Stateful<Div> {
+        let p = self.pal;
+        div()
+            .id(id)
+            .role(Role::RadioButton)
+            .accessibility_id(format!("hl.{id}"))
+            .aria_label(label)
+            .aria_toggled(if active {
+                Toggled::True
+            } else {
+                Toggled::False
+            })
+            .w(px(28.))
+            .h(px(24.))
+            .rounded(theme::R12)
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(if active {
+                p.inv
+            } else {
+                theme::alpha(p.fill, 0.0)
+            })
+            .hover(move |style| if active { style } else { style.bg(p.fill_2) })
+            .focusable()
+            .tab_stop(true)
+            .cursor_pointer()
+            .child(ui::frost_icon(
+                icon,
+                if active { p.inv_fg } else { p.label_3 },
+            ))
+            .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)))
     }
 
     pub(in crate::app) fn render_toolbar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -399,9 +441,10 @@ impl HlAppView {
             format_time(self.model.timeline_duration(), true),
             if dirty { "・未保存" } else { "" }
         );
-        let undo_button = self.icon_button(
+        let undo_button = self.vector_icon_button(
             "undo",
-            "↶",
+            "元に戻す",
+            ui::FrostIcon::Undo,
             self.model.undo_depth() > 0,
             cx,
             |this, _, cx| {
@@ -414,9 +457,10 @@ impl HlAppView {
                 cx.notify();
             },
         );
-        let redo_button = self.icon_button(
+        let redo_button = self.vector_icon_button(
             "redo",
-            "↷",
+            "やり直す",
+            ui::FrostIcon::Redo,
             self.model.redo_depth() > 0,
             cx,
             |this, _, cx| {
@@ -430,17 +474,23 @@ impl HlAppView {
             },
         );
         let dark_active = self.pal.dark;
-        let theme_dark =
-            self.choice_button("theme-dark", "☾", dark_active, true, cx, |this, _, cx| {
+        let theme_dark = self.theme_icon_button(
+            "theme-dark",
+            "ダーク",
+            ui::FrostIcon::Moon,
+            dark_active,
+            cx,
+            |this, _, cx| {
                 this.pal = Palette::dark();
                 crate::ui_prefs::set_theme_dark(Some(true));
                 cx.notify();
-            });
-        let theme_light = self.choice_button(
+            },
+        );
+        let theme_light = self.theme_icon_button(
             "theme-light",
-            "☀",
+            "ライト",
+            ui::FrostIcon::Sun,
             !dark_active,
-            true,
             cx,
             |this, _, cx| {
                 this.pal = Palette::light();
@@ -600,14 +650,14 @@ impl HlAppView {
                 let selected = self.selected_bin == Some(i);
                 let key = media_key_for_path(&meta.path);
                 let chip = if self.analysis.contains_key(&key) {
-                    ("完了".to_string(), p.green)
+                    ("解析済み".to_string(), p.ok)
                 } else if let Some(status) = self.analysis_status.get(&key) {
                     if status.error.is_some() {
-                        ("失敗".to_string(), p.red)
+                        ("失敗".to_string(), p.warn)
                     } else if status.active {
-                        (format!("解析中 {:.0}%", status.progress * 100.0), p.trim)
+                        (format!("解析中 {:.0}%", status.progress * 100.0), p.warn)
                     } else if status.queued {
-                        ("待ち".to_string(), p.label_3)
+                        ("解析待ち".to_string(), p.label_3)
                     } else {
                         ("未解析".to_string(), p.label_3)
                     }
@@ -663,130 +713,153 @@ impl HlAppView {
                     .mb(px(4.))
                     .p(px(8.))
                     .rounded(theme::R12)
-                    .bg(if selected { p.inv } else { p.fill })
-                    .text_color(if selected { p.inv_fg } else { p.label })
+                    .bg(if selected {
+                        p.fill_2
+                    } else {
+                        theme::alpha(p.fill, 0.0)
+                    })
+                    .border_1()
+                    .border_color(if selected {
+                        p.glass_line
+                    } else {
+                        theme::alpha(p.glass_line, 0.0)
+                    })
+                    .hover(move |style| {
+                        if selected {
+                            style.bg(p.fill_2)
+                        } else {
+                            style.bg(p.fill)
+                        }
+                    })
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.select_bin(i);
                         cx.notify();
                     }))
                     .child(
-                        div()
-                            .relative()
-                            .h(px(52.))
-                            .w_full()
-                            .rounded(theme::R8)
-                            .overflow_hidden()
-                            .bg(if selected {
-                                theme::alpha(p.inv_fg, 0.12)
-                            } else {
-                                p.fill_2
-                            })
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .children(thumb.clone().map(|image| {
-                                img(image)
-                                    .size_full()
-                                    .object_fit(ObjectFit::Cover)
-                                    .into_any_element()
-                            }))
-                            .children(thumb.is_none().then(|| {
-                                div()
-                                    .text_size(theme::T12)
-                                    .text_color(if selected { p.inv_fg } else { p.label_3 })
-                                    .child("読込中")
-                                    .into_any_element()
-                            }))
-                            .child(
-                                div()
-                                    .absolute()
-                                    .right(px(4.))
-                                    .bottom(px(4.))
-                                    .px(px(4.))
-                                    .h(px(16.))
-                                    .rounded(px(4.))
-                                    .bg(theme::rgba(0, 0, 0, 0.56))
-                                    .flex()
-                                    .items_center()
-                                    .font_family(theme::MONO)
-                                    .text_size(theme::T12)
-                                    .text_color(theme::hex(0xffffff))
-                                    .child(format_time(meta.duration_seconds, false)),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .mt(px(4.))
-                            .text_size(theme::T13)
-                            .font_weight(theme::W500)
-                            .text_ellipsis()
-                            .child(name),
-                    )
-                    .child(
                         h_flex()
-                            .mt(px(4.))
                             .items_center()
-                            .justify_between()
-                            .gap(px(8.))
+                            .gap(px(12.))
                             .child(
                                 div()
-                                    .font_family(theme::MONO)
-                                    .text_size(theme::T12)
-                                    .text_color(if selected { p.inv_fg } else { p.label_2 })
-                                    .child(format!(
-                                        "{}x{}・{:.0}fps・{}",
-                                        meta.width,
-                                        meta.height,
-                                        meta.fps,
-                                        format_time(meta.duration_seconds, false)
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .px(px(6.))
-                                    .h(px(20.))
+                                    .relative()
+                                    .h(px(52.))
+                                    .w(px(88.))
+                                    .flex_shrink_0()
                                     .rounded(theme::R8)
+                                    .overflow_hidden()
+                                    .border_1()
+                                    .border_color(p.glass_line)
+                                    .bg(p.fill_2)
                                     .flex()
                                     .items_center()
-                                    .bg(if selected {
-                                        theme::alpha(p.inv_fg, 0.14)
-                                    } else {
-                                        p.fill_2
-                                    })
-                                    .text_size(theme::T12)
-                                    .text_color(if selected { p.inv_fg } else { chip.1 })
-                                    .child(chip.0),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .mt(px(4.))
-                            .items_center()
-                            .gap(px(6.))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .h(px(3.))
-                                    .rounded(px(2.))
-                                    .bg(if selected {
-                                        theme::alpha(p.inv_fg, 0.16)
-                                    } else {
-                                        p.fill_2
-                                    })
+                                    .justify_center()
+                                    .children(thumb.clone().map(|image| {
+                                        img(image)
+                                            .size_full()
+                                            .object_fit(ObjectFit::Cover)
+                                            .into_any_element()
+                                    }))
+                                    .children(thumb.is_none().then(|| {
+                                        div()
+                                            .text_size(theme::T12)
+                                            .text_color(p.label_3)
+                                            .child("読込中")
+                                            .into_any_element()
+                                    }))
                                     .child(
                                         div()
-                                            .h_full()
-                                            .w(relative(progress))
-                                            .rounded(px(2.))
-                                            .bg(if selected { p.inv_fg } else { p.accent }),
+                                            .absolute()
+                                            .right(px(4.))
+                                            .bottom(px(4.))
+                                            .px(px(4.))
+                                            .h(px(16.))
+                                            .rounded(px(4.))
+                                            .bg(theme::rgba(0, 0, 0, 0.56))
+                                            .flex()
+                                            .items_center()
+                                            .font_family(theme::MONO)
+                                            .text_size(theme::T12)
+                                            .text_color(theme::hex(0xffffff))
+                                            .child(format_time(meta.duration_seconds, false)),
                                     ),
                             )
                             .child(
-                                div()
-                                    .text_size(theme::T12)
-                                    .text_color(if selected { p.inv_fg } else { p.label_3 })
-                                    .child(format!("{kill_count} キル")),
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_size(theme::T13)
+                                            .font_weight(theme::W500)
+                                            .text_ellipsis()
+                                            .child(name),
+                                    )
+                                    .child(
+                                        div()
+                                            .mt(px(2.))
+                                            .font_family(theme::MONO)
+                                            .text_size(theme::T12)
+                                            .text_color(p.label_3)
+                                            .text_ellipsis()
+                                            .child(format!(
+                                                "{}x{}・{:.0} fps",
+                                                meta.width, meta.height, meta.fps
+                                            )),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .mt(px(4.))
+                                            .items_center()
+                                            .gap(px(8.))
+                                            .child(
+                                                h_flex()
+                                                    .px(px(8.))
+                                                    .h(px(20.))
+                                                    .rounded(theme::R10)
+                                                    .items_center()
+                                                    .gap(px(4.))
+                                                    .bg(p.fill_2)
+                                                    .child(
+                                                        div()
+                                                            .w(px(6.))
+                                                            .h(px(6.))
+                                                            .rounded(px(3.))
+                                                            .bg(chip.1),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(theme::T12)
+                                                            .text_color(p.label_2)
+                                                            .child(chip.0.clone()),
+                                                    ),
+                                            )
+                                            .children((kill_count > 0).then(|| {
+                                                div()
+                                                    .text_size(theme::T12)
+                                                    .text_color(p.label_3)
+                                                    .whitespace_nowrap()
+                                                    .child(format!("キル {kill_count}"))
+                                                    .into_any_element()
+                                            }))
+                                            .children((progress > 0.0 && progress < 1.0).then(
+                                                || {
+                                                    div()
+                                                        .flex_1()
+                                                        .h(px(4.))
+                                                        .rounded(px(2.))
+                                                        .bg(p.fill_2)
+                                                        .child(
+                                                            div()
+                                                                .h_full()
+                                                                .w(relative(progress))
+                                                                .rounded(px(2.))
+                                                                .bg(p.label_2),
+                                                        )
+                                                        .into_any_element()
+                                                },
+                                            )),
+                                    ),
                             ),
                     )
                     .into_any_element()
@@ -807,12 +880,13 @@ impl HlAppView {
                                 .font_weight(theme::W500)
                                 .child("素材"),
                         )
-                        .child(
-                            div()
-                                .text_size(theme::T12)
-                                .text_color(p.label_3)
-                                .child(if self.scanning { "読み込み中" } else { "" }),
-                        ),
+                        .child(div().text_size(theme::T12).text_color(p.label_3).child(
+                            if self.scanning {
+                                "読み込み中".to_string()
+                            } else {
+                                format!("{row_count} 本")
+                            },
+                        )),
                 )
                 .child(
                     div().px(px(12.)).pb(px(8.)).child(
@@ -844,6 +918,7 @@ impl HlAppView {
                         .aria_label("素材一覧")
                         .flex_1()
                         .min_h_0()
+                        .overflow_y_scroll()
                         .children(rows),
                 )
                 .children((!self.scanning && !self.scan_pending.is_empty()).then(|| {
@@ -873,12 +948,13 @@ impl HlAppView {
                     ))
                 }))
                 .child(
-                    div().p(px(12.)).child(
+                    div().px(px(12.)).pb(px(12.)).child(
                         div()
-                            .h(px(56.))
-                            .rounded(theme::R16)
+                            .h(px(48.))
+                            .rounded(theme::R12)
                             .border_1()
-                            .border_color(p.sep)
+                            .border_dashed()
+                            .border_color(p.glass_line)
                             .flex()
                             .items_center()
                             .justify_center()
@@ -915,20 +991,11 @@ impl HlAppView {
                 .or_else(|| self.current_player_image())
         };
         let status = if self.playing {
-            let quality = if self.playback_fast {
-                "1/2・少tap"
+            if self.playback_audio_error.is_some() {
+                "音声なし".to_string()
             } else {
-                "フル"
-            };
-            let audio = if self.playback_audio_error.is_some() {
-                "・音声なし"
-            } else {
-                ""
-            };
-            format!(
-                "合成再生・{quality}・{:.1} fps・落 {} fr{}",
-                self.playback_fps, self.playback_skipped_frames, audio
-            )
+                "".to_string()
+            }
         } else if let Some(e) = &self.playback_error {
             format!("再生プレビュー: {e}")
         } else if let Some(e) = &self.preview_error {
@@ -962,9 +1029,10 @@ impl HlAppView {
         let current_clip_chip =
             self.model
                 .clip_at_time(self.model.playhead())
-                .map(|(clip_index, _, local, _)| {
+                .and_then(|(clip_index, _, local, _)| {
                     let clip = &self.model.video_clips()[clip_index];
-                    format!("{}・{:.2}×", clip.id, clip.time_map.speed_at(local))
+                    let speed = clip.time_map.speed_at(local);
+                    ((speed - 1.0).abs() >= 0.05).then(|| format!("{}・{:.2}×", clip.id, speed))
                 });
         let show_safe_area = matches!(
             self.model.delivery_aspect(),
@@ -1094,7 +1162,11 @@ impl HlAppView {
                     .into_any_element()
             }));
         let play_label = if self.playing { "停止" } else { "再生" };
-        let play_glyph = if self.playing { "⏸" } else { "▶" };
+        let play_icon = if self.playing {
+            ui::FrostIcon::Pause
+        } else {
+            ui::FrostIcon::Play
+        };
         let play_button = div()
             .id("play")
             .role(Role::Button)
@@ -1107,15 +1179,34 @@ impl HlAppView {
             .flex()
             .items_center()
             .justify_center()
-            .text_size(theme::T16)
-            .font_weight(theme::W500)
-            .text_color(p.inv_fg)
             .cursor_pointer()
-            .child(play_glyph)
+            .child(ui::frost_icon(play_icon, p.inv_fg))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.toggle_play();
                 cx.notify();
             }));
+        let prev_kill = self.vector_icon_button(
+            "prev-kill",
+            "前のキル",
+            ui::FrostIcon::PrevKill,
+            true,
+            cx,
+            |this, _, cx| {
+                this.seek_adjacent_kill(false);
+                cx.notify();
+            },
+        );
+        let next_kill = self.vector_icon_button(
+            "next-kill",
+            "次のキル",
+            ui::FrostIcon::NextKill,
+            true,
+            cx,
+            |this, _, cx| {
+                this.seek_adjacent_kill(true);
+                cx.notify();
+            },
+        );
         self.panel(
             v_flex()
                 .size_full()
@@ -1185,46 +1276,60 @@ impl HlAppView {
                                         .child(format!("/ {total}")),
                                 ),
                         )
-                        .child(play_button)
                         .child(
-                            div()
-                                .text_size(theme::T12)
-                                .text_color(p.label_2)
-                                .text_ellipsis()
-                                .child(status),
+                            h_flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .child(prev_kill)
+                                .child(play_button)
+                                .child(next_kill),
                         )
-                        .child(div().flex_1())
-                        .child(self.button(
-                            "playback-quality",
-                            if self.playback_fast {
-                                "画質 1/2"
-                            } else {
-                                "画質 フル"
-                            },
-                            false,
-                            true,
-                            cx,
-                            |this, _, cx| {
-                                this.toggle_playback_quality();
-                                cx.notify();
-                            },
-                        ))
-                        .child(self.button(
-                            "playback-prefetch",
-                            if self.playback_prefetch {
-                                "先読み あり"
-                            } else {
-                                "先読み なし"
-                            },
-                            false,
-                            true,
-                            cx,
-                            |this, _, cx| {
-                                this.toggle_playback_prefetch();
-                                cx.notify();
-                            },
-                        ))
-                        .child(self.effective_fps_label().into_any_element()),
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .items_center()
+                                .justify_end()
+                                .gap(px(8.))
+                                .children((!status.is_empty()).then(|| {
+                                    div()
+                                        .text_size(theme::T12)
+                                        .text_color(p.label_2)
+                                        .text_ellipsis()
+                                        .child(status.clone())
+                                        .into_any_element()
+                                }))
+                                .child(self.button(
+                                    "playback-quality",
+                                    if self.playback_fast {
+                                        "画質 1/2"
+                                    } else {
+                                        "画質 フル"
+                                    },
+                                    false,
+                                    true,
+                                    cx,
+                                    |this, _, cx| {
+                                        this.toggle_playback_quality();
+                                        cx.notify();
+                                    },
+                                ))
+                                .child(self.button(
+                                    "playback-prefetch",
+                                    if self.playback_prefetch {
+                                        "先読み あり"
+                                    } else {
+                                        "先読み なし"
+                                    },
+                                    false,
+                                    true,
+                                    cx,
+                                    |this, _, cx| {
+                                        this.toggle_playback_prefetch();
+                                        cx.notify();
+                                    },
+                                ))
+                                .child(self.effective_fps_label().into_any_element()),
+                        ),
                 )
                 .into_any_element(),
         )
@@ -1232,21 +1337,13 @@ impl HlAppView {
 
     pub(in crate::app) fn effective_fps_label(&self) -> Div {
         let p = self.pal;
-        let text = if self.playing {
-            format!(
-                "再生 {:.1} fps・落 {}",
-                self.playback_fps, self.playback_skipped_frames
-            )
-        } else if let Some((clip, _, local, _)) = self.model.clip_at_time(self.model.playhead()) {
-            match self.model.effective_fps_at(clip, local) {
-                Some(fps) => {
-                    let warn = self.model.low_fps_at(clip, local);
-                    format!("{:.0} fps{}", fps, if warn { "・低" } else { "" })
-                }
-                None => "実効 fps なし".into(),
-            }
+        let output_fps = self.model.output_fps();
+        let degraded =
+            self.playing && self.playback_fps > 0.0 && self.playback_fps + 1.0 < output_fps;
+        let text = if degraded {
+            format!("{output_fps} fps・低下 {:.0}", self.playback_fps)
         } else {
-            "実効 fps なし".into()
+            format!("{output_fps} fps")
         };
         div()
             .h(px(24.))

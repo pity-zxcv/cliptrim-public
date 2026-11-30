@@ -259,6 +259,14 @@ impl HlAppView {
         let label_data = data.clips.clone();
         let view_start = self.model.view_start();
         let view_len = self.model.view_len();
+        let measured_w = f32::from(self.tl_bounds.get().size.width);
+        let overlay_w = if measured_w > 96.0 {
+            measured_w
+        } else {
+            1200.0
+        };
+        let graph_w = (overlay_w - 96.0).max(1.0);
+        let x_at = |time: f64| 96.0 + ((time - view_start) / view_len) as f32 * graph_w;
         let mut timeline_items = Vec::new();
         for clip in &data.clips {
             let end = clip.start + clip.duration;
@@ -454,12 +462,11 @@ impl HlAppView {
                 if f1 < 0.0 || f0 > 1.0 {
                     return None;
                 }
-                let f = f0.clamp(0.0, 1.0);
+                let x = x_at(clip.start.max(view_start)) + 8.0;
                 Some(
                     div()
                         .absolute()
-                        .left(relative(f))
-                        .ml(px(96.0 - f * 96.0 + 8.0))
+                        .left(px(x))
                         .top(px(CLIP_Y + CLIP_H - 21.0))
                         .text_size(theme::T12)
                         .font_weight(theme::W500)
@@ -469,11 +476,11 @@ impl HlAppView {
                 )
             })
             .collect();
-        let playhead_f = ((self.model.playhead() - view_start) / view_len).clamp(0.0, 1.0) as f32;
+        let playhead_x = x_at(self.model.playhead());
+        let playhead_label_x = (playhead_x - 32.0).clamp(96.0, (overlay_w - 64.0).max(96.0));
         let playhead_label = div()
             .absolute()
-            .left(relative(playhead_f))
-            .ml(px(96.0 - playhead_f * 96.0 - 32.0))
+            .left(px(playhead_label_x))
             .top(px(0.))
             .w(px(64.))
             .h(px(20.))
@@ -503,8 +510,7 @@ impl HlAppView {
                 measure_label_elements.push(
                     div()
                         .absolute()
-                        .left(relative(f))
-                        .ml(px(96.0 - f * 96.0 + 4.0))
+                        .left(px(x_at(marker.at.seconds()) + 4.0))
                         .top(px(BEAT_Y + 8.0))
                         .font_family(theme::MONO)
                         .text_size(theme::T12)
@@ -513,6 +519,38 @@ impl HlAppView {
                         .into_any_element(),
                 );
             }
+        }
+
+        let mut ruler_label_elements = Vec::new();
+        let ruler_step = ui::timeline_ruler_step(view_len, graph_w);
+        let first_tick = (view_start / ruler_step).floor() as i64;
+        let last_tick = ((view_start + view_len) / ruler_step).ceil() as i64;
+        for tick in first_tick..=last_tick {
+            let time = tick as f64 * ruler_step;
+            let x = x_at(time);
+            if x < 96.0 || x > overlay_w - 40.0 {
+                continue;
+            }
+            let pill_right = playhead_label_x + 64.0;
+            if x < pill_right && x + 42.0 > playhead_label_x {
+                continue;
+            }
+            let text = if ruler_step < 1.0 {
+                format!("{time:.1}")
+            } else {
+                format_time(time, false)
+            };
+            ruler_label_elements.push(
+                div()
+                    .absolute()
+                    .left(px(x + 3.0))
+                    .top(px(0.))
+                    .font_family(theme::MONO)
+                    .text_size(theme::T12)
+                    .text_color(p.label_3)
+                    .child(text)
+                    .into_any_element(),
+            );
         }
 
         let header = h_flex()
@@ -525,6 +563,21 @@ impl HlAppView {
                     .text_size(theme::T14)
                     .font_weight(theme::W500)
                     .child("タイムライン"),
+            )
+            .child(
+                div()
+                    .text_size(theme::T12)
+                    .text_color(p.label_3)
+                    .text_ellipsis()
+                    .child(if self.notice.is_empty() {
+                        format!(
+                            "{} クリップ・{} 拍",
+                            self.model.video_clips().len(),
+                            self.model.markers().len()
+                        )
+                    } else {
+                        self.notice.clone()
+                    }),
             )
             .child(div().flex_1())
             .child(self.mini_button(
@@ -630,6 +683,7 @@ impl HlAppView {
                             .child(canvas_el)
                             .child(lane_head)
                             .children(clip_text)
+                            .children(ruler_label_elements)
                             .child(playhead_label)
                             .children(measure_label_elements)
                             .children(timeline_a11y_elements)

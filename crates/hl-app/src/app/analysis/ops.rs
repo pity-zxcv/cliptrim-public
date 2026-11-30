@@ -294,6 +294,33 @@ impl HlAppView {
         out
     }
 
+    pub(in crate::app) fn seek_adjacent_kill(&mut self, forward: bool) {
+        let now = self.model.playhead();
+        let epsilon = 0.001;
+        let rows = self.kill_occurrences();
+        let target = if forward {
+            rows.iter()
+                .find(|row| row.output_time.is_some_and(|time| time > now + epsilon))
+                .or_else(|| rows.first())
+        } else {
+            rows.iter()
+                .rev()
+                .find(|row| row.output_time.is_some_and(|time| time < now - epsilon))
+                .or_else(|| rows.last())
+        }
+        .cloned();
+        if let Some(row) = target
+            && let Some(time) = row.output_time
+        {
+            if self.playing {
+                self.stop_playback();
+            }
+            self.model.seek(time);
+            self.selected_kill = Some(row);
+            self.request_preview();
+        }
+    }
+
     pub(in crate::app) fn current_analysis_source_index(&self) -> Option<usize> {
         if let Some(bin) = self.selected_bin.and_then(|i| self.bin.get(i))
             && let Some(source) = self.source_index_for_path(&bin.path.to_string_lossy())
