@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use hl_analysis::{
-    AnalysisDocument, KillLabelAction, KillLabelCandidate, KillReviewStatus,
+    AnalysisDocument, KillCandidateMeta, KillLabelAction, KillLabelCandidate, KillReviewStatus,
     count_label_candidates, default_cache_dir, record_kill_label, save_kill_review,
 };
 use hl_editlist::{AutoDraftAnalysis, AutoDraftEvent, EditList};
@@ -56,11 +56,46 @@ pub(crate) fn get_kill_review_response(analysis_path: &Path) -> Result<Value> {
     let document = read_analysis_document(analysis_path)?;
     let (cache_path, review) = review_for_analysis(analysis_path, &document);
     let counts = count_label_candidates(&default_cache_dir());
+    let kill_events = document
+        .events
+        .iter()
+        .filter(|event| {
+            hl_analysis::is_kill_event(&event.kind)
+                || event.kind == hl_analysis::KILL_CONFIRMED_KIND
+        })
+        .collect::<Vec<_>>();
+    let mut candidates = review.candidates.clone();
+    for summary in hl_analysis::summarize_kill_events(&kill_events) {
+        let representative = summary.representative;
+        let exists = candidates.iter().any(|candidate| {
+            !candidate.manual
+                && candidate.kind == representative.kind
+                && (candidate.time - representative.time).abs() <= 0.02
+        });
+        if !exists {
+            candidates.push(KillCandidateMeta {
+                time: representative.time,
+                kind: representative.kind.clone(),
+                status: KillReviewStatus::Unreviewed,
+                manual: false,
+                corrected_time: None,
+            });
+        }
+    }
+    candidates.sort_by(|a, b| a.time.total_cmp(&b.time).then(a.kind.cmp(&b.kind)));
+    let unreviewed = candidates
+        .iter()
+        .filter(|candidate| candidate.status == KillReviewStatus::Unreviewed)
+        .count();
     Ok(json!({
         "analysisPath": analysis_path.to_string_lossy(),
         "sharedCachePath": cache_path.as_ref().map(|path| path.to_string_lossy()),
         "reviewMetaPath": cache_path.as_ref().map(|path| hl_analysis::review_meta_path(path).to_string_lossy().into_owned()),
-        "candidates": review.candidates,
+        "candidates": candidates,
+        "candidateCount": candidates.len(),
+        "unreviewedCount": unreviewed,
+        "allowedKinds": ["ownKillCandidate", "killFeedLineCandidate", "killConfirmed", "manualKill"],
+        "allowedStatuses": ["unreviewed", "confirmed", "hold", "rejected"],
         "labelCounts": counts,
     }))
 }
@@ -191,6 +226,117 @@ pub(crate) fn add_manual_kill_response(
         "reviewMetaPath": hl_analysis::review_meta_path(&cache_path).to_string_lossy(),
         "candidate": review.meta_for(input.time, hl_analysis::MANUAL_KILL_KIND, true),
         "labelPath": label_path,
+        "labelWrite": "fail-open",
+    }))
+}
+
+pub(crate) fn set_kill_review_statuses_response(
+    analysis_path: &Path,
+    input: crate::tool_support::SetKillReviewStatusesInput,
+) -> std::result::Result<Value, McpError> {
+    if input.updates.is_empty() || input.updates.len() > 500 {
+        return Err(invalid_input(
+            "updates",
+            "updates must contain 1..=500 entries",
+            "Pass one or more review updates; split very large batches",
+            Some(json!({"code": "invalid_review_batch_size"})),
+        ));
+    }
+    let document = read_analysis_document(analysis_path).map_err(err)?;
+    let (cache_path, mut review) = review_for_analysis(analysis_path, &document);
+    let Some(cache_path) = cache_path else {
+        return Err(missing_shared_cache_error());
+    };
+    let mut parsed = Vec::new();
+    for (index, update) in input.updates.iter().enumerate() {
+        if !update.time.is_finite() || update.time < 0.0 {
+            return Err(invalid_input(
+                &format!("updates[{index}].time"),
+                "time must be finite and non-negative",
+                "Pass the original identity time in seconds; no review sidecar write was performed",
+                Some(json!({"code": "invalid_time", "atomic": true, "written": false})),
+            ));
+        }
+        if let Some(corrected) = update.corrected_time
+            && (!corrected.is_finite() || corrected < 0.0)
+        {
+            return Err(invalid_input(
+                &format!("updates[{index}].correctedTime"),
+                "correctedTime must be finite and non-negative",
+                "Pass the corrected source time in seconds; no review sidecar write was performed",
+                Some(json!({"code": "invalid_corrected_time", "atomic": true, "written": false})),
+            ));
+        }
+        let status = update
+            .status
+            .as_deref()
+            .map(|value| {
+                KillReviewStatus::parse(value).ok_or_else(|| {
+                    invalid_input(
+                        &format!("updates[{index}].status"),
+                        format!("unknown review status '{value}'"),
+                        "Use one of: unreviewed, confirmed, hold, rejected; no review sidecar write was performed",
+                        Some(json!({"code": "unknown_review_status", "allowed": ["unreviewed", "confirmed", "hold", "rejected"], "atomic": true, "written": false})),
+                    )
+                })
+            })
+            .transpose()?;
+        if status.is_none() && update.corrected_time.is_none() {
+            return Err(invalid_input(
+                &format!("updates[{index}].status"),
+                "status or correctedTime is required",
+                "Pass a review status, a corrected time, or both; no review sidecar write was performed",
+                Some(json!({"code": "empty_review_update", "atomic": true, "written": false})),
+            ));
+        }
+        parsed.push((update, status));
+    }
+    // All validation completed above. Apply the batch in memory and write the
+    // sidecar once; either this single atomic replacement succeeds or none of
+    // the batch is persisted.
+    for (update, status) in &parsed {
+        if let Some(status) = status {
+            review.set_status(update.time, &update.kind, update.manual, *status);
+        }
+        if let Some(corrected) = update.corrected_time {
+            let _ = review.correct_time(update.time, &update.kind, update.manual, corrected);
+        }
+    }
+    save_kill_review(&cache_path, &review).map_err(err)?;
+    let mut results = Vec::new();
+    for (update, status) in parsed {
+        let meta = review
+            .meta_for(update.time, &update.kind, update.manual)
+            .cloned();
+        let effective_time = meta
+            .as_ref()
+            .map(|meta| meta.effective_time())
+            .unwrap_or(update.time);
+        let action = if update.corrected_time.is_some() {
+            KillLabelAction::Corrected
+        } else if status == Some(KillReviewStatus::Rejected) {
+            KillLabelAction::Rejected
+        } else {
+            KillLabelAction::Confirmed
+        };
+        let label_path = record_review_label_fail_open(
+            &document,
+            action,
+            effective_time,
+            Some(update.time),
+            Some(update.kind.clone()),
+            update.confidence,
+            update.manual,
+        );
+        results.push(json!({"time": update.time, "kind": update.kind, "candidate": meta, "labelPath": label_path}));
+    }
+    Ok(json!({
+        "written": true,
+        "atomic": true,
+        "updateCount": results.len(),
+        "sharedCachePath": cache_path.to_string_lossy(),
+        "reviewMetaPath": hl_analysis::review_meta_path(&cache_path).to_string_lossy(),
+        "results": results,
         "labelWrite": "fail-open",
     }))
 }

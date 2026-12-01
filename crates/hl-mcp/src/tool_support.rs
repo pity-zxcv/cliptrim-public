@@ -6,12 +6,12 @@ use anyhow::{Context, Result, anyhow, bail};
 use cliptrim_storage::atomic_json;
 use hl_analysis::{
     AnalysisDocument, AnalysisEvent, AnalyzeOptions, cache_file_path,
-    cache_key as shared_cache_key, default_cache_dir, load_kill_review,
+    cache_key as shared_cache_key, default_cache_dir, is_kill_event, load_kill_review,
     normalized_path as normalized_media_path,
 };
 use hl_editlist::{
-    AudioPolicy, AudioTrack, AutoDraftOptions, Codec, ColorSpace, EditList, Effect, KillGrade,
-    RationalTime, SourceType, effect_density,
+    AudioPolicy, AudioTrack, AutoDraftOptions, AutoDraftPlan, Codec, ColorSpace, EditList, Effect,
+    KillGrade, RationalTime, SourceType, effect_density,
     output_clip_durations as shared_output_clip_durations, rational_time, relative_editlist_path,
     resolve_editlist_path, validate_editlist,
 };
@@ -54,6 +54,14 @@ pub(crate) struct AnalysisWorkItem {
     pub(crate) sample_width: Option<u32>,
     pub(crate) source_type: Option<String>,
     pub(crate) use_cache: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct StoredDraft {
+    pub(crate) editlist_path: PathBuf,
+    pub(crate) base_hash: String,
+    pub(crate) draft_hash: String,
+    pub(crate) plan: AutoDraftPlan,
 }
 
 #[derive(Clone, Debug)]
@@ -202,17 +210,70 @@ pub(crate) fn find_analysis_event<'a>(
         .find(|(index, event)| analysis_event_id(*index, event) == event_id)
 }
 
-pub(crate) fn analysis_outcome_json(outcome: &AnalysisRunOutcome) -> Value {
+pub(crate) fn analysis_summary_json(document: &AnalysisDocument) -> Value {
+    let kill_count = document
+        .events
+        .iter()
+        .filter(|event| is_kill_event(&event.kind))
+        .count();
+    let mut chosen = document
+        .events
+        .iter()
+        .enumerate()
+        .filter(|(_, event)| is_kill_event(&event.kind))
+        .take(8)
+        .collect::<Vec<_>>();
+    if chosen.len() < 8 {
+        for item in document.events.iter().enumerate() {
+            if chosen.len() >= 8 {
+                break;
+            }
+            if !chosen.iter().any(|(index, _)| *index == item.0) {
+                chosen.push(item);
+            }
+        }
+    }
+    let representative = chosen
+        .into_iter()
+        .map(|(index, event)| {
+            json!({
+                "id": analysis_event_id(index, event),
+                "eventIndex": index,
+                "type": event.kind.clone(),
+                "time": event.time,
+                "confidence": event.confidence,
+                "evidenceFramePath": event.evidence_frame_path.clone(),
+            })
+        })
+        .collect::<Vec<_>>();
     json!({
+        "mediaPath": document.media.path,
+        "durationSeconds": document.media.duration_seconds,
+        "eventCount": document.events.len(),
+        "killEventCount": kill_count,
+        "beatCount": document.audio.as_ref().map(|audio| audio.beats.len()).unwrap_or(0),
+        "downbeatCount": document.audio.as_ref().map(|audio| audio.downbeats.len()).unwrap_or(0),
+        "video": document.media.video.clone(),
+        "representativeEvents": representative,
+    })
+}
+
+pub(crate) fn analysis_outcome_json(outcome: &AnalysisRunOutcome, include_analysis: bool) -> Value {
+    let mut value = json!({
         "cached": outcome.cached,
         "cacheKey": outcome.cache_key,
         "cacheBackend": "hl-analysis shared cache + workspace copy",
         "sharedCachePath": outcome.shared_cache_path.as_ref().map(|path| path.to_string_lossy()),
         "outputPath": outcome.output_path.to_string_lossy(),
+        "fullAnalysisPath": outcome.output_path.to_string_lossy(),
         "evidenceDir": outcome.evidence_dir.to_string_lossy(),
         "sourceType": outcome.source_type,
-        "analysis": analysis_json_with_event_ids(&outcome.document),
-    })
+        "summary": analysis_summary_json(&outcome.document),
+    });
+    if include_analysis {
+        value["analysis"] = analysis_json_with_event_ids(&outcome.document);
+    }
+    value
 }
 
 pub(crate) fn analysis_job_item_json(item: &AnalysisJobItemState, include_analysis: bool) -> Value {
@@ -225,8 +286,11 @@ pub(crate) fn analysis_job_item_json(item: &AnalysisJobItemState, include_analys
         "evidenceDir": item.evidence_dir,
         "error": item.error,
     });
-    if include_analysis && let Some(analysis) = &item.analysis {
-        value["analysis"] = analysis_json_with_event_ids(analysis);
+    if let Some(analysis) = &item.analysis {
+        value["summary"] = analysis_summary_json(analysis);
+        if include_analysis {
+            value["analysis"] = analysis_json_with_event_ids(analysis);
+        }
     }
     value
 }
@@ -953,9 +1017,10 @@ pub(crate) fn validation_details(edit: &EditList, base_dir: &Path) -> Value {
     let mut alignment = Vec::new();
     let mut beat_event_alignment = Vec::new();
     if let Some(track) = edit.tracks.first() {
-        let mut cursor = 0.0;
+        let clip_starts = hl_editlist::clip_start_times(edit);
         for (clip_index, clip) in track.clips.iter().enumerate() {
             let clip_output_duration = durations.get(clip_index).copied().unwrap_or(0.0);
+            let clip_start = clip_starts.get(clip_index).copied().unwrap_or(0.0);
             if let Some(analysis_ref) = &clip.analysis_ref {
                 let path = base_dir.join(&analysis_ref.path);
                 if let Ok(text) = std::fs::read_to_string(&path)
@@ -980,7 +1045,7 @@ pub(crate) fn validation_details(edit: &EditList, base_dir: &Path) -> Value {
                         if local_output_time > clip_output_duration + 1e-6 {
                             continue;
                         }
-                        let output_time = cursor + local_output_time;
+                        let output_time = clip_start + local_output_time;
                         let nearest_marker = edit.markers.iter().min_by(|a, b| {
                             (a.at.seconds() - output_time)
                                 .abs()
@@ -1016,7 +1081,7 @@ pub(crate) fn validation_details(edit: &EditList, base_dir: &Path) -> Value {
                     }
                     for effect in &clip.effects {
                         let Effect::Impact { at, .. } = effect;
-                        let output_time = cursor + at.seconds();
+                        let output_time = clip_start + at.seconds();
                         let nearest_event = analysis
                             .events
                             .iter()
@@ -1033,7 +1098,7 @@ pub(crate) fn validation_details(edit: &EditList, base_dir: &Path) -> Value {
                                 {
                                     return None;
                                 }
-                                let event_output = cursor + clip.time_map.invert(source_offset);
+                                let event_output = clip_start + clip.time_map.invert(source_offset);
                                 Some((event_output - output_time).abs() * 1000.0)
                             })
                             .fold(f64::INFINITY, f64::min);
@@ -1052,7 +1117,6 @@ pub(crate) fn validation_details(edit: &EditList, base_dir: &Path) -> Value {
                     }
                 }
             }
-            cursor += clip_output_duration;
         }
     }
     json!({
@@ -1061,7 +1125,7 @@ pub(crate) fn validation_details(edit: &EditList, base_dir: &Path) -> Value {
         "audioAlignment": alignment,
         "beatEventAlignment": beat_event_alignment,
         "beatEventAlignmentUnits": {
-            "deltaMs": "nearest marker output time minus timeMapped video-event output time; positive means the marker is later",
+            "deltaMs": "nearest marker output time minus timeMapped video-event output time using clip_start_times (transition overlaps subtracted), the same timeline algorithm as align_clip_to_beat; positive means the marker is later",
             "deltaFrames": "deltaMs converted at project output fps",
         },
         "effectiveFpsWarnings": report.warnings.iter().filter(|w| w.message.contains("effective fps")).map(|w| json!({"path": w.path, "message": w.message})).collect::<Vec<_>>(),
@@ -1084,6 +1148,9 @@ pub struct AnalyzeMediaInput {
     pub sample_width: Option<u32>,
     pub source_type: Option<String>,
     pub use_cache: Option<bool>,
+    /// Include the complete analysis JSON in the tool response. Default false;
+    /// use outputPath/list_analysis_events to inspect details without oversized responses.
+    pub include_analysis: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -1113,6 +1180,18 @@ pub struct AnalyzeMediaBatchInput {
 pub struct GetAnalysisBatchStatusInput {
     pub job_id: String,
     pub include_analyses: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ListAnalysisEventsInput {
+    pub analysis_path: String,
+    /// Optional exact event type filter, for example killConfirmed or sceneChange.
+    pub kind: Option<String>,
+    pub kill_only: Option<bool>,
+    pub offset: Option<usize>,
+    /// Maximum returned events, capped at 500. Default 100.
+    pub limit: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -1277,14 +1356,40 @@ pub struct SetKillReviewStatusInput {
     pub analysis_path: String,
     /// 検出/追加時の同一性時刻。correctedTime がある場合でも元の時刻を渡す。
     pub time: f64,
+    /// Allowed kinds: ownKillCandidate, killFeedLineCandidate, killConfirmed, manualKill.
     pub kind: String,
     #[serde(default)]
     pub manual: bool,
+    /// Allowed statuses: unreviewed, confirmed, hold, rejected.
     pub status: Option<String>,
     /// 人が確認した補正時刻。候補そのものの同一性は time に残る。
     pub corrected_time: Option<f64>,
     #[serde(default)]
     pub confidence: f64,
+}
+
+#[derive(Clone, Debug, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct KillReviewStatusUpdateInput {
+    /// Original identity time of the detected/manual candidate.
+    pub time: f64,
+    /// Allowed kinds: ownKillCandidate, killFeedLineCandidate, killConfirmed, manualKill.
+    pub kind: String,
+    #[serde(default)]
+    pub manual: bool,
+    /// Allowed statuses: unreviewed, confirmed, hold, rejected.
+    pub status: Option<String>,
+    pub corrected_time: Option<f64>,
+    #[serde(default)]
+    pub confidence: f64,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SetKillReviewStatusesInput {
+    pub analysis_path: String,
+    /// Atomic batch: every update is validated before the shared review sidecar is written once.
+    pub updates: Vec<KillReviewStatusUpdateInput>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -1297,8 +1402,11 @@ pub struct AddManualKillInput {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct DraftEditInput {
+    /// Required for a fresh preview. May be omitted when adopting a retained server draft with previewToken.
+    #[serde(default)]
     pub editlist_path: String,
-    /// Video analysis JSON files used as kill-event input.
+    /// Video analysis JSON files used as kill-event input. May be omitted when adopting by previewToken.
+    #[serde(default)]
     pub analysis_paths: Vec<String>,
     /// Optional analyzed music bed. Beats are converted exactly like import_beat_markers.
     pub music_analysis_path: Option<String>,

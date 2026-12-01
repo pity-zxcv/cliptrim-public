@@ -191,3 +191,18 @@ BGM は著作権の心配がない自作合成音にした。キック四つ打�
 MCP だけで、素材選定以外の編集判断・確認・BGM 配置・拍合わせ・proxy プレビュー・二形式らしき出力まで到達できた。特に `draft_edit` の previewToken、review sidecar、style override、evidence frame、transaction receipt は AI が反復しやすい方向にできている。
 
 一方で、AI 利用者が最もつまずくのは「接続失敗に見える致命的エラー」「最終 export がない」「巨大返値」「review の初期状態と enum が分からない」ことだった。優先するなら、まず `draft_edit` の typed error / adopt 安定化、`render_export`、analysis summary mode、validate の transition-aware 化の 4 点が効く。
+
+## 対応（hl-mcp-fix）
+
+2026-07 のつまずきに対して、MCP 中心に次を実装した。対象はこのブランチの `hl-mcp-fix` コミットであり、道具の正本は実行時の `tools/list` と `crates/hl-mcp/src` の tool 定義に揃えた。
+
+- 1/2/13: `draft_edit` は panic を catch し、MCP プロセスを落とさず `internal_panic`・`logPath`・`retryable` を持つ構造化エラーを返す。音声トラック不足は `missing_audio_track` と次操作を返す。preview 時の plan/base hash/draft hash を server 内に保持し、adopt は `write=true` と `previewToken` だけで通る。base EditList が変わった場合は `preview_base_hash_mismatch` を返す。
+- 3/11/14: `render_export` / `get_render_export_status` / `cancel_render_export` を追加した。`project.output` を既定に使い、variant ごとの size/fps/bitrate/encoder/delivery を in-memory clone へだけ適用するため EditList 本体は変わらない。jobId 進捗、frame 境界の協調 cancel、exact output paths、overwrite 確認を返す。`render_proxy_segment` は「確認用の低解像度 proxy で最終 export ではない」説明へ変更した。
+- 4: `validate_editlist` の拍ずれ計算は `hl_editlist::clip_start_times` を使い、transition overlap を引いた output timeline で評価する。`align_clip_to_beat` が使う共有の output-time 算法と同じ起点に揃えた。
+- 5/6: analysis JSON へ stable `id`/`eventIndex` を保存し、`list_analysis_events` を追加した。`analyze_media` の既定応答は `summary`（mediaPath、duration、event/beat 件数、representative events）に変更し、full JSON は `includeAnalysis=true` か `outputPath` 参照にした。batch item にも summary を返す。
+- 7/8/9: `get_kill_review` は検出候補を初期状態 `unreviewed` として合成して返し、許可 kind/status も返す。`set_kill_review_statuses` は全件 validation 後に sidecar へ 1 回だけ書く atomic batch API。kind/status の説明とエラー内 allowed values を追加した（schema 自体の enum 化は既存クライアント互換のため今回は文字列のまま）。
+- 10: `AutoDraftOptions` に `maxClips` / `maxPerSource` / `targetDurationSeconds` / `minEventGapSeconds` / `preferClusters` を追加した。budget で外れた候補は `skippedDurationBudget`、誤検出 reject は従来どおり `skippedRejected` に分かれる。
+- 12: `synthesize_bgm`（BPM・長さ・強度だけの procedural WAV、既存ファイルは既定で上書きしない）と `inspect_rendered_media`（streams、duration、mean/max volume、black/frozen frame sampling）を追加した。
+- 16/17: `draft_edit` と `render_export` の説明に analyze → scaffold → add_audio_track → draft preview → proxy → token-only adopt → align → export の最短手順を書いた。tool 数は stdio 統合試験が `tools/list` から固定する。
+
+15（cropCenter/fitOverBlur の構図比較 contact sheet）は今回の範囲では未対応。低 14 の exact-path 化は proxy の非破壊性を優先し、最終出力の exact path は `render_export` に分離する形で対応した。

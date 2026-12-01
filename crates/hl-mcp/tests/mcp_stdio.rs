@@ -183,16 +183,27 @@ async fn stdio_server_runs_required_tool_flow() -> Result<()> {
         "add_audio_track",
         "set_project_output",
         "set_lut",
+        "list_analysis_events",
+        "set_kill_review_statuses",
+        "render_export",
+        "get_render_export_status",
+        "cancel_render_export",
+        "synthesize_bgm",
+        "inspect_rendered_media",
     ] {
         assert!(names.contains(&expected), "missing {expected} in {names:?}");
     }
-    assert_eq!(names.len(), 22, "unexpected tools: {names:?}");
+    assert_eq!(names.len(), 29, "unexpected tools: {names:?}");
 
     let analysis = mcp.call_tool("analyze_media", json!({
         "path": video.to_string_lossy(), "maxDurationSeconds": 1.0, "sampleFps": 2.0, "sampleWidth": 160
     })).await?;
-    assert_eq!(analysis["analysis"]["schemaVersion"], 1);
-    assert!(analysis["analysis"]["media"]["video"]["width"].as_u64() == Some(320));
+    assert!(
+        analysis.get("analysis").is_none(),
+        "default analyze response must stay summarized: {analysis}"
+    );
+    assert!(analysis["summary"]["mediaPath"].as_str().is_some());
+    assert!(analysis["summary"]["video"]["width"].as_u64() == Some(320));
     let output_path = analysis["outputPath"].as_str().unwrap().to_string();
     let cache_metadata = PathBuf::from(&output_path).with_extension("cache.json");
     assert!(
@@ -207,7 +218,7 @@ async fn stdio_server_runs_required_tool_flow() -> Result<()> {
     assert_eq!(cached["cached"], true);
 
     let different_options = mcp.call_tool("analyze_media", json!({
-        "path": video.to_string_lossy(), "maxDurationSeconds": 1.0, "sampleFps": 4.0, "sampleWidth": 160
+        "path": video.to_string_lossy(), "maxDurationSeconds": 1.0, "sampleFps": 4.0, "sampleWidth": 160, "includeAnalysis": true
     })).await?;
     assert_eq!(different_options["cached"], false);
     assert_eq!(different_options["analysis"]["video"]["sampleFps"], 4.0);
@@ -342,6 +353,71 @@ async fn stdio_server_runs_required_tool_flow() -> Result<()> {
     assert!(rendered["end"].as_f64().unwrap() > 1.5, "{rendered}");
     let rendered_path = rendered["outputPath"].as_str().unwrap().to_string();
     assert!(Path::new(&rendered_path).exists());
+
+    let bgm = mcp.call_tool("synthesize_bgm", json!({
+        "outputPath": "generated/bgm.wav", "bpm": 128.0, "durationSeconds": 0.6, "intensity": 0.7
+    })).await?;
+    assert!(
+        Path::new(bgm["outputPath"].as_str().unwrap()).exists(),
+        "{bgm}"
+    );
+    let bgm_inspect = mcp
+        .call_tool(
+            "inspect_rendered_media",
+            json!({
+                "path": "generated/bgm.wav", "sampleCount": 1
+            }),
+        )
+        .await?;
+    assert!(bgm_inspect["audio"].is_object(), "{bgm_inspect}");
+
+    let export = mcp.call_tool("render_export", json!({
+        "editlistPath": "editlist.json", "outputPath": "renders/final.mp4", "wait": true,
+        "variants": [
+            {"name": "wide", "width": 1920, "height": 1080, "fps": 30.0, "deliveryAspect": "16:9", "deliveryMode": "cropCenter"},
+            {"name": "vertical", "width": 1080, "height": 1920, "fps": 30.0, "deliveryAspect": "9:16", "deliveryMode": "cropCenter"}
+        ]
+    })).await?;
+    assert_eq!(export["status"], "completed", "{export}");
+    assert_eq!(export["editlistMutated"], false, "{export}");
+    let exact = export["exactOutputPaths"].as_array().unwrap();
+    assert_eq!(exact.len(), 2, "{export}");
+    for path in exact {
+        assert!(
+            Path::new(path.as_str().unwrap()).exists(),
+            "missing exact export {path}"
+        );
+    }
+    let exported_inspect = mcp
+        .call_tool(
+            "inspect_rendered_media",
+            json!({
+                "path": exact[0].as_str().unwrap(), "sampleCount": 2
+            }),
+        )
+        .await?;
+    assert_eq!(
+        exported_inspect["video"]["width"], 1920,
+        "{exported_inspect}"
+    );
+    assert!(
+        exported_inspect["durationSeconds"].as_f64().unwrap() > 0.5,
+        "{exported_inspect}"
+    );
+
+    let cancel_start = mcp
+        .call_tool(
+            "render_export",
+            json!({
+                "editlistPath": "editlist.json", "outputPath": "renders/cancel.mp4", "wait": false
+            }),
+        )
+        .await?;
+    let cancel_id = cancel_start["jobId"].as_str().unwrap().to_string();
+    let cancel = mcp
+        .call_tool("cancel_render_export", json!({"jobId": cancel_id}))
+        .await?;
+    assert_eq!(cancel["cancelRequested"], true, "{cancel}");
 
     let frames = mcp.call_tool("get_rendered_frames", json!({
         "videoPath": rendered_path, "times": [0.1], "width": 160, "outputDir": "rendered-frames-test"
@@ -696,12 +772,38 @@ async fn analysis_batch_scaffold_kill_clip_beats_and_structured_errors() -> Resu
         "{corrected}"
     );
 
+    let batch_review = mcp
+        .call_tool(
+            "set_kill_review_statuses",
+            json!({
+                "analysisPath": &first_output,
+                "updates": [{
+                    "time": 0.8,
+                    "kind": "ownKillCandidate",
+                    "status": "confirmed",
+                    "correctedTime": 0.82,
+                    "confidence": 0.9
+                }]
+            }),
+        )
+        .await?;
+    assert_eq!(batch_review["atomic"], true, "{batch_review}");
+    assert_eq!(batch_review["updateCount"], 1, "{batch_review}");
+
     let review = mcp
         .call_tool("get_kill_review", json!({"analysisPath": &first_output}))
         .await?;
     assert_eq!(
         review["candidates"].as_array().unwrap().len(),
         2,
+        "{review}"
+    );
+    assert!(
+        review["allowedStatuses"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "unreviewed"),
         "{review}"
     );
     assert!(
@@ -898,8 +1000,6 @@ async fn draft_edit_requires_preview_token_then_adopts_atomically() -> Result<()
         .call_tool(
             "draft_edit",
             json!({
-                "editlistPath": "editlist.json",
-                "analysisPaths": ["draft.analysis.json"],
                 "write": true,
                 "previewToken": token
             }),

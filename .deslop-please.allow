@@ -74,3 +74,6 @@ field-leak hl_phase0::input::VideoInput::codec
 field-leak hl_phase0::input::VideoInput::path
 wide-directory crates/hl-render/src/
 long-file crates/hl-render/src/render.rs
+field-leak hl_mcp::HlMcpServer::analysis_jobs
+field-leak hl_mcp::HlMcpServer::render_export_jobs
+long-file crates/hl-mcp/src/lib.rs

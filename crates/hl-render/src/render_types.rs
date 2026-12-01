@@ -59,6 +59,26 @@ pub enum EncoderAdapter {
     Igpu,
 }
 
+/// Cancellation callback checked at frame boundaries by the serial renderer.
+/// It lives in RenderOptions so GUI, CLI, and MCP callers share the same render
+/// loop instead of reimplementing render control. Parallel child processes do
+/// not serialize this callback; callers that need cancellation use the serial
+/// typed render path.
+#[derive(Clone)]
+pub struct RenderCancelCallback(pub Arc<dyn Fn() -> bool + Send + Sync>);
+
+impl RenderCancelCallback {
+    pub fn is_cancelled(&self) -> bool {
+        (self.0)()
+    }
+}
+
+impl std::fmt::Debug for RenderCancelCallback {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RenderCancelCallback(..)")
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RenderOptions {
     pub frames_png_dir: Option<PathBuf>,
@@ -107,6 +127,10 @@ pub struct RenderOptions {
     /// retirement can add a small pipeline bubble on some drivers.
     #[serde(default)]
     pub profile_stages: bool,
+    /// Optional cooperative cancellation. This function-valued field is not
+    /// serialized into process-isolated parallel child renders.
+    #[serde(skip)]
+    pub cancel: Option<RenderCancelCallback>,
 }
 
 impl Default for RenderOptions {
@@ -126,6 +150,7 @@ impl Default for RenderOptions {
             amf_force_init_failure: false,
             encoder_adapter: EncoderAdapter::Auto,
             profile_stages: false,
+            cancel: None,
         }
     }
 }
