@@ -24,7 +24,7 @@ use hl_editlist::{
 use hl_render::input::VideoInput;
 use hl_render::render::{RenderOptions, render_editlist};
 use rmcp::handler::server::wrapper::{Json, Parameters};
-use rmcp::{ErrorData as McpError, ServiceExt, tool, tool_router};
+use rmcp::{ServiceExt, tool, tool_router};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -284,7 +284,7 @@ impl HlMcpServer {
         })
     }
 
-    fn workspace_editlist_path(&self, input: &str) -> std::result::Result<PathBuf, McpError> {
+    fn workspace_editlist_path(&self, input: &str) -> std::result::Result<PathBuf, ToolError> {
         let path = self.read_path(input).map_err(|error| {
             internal_error_with_context(
                 error,
@@ -436,7 +436,7 @@ impl HlMcpServer {
     fn inspect_editlist(
         &self,
         Parameters(input): Parameters<InspectEditlistInput>,
-    ) -> Result<Json<Value>, McpError> {
+    ) -> Result<Json<Value>, ToolError> {
         let path = self.read_path(&input.path).map_err(err)?;
         let edit = read_editlist(&path).map_err(err)?;
         Ok(Json(inspect_value(&edit, &path)))
@@ -449,7 +449,7 @@ impl HlMcpServer {
     async fn analyze_media_tool(
         &self,
         Parameters(input): Parameters<AnalyzeMediaInput>,
-    ) -> Result<Json<Value>, McpError> {
+    ) -> Result<Json<Value>, ToolError> {
         let server = self.clone();
         tokio::task::spawn_blocking(move || {
             let item = server
@@ -494,7 +494,7 @@ impl HlMcpServer {
     fn list_analysis_events(
         &self,
         Parameters(input): Parameters<ListAnalysisEventsInput>,
-    ) -> Result<Json<Value>, McpError> {
+    ) -> Result<Json<Value>, ToolError> {
         let path = self.read_path(&input.analysis_path).map_err(err)?;
         let document = read_analysis_document(&path).map_err(err)?;
         let kind = input.kind.as_deref();
@@ -541,7 +541,7 @@ impl HlMcpServer {
     async fn analyze_media_batch(
         &self,
         Parameters(input): Parameters<AnalyzeMediaBatchInput>,
-    ) -> Result<Json<Value>, McpError> {
+    ) -> Result<Json<Value>, ToolError> {
         if input.items.is_empty() || input.items.len() > ANALYSIS_BATCH_MAX_ITEMS {
             return Err(invalid_input(
                 "items",
@@ -572,16 +572,11 @@ impl HlMcpServer {
                 )
                 .map_err(|error| {
                     internal_error_with_context(
-                        error,
+                        error.context(format!("items[{index}]")),
                         "invalid_input",
                         Some("items[].path"),
                         "Fix the indicated media path/outputPath/options and start the batch again",
                     )
-                })
-                .map_err(|error| {
-                    let mut error = error;
-                    error.message = format!("items[{index}]: {}", error.message).into();
-                    error
                 })?;
             work_items.push(normalized);
         }
@@ -704,7 +699,7 @@ impl HlMcpServer {
     fn get_analysis_batch_status(
         &self,
         Parameters(input): Parameters<GetAnalysisBatchStatusInput>,
-    ) -> Result<Json<Value>, McpError> {
+    ) -> Result<Json<Value>, ToolError> {
         let state = analysis_job_snapshot(&self.analysis_jobs, &input.job_id).ok_or_else(|| {
             invalid_input(
                 "jobId",
@@ -727,7 +722,7 @@ impl HlMcpServer {
     fn scaffold_editlist(
         &self,
         Parameters(input): Parameters<ScaffoldEditlistInput>,
-    ) -> Result<Json<Value>, McpError> {
+    ) -> Result<Json<Value>, ToolError> {
         if input.analyses.is_empty() || input.analyses.len() > ANALYSIS_BATCH_MAX_ITEMS {
             return Err(invalid_input(
                 "analyses",
@@ -896,7 +891,7 @@ impl HlMcpServer {
     fn create_clip_from_kill_event(
         &self,
         Parameters(input): Parameters<CreateClipFromKillEventInput>,
-    ) -> Result<Json<Value>, McpError> {
+    ) -> Result<Json<Value>, ToolError> {
         let editlist_path = self.read_path(&input.editlist_path).map_err(err)?;
         if !editlist_path.starts_with(&self.workspace) {
             return Err(invalid_input(
@@ -1022,7 +1017,7 @@ impl HlMcpServer {
     fn import_beat_markers(
         &self,
         Parameters(input): Parameters<ImportBeatMarkersInput>,
-    ) -> Result<Json<Value>, McpError> {
+    ) -> Result<Json<Value>, ToolError> {
         let editlist_path = self.read_path(&input.editlist_path).map_err(err)?;
         if !editlist_path.starts_with(&self.workspace) {
             return Err(invalid_input(
@@ -1122,7 +1117,7 @@ impl HlMcpServer {
     fn align_clip_to_beat(
         &self,
         Parameters(input): Parameters<AlignClipToBeatInput>,
-    ) -> Result<Json<Value>, McpError> {
+    ) -> Result<Json<Value>, ToolError> {
         let editlist_path = self.read_path(&input.editlist_path).map_err(err)?;
         if !editlist_path.starts_with(&self.workspace) {
             return Err(invalid_input(
@@ -1281,7 +1276,7 @@ impl HlMcpServer {
     async fn get_frames(
         &self,
         Parameters(input): Parameters<GetFramesInput>,
-    ) -> Result<Json<Value>, McpError> {
+    ) -> Result<Json<Value>, ToolError> {
         let server = self.clone();
         tokio::task::spawn_blocking(move || {
             let video = server.read_path(&input.video_path).map_err(err)?;
@@ -1334,7 +1329,7 @@ impl HlMcpServer {
     fn set_editlist(
         &self,
         Parameters(input): Parameters<SetEditlistInput>,
-    ) -> Result<Json<Value>, McpError> {
+    ) -> Result<Json<Value>, ToolError> {
         let path = self.write_path(&input.path).map_err(err)?;
         let edit: EditList = serde_json::from_value(input.editlist.clone()).map_err(|e| {
             invalid_input(
@@ -1390,7 +1385,7 @@ impl HlMcpServer {
     fn add_audio_track(
         &self,
         Parameters(input): Parameters<AddAudioTrackInput>,
-    ) -> Result<Json<Value>, McpError> {
+    ) -> Result<Json<Value>, ToolError> {
         let editlist_path = self.workspace_editlist_path(&input.editlist_path)?;
         add_audio_track_tool(&self.workspace, &editlist_path, input)
     }
@@ -1402,7 +1397,7 @@ impl HlMcpServer {
     fn set_project_output(
         &self,
         Parameters(input): Parameters<SetProjectOutputInput>,
-    ) -> Result<Json<Value>, McpError> {
+    ) -> Result<Json<Value>, ToolError> {
         if input.width.is_none()
             && input.height.is_none()
             && input.fps.is_none()
@@ -1503,7 +1498,10 @@ impl HlMcpServer {
         name = "set_lut",
         description = "Set or clear the project LUT, or a clip LUT when clipId is passed, without hand-editing JSON"
     )]
-    fn set_lut(&self, Parameters(input): Parameters<SetLutInput>) -> Result<Json<Value>, McpError> {
+    fn set_lut(
+        &self,
+        Parameters(input): Parameters<SetLutInput>,
+    ) -> Result<Json<Value>, ToolError> {
         let clear = input.clear.unwrap_or(false);
         if input
             .intensity
@@ -1585,7 +1583,7 @@ impl HlMcpServer {
     fn validate_editlist_tool(
         &self,
         Parameters(input): Parameters<ValidateEditlistInput>,
-    ) -> Result<Json<Value>, McpError> {
+    ) -> Result<Json<Value>, ToolError> {
         let include_details = input.include_details.unwrap_or(false);
         let requested_details_path = input.details_path.clone();
         let (edit, base_dir, path) = if let Some(path) = input.path {
@@ -1653,7 +1651,7 @@ impl HlMcpServer {
     fn list_styles(
         &self,
         Parameters(input): Parameters<ListStylesInput>,
-    ) -> Result<Json<Value>, McpError> {
+    ) -> Result<Json<Value>, ToolError> {
         let (library, source, base_dir) = if let Some(path) = input.style_path {
             let path = self.read_path(&path).map_err(err)?;
             let base = path.parent().map(Path::to_path_buf);
@@ -1688,7 +1686,7 @@ impl HlMcpServer {
     fn get_kill_review(
         &self,
         Parameters(input): Parameters<GetKillReviewInput>,
-    ) -> Result<Json<Value>, McpError> {
+    ) -> Result<Json<Value>, ToolError> {
         let analysis_path = self.read_path(&input.analysis_path).map_err(err)?;
         Ok(Json(get_kill_review_response(&analysis_path).map_err(err)?))
     }
@@ -1700,7 +1698,7 @@ impl HlMcpServer {
     fn set_kill_review_status(
         &self,
         Parameters(input): Parameters<SetKillReviewStatusInput>,
-    ) -> Result<Json<Value>, McpError> {
+    ) -> Result<Json<Value>, ToolError> {
         let analysis_path = self.read_path(&input.analysis_path).map_err(err)?;
         Ok(Json(set_kill_review_status_response(
             &analysis_path,
@@ -1715,7 +1713,7 @@ impl HlMcpServer {
     fn set_kill_review_statuses(
         &self,
         Parameters(input): Parameters<SetKillReviewStatusesInput>,
-    ) -> Result<Json<Value>, McpError> {
+    ) -> Result<Json<Value>, ToolError> {
         let analysis_path = self.read_path(&input.analysis_path).map_err(err)?;
         Ok(Json(set_kill_review_statuses_response(
             &analysis_path,
@@ -1730,7 +1728,7 @@ impl HlMcpServer {
     fn add_manual_kill(
         &self,
         Parameters(input): Parameters<AddManualKillInput>,
-    ) -> Result<Json<Value>, McpError> {
+    ) -> Result<Json<Value>, ToolError> {
         let analysis_path = self.read_path(&input.analysis_path).map_err(err)?;
         Ok(Json(add_manual_kill_response(&analysis_path, input)?))
     }
@@ -1742,7 +1740,7 @@ impl HlMcpServer {
     fn add_manual_kills(
         &self,
         Parameters(input): Parameters<AddManualKillsInput>,
-    ) -> Result<Json<Value>, McpError> {
+    ) -> Result<Json<Value>, ToolError> {
         let analysis_path = self.read_path(&input.analysis_path).map_err(err)?;
         Ok(Json(add_manual_kills_response(&analysis_path, input)?))
     }
@@ -1754,7 +1752,7 @@ impl HlMcpServer {
     async fn draft_edit(
         &self,
         Parameters(input): Parameters<DraftEditInput>,
-    ) -> Result<Json<Value>, McpError> {
+    ) -> Result<Json<Value>, ToolError> {
         let server = self.clone();
         tokio::task::spawn_blocking(move || {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1778,16 +1776,13 @@ impl HlMcpServer {
                         use std::io::Write;
                         writeln!(file, "draft_edit panic: {message}")
                     });
-                Err(McpError::internal_error(
-                    format!("draft_edit internal panic: {message}"),
-                    Some(structured_error_data(
-                        "internal_panic",
-                        None,
-                        &format!("draft_edit internal panic: {message}"),
-                        "Retry once; if it repeats, inspect the logPath and simplify the inputs. The MCP server process remains alive.",
-                        true,
-                        Some(json!({"logPath": log_path.to_string_lossy(), "processAlive": true})),
-                    )),
+                Err(tool_error_result(
+                    "internal_panic",
+                    None,
+                    &format!("draft_edit internal panic: {message}"),
+                    "Retry once; if it repeats, inspect the logPath and simplify the inputs. The MCP server process remains alive.",
+                    true,
+                    Some(json!({"logPath": log_path.to_string_lossy(), "processAlive": true})),
                 ))
             })
         })
@@ -1809,7 +1804,7 @@ impl HlMcpServer {
     fn apply_style(
         &self,
         Parameters(input): Parameters<ApplyStyleInput>,
-    ) -> Result<Json<Value>, McpError> {
+    ) -> Result<Json<Value>, ToolError> {
         self.apply_style_inner(input)
     }
 
@@ -1820,7 +1815,7 @@ impl HlMcpServer {
     async fn render_proxy_segment(
         &self,
         Parameters(input): Parameters<RenderProxySegmentInput>,
-    ) -> Result<Json<Value>, McpError> {
+    ) -> Result<Json<Value>, ToolError> {
         let server = self.clone();
         tokio::task::spawn_blocking(move || {
             let editlist_path = server.read_path(&input.editlist_path).map_err(err)?;
@@ -1950,7 +1945,7 @@ impl HlMcpServer {
     fn preview_delivery_modes(
         &self,
         Parameters(input): Parameters<PreviewDeliveryModesInput>,
-    ) -> Result<Json<Value>, McpError> {
+    ) -> Result<Json<Value>, ToolError> {
         let editlist_path = self.workspace_editlist_path(&input.editlist_path)?;
         let output_dir = self
             .artifact_write_path(
@@ -1970,7 +1965,7 @@ impl HlMcpServer {
     async fn render_export(
         &self,
         Parameters(input): Parameters<RenderExportInput>,
-    ) -> Result<Json<Value>, McpError> {
+    ) -> Result<Json<Value>, ToolError> {
         start_render_export(
             &self.render_export_jobs,
             input,
@@ -1987,7 +1982,7 @@ impl HlMcpServer {
     fn get_render_export_status(
         &self,
         Parameters(input): Parameters<GetRenderExportStatusInput>,
-    ) -> Result<Json<Value>, McpError> {
+    ) -> Result<Json<Value>, ToolError> {
         get_render_export_status(&self.render_export_jobs, input)
     }
 
@@ -1998,7 +1993,7 @@ impl HlMcpServer {
     fn cancel_render_export(
         &self,
         Parameters(input): Parameters<CancelRenderExportInput>,
-    ) -> Result<Json<Value>, McpError> {
+    ) -> Result<Json<Value>, ToolError> {
         cancel_render_export(&self.render_export_jobs, input)
     }
 
@@ -2009,7 +2004,7 @@ impl HlMcpServer {
     fn copy_artifacts(
         &self,
         Parameters(input): Parameters<CopyArtifactsInput>,
-    ) -> Result<Json<Value>, McpError> {
+    ) -> Result<Json<Value>, ToolError> {
         copy_artifacts_response(
             input,
             |path| self.read_path(path),
@@ -2024,7 +2019,7 @@ impl HlMcpServer {
     fn synthesize_bgm(
         &self,
         Parameters(input): Parameters<SynthesizeBgmInput>,
-    ) -> Result<Json<Value>, McpError> {
+    ) -> Result<Json<Value>, ToolError> {
         let path = self.artifact_write_path(&input.output_path).map_err(err)?;
         synthesize_bgm_response(&path, &input)
     }
@@ -2036,7 +2031,7 @@ impl HlMcpServer {
     async fn inspect_rendered_media(
         &self,
         Parameters(input): Parameters<InspectRenderedMediaInput>,
-    ) -> Result<Json<Value>, McpError> {
+    ) -> Result<Json<Value>, ToolError> {
         let server = self.clone();
         tokio::task::spawn_blocking(move || {
             let path = server.read_path(&input.path).map_err(err)?;
@@ -2060,7 +2055,7 @@ impl HlMcpServer {
     async fn get_rendered_frames(
         &self,
         Parameters(input): Parameters<GetRenderedFramesInput>,
-    ) -> Result<Json<Value>, McpError> {
+    ) -> Result<Json<Value>, ToolError> {
         let video = self.read_path(&input.video_path).map_err(err)?;
         let times = if let Some(times) = input.times {
             times

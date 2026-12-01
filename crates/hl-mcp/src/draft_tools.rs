@@ -38,7 +38,7 @@ pub(crate) fn draft_plan_summary(plan: &AutoDraftPlan) -> Value {
 }
 
 impl HlMcpServer {
-    pub(crate) fn draft_edit_inner(&self, input: DraftEditInput) -> Result<Json<Value>, McpError> {
+    pub(crate) fn draft_edit_inner(&self, input: DraftEditInput) -> Result<Json<Value>, ToolError> {
         let wants_write = input.write.unwrap_or(false);
         let mut preview_expires_at = None::<u64>;
         let mut preview_token_expired = false;

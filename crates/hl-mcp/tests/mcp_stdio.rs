@@ -123,6 +123,47 @@ impl McpChild {
         }
         Ok(result.get("structuredContent").cloned().unwrap_or(result))
     }
+
+    async fn call_tool_failure(&mut self, name: &str, arguments: Value) -> Result<Value> {
+        let response = self
+            .request_raw("tools/call", json!({"name": name, "arguments": arguments}))
+            .await?;
+        if let Some(error) = response.get("error") {
+            bail!("tool {name} unexpectedly returned a JSON-RPC error: {error}");
+        }
+        let result = response.get("result").cloned().unwrap_or(Value::Null);
+        if !result
+            .get("isError")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            bail!("tool {name} did not return an isError tool result: {result}");
+        }
+        Ok(result)
+    }
+}
+
+fn assert_tool_error_shape(result: &Value, expected_code: &str) {
+    let structured = result
+        .get("structuredContent")
+        .and_then(Value::as_object)
+        .unwrap_or_else(|| panic!("missing structuredContent error object: {result}"));
+    assert_eq!(
+        structured.get("code").and_then(Value::as_str),
+        Some(expected_code),
+        "{result}"
+    );
+    for key in ["message", "next", "retryable"] {
+        assert!(structured.contains_key(key), "missing {key}: {result}");
+    }
+    let text = result["content"][0]["text"].as_str().unwrap_or_default();
+    let message = structured["message"].as_str().unwrap_or_default();
+    assert!(text.contains(message), "text lacks message: {result}");
+    assert!(text.contains("Next:"), "text lacks next action: {result}");
+    assert!(
+        text.contains(&format!("\"code\": \"{expected_code}\"")),
+        "text lacks JSON details: {result}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -229,14 +270,13 @@ async fn stdio_server_runs_required_tool_flow() -> Result<()> {
     let outside_editlist =
         std::env::temp_dir().join(format!("hl-mcp-outside-{}.json", std::process::id()));
     std::fs::write(&outside_editlist, serde_json::to_string_pretty(&edit)?)?;
-    let outside_render = mcp.request("tools/call", json!({
-        "name": "render_proxy_segment",
-        "arguments": {"editlistPath": outside_editlist.to_string_lossy(), "start": 0.0, "end": 0.2}
-    })).await;
-    assert!(
-        outside_render.is_err(),
-        "outside EditList render unexpectedly succeeded"
-    );
+    let outside_render = mcp
+        .call_tool_failure(
+            "render_proxy_segment",
+            json!({"editlistPath": outside_editlist.to_string_lossy(), "start": 0.0, "end": 0.2}),
+        )
+        .await?;
+    assert_tool_error_shape(&outside_render, "outside_workspace");
 
     let set = mcp
         .call_tool(
@@ -1078,21 +1118,47 @@ async fn draft_edit_requires_preview_token_then_adopts_atomically() -> Result<()
         serde_json::to_string_pretty(&early_analysis)?,
     )?;
     let early_error = mcp
-        .call_tool(
+        .call_tool_failure(
             "draft_edit",
             json!({
                 "editlistPath": "editlist.json",
                 "analysisPaths": ["early.analysis.json"]
             }),
         )
-        .await
-        .expect_err("event before preroll must be rejected")
-        .to_string();
+        .await?;
+    assert_tool_error_shape(&early_error, "event_before_preroll");
     assert!(
-        early_error.contains("event_before_preroll"),
+        !early_error.to_string().contains("internal panic"),
         "{early_error}"
     );
-    assert!(!early_error.contains("internal panic"), "{early_error}");
+
+    let mut music_analysis = analysis.clone();
+    music_analysis["audio"] = json!({
+        "sampleRate": 48000,
+        "channels": 2,
+        "durationSeconds": 4.0,
+        "envelope": {"hopSeconds": 0.01, "rms": [], "peak": []},
+        "onsetStrength": {"hopSeconds": 0.01, "values": []},
+        "onsets": [],
+        "tempo": {"bpm": 120.0, "confidence": 1.0},
+        "beats": [{"time": 0.5, "strength": 1.0, "beatIndex": 0}],
+        "downbeats": [{"time": 0.5, "strength": 1.0, "beatIndex": 0}]
+    });
+    std::fs::write(
+        workspace.join("music.analysis.json"),
+        serde_json::to_string_pretty(&music_analysis)?,
+    )?;
+    let no_audio_track = mcp
+        .call_tool_failure(
+            "draft_edit",
+            json!({
+                "editlistPath": "editlist.json",
+                "analysisPaths": ["draft.analysis.json"],
+                "musicAnalysisPath": "music.analysis.json"
+            }),
+        )
+        .await?;
+    assert_tool_error_shape(&no_audio_track, "missing_audio_track");
 
     let draft = mcp
         .call_tool(
@@ -1142,17 +1208,15 @@ async fn draft_edit_requires_preview_token_then_adopts_atomically() -> Result<()
         .await?;
     restarted.notify("notifications/initialized").await?;
     let missing = restarted
-        .call_tool(
+        .call_tool_failure(
             "draft_edit",
             json!({
                 "write": true,
                 "previewToken": "0000000000000000000000000000000000000000000000000000000000000000"
             }),
         )
-        .await
-        .expect_err("unknown persisted token must be rejected")
-        .to_string();
-    assert!(missing.contains("preview_token_not_found"), "{missing}");
+        .await?;
+    assert_tool_error_shape(&missing, "preview_token_not_found");
 
     let adopted = restarted
         .call_tool(

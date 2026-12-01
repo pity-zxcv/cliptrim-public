@@ -5,12 +5,11 @@ use std::path::Path;
 use hl_analysis::extract_video_frames;
 use hl_render::audio::decode_audio_file;
 use hl_render::input::VideoInput;
-use rmcp::ErrorData as McpError;
 use rmcp::handler::server::wrapper::Json;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::tool_support::invalid_input;
+use crate::tool_support::{ToolError, invalid_input};
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -268,7 +267,7 @@ pub(crate) fn inspect_media_file(path: &Path, sample_count: usize) -> Value {
 pub(crate) fn synthesize_bgm_response(
     path: &Path,
     input: &SynthesizeBgmInput,
-) -> std::result::Result<Json<Value>, McpError> {
+) -> std::result::Result<Json<Value>, ToolError> {
     if path.exists() && !input.overwrite.unwrap_or(false) {
         return Err(invalid_input(
             "outputPath",
@@ -297,7 +296,7 @@ pub(crate) fn synthesize_bgm_response(
 pub(crate) fn inspect_rendered_media_response(
     path: &Path,
     input: &InspectRenderedMediaInput,
-) -> std::result::Result<Json<Value>, McpError> {
+) -> std::result::Result<Json<Value>, ToolError> {
     if !path.exists() {
         return Err(invalid_input(
             "path",

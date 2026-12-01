@@ -17,14 +17,13 @@ use hl_editlist::{
 use hl_render::render::{
     RenderCancelCallback, RenderOptions, RenderStage, render_typed_editlist_with_progress,
 };
-use rmcp::ErrorData as McpError;
 use rmcp::handler::server::wrapper::Json;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::tool_support::{
-    err, internal_error_with_context, invalid_input, read_editlist, validation_json,
+    ToolError, err, internal_error_with_context, invalid_input, read_editlist, validation_json,
 };
 
 #[derive(Clone, Debug, Deserialize, schemars::JsonSchema)]
@@ -290,7 +289,7 @@ fn render_one_variant(
     }
 }
 
-fn validate_variant_inputs(input: &RenderExportInput) -> std::result::Result<(), McpError> {
+fn validate_variant_inputs(input: &RenderExportInput) -> std::result::Result<(), ToolError> {
     if let Some(variants) = &input.variants {
         if variants.is_empty() || variants.len() > 4 {
             return Err(invalid_input(
@@ -369,7 +368,7 @@ pub(crate) async fn start_render_export(
     input: RenderExportInput,
     read_path: impl Fn(&str) -> Result<PathBuf>,
     artifact_write_path: impl Fn(&str) -> Result<PathBuf>,
-) -> std::result::Result<Json<Value>, McpError> {
+) -> std::result::Result<Json<Value>, ToolError> {
     validate_variant_inputs(&input)?;
     let editlist_path = read_path(&input.editlist_path).map_err(|error| {
         internal_error_with_context(
@@ -643,7 +642,7 @@ fn tracing_error(message: &str) {
 pub(crate) fn get_render_export_status(
     jobs: &RenderExportJobs,
     input: GetRenderExportStatusInput,
-) -> std::result::Result<Json<Value>, McpError> {
+) -> std::result::Result<Json<Value>, ToolError> {
     let job = jobs
         .lock()
         .unwrap()
@@ -666,7 +665,7 @@ pub(crate) fn get_render_export_status(
 pub(crate) fn cancel_render_export(
     jobs: &RenderExportJobs,
     input: CancelRenderExportInput,
-) -> std::result::Result<Json<Value>, McpError> {
+) -> std::result::Result<Json<Value>, ToolError> {
     let job = jobs
         .lock()
         .unwrap()
