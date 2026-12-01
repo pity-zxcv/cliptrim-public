@@ -1032,7 +1032,8 @@ impl HlAppView {
                 .and_then(|(clip_index, _, local, _)| {
                     let clip = &self.model.video_clips()[clip_index];
                     let speed = clip.time_map.speed_at(local);
-                    ((speed - 1.0).abs() >= 0.05).then(|| format!("{}・{:.2}×", clip.id, speed))
+                    ((speed - 1.0).abs() >= 0.05)
+                        .then(|| format!("クリップ {}・{:.2}×", clip_index + 1, speed))
                 });
         let show_safe_area = matches!(
             self.model.delivery_aspect(),
@@ -1211,124 +1212,142 @@ impl HlAppView {
             v_flex()
                 .size_full()
                 .child(
-                    div()
+                    h_flex().h(px(48.)).px(px(12.)).items_center().child(
+                        div()
+                            .text_size(theme::T14)
+                            .font_weight(theme::W500)
+                            .child("プレビュー"),
+                    ),
+                )
+                .child(
+                    // 映像・シークバー・再生操作をまとめて縦の中央に置き、余りを上下に分ける
+                    v_flex()
                         .flex_1()
                         .min_h_0()
-                        .px(px(12.))
-                        .flex()
-                        .items_center()
                         .justify_center()
-                        .child(video.into_any_element()),
-                )
-                .child(
-                    div()
-                        .id("preview-scrub")
-                        .role(Role::Slider)
-                        .accessibility_id("hl.preview-scrub")
-                        .aria_label("プレビューのシーク")
-                        .h(px(20.))
-                        .mx(px(12.))
-                        .cursor_pointer()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, ev: &MouseDownEvent, _, cx| {
-                                let b = this.preview_scrub_bounds.get();
-                                let x = f32::from(ev.position.x - b.origin.x);
-                                this.stop_playback_for_seek();
-                                this.model.seek(this.preview_scrub_time_at(x));
-                                this.request_preview();
-                                cx.notify();
-                            }),
+                        .child(
+                            div()
+                                .px(px(12.))
+                                .flex()
+                                .justify_center()
+                                .child(video.into_any_element()),
                         )
                         .child(
-                            canvas(
-                                move |bounds, _, _| {
-                                    scrub_bounds.set(bounds);
-                                    bounds
-                                },
-                                move |b, _, window, _| {
-                                    ui::paint_preview_scrub(window, b, &scrub_paint, &paint_p);
-                                },
-                            )
-                            .size_full(),
-                        ),
-                )
-                .child(
-                    h_flex()
-                        .h(px(52.))
-                        .px(px(12.))
-                        .pb(px(12.))
-                        .gap(px(8.))
-                        .items_center()
-                        .child(
-                            h_flex()
-                                .flex_1()
-                                .items_center()
-                                .font_family(theme::MONO)
-                                .text_size(theme::T16)
-                                .font_weight(theme::W500)
-                                .child(format!("{time} "))
+                            div()
+                                .id("preview-scrub")
+                                .role(Role::Slider)
+                                .accessibility_id("hl.preview-scrub")
+                                .aria_label("プレビューのシーク")
+                                .h(px(20.))
+                                .mt(px(8.))
+                                .mx(px(12.))
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                                        let b = this.preview_scrub_bounds.get();
+                                        let x = f32::from(ev.position.x - b.origin.x);
+                                        this.stop_playback_for_seek();
+                                        this.model.seek(this.preview_scrub_time_at(x));
+                                        this.request_preview();
+                                        cx.notify();
+                                    }),
+                                )
                                 .child(
-                                    div()
-                                        .text_size(theme::T12)
-                                        .font_weight(theme::W400)
-                                        .text_color(p.label_3)
-                                        .child(format!("/ {total}")),
+                                    canvas(
+                                        move |bounds, _, _| {
+                                            scrub_bounds.set(bounds);
+                                            bounds
+                                        },
+                                        move |b, _, window, _| {
+                                            ui::paint_preview_scrub(
+                                                window,
+                                                b,
+                                                &scrub_paint,
+                                                &paint_p,
+                                            );
+                                        },
+                                    )
+                                    .size_full(),
                                 ),
                         )
                         .child(
                             h_flex()
-                                .items_center()
-                                .gap(px(4.))
-                                .child(prev_kill)
-                                .child(play_button)
-                                .child(next_kill),
-                        )
-                        .child(
-                            h_flex()
-                                .flex_1()
-                                .items_center()
-                                .justify_end()
+                                .h(px(52.))
+                                .px(px(12.))
+                                .pb(px(12.))
                                 .gap(px(8.))
-                                .children((!status.is_empty()).then(|| {
-                                    div()
-                                        .text_size(theme::T12)
-                                        .text_color(p.label_2)
-                                        .text_ellipsis()
-                                        .child(status.clone())
-                                        .into_any_element()
-                                }))
-                                .child(self.button(
-                                    "playback-quality",
-                                    if self.playback_fast {
-                                        "画質 1/2"
-                                    } else {
-                                        "画質 フル"
-                                    },
-                                    false,
-                                    true,
-                                    cx,
-                                    |this, _, cx| {
-                                        this.toggle_playback_quality();
-                                        cx.notify();
-                                    },
-                                ))
-                                .child(self.button(
-                                    "playback-prefetch",
-                                    if self.playback_prefetch {
-                                        "先読み あり"
-                                    } else {
-                                        "先読み なし"
-                                    },
-                                    false,
-                                    true,
-                                    cx,
-                                    |this, _, cx| {
-                                        this.toggle_playback_prefetch();
-                                        cx.notify();
-                                    },
-                                ))
-                                .child(self.effective_fps_label().into_any_element()),
+                                .items_center()
+                                .child(
+                                    h_flex()
+                                        .flex_1()
+                                        .items_center()
+                                        .font_family(theme::MONO)
+                                        .text_size(theme::T16)
+                                        .font_weight(theme::W500)
+                                        .child(format!("{time} "))
+                                        .child(
+                                            div()
+                                                .text_size(theme::T12)
+                                                .font_weight(theme::W400)
+                                                .text_color(p.label_3)
+                                                .child(format!("/ {total}")),
+                                        ),
+                                )
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap(px(4.))
+                                        .child(prev_kill)
+                                        .child(play_button)
+                                        .child(next_kill),
+                                )
+                                .child(
+                                    h_flex()
+                                        .flex_1()
+                                        .items_center()
+                                        .justify_end()
+                                        .gap(px(8.))
+                                        .children((!status.is_empty()).then(|| {
+                                            div()
+                                                .text_size(theme::T12)
+                                                .text_color(p.label_2)
+                                                .text_ellipsis()
+                                                .child(status.clone())
+                                                .into_any_element()
+                                        }))
+                                        .child(self.button(
+                                            "playback-quality",
+                                            if self.playback_fast {
+                                                "画質 1/2"
+                                            } else {
+                                                "画質 フル"
+                                            },
+                                            false,
+                                            true,
+                                            cx,
+                                            |this, _, cx| {
+                                                this.toggle_playback_quality();
+                                                cx.notify();
+                                            },
+                                        ))
+                                        .child(self.button(
+                                            "playback-prefetch",
+                                            if self.playback_prefetch {
+                                                "先読み あり"
+                                            } else {
+                                                "先読み なし"
+                                            },
+                                            false,
+                                            true,
+                                            cx,
+                                            |this, _, cx| {
+                                                this.toggle_playback_prefetch();
+                                                cx.notify();
+                                            },
+                                        ))
+                                        .child(self.effective_fps_label().into_any_element()),
+                                ),
                         ),
                 )
                 .into_any_element(),
