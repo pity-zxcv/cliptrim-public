@@ -12,10 +12,10 @@ use hl_analysis::{
     extract_video_frames, is_kill_event, save_kill_review, write_contact_sheet, write_rgb_png,
 };
 use hl_editlist::{
-    AudioPolicy, AutoDraftOptions, Codec, Delivery, DeliveryAspect, DeliveryMode, EditList,
-    FrameSynthesis, Lut, OutputSettings, Project, RationalRate, RationalTime, Source, SourceType,
-    StyleTarget, Track, TrackKind, align_clip_event_to_output_time, apply_style_to_editlist,
-    build_auto_draft, builtin_style_library, create_clip_for_event,
+    AudioPolicy, Codec, Delivery, DeliveryAspect, DeliveryMode, EditList, FrameSynthesis, Lut,
+    OutputSettings, Project, RationalRate, RationalTime, Source, SourceType, StyleTarget, Track,
+    TrackKind, align_clip_event_to_output_time, apply_style_to_editlist, build_auto_draft,
+    builtin_style_library, create_clip_for_event,
     import_beat_markers as import_beat_markers_shared, load_style_library, nearest_marker_time,
     rational_time, rebase_editlist_paths, resolve_editlist_path, resolve_style_paths,
     source_time_to_output, timeline_duration as shared_timeline_duration, validate_editlist,
@@ -32,8 +32,12 @@ const ANALYZER_CACHE_VERSION: u32 = 7;
 const ANALYSIS_BATCH_HARD_CONCURRENCY_LIMIT: usize = 4;
 const ANALYSIS_BATCH_MAX_ITEMS: usize = 32;
 
+mod export_tools;
+mod media_tools;
 mod review_tools;
 mod tool_support;
+use export_tools::*;
+use media_tools::*;
 use review_tools::*;
 use tool_support::*;
 
@@ -42,6 +46,8 @@ pub struct HlMcpServer {
     workspace: PathBuf,
     analysis_cache: Arc<Mutex<HashMap<String, AnalysisDocument>>>,
     analysis_jobs: Arc<Mutex<HashMap<String, Arc<Mutex<AnalysisJobState>>>>>,
+    render_export_jobs: RenderExportJobs,
+    drafts: Arc<Mutex<HashMap<String, StoredDraft>>>,
 }
 
 impl HlMcpServer {
@@ -57,6 +63,8 @@ impl HlMcpServer {
             workspace,
             analysis_cache: Arc::new(Mutex::new(HashMap::new())),
             analysis_jobs: Arc::new(Mutex::new(HashMap::new())),
+            render_export_jobs: Arc::new(Mutex::new(HashMap::new())),
+            drafts: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -213,7 +221,7 @@ impl HlMcpServer {
         if let Some(parent) = item.output.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        atomic_json::write(&item.output, &document)?;
+        atomic_json::write(&item.output, &analysis_json_with_event_ids(&document))?;
         atomic_json::write(
             &analysis_cache_metadata_path(&item.output),
             &json!({
@@ -342,7 +350,57 @@ impl HlMcpServer {
                 )
             })?;
         let outcome = self.analyze_work_item(&item).map_err(err)?;
-        Ok(Json(analysis_outcome_json(&outcome)))
+        Ok(Json(analysis_outcome_json(
+            &outcome,
+            input.include_analysis.unwrap_or(false),
+        )))
+    }
+
+    #[tool(
+        name = "list_analysis_events",
+        description = "List stable-id analysis events from a saved analysis JSON without returning the whole analysis document; supports kind/killOnly filters and pagination"
+    )]
+    fn list_analysis_events(
+        &self,
+        Parameters(input): Parameters<ListAnalysisEventsInput>,
+    ) -> Result<Json<Value>, McpError> {
+        let path = self.read_path(&input.analysis_path).map_err(err)?;
+        let document = read_analysis_document(&path).map_err(err)?;
+        let kind = input.kind.as_deref();
+        let kill_only = input.kill_only.unwrap_or(false);
+        let filtered = document
+            .events
+            .iter()
+            .enumerate()
+            .filter(|(_, event)| kind.is_none_or(|kind| event.kind == kind))
+            .filter(|(_, event)| !kill_only || is_kill_event(&event.kind))
+            .collect::<Vec<_>>();
+        let offset = input.offset.unwrap_or(0);
+        let limit = input.limit.unwrap_or(100).clamp(1, 500);
+        let events = filtered
+            .iter()
+            .skip(offset)
+            .take(limit)
+            .map(|(index, event)| {
+                json!({
+                    "id": analysis_event_id(*index, event),
+                    "eventIndex": index,
+                    "type": event.kind.clone(),
+                    "time": event.time,
+                    "confidence": event.confidence,
+                    "evidenceFramePath": event.evidence_frame_path.clone(),
+                    "details": event.details.clone(),
+                })
+            })
+            .collect::<Vec<_>>();
+        Ok(Json(json!({
+            "analysisPath": path.to_string_lossy(),
+            "totalEvents": document.events.len(),
+            "filteredEvents": filtered.len(),
+            "offset": offset,
+            "limit": limit,
+            "events": events,
+        })))
     }
 
     #[tool(
@@ -1483,6 +1541,21 @@ impl HlMcpServer {
     }
 
     #[tool(
+        name = "set_kill_review_statuses",
+        description = "Atomically apply a batch of kill-review status/time updates; all updates validate first and the shared sidecar is written once"
+    )]
+    fn set_kill_review_statuses(
+        &self,
+        Parameters(input): Parameters<SetKillReviewStatusesInput>,
+    ) -> Result<Json<Value>, McpError> {
+        let analysis_path = self.read_path(&input.analysis_path).map_err(err)?;
+        Ok(Json(set_kill_review_statuses_response(
+            &analysis_path,
+            input,
+        )?))
+    }
+
+    #[tool(
         name = "add_manual_kill",
         description = "Add a manual own-kill candidate to the shared GUI/MCP review sidecar; it participates in draft_edit"
     )]
@@ -1496,12 +1569,113 @@ impl HlMcpServer {
 
     #[tool(
         name = "draft_edit",
-        description = "Generate an explainable one-shot draft EditList from analyzed kills and beats; preview the returned draft, then adopt it with write=true plus previewToken"
+        description = "Generate an explainable one-shot draft EditList from analyzed kills and beats. Typical workflow: analyze_media -> scaffold_editlist -> add_audio_track -> draft_edit(preview) -> render_proxy_segment -> draft_edit(write=true with only previewToken) -> align_clip_to_beat -> render_export"
     )]
     fn draft_edit(
         &self,
         Parameters(input): Parameters<DraftEditInput>,
     ) -> Result<Json<Value>, McpError> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.draft_edit_inner(input)
+        }))
+        .unwrap_or_else(|panic| {
+            let message = panic
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| panic.downcast_ref::<&str>().map(|value| (*value).to_string()))
+                .unwrap_or_else(|| "unknown panic payload".to_string());
+            let log_path = self.workspace.join("logs").join("hl-mcp-errors.log");
+            if let Some(parent) = log_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&log_path)
+                .map(|mut file| {
+                    use std::io::Write;
+                    writeln!(file, "draft_edit panic: {message}")
+                });
+            Err(McpError::internal_error(
+                format!("draft_edit internal panic: {message}"),
+                Some(structured_error_data(
+                    "internal_panic",
+                    None,
+                    &format!("draft_edit internal panic: {message}"),
+                    "Retry once; if it repeats, inspect the logPath and simplify the inputs. The MCP server process remains alive.",
+                    true,
+                    Some(json!({"logPath": log_path.to_string_lossy(), "processAlive": true})),
+                )),
+            ))
+        })
+    }
+
+    fn draft_edit_inner(&self, input: DraftEditInput) -> Result<Json<Value>, McpError> {
+        let wants_write = input.write.unwrap_or(false);
+        let stored = input
+            .preview_token
+            .as_ref()
+            .and_then(|token| self.drafts.lock().unwrap().get(token).cloned());
+        if wants_write
+            && let Some(stored) = &stored
+            && (input.editlist_path.is_empty() || input.analysis_paths.is_empty())
+        {
+            let editlist_path = stored.editlist_path.clone();
+            if !input.editlist_path.is_empty() {
+                let supplied = self.read_path(&input.editlist_path).map_err(err)?;
+                if supplied != editlist_path {
+                    return Err(invalid_input(
+                        "editlistPath",
+                        "previewToken belongs to a different EditList",
+                        "Omit editlistPath when adopting a retained preview, or pass the original path",
+                        Some(
+                            json!({"code": "preview_editlist_mismatch", "expectedEditlistPath": editlist_path.to_string_lossy()}),
+                        ),
+                    ));
+                }
+            }
+            let current = read_editlist(&editlist_path).map_err(err)?;
+            let current_hash = hash_json(&current).map_err(err)?;
+            if current_hash != stored.base_hash {
+                return Err(invalid_input(
+                    "previewToken",
+                    "the base EditList changed after this preview was generated",
+                    "Generate a fresh draft_edit preview and adopt that new previewToken",
+                    Some(json!({"code": "preview_base_hash_mismatch", "retryable": false})),
+                ));
+            }
+            let (_, transaction_id, receipt) = self
+                .write_editlist_transaction(
+                    &editlist_path,
+                    &stored.plan.edit,
+                    "draft_edit",
+                    json!({"editlistPath": editlist_path.to_string_lossy(), "previewTokenOnly": input.editlist_path.is_empty()}),
+                    json!({"previewToken": input.preview_token, "clipCount": stored.plan.clips.len()}),
+                    validation_json(&stored.plan.validation),
+                )
+                .map_err(err)?;
+            return Ok(Json(json!({
+                "applied": true,
+                "written": true,
+                "transactionId": transaction_id,
+                "path": editlist_path.to_string_lossy(),
+                "editlistHash": stored.draft_hash.clone(),
+                "receiptPath": receipt.to_string_lossy(),
+                "previewToken": input.preview_token,
+                "draftWritten": false,
+                "draftPath": Value::Null,
+                "draft": stored.plan.clone(),
+                "next": "Draft adopted from the server-retained preview. Use validate_editlist or render_proxy_segment for verification, then render_export for final output."
+            })));
+        }
+        if input.editlist_path.is_empty() {
+            return Err(invalid_input(
+                "editlistPath",
+                "editlistPath is required for a fresh draft preview",
+                "Pass editlistPath and analysisPaths, or pass only write=true plus a previewToken returned by this server",
+                Some(json!({"code": "missing_editlist_path"})),
+            ));
+        }
         let editlist_path = self.read_path(&input.editlist_path).map_err(err)?;
         if !editlist_path.starts_with(&self.workspace) {
             return Err(invalid_input(
@@ -1556,8 +1730,8 @@ impl HlMcpServer {
                     invalid_input(
                         "musicAnalysisPath",
                         "the EditList has no audio track for the analyzed music bed",
-                        "Add the music bed as an audioTrack first, or import beats with import_beat_markers before draft_edit",
-                        Some(json!({"code": "music_track_not_in_editlist"})),
+                        "Add the music bed with add_audio_track, run analyze_media on that audio file, then retry draft_edit with musicAnalysisPath",
+                        Some(json!({"code": "missing_audio_track", "missingAudioTrack": true})),
                     )
                 })?;
             beat_markers = audio_track_marker_beats(
@@ -1581,10 +1755,7 @@ impl HlMcpServer {
         for style in &mut library.styles {
             *style = resolve_style_paths(style, style_base.as_deref());
         }
-        let options = input
-            .options
-            .clone()
-            .unwrap_or_else(AutoDraftOptions::default);
+        let options = input.options.clone().unwrap_or_default();
         let plan = build_auto_draft(&edit, &analyses, &beat_markers, &library, &options).map_err(|error| {
             invalid_input(
                 "analysisPaths",
@@ -1600,6 +1771,15 @@ impl HlMcpServer {
         let draft_hash = hash_json(&plan.edit).map_err(err)?;
         let preview_token =
             hash_json(&json!({"baseHash": base_hash, "draftHash": draft_hash})).map_err(err)?;
+        self.drafts.lock().unwrap().insert(
+            preview_token.clone(),
+            StoredDraft {
+                editlist_path: editlist_path.clone(),
+                base_hash: base_hash.clone(),
+                draft_hash: draft_hash.clone(),
+                plan: plan.clone(),
+            },
+        );
         let mut draft_written = false;
         let mut draft_path_json = Value::Null;
         if let Some(path) = &input.draft_path {
@@ -1927,6 +2107,66 @@ impl HlMcpServer {
         Ok(Json(
             json!({"transactionId": transaction_id, "rendered": true, "start": start, "end": end, "wholeTimeline": input.start.is_none() && input.end.is_none(), "clampedEndToTimeline": clamped_end, "outputPath": output.to_string_lossy(), "segmentEditlistPath": segment_path.to_string_lossy(), "report": report, "receiptPath": receipt.to_string_lossy()}),
         ))
+    }
+
+    #[tool(
+        name = "render_export",
+        description = "Start final MP4 export jobs using the EditList project.output resolution/fps/bitrate/encoder. Supports exact output paths, non-destructive delivery variants, progress polling, cancellation, and optional waiting. Typical workflow: analyze_media -> scaffold_editlist -> add_audio_track -> draft_edit(preview) -> render_proxy_segment -> draft_edit(adopt) -> align_clip_to_beat -> render_export"
+    )]
+    async fn render_export(
+        &self,
+        Parameters(input): Parameters<RenderExportInput>,
+    ) -> Result<Json<Value>, McpError> {
+        start_render_export(&self.render_export_jobs, input, |path| {
+            self.write_path(path)
+        })
+        .await
+    }
+
+    #[tool(
+        name = "get_render_export_status",
+        description = "Poll final export progress and exact output paths by jobId returned from render_export"
+    )]
+    fn get_render_export_status(
+        &self,
+        Parameters(input): Parameters<GetRenderExportStatusInput>,
+    ) -> Result<Json<Value>, McpError> {
+        get_render_export_status(&self.render_export_jobs, input)
+    }
+
+    #[tool(
+        name = "cancel_render_export",
+        description = "Cooperatively cancel a running final export job at frame boundaries"
+    )]
+    fn cancel_render_export(
+        &self,
+        Parameters(input): Parameters<CancelRenderExportInput>,
+    ) -> Result<Json<Value>, McpError> {
+        cancel_render_export(&self.render_export_jobs, input)
+    }
+
+    #[tool(
+        name = "synthesize_bgm",
+        description = "Generate a copyright-safe procedural WAV music bed from only bpm, durationSeconds, and intensity; output is exact outputPath"
+    )]
+    fn synthesize_bgm(
+        &self,
+        Parameters(input): Parameters<SynthesizeBgmInput>,
+    ) -> Result<Json<Value>, McpError> {
+        let path = self.write_path(&input.output_path).map_err(err)?;
+        synthesize_bgm_response(&path, &input)
+    }
+
+    #[tool(
+        name = "inspect_rendered_media",
+        description = "Inspect a rendered media file: streams, duration, audio mean/max volume, black frames, and frozen frames. Use exact paths returned by render_export"
+    )]
+    fn inspect_rendered_media(
+        &self,
+        Parameters(input): Parameters<InspectRenderedMediaInput>,
+    ) -> Result<Json<Value>, McpError> {
+        let path = self.read_path(&input.path).map_err(err)?;
+        inspect_rendered_media_response(&path, &input)
     }
 
     #[tool(

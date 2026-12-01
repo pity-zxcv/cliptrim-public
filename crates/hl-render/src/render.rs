@@ -33,8 +33,8 @@ pub mod synthetic;
 
 pub(crate) use crate::render_types::clip_output_frame_count;
 pub use crate::render_types::{
-    EncoderAdapter, ParallelRenderReport, RenderOptions, RenderProgressCallback, RenderReport,
-    RenderStage, RenderStageCallback, VideoEncoderBackend,
+    EncoderAdapter, ParallelRenderReport, RenderCancelCallback, RenderOptions,
+    RenderProgressCallback, RenderReport, RenderStage, RenderStageCallback, VideoEncoderBackend,
 };
 
 /// True when the AMD AMF runtime library can be loaded. GUI preflight uses
@@ -218,6 +218,17 @@ fn emit_stage(stage: &Option<RenderStageCallback>, value: RenderStage) {
     }
 }
 
+fn check_render_cancel(options: &RenderOptions) -> Result<()> {
+    if options
+        .cancel
+        .as_ref()
+        .is_some_and(RenderCancelCallback::is_cancelled)
+    {
+        bail!("render cancelled");
+    }
+    Ok(())
+}
+
 pub(crate) fn render_inner(
     editlist_path: &Path,
     temp_output_path: &Path,
@@ -272,6 +283,7 @@ fn render_serial_inner(
     stage: Option<RenderStageCallback>,
 ) -> Result<RenderReport> {
     let wall = Instant::now();
+    check_render_cancel(options)?;
     emit_stage(&stage, RenderStage::Preparation);
     let validation = validate_editlist(&edit);
     if !validation.errors.is_empty() {
@@ -496,6 +508,7 @@ fn render_serial_inner(
         bail!("rendered {total_frames} frames, expected {expected_frames}");
     }
 
+    check_render_cancel(options)?;
     emit_stage(&stage, RenderStage::Encoding);
     let finalize_started = Instant::now();
     let amf_stats = encoder.finalize().context("finalize encoder")?;
@@ -1197,6 +1210,7 @@ fn render_clip(
     let mut audio_feeder = audio_feeder;
 
     for local_output_frame in 0..clip_frames {
+        check_render_cancel(context.options)?;
         let output_time = local_output_frame as f64 / output_fps;
         let mapped_seconds = clip.time_map.map_output_time(output_time);
         let source_time = clip.source_range.start.seconds() + mapped_seconds;
@@ -1323,6 +1337,7 @@ fn render_composited_timeline(
     let mut pipeline_pool: Vec<ClipPipeline> = Vec::new();
     let clips = &edit.tracks[0].clips;
     for frame in 0..layout.total_frames {
+        check_render_cancel(options)?;
         for clip_index in 0..clips.len() {
             if layout.clip_starts.get(clip_index).copied() != Some(frame) {
                 continue;

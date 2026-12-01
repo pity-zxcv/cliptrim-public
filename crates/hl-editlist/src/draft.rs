@@ -75,6 +75,22 @@ pub struct AutoDraftOptions {
     pub excluded_cluster_keys: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub force_event_keys: BTreeSet<String>,
+    /// Maximum number of cluster clips adopted in the draft.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_clips: Option<usize>,
+    /// Maximum number of cluster clips adopted from one source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_per_source: Option<usize>,
+    /// Approximate output-duration budget in seconds. The planner keeps at
+    /// least one clip even when that clip alone exceeds the budget.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_duration_seconds: Option<f64>,
+    /// Minimum separation between adopted cluster heroes from the same source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_event_gap_seconds: Option<f64>,
+    /// Prefer multi-kill clusters when budgets force a choice.
+    #[serde(default)]
+    pub prefer_clusters: bool,
 }
 
 impl Default for AutoDraftOptions {
@@ -93,6 +109,11 @@ impl Default for AutoDraftOptions {
             hero_overrides: BTreeMap::new(),
             excluded_cluster_keys: BTreeSet::new(),
             force_event_keys: BTreeSet::new(),
+            max_clips: None,
+            max_per_source: None,
+            target_duration_seconds: None,
+            min_event_gap_seconds: None,
+            prefer_clusters: false,
         }
     }
 }
@@ -108,6 +129,9 @@ pub enum AutoDraftCandidateStatus {
     SkippedRejected,
     SkippedDuplicate,
     SkippedExcluded,
+    /// A usable candidate omitted only because a duration, count, per-source,
+    /// or spacing budget selected stronger candidates.
+    SkippedDurationBudget,
 }
 
 impl AutoDraftCandidateStatus {
@@ -121,6 +145,7 @@ impl AutoDraftCandidateStatus {
             Self::SkippedRejected => "skippedRejected",
             Self::SkippedDuplicate => "skippedDuplicate",
             Self::SkippedExcluded => "skippedExcluded",
+            Self::SkippedDurationBudget => "skippedDurationBudget",
         }
     }
 }
@@ -568,6 +593,102 @@ fn enforce_effect_budget(
     ));
 }
 
+fn cluster_priority(cluster: &Cluster, prefer_clusters: bool) -> f64 {
+    let hero = cluster
+        .events
+        .get(cluster.hero_index)
+        .or_else(|| cluster.events.last());
+    let confidence = hero.map(|event| event.confidence).unwrap_or(0.0);
+    let manual_bonus = if hero.is_some_and(|event| event.manual) {
+        0.2
+    } else {
+        0.0
+    };
+    let multi_bonus =
+        cluster.events.len().saturating_sub(1) as f64 * if prefer_clusters { 0.35 } else { 0.08 };
+    confidence + manual_bonus + multi_bonus
+}
+
+fn estimated_cluster_output_seconds(cluster: &Cluster, options: &AutoDraftOptions) -> f64 {
+    (cluster.last - cluster.first).max(0.0) + options.pre_seconds + options.post_seconds
+        - options.trim_slack_seconds.min(0.2)
+}
+
+fn select_budgeted_clusters(
+    clusters: Vec<Cluster>,
+    options: &AutoDraftOptions,
+    candidates: &mut [AutoDraftCandidate],
+) -> Vec<Cluster> {
+    let min_gap = options.min_event_gap_seconds.unwrap_or(0.0);
+    let has_budget = options.max_clips.is_some()
+        || options.max_per_source.is_some()
+        || options.target_duration_seconds.is_some()
+        || min_gap > 0.0;
+    if !has_budget {
+        return clusters;
+    }
+    let mut order = (0..clusters.len()).collect::<Vec<_>>();
+    order.sort_by(|a, b| {
+        cluster_priority(&clusters[*b], options.prefer_clusters)
+            .total_cmp(&cluster_priority(&clusters[*a], options.prefer_clusters))
+            .then_with(|| a.cmp(b))
+    });
+    let mut selected = BTreeSet::new();
+    let mut per_source = HashMap::<String, usize>::new();
+    let mut hero_times = HashMap::<String, Vec<f64>>::new();
+    let mut duration_total = 0.0;
+    for index in order {
+        let cluster = &clusters[index];
+        if selected.len() >= options.max_clips.unwrap_or(usize::MAX)
+            || per_source.get(&cluster.source_id).copied().unwrap_or(0)
+                >= options.max_per_source.unwrap_or(usize::MAX)
+        {
+            continue;
+        }
+        let hero_time = cluster
+            .events
+            .get(cluster.hero_index)
+            .map(|event| event.time)
+            .unwrap_or(cluster.last);
+        if min_gap > 0.0
+            && hero_times
+                .get(&cluster.source_id)
+                .is_some_and(|times| times.iter().any(|time| (time - hero_time).abs() < min_gap))
+        {
+            continue;
+        }
+        let estimated = estimated_cluster_output_seconds(cluster, options).max(0.35);
+        if let Some(target) = options.target_duration_seconds
+            && !selected.is_empty()
+            && duration_total + estimated > target + 1e-9
+        {
+            continue;
+        }
+        selected.insert(index);
+        *per_source.entry(cluster.source_id.clone()).or_insert(0) += 1;
+        hero_times
+            .entry(cluster.source_id.clone())
+            .or_default()
+            .push(hero_time);
+        duration_total += estimated;
+    }
+    if selected.is_empty() && !clusters.is_empty() {
+        selected.insert(0);
+    }
+    let mut kept = Vec::new();
+    for (index, cluster) in clusters.into_iter().enumerate() {
+        if selected.contains(&index) {
+            kept.push(cluster);
+        } else {
+            for event in &cluster.events {
+                candidates[event.candidate_index].status =
+                    AutoDraftCandidateStatus::SkippedDurationBudget;
+            }
+        }
+    }
+    kept
+}
+
 /// Build a complete first draft from analyzed own-kill candidates.
 ///
 /// The function replaces only the video clip list in `base_edit`; sources,
@@ -592,6 +713,19 @@ pub fn build_auto_draft(
     {
         return Err(AutoDraftError::InvalidOptions(
             "pre/post, cluster gap, confidence, and trim slack are outside supported ranges".into(),
+        ));
+    }
+    if options.max_clips == Some(0)
+        || options.max_per_source == Some(0)
+        || options
+            .target_duration_seconds
+            .is_some_and(|value| !value.is_finite() || value <= 0.0)
+        || options
+            .min_event_gap_seconds
+            .is_some_and(|value| !value.is_finite() || !(0.0..=60.0).contains(&value))
+    {
+        return Err(AutoDraftError::InvalidOptions(
+            "maxClips/maxPerSource must be positive, targetDurationSeconds must be positive, and minEventGapSeconds must be 0..=60".into(),
         ));
     }
     if style_library.styles.is_empty() {
@@ -809,6 +943,10 @@ pub fn build_auto_draft(
             )
             .then_with(|| a.first.total_cmp(&b.first))
     });
+    active_clusters = select_budgeted_clusters(active_clusters, options, &mut candidates);
+    if active_clusters.is_empty() {
+        return Err(AutoDraftError::NoUsableKills);
+    }
 
     let mut plans = Vec::<AutoDraftClipPlan>::new();
     let mut used_styles = Vec::<&HighlightStyle>::new();
