@@ -97,8 +97,8 @@ Push-Location $projectRoot
 try {
     $rcCompiler = Resolve-WindowsResourceCompiler
     if ($rcCompiler -and -not $env:RC) { $env:RC = $rcCompiler }
-    Write-Host 'cargo build --release -p hl-app...'
-    & cargo build --release --locked -p hl-app
+    Write-Host 'cargo build --release -p hl-app -p hl-mcp...'
+    & cargo build --release --locked -p hl-app -p hl-mcp
     if ($LASTEXITCODE -ne 0) { throw "cargo build failed (exit code $LASTEXITCODE)." }
     $builtExe = Join-Path $releaseDir 'hl-app.exe'
     if (-not (Test-Path -LiteralPath $builtExe -PathType Leaf)) {
@@ -116,6 +116,10 @@ try {
     }
     New-Item -ItemType Directory -Path $installPath -Force | Out-Null
     Copy-Item -LiteralPath $builtExe -Destination $installPath -Force
+    # MCP server for AI clients (stdio). Optional for users; the editor does not need it.
+    $builtMcp = Join-Path $releaseDir 'hl-mcp.exe'
+    if (-not (Test-Path -LiteralPath $builtMcp -PathType Leaf)) { throw "release output is missing: $builtMcp" }
+    Copy-Item -LiteralPath $builtMcp -Destination $installPath -Force
 
     Write-Host 'copying Visual C++ runtime DLLs...'
     $vcRuntimeDirectory = Resolve-VcRuntimeDirectory
@@ -172,6 +176,7 @@ Highlight editor third-party software
 
 Bundled files:
 - hl-app.exe
+- hl-mcp.exe (MCP server for AI clients, stdio: hl-mcp.exe --workspace <folder>)
 - vcruntime140*.dll / msvcp140*.dll and other Microsoft Visual C++ runtime DLLs
 
 Not bundled:
