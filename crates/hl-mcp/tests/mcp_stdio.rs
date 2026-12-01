@@ -190,10 +190,13 @@ async fn stdio_server_runs_required_tool_flow() -> Result<()> {
         "cancel_render_export",
         "synthesize_bgm",
         "inspect_rendered_media",
+        "add_manual_kills",
+        "copy_artifacts",
+        "preview_delivery_modes",
     ] {
         assert!(names.contains(&expected), "missing {expected} in {names:?}");
     }
-    assert_eq!(names.len(), 29, "unexpected tools: {names:?}");
+    assert_eq!(names.len(), 32, "unexpected tools: {names:?}");
 
     let analysis = mcp.call_tool("analyze_media", json!({
         "path": video.to_string_lossy(), "maxDurationSeconds": 1.0, "sampleFps": 2.0, "sampleWidth": 160
@@ -254,6 +257,12 @@ async fn stdio_server_runs_required_tool_flow() -> Result<()> {
         .call_tool("validate_editlist", json!({"path": "editlist.json"}))
         .await?;
     assert_eq!(validated["validation"]["valid"], true);
+    assert!(validated.get("audioAlignment").is_none(), "{validated}");
+    assert!(validated["beatAlignmentSummary"].is_object(), "{validated}");
+    assert!(
+        Path::new(validated["detailsPath"].as_str().unwrap()).exists(),
+        "{validated}"
+    );
 
     let audio_added = mcp
         .call_tool(
@@ -328,6 +337,23 @@ async fn stdio_server_runs_required_tool_flow() -> Result<()> {
             .unwrap()
             > 0.0
     );
+    let reapplied = mcp
+        .call_tool(
+            "apply_style",
+            json!({
+                "editlistPath": "editlist.json",
+                "styleId": "frost-velocity",
+                "clipId": "c0",
+                "anchorSourceTime": 1.0
+            }),
+        )
+        .await?;
+    assert_eq!(reapplied["application"]["grade"], "multi", "{reapplied}");
+    assert_eq!(
+        reapplied["gradeSource"], "preserved-from-existing-impact",
+        "{reapplied}"
+    );
+
     let inspected_after_style = mcp
         .call_tool("inspect_editlist", json!({"path": "editlist.json"}))
         .await?;
@@ -353,6 +379,30 @@ async fn stdio_server_runs_required_tool_flow() -> Result<()> {
     assert!(rendered["end"].as_f64().unwrap() > 1.5, "{rendered}");
     let rendered_path = rendered["outputPath"].as_str().unwrap().to_string();
     assert!(Path::new(&rendered_path).exists());
+
+    let delivery_preview = mcp
+        .call_tool(
+            "preview_delivery_modes",
+            json!({
+                "editlistPath": "editlist.json",
+                "time": 1.0,
+                "width": 108,
+                "height": 192,
+                "fps": 5.0,
+                "durationSeconds": 0.2,
+                "outputDir": "renders/delivery-test"
+            }),
+        )
+        .await?;
+    assert_eq!(delivery_preview["compared"], true, "{delivery_preview}");
+    assert_eq!(
+        delivery_preview["layout"]["left"], "cropCenter",
+        "{delivery_preview}"
+    );
+    assert!(
+        Path::new(delivery_preview["comparisonPath"].as_str().unwrap()).exists(),
+        "{delivery_preview}"
+    );
 
     let bgm = mcp.call_tool("synthesize_bgm", json!({
         "outputPath": "generated/bgm.wav", "bpm": 128.0, "durationSeconds": 0.6, "intensity": 0.7
@@ -404,6 +454,40 @@ async fn stdio_server_runs_required_tool_flow() -> Result<()> {
         exported_inspect["durationSeconds"].as_f64().unwrap() > 0.5,
         "{exported_inspect}"
     );
+    assert_eq!(
+        exported_inspect["streams"][1]["codecName"], "aac",
+        "{exported_inspect}"
+    );
+    assert!(
+        exported_inspect["streams"][1]["channels"].as_u64().unwrap() >= 1,
+        "{exported_inspect}"
+    );
+    assert!(
+        exported_inspect["streams"][1]["sampleRate"]
+            .as_u64()
+            .unwrap()
+            >= 44_100,
+        "{exported_inspect}"
+    );
+
+    let outside_dir =
+        std::env::temp_dir().join(format!("hl-mcp-artifacts-{}", uuid::Uuid::new_v4()));
+    let outside_output = outside_dir.join("outside-export.mp4");
+    let outside_export = mcp.call_tool("render_export", json!({
+        "editlistPath": "editlist.json", "outputPath": outside_output.to_string_lossy(), "wait": true,
+        "variants": [{"name": "small", "width": 1080, "height": 1920, "fps": 24.0}]
+    })).await?;
+    assert_eq!(outside_export["status"], "completed", "{outside_export}");
+    assert!(outside_output.exists(), "{outside_export}");
+    let copy_dir = outside_dir.join("copied");
+    let copied = mcp
+        .call_tool(
+            "copy_artifacts",
+            json!({"sources": [outside_output.to_string_lossy()], "outputDir": copy_dir.to_string_lossy()}),
+        )
+        .await?;
+    assert_eq!(copied["fileCount"], 1, "{copied}");
+    assert!(copy_dir.join("outside-export.mp4").exists(), "{copied}");
 
     let cancel_start = mcp
         .call_tool(
@@ -782,6 +866,7 @@ async fn analysis_batch_scaffold_kill_clip_beats_and_structured_errors() -> Resu
                     "kind": "ownKillCandidate",
                     "status": "confirmed",
                     "correctedTime": 0.82,
+                    "markAsOwnKill": true,
                     "confidence": 0.9
                 }]
             }),
@@ -789,13 +874,30 @@ async fn analysis_batch_scaffold_kill_clip_beats_and_structured_errors() -> Resu
         .await?;
     assert_eq!(batch_review["atomic"], true, "{batch_review}");
     assert_eq!(batch_review["updateCount"], 1, "{batch_review}");
+    assert_eq!(
+        batch_review["results"][0]["markAsOwnKill"], true,
+        "{batch_review}"
+    );
+    assert!(
+        batch_review["results"][0]["ownKillCandidate"].is_object(),
+        "{batch_review}"
+    );
+
+    let manual_batch = mcp
+        .call_tool(
+            "add_manual_kills",
+            json!({"analysisPath": &first_output, "times": [1.5, 1.6]}),
+        )
+        .await?;
+    assert_eq!(manual_batch["atomic"], true, "{manual_batch}");
+    assert_eq!(manual_batch["addedCount"], 2, "{manual_batch}");
 
     let review = mcp
         .call_tool("get_kill_review", json!({"analysisPath": &first_output}))
         .await?;
     assert_eq!(
         review["candidates"].as_array().unwrap().len(),
-        2,
+        5,
         "{review}"
     );
     assert!(
@@ -820,7 +922,9 @@ async fn analysis_batch_scaffold_kill_clip_beats_and_structured_errors() -> Resu
             "draft_edit",
             json!({
                 "editlistPath": "kill-edit.json",
-                "analysisPaths": [&first_output]
+                "analysisPaths": [&first_output],
+                "includeDetails": true,
+                "options": {"preSeconds": 0.5, "postSeconds": 0.4, "clusterGapSeconds": 3.0, "minConfidence": 0.0, "trimSlackSeconds": 0.2, "beatLookaheadSeconds": 1.0, "strongBeatMinWeight": 0.95}
             }),
         )
         .await?;
@@ -857,7 +961,9 @@ async fn analysis_batch_scaffold_kill_clip_beats_and_structured_errors() -> Resu
             "draft_edit",
             json!({
                 "editlistPath": "kill-edit.json",
-                "analysisPaths": [&first_output]
+                "analysisPaths": [&first_output],
+                "includeDetails": true,
+                "options": {"preSeconds": 0.5, "postSeconds": 0.4, "clusterGapSeconds": 3.0, "minConfidence": 0.0, "trimSlackSeconds": 0.2, "beatLookaheadSeconds": 1.0, "strongBeatMinWeight": 0.95}
             }),
         )
         .await?;
@@ -964,13 +1070,38 @@ async fn draft_edit_requires_preview_token_then_adopts_atomically() -> Result<()
     )
     .await?;
 
+    let mut early_analysis = analysis.clone();
+    early_analysis["events"] =
+        json!([{"time": 1.0, "type": "ownKillCandidate", "confidence": 0.9, "details": {}}]);
+    std::fs::write(
+        workspace.join("early.analysis.json"),
+        serde_json::to_string_pretty(&early_analysis)?,
+    )?;
+    let early_error = mcp
+        .call_tool(
+            "draft_edit",
+            json!({
+                "editlistPath": "editlist.json",
+                "analysisPaths": ["early.analysis.json"]
+            }),
+        )
+        .await
+        .expect_err("event before preroll must be rejected")
+        .to_string();
+    assert!(
+        early_error.contains("event_before_preroll"),
+        "{early_error}"
+    );
+    assert!(!early_error.contains("internal panic"), "{early_error}");
+
     let draft = mcp
         .call_tool(
             "draft_edit",
             json!({
                 "editlistPath": "editlist.json",
                 "analysisPaths": ["draft.analysis.json"],
-                "draftPath": "draft.editlist.json"
+                "draftPath": "draft.editlist.json",
+                "includeDetails": true
             }),
         )
         .await?;
@@ -996,7 +1127,34 @@ async fn draft_edit_requires_preview_token_then_adopts_atomically() -> Result<()
         "adoption without previewToken unexpectedly succeeded"
     );
 
-    let adopted = mcp
+    mcp.child.kill().await.ok();
+
+    let mut restarted = McpChild::spawn(&workspace).await?;
+    restarted
+        .request(
+            "initialize",
+            json!({
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "hl-mcp-draft-restart-test", "version": "0.1"}
+            }),
+        )
+        .await?;
+    restarted.notify("notifications/initialized").await?;
+    let missing = restarted
+        .call_tool(
+            "draft_edit",
+            json!({
+                "write": true,
+                "previewToken": "0000000000000000000000000000000000000000000000000000000000000000"
+            }),
+        )
+        .await
+        .expect_err("unknown persisted token must be rejected")
+        .to_string();
+    assert!(missing.contains("preview_token_not_found"), "{missing}");
+
+    let adopted = restarted
         .call_tool(
             "draft_edit",
             json!({
@@ -1007,12 +1165,14 @@ async fn draft_edit_requires_preview_token_then_adopts_atomically() -> Result<()
         .await?;
     assert_eq!(adopted["applied"], true);
     assert!(adopted["transactionId"].as_str().is_some());
-    let inspected = mcp
+    assert!(adopted["detailsPath"].as_str().is_some(), "{adopted}");
+    assert!(adopted.get("draftSummary").is_some(), "{adopted}");
+    let inspected = restarted
         .call_tool("inspect_editlist", json!({"path": "editlist.json"}))
         .await?;
     assert_eq!(inspected["summary"]["clips"], 2);
     assert_eq!(inspected["validation"]["valid"], true);
 
-    mcp.child.kill().await?;
+    restarted.child.kill().await?;
     Ok(())
 }

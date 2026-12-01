@@ -103,6 +103,8 @@ pub struct InputStreamMetadata {
     pub color_transfer: String,
     pub color_primaries: String,
     pub audio_codec_name: Option<String>,
+    pub audio_channels: Option<u32>,
+    pub audio_sample_rate: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -173,17 +175,16 @@ impl VideoInput {
                 transfer,
                 bit_depth: codec.bit_depth(),
             });
-        let audio_codec_name = header
+        let audio_sample_entry = header
             .moov
             .trak_boxes
             .iter()
             .filter(|trak| fourcc(handler_type(trak)) == "soun")
-            .find_map(
-                |trak| match trak.mdia_box.minf_box.stbl_box.stsd_box.entries.first() {
-                    Some(SampleEntry::Mp4a(_)) => Some("aac".to_string()),
-                    _ => None,
-                },
-            );
+            .find_map(|trak| trak.mdia_box.minf_box.stbl_box.stsd_box.entries.first());
+        let audio_codec_name = match audio_sample_entry {
+            Some(SampleEntry::Mp4a(_)) => Some("aac".to_string()),
+            _ => None,
+        };
         let stream_metadata = InputStreamMetadata {
             color_range: nclx
                 .map(|c| if c.full_range { "pc" } else { "tv" })
@@ -202,6 +203,12 @@ impl VideoInput {
                 .unwrap_or("unknown")
                 .to_string(),
             audio_codec_name,
+            audio_channels: audio_sample_entry
+                .and_then(|entry| entry.audio_channel_count())
+                .map(u32::from),
+            audio_sample_rate: audio_sample_entry
+                .and_then(|entry| entry.audio_sample_rate())
+                .map(u32::from),
         };
         let (width, height) = codec_dimensions(&codec)?;
         let frame_count = track.sample_count();
@@ -273,6 +280,18 @@ impl VideoInput {
 
     pub fn stream_metadata(&self) -> &InputStreamMetadata {
         &self.stream_metadata
+    }
+
+    pub fn audio_codec_name(&self) -> Option<&str> {
+        self.stream_metadata.audio_codec_name.as_deref()
+    }
+
+    pub fn audio_channels(&self) -> Option<u32> {
+        self.stream_metadata.audio_channels
+    }
+
+    pub fn audio_sample_rate(&self) -> Option<u32> {
+        self.stream_metadata.audio_sample_rate
     }
 
     pub fn codec(&self) -> CodecConfig {

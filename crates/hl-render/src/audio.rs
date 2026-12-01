@@ -161,16 +161,31 @@ impl AudioTimeline {
     }
 }
 
+/// Media Foundation's URL reader does not accept Windows verbatim paths
+/// (`\\?\C:\...`) produced by `Path::canonicalize`. Open the equivalent
+/// ordinary path instead; UNC verbatim paths become ordinary UNC paths.
+fn media_foundation_path(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy().replace('/', "\\");
+    if let Some(rest) = text.strip_prefix("\\\\?\\UNC\\") {
+        return PathBuf::from(format!("\\\\{rest}"));
+    }
+    if let Some(rest) = text.strip_prefix("\\\\?\\") {
+        return PathBuf::from(rest);
+    }
+    path.to_path_buf()
+}
+
 fn open_pcm_reader(path: &Path) -> Result<IMFSourceReader> {
+    let open_path = media_foundation_path(path);
     unsafe {
-        let wide: Vec<u16> = path
+        let wide: Vec<u16> = open_path
             .to_string_lossy()
             .encode_utf16()
             .chain(std::iter::once(0))
             .collect();
         let reader =
             MFCreateSourceReaderFromURL(windows::core::PCWSTR::from_raw(wide.as_ptr()), None)
-                .with_context(|| format!("MFCreateSourceReaderFromURL {}", path.display()))?;
+                .with_context(|| format!("MFCreateSourceReaderFromURL {}", open_path.display()))?;
         reader
             .SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)
             .context("deselect source-reader streams")?;
