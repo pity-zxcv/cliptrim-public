@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::audio_mastering::AudioMasteringOptions;
 use anyhow::Result;
 use hl_editlist::{Clip, RationalRate, SmartRenderEvaluation};
 use serde::{Deserialize, Serialize};
@@ -122,6 +123,11 @@ pub struct RenderOptions {
     /// copy path and falls back to the rendering adapter when unavailable.
     #[serde(default)]
     pub encoder_adapter: EncoderAdapter,
+    /// Offline loudness normalization and true-peak limiting for the final
+    /// mixed master bus. Enabled by default so GUI, CLI, and MCP exports share
+    /// the same delivery-safe audio. Set enabled=false to preserve legacy clipping.
+    #[serde(default)]
+    pub audio_mastering: AudioMasteringOptions,
     /// Opt-in D3D11 timestamp-query and CPU stage profiling for performance
     /// measurements. Production rendering leaves this off because query
     /// retirement can add a small pipeline bubble on some drivers.
@@ -149,6 +155,7 @@ impl Default for RenderOptions {
             amf_preset: AmfPreset::TranscodingSpeed,
             amf_force_init_failure: false,
             encoder_adapter: EncoderAdapter::Auto,
+            audio_mastering: AudioMasteringOptions::default(),
             profile_stages: false,
             cancel: None,
         }

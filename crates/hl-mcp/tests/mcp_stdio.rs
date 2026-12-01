@@ -237,7 +237,7 @@ async fn stdio_server_runs_required_tool_flow() -> Result<()> {
     ] {
         assert!(names.contains(&expected), "missing {expected} in {names:?}");
     }
-    assert_eq!(names.len(), 32, "unexpected tools: {names:?}");
+    assert_eq!(names.len(), 33, "unexpected tools: {names:?}");
 
     let analysis = mcp.call_tool("analyze_media", json!({
         "path": video.to_string_lossy(), "maxDurationSeconds": 1.0, "sampleFps": 2.0, "sampleWidth": 160
@@ -496,6 +496,21 @@ async fn stdio_server_runs_required_tool_flow() -> Result<()> {
     );
     assert_eq!(
         exported_inspect["streams"][1]["codecName"], "aac",
+        "{exported_inspect}"
+    );
+    // Real rendered AAC must satisfy the delivery loudness safety target:
+    // true peak at or below -1 dBTP, with LUFS measurement reported.
+    let true_peak = exported_inspect["audio"]["truePeakDbtp"]
+        .as_f64()
+        .unwrap_or_else(|| panic!("missing truePeakDbtp: {exported_inspect}"));
+    assert!(
+        true_peak <= -0.99,
+        "rendered export true peak {true_peak} dBTP exceeds -1 dBTP: {exported_inspect}"
+    );
+    assert!(
+        exported_inspect["audio"]["integratedLoudnessLufs"]
+            .as_f64()
+            .is_some(),
         "{exported_inspect}"
     );
     assert!(
@@ -918,6 +933,10 @@ async fn analysis_batch_scaffold_kill_clip_beats_and_structured_errors() -> Resu
         batch_review["results"][0]["markAsOwnKill"], true,
         "{batch_review}"
     );
+    assert_eq!(
+        batch_review["results"][0]["promotionLineage"]["promotedFrom"]["kind"], "ownKillCandidate",
+        "{batch_review}"
+    );
     assert!(
         batch_review["results"][0]["ownKillCandidate"].is_object(),
         "{batch_review}"
@@ -938,6 +957,21 @@ async fn analysis_batch_scaffold_kill_clip_beats_and_structured_errors() -> Resu
     assert_eq!(
         review["candidates"].as_array().unwrap().len(),
         5,
+        "{review}"
+    );
+    // The manualKill promoted from the ownKillCandidate at 0.8s (corrected to
+    // 0.82s) must carry lineage back to the detected row it was promoted from.
+    let promoted = review["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|candidate| {
+            candidate["manual"] == true
+                && (candidate["time"].as_f64().unwrap_or(0.0) - 0.82).abs() < 0.05
+        })
+        .unwrap_or_else(|| panic!("no manual candidate near 0.82: {review}"));
+    assert_eq!(
+        promoted["promotedFrom"]["kind"], "ownKillCandidate",
         "{review}"
     );
     assert!(
@@ -1238,5 +1272,166 @@ async fn draft_edit_requires_preview_token_then_adopts_atomically() -> Result<()
     assert_eq!(inspected["validation"]["valid"], true);
 
     restarted.child.kill().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn workspace_tool_path_errors_and_frame_output_uniqueness() -> Result<()> {
+    if ci_skip::should_skip_gpu() {
+        return Ok(());
+    }
+    let _gpu_guard = GPU_TEST_LOCK.lock().await;
+    let workspace = workspace();
+    let video = workspace.join("synthetic.mp4");
+    write_synthetic_av_video(&video, 320, 192, 30, 60)?;
+    let mut mcp = McpChild::spawn(&workspace).await?;
+    mcp.request(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "hl-mcp-workspace-test", "version": "0.1"}
+        }),
+    )
+    .await?;
+    mcp.notify("notifications/initialized").await?;
+
+    // get_workspace exposes the root and the exact read/write path rules.
+    let ws = mcp.call_tool("get_workspace", json!({})).await?;
+    let ws_path = ws["workspacePath"].as_str().unwrap();
+    assert!(!ws_path.is_empty(), "{ws}");
+    assert!(
+        ws["pathRules"]["editlistWritePaths"].as_str().is_some(),
+        "{ws}"
+    );
+
+    // Absolute EditList writes outside the workspace fail with the workspace
+    // path and the accepted path forms in the error message.
+    let outside = std::env::temp_dir().join(format!("outside-{}.json", uuid::Uuid::new_v4()));
+    let failure = mcp
+        .call_tool_failure(
+            "set_editlist",
+            json!({
+                "path": outside.to_string_lossy(),
+                "editlist": editlist(&video)
+            }),
+        )
+        .await?;
+    let message = failure["structuredContent"]["message"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string()
+        + failure["content"][0]["text"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("workspace") || message.contains("Workspace"),
+        "error should mention the workspace: {failure}"
+    );
+
+    // Repeated get_frames calls to the same outputDir never collide.
+    let frames_a = mcp
+        .call_tool(
+            "get_frames",
+            json!({
+                "videoPath": video.to_string_lossy(),
+                "times": [0.5, 1.0],
+                "width": 64,
+                "outputDir": "frames-repeat"
+            }),
+        )
+        .await?;
+    let frames_b = mcp
+        .call_tool(
+            "get_frames",
+            json!({
+                "videoPath": video.to_string_lossy(),
+                "times": [0.5, 1.0],
+                "width": 64,
+                "outputDir": "frames-repeat"
+            }),
+        )
+        .await?;
+    assert_ne!(
+        frames_a["batchId"].as_str(),
+        frames_b["batchId"].as_str(),
+        "batch ids must differ"
+    );
+    let mut all_paths = Vec::new();
+    for result in [&frames_a, &frames_b] {
+        for path in result["frames"].as_array().unwrap() {
+            all_paths.push(path.as_str().unwrap().to_string());
+        }
+        all_paths.push(result["contactSheet"].as_str().unwrap().to_string());
+        assert!(
+            result["frameDetails"].as_array().unwrap().len() == 2,
+            "{result}"
+        );
+    }
+    let unique: std::collections::HashSet<_> = all_paths.iter().collect();
+    assert_eq!(unique.len(), all_paths.len(), "frame paths collide");
+    for path in &all_paths {
+        assert!(Path::new(path).exists(), "missing {path}");
+    }
+
+    // inspect_rendered_media reports loudness and true peak.
+    let inspect = mcp
+        .call_tool(
+            "inspect_rendered_media",
+            json!({"path": video.to_string_lossy(), "sampleCount": 1}),
+        )
+        .await?;
+    assert!(
+        inspect["audio"]["integratedLoudnessLufs"].is_number()
+            || inspect["audio"]["integratedLoudnessLufs"].is_null(),
+        "{inspect}"
+    );
+    assert!(inspect["audio"]["truePeakDbtp"].is_number(), "{inspect}");
+
+    // A horizontal authored EditList can be compared in vertical 9:16 delivery
+    // modes through temporary in-memory variants.
+    std::fs::write(
+        workspace.join("editlist.json"),
+        serde_json::to_string_pretty(&editlist(&video))?,
+    )?;
+    let horizontal_before: Value =
+        serde_json::from_str(&std::fs::read_to_string(workspace.join("editlist.json"))?)?;
+    assert_eq!(horizontal_before["project"]["output"]["width"], 1920);
+    let preview = mcp
+        .call_tool(
+            "preview_delivery_modes",
+            json!({
+                "editlistPath": "editlist.json",
+                "time": 1.0,
+                "width": 108,
+                "height": 192,
+                "fps": 5.0,
+                "durationSeconds": 0.2,
+                "outputDir": "renders/delivery-horizontal"
+            }),
+        )
+        .await?;
+    assert_eq!(preview["compared"], true, "{preview}");
+    assert_eq!(preview["modes"][0]["temporaryVariant"], true, "{preview}");
+    let horizontal_after: Value =
+        serde_json::from_str(&std::fs::read_to_string(workspace.join("editlist.json"))?)?;
+    assert_eq!(
+        horizontal_before, horizontal_after,
+        "authored horizontal EditList must not be mutated"
+    );
+
+    // validate response carries the compact beat summary shape.
+    let validated = mcp
+        .call_tool(
+            "validate_editlist",
+            json!({"path": "editlist.json", "includeDetails": true}),
+        )
+        .await?;
+    let summary = &validated["beatAlignmentSummary"];
+    assert!(summary["needsFixCount"].is_number(), "{validated}");
+    assert!(
+        summary["primaryKill"]["maxAbsDeltaMs"].is_null(),
+        "{validated}"
+    );
+
+    mcp.child.kill().await?;
     Ok(())
 }

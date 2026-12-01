@@ -399,7 +399,8 @@ fn render_serial_inner(
             }
         }
     }
-    let audio_timeline = crate::audio::prepare_audio(&edit, base_dir, expected_duration)?;
+    let audio_timeline =
+        crate::audio::prepare_audio(&edit, base_dir, expected_duration, options.audio_mastering)?;
     let video_settings = Nv12EncoderSettings {
         codec: match output.codec {
             Codec::H264 => "h264",

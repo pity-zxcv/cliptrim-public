@@ -149,10 +149,18 @@ pub(crate) fn validation_details(edit: &EditList, base_dir: &Path) -> Value {
             }
         }
     }
+    // Compact summary: only the maximum deviation plus the rows that actually
+    // need correction. Verbose per-row details stay in detailsPath JSON.
+    // Secondary impacts are intentionally rhythm-offset echoes in styles, so
+    // they are informational and never listed as needing fixes. A style
+    // primary impact is only actionable when it sits on the video event
+    // itself (nearestEventDeltaMs small) yet still misses the beat.
+    let frame_ms = 1000.0 / edit.project.output.fps.fps();
+    let fix_tolerance_ms = frame_ms * 1.5;
+    let mut needs_fix = Vec::new();
     fn role_summary(rows: &[Value], role: &str, key: &str) -> Value {
         let mut count = 0usize;
         let mut max_abs = 0.0f64;
-        let mut worst = Value::Null;
         for row in rows {
             if row.get("role").and_then(Value::as_str) != Some(role) {
                 continue;
@@ -163,12 +171,57 @@ pub(crate) fn validation_details(edit: &EditList, base_dir: &Path) -> Value {
                 .and_then(Value::as_f64)
                 .unwrap_or(f64::NAN)
                 .abs();
-            if delta.is_finite() && delta >= max_abs {
-                max_abs = delta;
-                worst = row.clone();
+            if delta.is_finite() {
+                max_abs = max_abs.max(delta);
             }
         }
-        json!({"count": count, "maxAbsDeltaMs": if count > 0 && max_abs.is_finite() { Value::from(max_abs) } else { Value::Null }, "worst": worst})
+        json!({
+            "count": count,
+            "maxAbsDeltaMs": if count > 0 && max_abs.is_finite() { Value::from(max_abs) } else { Value::Null },
+        })
+    }
+    for row in &beat_event_alignment {
+        if row.get("role").and_then(Value::as_str) != Some("primaryKill") {
+            continue;
+        }
+        let delta = row
+            .get("markerMinusEventMs")
+            .and_then(Value::as_f64)
+            .unwrap_or(f64::NAN);
+        if delta.is_finite() && delta.abs() > fix_tolerance_ms {
+            needs_fix.push(json!({
+                "kind": "primaryKillBeatMismatch",
+                "clipId": row.get("clipId").cloned().unwrap_or(Value::Null),
+                "eventOutputTime": row.get("eventOutputTime").cloned().unwrap_or(Value::Null),
+                "deltaMs": delta,
+                "next": "align_clip_to_beat for this clip, or move the marker if the kill is intentionally off-beat",
+            }));
+        }
+    }
+    for row in &alignment {
+        if row.get("role").and_then(Value::as_str) != Some("stylePrimaryImpact") {
+            continue;
+        }
+        let beat_delta = row
+            .get("nearestBeatDeltaMs")
+            .and_then(Value::as_f64)
+            .unwrap_or(f64::NAN);
+        let event_delta = row
+            .get("nearestEventDeltaMs")
+            .and_then(Value::as_f64)
+            .unwrap_or(f64::INFINITY);
+        if beat_delta.is_finite()
+            && beat_delta.abs() > fix_tolerance_ms
+            && event_delta <= frame_ms * 1.5
+        {
+            needs_fix.push(json!({
+                "kind": "stylePrimaryImpactBeatMismatch",
+                "clipId": row.get("clipId").cloned().unwrap_or(Value::Null),
+                "effectTime": row.get("effectTime").cloned().unwrap_or(Value::Null),
+                "deltaMs": beat_delta,
+                "next": "the primary impact sits on the kill event but misses the beat; re-run align_clip_to_beat or adjust the impact timing in the style",
+            }));
+        }
     }
     json!({
         "validation": validation_json(&report),
@@ -177,6 +230,9 @@ pub(crate) fn validation_details(edit: &EditList, base_dir: &Path) -> Value {
             "primaryKill": role_summary(&beat_event_alignment, "primaryKill", "markerMinusEventMs"),
             "stylePrimaryImpact": role_summary(&alignment, "stylePrimaryImpact", "nearestBeatDeltaMs"),
             "secondaryImpact": role_summary(&alignment, "secondaryImpact", "nearestBeatDeltaMs"),
+            "fixToleranceMs": fix_tolerance_ms,
+            "needsFixCount": needs_fix.len(),
+            "needsFix": needs_fix,
         },
         "audioAlignment": alignment,
         "beatEventAlignment": beat_event_alignment,

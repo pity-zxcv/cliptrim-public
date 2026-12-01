@@ -89,11 +89,40 @@ pub(crate) fn get_kill_review_response(analysis_path: &Path) -> Result<Value> {
         .iter()
         .filter(|candidate| candidate.status == KillReviewStatus::Unreviewed)
         .count();
+    // Lineage: manualKill rows are often promotions of detected killfeed rows
+    // (markAsOwnKill). The shared sidecar model cannot store the relation, so
+    // the MCP view reconstructs it from the nearest detected row at the same
+    // source time and reports it explicitly as an inference.
+    let candidate_values = candidates
+        .iter()
+        .map(|candidate| {
+            let mut value = serde_json::to_value(candidate).unwrap_or(Value::Null);
+            if candidate.manual {
+                let source = candidates
+                    .iter()
+                    .filter(|other| !other.manual)
+                    .map(|other| (other, (other.time - candidate.time).abs()))
+                    .filter(|(_, distance)| *distance <= 0.08)
+                    .min_by(|a, b| a.1.total_cmp(&b.1));
+                if let Some((source, distance)) = source {
+                    value["promotedFrom"] = json!({
+                        "time": source.time,
+                        "kind": source.kind,
+                        "status": source.status,
+                        "timeDistanceSeconds": distance,
+                        "inferred": true,
+                        "note": "nearest detected killfeed row at the same source time; exact when the row was promoted with markAsOwnKill",
+                    });
+                }
+            }
+            value
+        })
+        .collect::<Vec<_>>();
     Ok(json!({
         "analysisPath": analysis_path.to_string_lossy(),
         "sharedCachePath": cache_path.as_ref().map(|path| path.to_string_lossy()),
         "reviewMetaPath": cache_path.as_ref().map(|path| hl_analysis::review_meta_path(path).to_string_lossy().into_owned()),
-        "candidates": candidates,
+        "candidates": candidate_values,
         "candidateCount": candidates.len(),
         "unreviewedCount": unreviewed,
         "allowedKinds": ["ownKillCandidate", "killFeedLineCandidate", "killConfirmed", "manualKill"],
@@ -274,6 +303,10 @@ pub(crate) fn set_kill_review_status_response(
         "candidate": meta,
         "markAsOwnKill": input.mark_as_own_kill,
         "ownKillCandidate": marked_own_time.and_then(|time| review.meta_for(time, hl_analysis::MANUAL_KILL_KIND, true).cloned()),
+        "promotionLineage": input.mark_as_own_kill.then(|| json!({
+            "promotedToKind": hl_analysis::MANUAL_KILL_KIND,
+            "promotedFrom": {"time": input.time, "kind": input.kind, "manual": input.manual},
+        })),
         "labelPath": label_path,
         "labelWrite": "fail-open",
     }))
@@ -514,7 +547,10 @@ pub(crate) fn set_kill_review_statuses_response(
                     .cloned()
             })
             .flatten();
-        results.push(json!({"time": update.time, "kind": update.kind, "candidate": meta, "markAsOwnKill": update.mark_as_own_kill, "ownKillCandidate": own_kill_candidate, "labelPath": label_path}));
+        results.push(json!({"time": update.time, "kind": update.kind, "candidate": meta, "markAsOwnKill": update.mark_as_own_kill, "ownKillCandidate": own_kill_candidate, "promotionLineage": update.mark_as_own_kill.then(|| json!({
+            "promotedToKind": hl_analysis::MANUAL_KILL_KIND,
+            "promotedFrom": {"time": update.time, "kind": update.kind, "manual": update.manual},
+        })), "labelPath": label_path}));
     }
     Ok(json!({
         "written": true,

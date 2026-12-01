@@ -1,4 +1,5 @@
 pub mod audio;
+pub mod audio_mastering;
 pub mod blend;
 pub mod color;
 pub mod composite;

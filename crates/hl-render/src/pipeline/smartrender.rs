@@ -221,7 +221,7 @@ fn smart_render_inner(request: &SmartRenderRequest<'_>, work_dir: &Path) -> Resu
             .ok();
 
     let continuous_audio_path = if continuous_audio {
-        let timeline = prepare_audio(edit, base_dir, expected_duration)?
+        let timeline = prepare_audio(edit, base_dir, expected_duration, options.audio_mastering)?
             .ok_or_else(|| anyhow!("GOP bridge expected an output audio timeline"))?;
         let path = work_dir.join("continuous-audio.mp4");
         encode_continuous_audio(&timeline, &path)?;

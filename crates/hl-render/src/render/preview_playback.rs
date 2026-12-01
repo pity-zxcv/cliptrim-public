@@ -1175,7 +1175,12 @@ pub fn build_preview_audio_timeline(
     // Use the same ranged decoder as final rendering. In addition to avoiding
     // a full-length decode, prepare_audio keys ranges by canonical path, so a
     // replay used both as game audio and as a music bed is decoded only once.
-    crate::audio::prepare_audio(edit, base_dir, output_duration)
+    crate::audio::prepare_audio(
+        edit,
+        base_dir,
+        output_duration,
+        crate::audio_mastering::AudioMasteringOptions::default(),
+    )
 }
 
 #[cfg(test)]
