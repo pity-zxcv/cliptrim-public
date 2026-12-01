@@ -6,7 +6,7 @@ impl HlMcpServer {
     pub(crate) fn apply_style_inner(
         &self,
         input: ApplyStyleInput,
-    ) -> Result<Json<Value>, McpError> {
+    ) -> Result<Json<Value>, ToolError> {
         let editlist_path = self.read_path(&input.editlist_path).map_err(err)?;
         if !editlist_path.starts_with(&self.workspace) {
             return Err(invalid_input(

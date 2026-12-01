@@ -14,8 +14,9 @@ use hl_editlist::{
     KillGrade, RationalTime, SourceType, output_clip_durations as shared_output_clip_durations,
     rational_time, relative_editlist_path, resolve_editlist_path, validate_editlist,
 };
-use rmcp::ErrorData as McpError;
+use rmcp::handler::server::tool::IntoCallToolResult;
 use rmcp::handler::server::wrapper::Json;
+use rmcp::model::{CallToolResponse, CallToolResult, ContentBlock};
 use serde::{Deserialize, Serialize};
 
 use crate::ANALYSIS_BATCH_HARD_CONCURRENCY_LIMIT;
@@ -95,6 +96,15 @@ pub(crate) fn analysis_cache_metadata_path(output: &Path) -> PathBuf {
     output.with_extension("cache.json")
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct ToolError(Box<CallToolResult>);
+
+impl IntoCallToolResult for ToolError {
+    fn into_call_tool_result(self) -> std::result::Result<CallToolResponse, rmcp::ErrorData> {
+        Ok((*self.0).into())
+    }
+}
+
 pub(crate) fn structured_error_data(
     code: &str,
     field: Option<&str>,
@@ -116,24 +126,36 @@ pub(crate) fn structured_error_data(
     data
 }
 
+pub(crate) fn tool_error_result(
+    code: &str,
+    field: Option<&str>,
+    message: &str,
+    next: &str,
+    retryable: bool,
+    extra: Option<Value>,
+) -> ToolError {
+    let data = structured_error_data(code, field, message, next, retryable, extra);
+    let details = serde_json::to_string_pretty(&data).unwrap_or_else(|_| data.to_string());
+    let effective_code = data
+        .get("code")
+        .and_then(Value::as_str)
+        .unwrap_or(code)
+        .to_string();
+    let mut result = CallToolResult::structured_error(data);
+    result.content = vec![ContentBlock::text(format!(
+        "{effective_code}: {message}\nNext: {next}\n\n{details}"
+    ))];
+    ToolError(Box::new(result))
+}
+
 pub(crate) fn invalid_input(
     field: &str,
     message: impl Into<String>,
     next: &str,
     extra: Option<Value>,
-) -> McpError {
+) -> ToolError {
     let message = message.into();
-    McpError::invalid_params(
-        message.clone(),
-        Some(structured_error_data(
-            "invalid_input",
-            Some(field),
-            &message,
-            next,
-            false,
-            extra,
-        )),
-    )
+    tool_error_result("invalid_input", Some(field), &message, next, false, extra)
 }
 
 pub(crate) fn internal_error_with_context(
@@ -141,17 +163,12 @@ pub(crate) fn internal_error_with_context(
     code: &str,
     field: Option<&str>,
     next: &str,
-) -> McpError {
+) -> ToolError {
     let message = format!("{error:#}");
-    McpError::internal_error(
-        message.clone(),
-        Some(structured_error_data(
-            code, field, &message, next, false, None,
-        )),
-    )
+    tool_error_result(code, field, &message, next, false, None)
 }
 
-pub(crate) fn err(error: anyhow::Error) -> McpError {
+pub(crate) fn err(error: anyhow::Error) -> ToolError {
     internal_error_with_context(
         error,
         "internal_error",
@@ -163,7 +180,7 @@ pub(crate) fn err(error: anyhow::Error) -> McpError {
 pub(crate) fn editlist_validation_error(
     field: &str,
     report: &hl_editlist::ValidationReport,
-) -> McpError {
+) -> ToolError {
     invalid_input(
         field,
         "EditList validation failed",
@@ -856,8 +873,8 @@ pub(crate) fn mutate_editlist_transaction(
     inputs: Value,
     settings: Value,
     allow_empty_video: bool,
-    mutate: impl FnOnce(&mut EditList) -> std::result::Result<Value, McpError>,
-) -> std::result::Result<Json<Value>, McpError> {
+    mutate: impl FnOnce(&mut EditList) -> std::result::Result<Value, ToolError>,
+) -> std::result::Result<Json<Value>, ToolError> {
     let mut edit = read_editlist(path).map_err(|error| {
         internal_error_with_context(
             error,
@@ -916,7 +933,7 @@ pub(crate) fn add_audio_track_tool(
     workspace: &Path,
     editlist_path: &Path,
     input: AddAudioTrackInput,
-) -> std::result::Result<Json<Value>, McpError> {
+) -> std::result::Result<Json<Value>, ToolError> {
     if input
         .volume
         .is_some_and(|volume| !(0.0..=4.0).contains(&volume))

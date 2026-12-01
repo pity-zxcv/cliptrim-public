@@ -10,14 +10,13 @@ use hl_editlist::{
     timeline_duration, validate_editlist,
 };
 use hl_render::render::{RenderOptions, render_editlist};
-use rmcp::ErrorData as McpError;
 use rmcp::handler::server::wrapper::Json;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::tool_support::{
-    editlist_validation_error, err, invalid_input, read_analysis_document, read_editlist,
-    segment_editlist, validation_json,
+    ToolError, editlist_validation_error, err, invalid_input, read_analysis_document,
+    read_editlist, segment_editlist, validation_json,
 };
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -163,7 +162,7 @@ pub(crate) fn preview_delivery_modes_response(
     editlist_path: &Path,
     output_dir: &Path,
     input: PreviewDeliveryModesInput,
-) -> std::result::Result<Json<Value>, McpError> {
+) -> std::result::Result<Json<Value>, ToolError> {
     let width = input.width.unwrap_or(270);
     let height = input.height.unwrap_or(480);
     let fps = input.fps.unwrap_or(15.0);

@@ -3,12 +3,11 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
-use rmcp::ErrorData as McpError;
 use rmcp::handler::server::wrapper::Json;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::tool_support::invalid_input;
+use crate::tool_support::{ToolError, invalid_input};
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -21,7 +20,7 @@ pub struct CopyArtifactsInput {
     pub overwrite: Option<bool>,
 }
 
-fn file_name(path: &Path) -> std::result::Result<String, McpError> {
+fn file_name(path: &Path) -> std::result::Result<String, ToolError> {
     path.file_name()
         .and_then(|name| name.to_str())
         .map(str::to_string)
@@ -40,7 +39,7 @@ fn copy_tree(
     destination: &Path,
     copied: &mut Vec<Value>,
     planned: &mut Vec<(PathBuf, PathBuf)>,
-) -> std::result::Result<(), McpError> {
+) -> std::result::Result<(), ToolError> {
     let metadata = std::fs::symlink_metadata(source).map_err(|error| {
         invalid_input(
             "sources",
@@ -118,7 +117,7 @@ pub(crate) fn copy_artifacts_response(
     input: CopyArtifactsInput,
     read_path: impl Fn(&str) -> Result<PathBuf>,
     artifact_write_path: impl Fn(&str) -> Result<PathBuf>,
-) -> std::result::Result<Json<Value>, McpError> {
+) -> std::result::Result<Json<Value>, ToolError> {
     if input.sources.is_empty() || input.sources.len() > 200 {
         return Err(invalid_input(
             "sources",

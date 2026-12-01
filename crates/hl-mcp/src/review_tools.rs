@@ -13,12 +13,12 @@ use hl_analysis::{
     count_label_candidates, default_cache_dir, record_kill_label, save_kill_review,
 };
 use hl_editlist::{AutoDraftAnalysis, AutoDraftEvent, EditList};
-use rmcp::ErrorData as McpError;
 use serde_json::{Value, json};
 
 use crate::tool_support::{
-    AddManualKillInput, SetKillReviewStatusInput, analysis_ref_for_editlist, err, invalid_input,
-    media_path_matches, read_analysis_document, review_for_analysis, structured_error_data,
+    AddManualKillInput, SetKillReviewStatusInput, ToolError, analysis_ref_for_editlist, err,
+    invalid_input, media_path_matches, read_analysis_document, review_for_analysis,
+    tool_error_result,
 };
 
 /// 学習用ラベルは fail-open。保存できなくても確認操作自体は成功させる。
@@ -102,7 +102,7 @@ pub(crate) fn get_kill_review_response(analysis_path: &Path) -> Result<Value> {
     }))
 }
 
-fn missing_shared_cache_error() -> McpError {
+fn missing_shared_cache_error() -> ToolError {
     invalid_input(
         "analysisPath",
         "shared analysis cache path was not found",
@@ -132,7 +132,7 @@ fn ascii_error(error: &anyhow::Error) -> String {
 pub(crate) fn save_kill_review_with_retry(
     cache_path: &Path,
     review: &hl_analysis::KillReviewStore,
-) -> std::result::Result<(), McpError> {
+) -> std::result::Result<(), ToolError> {
     static WRITE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     let _guard = WRITE_LOCK
         .get_or_init(|| Mutex::new(()))
@@ -148,10 +148,15 @@ pub(crate) fn save_kill_review_with_retry(
                     std::thread::sleep(Duration::from_millis((25 * attempt) as u64));
                     continue;
                 }
-                let data = structured_error_data(
+                return Err(tool_error_result(
                     "sidecar_write_failed",
                     Some("reviewMetaPath"),
-                    "The shared review sidecar could not be replaced.",
+                    &format!(
+                        "kill review sidecar write failed after {attempt} attempt(s){}",
+                        os_error
+                            .map(|code| format!("; Windows os error {code}"))
+                            .unwrap_or_default()
+                    ),
                     "Close other writers if this persists, then retry.",
                     os_error.is_some(),
                     Some(json!({
@@ -159,15 +164,6 @@ pub(crate) fn save_kill_review_with_retry(
                         "osError": os_error,
                         "detailAscii": ascii_error(&error),
                     })),
-                );
-                return Err(McpError::internal_error(
-                    format!(
-                        "kill review sidecar write failed after {attempt} attempt(s){}",
-                        os_error
-                            .map(|code| format!("; Windows os error {code}"))
-                            .unwrap_or_default()
-                    ),
-                    Some(data),
                 ));
             }
         }
@@ -195,7 +191,7 @@ fn mark_effective_time_as_own_kill(
 pub(crate) fn set_kill_review_status_response(
     analysis_path: &Path,
     input: SetKillReviewStatusInput,
-) -> std::result::Result<Value, McpError> {
+) -> std::result::Result<Value, ToolError> {
     let document = read_analysis_document(analysis_path).map_err(err)?;
     let (cache_path, mut review) = review_for_analysis(analysis_path, &document);
     let Some(cache_path) = cache_path else {
@@ -286,7 +282,7 @@ pub(crate) fn set_kill_review_status_response(
 pub(crate) fn add_manual_kill_response(
     analysis_path: &Path,
     input: AddManualKillInput,
-) -> std::result::Result<Value, McpError> {
+) -> std::result::Result<Value, ToolError> {
     if !input.time.is_finite() || input.time < 0.0 {
         return Err(invalid_input(
             "time",
@@ -329,7 +325,7 @@ pub(crate) fn add_manual_kill_response(
 pub(crate) fn add_manual_kills_response(
     analysis_path: &Path,
     input: crate::tool_support::AddManualKillsInput,
-) -> std::result::Result<Value, McpError> {
+) -> std::result::Result<Value, ToolError> {
     if input.times.is_empty() || input.times.len() > 500 {
         return Err(invalid_input(
             "times",
@@ -401,7 +397,7 @@ pub(crate) fn add_manual_kills_response(
 pub(crate) fn set_kill_review_statuses_response(
     analysis_path: &Path,
     input: crate::tool_support::SetKillReviewStatusesInput,
-) -> std::result::Result<Value, McpError> {
+) -> std::result::Result<Value, ToolError> {
     if input.updates.is_empty() || input.updates.len() > 500 {
         return Err(invalid_input(
             "updates",

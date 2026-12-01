@@ -232,3 +232,15 @@ draft 時点で `frost-velocity` / `clean-impact` / `cinematic-push` / `final-fl
 ### 構造
 
 `hl-mcp` 本体を `draft_tools` / `style_tools` / `validation_tools` / `artifact_tools` / `delivery_tools` / `draft_store` などへ分割し、`crates/hl-mcp/src/lib.rs` は約 2600 行から約 2090 行へ減らした。deslop の例外は増やしていない。
+
+### 追加修正: tool 実行失敗を MCP tool error として返す（2026-12-01）
+
+`Failed to connect to MCP server 'highlight'` に見えていた主因だった、tool 実行失敗の JSON-RPC `-32603` 化を直した。rmcp 3.12 では error 型が `IntoCallToolResult` を実装していれば `Err(...)` を JSON-RPC error ではなく `isError: true` の `CallToolResult` へ変換できるため、`tool_support.rs` に boxed `ToolError` と共通 `tool_error_result` を置き、全 tool の validation・ファイル・外部処理・spawn/panic 失敗をこの経路へ統一した。応答は短い人向けの 1 行目と `Next:` に続き、既存の構造化情報（`code` / `field` / `message` / `next` / `retryable`、panic では `logPath` などの追加情報）を pretty JSON でも返す。未知 tool 名など protocol として呼べないものだけが JSON-RPC error で、普通の実行失敗は connection failure に見せない。
+
+stdio 統合試験では、workspace 外 artifact（`outside_workspace`）、負 preroll（`event_before_preroll`）、server restart 後の不明 preview token（`preview_token_not_found`）、対応音声トラックのない `musicAnalysisPath`（`missing_audio_track`）について、top-level JSON-RPC `error` がなく `result.isError=true` であること、構造化 field と人向け text の両方があることを確認した。`mcp_stdio` は 4/4 pass。
+
+最終検証は `powershell -File tools/rust-check.ps1` をそのまま実行し、build / clippy `-D warnings` / fmt / deslop / workspace tests がすべて pass（exit 0）した。途中の 2 回は rustc の access violation と既存の synthetic video 並列 flake で失敗したが、変更とは無関係で、単独ではなく同一 rust-check の再実行で最終 pass した。ログは `%LOCALAPPDATA%\ClipTrim-dev-artifacts\hl-mcp-fix3\rustcheck-sixth.log`。
+
+配布確認では、実行中だった `%LOCALAPPDATA%\Programs\Highlight\hl-mcp.exe` の 3 process を停止し、`powershell -File tools/publish-highlight.ps1 -InstallDirectory $env:LOCALAPPDATA\Programs\Highlight` で release binary を入れ直した。install 済み `hl-mcp.exe` と shared target の release `hl-mcp.exe` は同じ SHA-256 `78D1177B56945FFBB09C99FA5B5F61C210F48E73E12337FAF1187DA7FB27AEF2` だった。ログは `%LOCALAPPDATA%\ClipTrim-dev-artifacts\hl-mcp-fix3\publish-highlight.log`。
+
+その後、新しい `devin -p` セッションから `highlight` の `draft_edit` を `{"write":true,"previewToken":"definitely-missing-token-for-hl-mcp-fix3"}` で 1 回だけ呼んだ。Devin には `Failed to connect to MCP server 'highlight'` ではなく、`MCP tool 'draft_edit' returned an error` として普通の tool error が表示され、本文に `preview_token_not_found`、`field=previewToken`、`message=previewToken was not found in this workspace`、`next=Generate a fresh draft_edit preview in this workspace, then adopt its new previewToken`、`retryable=false` が見えた。export は `%LOCALAPPDATA%\ClipTrim-dev-artifacts\hl-mcp-fix3\devin-mcp-verify-export.md`。
