@@ -1035,10 +1035,12 @@ pub fn build_auto_draft(
         for marker in &markers {
             for trim in &trim_deltas {
                 let mut start = base_start + trim;
-                start = start.clamp(
-                    (base_start - options.trim_slack_seconds).max(0.0),
-                    (base_start + options.trim_slack_seconds).min(hero.time - 0.25),
-                );
+                let trim_lower = (base_start - options.trim_slack_seconds).max(0.0);
+                let trim_upper = (base_start + options.trim_slack_seconds).min(hero.time - 0.25);
+                if trim_upper < trim_lower {
+                    continue;
+                }
+                start = start.clamp(trim_lower, trim_upper);
                 let end = base_end;
                 if end - start < 0.35 {
                     continue;

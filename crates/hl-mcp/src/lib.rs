@@ -9,13 +9,13 @@ use hl_analysis::{
     AnalysisDocument, AnalyzeOptions, KillLabelAction, KillReviewStatus, analyze_cached,
     analyze_media, audio_track_marker_beats, cache_file_path as shared_analysis_cache_file_path,
     cache_key as shared_analysis_cache_key, default_cache_dir as default_analysis_cache_dir,
-    extract_video_frames, is_kill_event, save_kill_review, write_contact_sheet, write_rgb_png,
+    extract_video_frames, is_kill_event, write_contact_sheet, write_rgb_png,
 };
 use hl_editlist::{
-    AudioPolicy, Codec, Delivery, DeliveryAspect, DeliveryMode, EditList, FrameSynthesis, Lut,
-    OutputSettings, Project, RationalRate, RationalTime, Source, SourceType, StyleTarget, Track,
-    TrackKind, align_clip_event_to_output_time, apply_style_to_editlist, build_auto_draft,
-    builtin_style_library, create_clip_for_event,
+    AudioPolicy, Codec, Delivery, DeliveryAspect, DeliveryMode, EditList, FrameSynthesis,
+    KillGrade, Lut, OutputSettings, Project, RationalRate, RationalTime, Source, SourceType,
+    StyleTarget, Track, TrackKind, align_clip_event_to_output_time, apply_style_to_editlist,
+    build_auto_draft, builtin_style_library, create_clip_for_event,
     import_beat_markers as import_beat_markers_shared, load_style_library, nearest_marker_time,
     rational_time, rebase_editlist_paths, resolve_editlist_path, resolve_style_paths,
     source_time_to_output, timeline_duration as shared_timeline_duration, validate_editlist,
@@ -32,14 +32,24 @@ const ANALYZER_CACHE_VERSION: u32 = 7;
 const ANALYSIS_BATCH_HARD_CONCURRENCY_LIMIT: usize = 4;
 const ANALYSIS_BATCH_MAX_ITEMS: usize = 32;
 
+mod artifact_tools;
+mod delivery_tools;
+mod draft_store;
+mod draft_tools;
 mod export_tools;
 mod media_tools;
 mod review_tools;
+mod style_tools;
 mod tool_support;
+mod validation_tools;
+use artifact_tools::*;
+use delivery_tools::*;
+use draft_store::{PreviewDraftLookup, load_preview_draft, persist_preview_draft};
 use export_tools::*;
 use media_tools::*;
 use review_tools::*;
 use tool_support::*;
+use validation_tools::*;
 
 #[derive(Clone)]
 pub struct HlMcpServer {
@@ -66,6 +76,10 @@ impl HlMcpServer {
             render_export_jobs: Arc::new(Mutex::new(HashMap::new())),
             drafts: Arc::new(Mutex::new(HashMap::new())),
         })
+    }
+
+    fn workspace_path(&self) -> &Path {
+        &self.workspace
     }
 
     fn read_path(&self, input: &str) -> Result<PathBuf> {
@@ -101,6 +115,23 @@ impl HlMcpServer {
         Ok(path)
     }
 
+    /// Resolve a path for generated artifacts (frames, analysis copies, preview
+    /// renders, exports). Unlike EditList mutation paths, artifacts may be
+    /// written outside the workspace when the caller explicitly chooses that
+    /// location; `copy_artifacts` is still the safer way to collect final
+    /// deliverables.
+    fn artifact_write_path(&self, input: &str) -> Result<PathBuf> {
+        if input.trim().is_empty() {
+            bail!("artifact output path must not be empty");
+        }
+        let path = PathBuf::from(input);
+        Ok(if path.is_absolute() {
+            path
+        } else {
+            self.workspace.join(path)
+        })
+    }
+
     fn default_analysis_output(&self, media: &Path) -> PathBuf {
         let key = short_hash(media.to_string_lossy().as_bytes());
         let stem = media
@@ -134,7 +165,7 @@ impl HlMcpServer {
         }
         let media = self.read_path(input_path)?;
         let output = match output_path {
-            Some(path) => self.write_path(path)?,
+            Some(path) => self.artifact_write_path(path)?,
             None => self.default_analysis_output(&media),
         };
         Ok(AnalysisWorkItem {
@@ -308,6 +339,94 @@ impl HlMcpServer {
     }
 }
 
+fn inferred_style_grade(
+    clip: &hl_editlist::Clip,
+    style: &hl_editlist::HighlightStyle,
+    anchor_source_time: f64,
+) -> (KillGrade, &'static str, Option<String>) {
+    let rel = anchor_source_time - clip.source_range.start.seconds();
+    let output_time = clip
+        .time_map
+        .invert(rel.clamp(0.0, clip.source_range.duration.seconds()));
+    let existing = clip
+        .effects
+        .iter()
+        .filter_map(|effect| match effect {
+            hl_editlist::Effect::Impact {
+                at,
+                punch,
+                shake,
+                flash,
+                intensity,
+                radial_blur,
+                chromatic_aberration,
+                ..
+            } => (at.seconds() - output_time).abs().le(&0.08).then_some((
+                at.seconds(),
+                *punch,
+                *shake,
+                *flash,
+                *intensity,
+                *radial_blur,
+                *chromatic_aberration,
+            )),
+        })
+        .min_by(|a, b| {
+            let da = (a.0 - output_time).abs();
+            let db = (b.0 - output_time).abs();
+            da.total_cmp(&db)
+        });
+    let Some((_, punch, shake, flash, intensity, radial_blur, chromatic_aberration)) = existing
+    else {
+        return (
+            KillGrade::Normal,
+            "default-no-existing-impact",
+            Some("grade was omitted and no existing impact was found at the anchor; normal grade was used".to_string()),
+        );
+    };
+    let grades = [
+        KillGrade::Normal,
+        KillGrade::Multi,
+        KillGrade::Clutch,
+        KillGrade::Final,
+    ];
+    let scored = grades.into_iter().map(|grade| {
+        let budget = style.effect_budget.grade(grade);
+        let expected = (
+            style.impact.punch * budget.punch,
+            style.impact.shake * budget.shake,
+            style.impact.flash * budget.flash,
+            style.impact.intensity * budget.intensity,
+            style.impact.radial_blur * budget.radial_blur,
+            style.impact.chromatic_aberration * budget.chromatic_aberration,
+        );
+        // Compare the values this style would write. Small manual edits can
+        // make an exact match impossible, but the nearest budget is still a
+        // better preservation heuristic than resetting re-application to normal.
+        let score = [
+            (expected.0 - punch).abs(),
+            (expected.1 - shake).abs(),
+            (expected.2 - flash).abs(),
+            (expected.3 - intensity).abs(),
+            (expected.4 - radial_blur).abs(),
+            (expected.5 - chromatic_aberration).abs(),
+        ]
+        .into_iter()
+        .sum::<f64>();
+        (grade, score)
+    });
+    let best = scored
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .unwrap_or((KillGrade::Normal, 0.0));
+    let warning = (best.1 > 0.12).then(|| {
+        format!(
+            "grade was omitted; inferred {} from the nearest existing impact, but the impact does not exactly match a style budget",
+            best.0.label()
+        )
+    });
+    (best.0, "preserved-from-existing-impact", warning)
+}
+
 #[tool_router(server_handler)]
 impl HlMcpServer {
     #[tool(
@@ -327,33 +446,45 @@ impl HlMcpServer {
         name = "analyze_media",
         description = "Analyze one media file through the shared cache; returned events include stable ids for this analysis JSON"
     )]
-    fn analyze_media_tool(
+    async fn analyze_media_tool(
         &self,
         Parameters(input): Parameters<AnalyzeMediaInput>,
     ) -> Result<Json<Value>, McpError> {
-        let item = self
-            .normalize_analysis_work_item(
-                &input.path,
-                input.output_path.as_deref(),
-                input.max_duration_seconds,
-                input.sample_fps,
-                input.sample_width,
-                input.source_type,
-                input.use_cache.unwrap_or(true),
-            )
-            .map_err(|error| {
-                internal_error_with_context(
-                    error,
-                    "invalid_input",
-                    Some("path"),
-                    "Check path/outputPath and numeric analysis options, then call analyze_media again",
+        let server = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let item = server
+                .normalize_analysis_work_item(
+                    &input.path,
+                    input.output_path.as_deref(),
+                    input.max_duration_seconds,
+                    input.sample_fps,
+                    input.sample_width,
+                    input.source_type,
+                    input.use_cache.unwrap_or(true),
                 )
-            })?;
-        let outcome = self.analyze_work_item(&item).map_err(err)?;
-        Ok(Json(analysis_outcome_json(
-            &outcome,
-            input.include_analysis.unwrap_or(false),
-        )))
+                .map_err(|error| {
+                    internal_error_with_context(
+                        error,
+                        "invalid_input",
+                        Some("path"),
+                        "Check path/outputPath and numeric analysis options, then call analyze_media again",
+                    )
+                })?;
+            let outcome = server.analyze_work_item(&item).map_err(err)?;
+            Ok(Json(analysis_outcome_json(
+                &outcome,
+                input.include_analysis.unwrap_or(false),
+            )))
+        })
+        .await
+        .map_err(|join| {
+            internal_error_with_context(
+                anyhow!("blocking analyze task failed to join: {join}"),
+                "analysis_task_join_failed",
+                Some("path"),
+                "Retry analyze_media; the MCP stdio reader remained responsive while the analysis ran",
+            )
+        })?
     }
 
     #[tool(
@@ -849,7 +980,7 @@ impl HlMcpServer {
         review.set_status(event.time, &event.kind, false, KillReviewStatus::Confirmed);
         let review_written = review_cache_path
             .as_ref()
-            .is_some_and(|cache_path| save_kill_review(cache_path, &review).is_ok());
+            .is_some_and(|cache_path| save_kill_review_with_retry(cache_path, &review).is_ok());
         let label_path = record_review_label_fail_open(
             &analysis,
             KillLabelAction::Confirmed,
@@ -1147,41 +1278,53 @@ impl HlMcpServer {
         name = "get_frames",
         description = "Extract low-resolution PNG frames at requested source times, optionally with a contact sheet"
     )]
-    fn get_frames(
+    async fn get_frames(
         &self,
         Parameters(input): Parameters<GetFramesInput>,
     ) -> Result<Json<Value>, McpError> {
-        let video = self.read_path(&input.video_path).map_err(err)?;
-        if input.times.is_empty() || input.times.len() > 200 {
-            return Err(invalid_input(
-                "times",
-                "times must contain 1..=200 entries",
-                "Pass between 1 and 200 finite source times",
-                None,
-            ));
-        }
-        let out_dir = self
-            .write_path(input.output_dir.as_deref().unwrap_or("frames"))
-            .map_err(err)?;
-        std::fs::create_dir_all(&out_dir).map_err(|e| err(e.into()))?;
-        let width = input.width.unwrap_or(320);
-        let frames = extract_video_frames(&video, &input.times, width).map_err(err)?;
-        let mut paths = Vec::new();
-        for (index, timed) in frames.iter().enumerate() {
-            let path = out_dir.join(format!("frame-{index:03}-{:.3}s.png", timed.time));
-            write_rgb_png(&timed.frame, &path).map_err(err)?;
-            paths.push(path.to_string_lossy().to_string());
-        }
-        let sheet_path = if input.contact_sheet.unwrap_or(true) {
-            let path = out_dir.join("contact-sheet.png");
-            write_contact_sheet(&frames, &path, 4).map_err(err)?;
-            Some(path.to_string_lossy().to_string())
-        } else {
-            None
-        };
-        Ok(Json(
-            json!({"videoPath": video.to_string_lossy(), "frames": paths, "contactSheet": sheet_path, "width": width}),
-        ))
+        let server = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let video = server.read_path(&input.video_path).map_err(err)?;
+            if input.times.is_empty() || input.times.len() > 200 {
+                return Err(invalid_input(
+                    "times",
+                    "times must contain 1..=200 entries",
+                    "Pass between 1 and 200 finite source times",
+                    None,
+                ));
+            }
+            let out_dir = server
+                .artifact_write_path(input.output_dir.as_deref().unwrap_or("frames"))
+                .map_err(err)?;
+            std::fs::create_dir_all(&out_dir).map_err(|e| err(e.into()))?;
+            let width = input.width.unwrap_or(320);
+            let frames = extract_video_frames(&video, &input.times, width).map_err(err)?;
+            let mut paths = Vec::new();
+            for (index, timed) in frames.iter().enumerate() {
+                let path = out_dir.join(format!("frame-{index:03}-{:.3}s.png", timed.time));
+                write_rgb_png(&timed.frame, &path).map_err(err)?;
+                paths.push(path.to_string_lossy().to_string());
+            }
+            let sheet_path = if input.contact_sheet.unwrap_or(true) {
+                let path = out_dir.join("contact-sheet.png");
+                write_contact_sheet(&frames, &path, 4).map_err(err)?;
+                Some(path.to_string_lossy().to_string())
+            } else {
+                None
+            };
+            Ok(Json(
+                json!({"videoPath": video.to_string_lossy(), "frames": paths, "contactSheet": sheet_path, "width": width}),
+            ))
+        })
+        .await
+        .map_err(|join| {
+            internal_error_with_context(
+                anyhow!("blocking frame-extraction task failed to join: {join}"),
+                "frame_task_join_failed",
+                Some("videoPath"),
+                "Retry get_frames; the MCP stdio reader remained responsive while frames were decoded",
+            )
+        })?
     }
 
     #[tool(
@@ -1443,6 +1586,8 @@ impl HlMcpServer {
         &self,
         Parameters(input): Parameters<ValidateEditlistInput>,
     ) -> Result<Json<Value>, McpError> {
+        let include_details = input.include_details.unwrap_or(false);
+        let requested_details_path = input.details_path.clone();
         let (edit, base_dir, path) = if let Some(path) = input.path {
             let path = self.read_path(&path).map_err(err)?;
             let edit = read_editlist(&path).map_err(err)?;
@@ -1470,10 +1615,33 @@ impl HlMcpServer {
             ));
         };
         let mut result = validation_details(&edit, &base_dir);
+        let edit_hash = hash_json(&edit).map_err(err)?;
+        let details_path = match requested_details_path.as_deref() {
+            Some(path) => self.artifact_write_path(path).map_err(err)?,
+            None => self
+                .workspace
+                .join("validation-details")
+                .join(format!("validation-{}.json", &edit_hash[..16])),
+        };
         result.as_object_mut().unwrap().insert(
             "path".into(),
             path.map(|p| Value::from(p.to_string_lossy().to_string()))
                 .unwrap_or(Value::Null),
+        );
+        atomic_json::write(&details_path, &result).map_err(|e| err(e.into()))?;
+        let object = result.as_object_mut().unwrap();
+        if !include_details {
+            object.remove("audioAlignment");
+            object.remove("beatEventAlignment");
+        }
+        object.insert(
+            "detailsPath".into(),
+            Value::from(details_path.to_string_lossy().to_string()),
+        );
+        object.insert("detailsIncluded".into(), Value::from(include_details));
+        object.insert(
+            "detailsNote".into(),
+            Value::from("Complete audioAlignment and beatEventAlignment rows are in detailsPath; pass includeDetails=true only for inline detail rows."),
         );
         Ok(Json(result))
     }
@@ -1527,7 +1695,7 @@ impl HlMcpServer {
 
     #[tool(
         name = "set_kill_review_status",
-        description = "Confirm, hold, reject, or time-correct a kill candidate in the shared GUI/MCP review sidecar; corrections are also accumulated as fail-open labels"
+        description = "Confirm, hold, reject, or time-correct a kill candidate in the shared GUI/MCP review sidecar. Pass markAsOwnKill=true when a human-approved killFeedLineCandidate should be treated as the player's own kill for draft_edit."
     )]
     fn set_kill_review_status(
         &self,
@@ -1568,293 +1736,70 @@ impl HlMcpServer {
     }
 
     #[tool(
+        name = "add_manual_kills",
+        description = "Atomically add several manual own-kill candidates in one shared-sidecar write; all times validate first and every added kill participates in draft_edit"
+    )]
+    fn add_manual_kills(
+        &self,
+        Parameters(input): Parameters<AddManualKillsInput>,
+    ) -> Result<Json<Value>, McpError> {
+        let analysis_path = self.read_path(&input.analysis_path).map_err(err)?;
+        Ok(Json(add_manual_kills_response(&analysis_path, input)?))
+    }
+
+    #[tool(
         name = "draft_edit",
         description = "Generate an explainable one-shot draft EditList from analyzed kills and beats. Typical workflow: analyze_media -> scaffold_editlist -> add_audio_track -> draft_edit(preview) -> render_proxy_segment -> draft_edit(write=true with only previewToken) -> align_clip_to_beat -> render_export"
     )]
-    fn draft_edit(
+    async fn draft_edit(
         &self,
         Parameters(input): Parameters<DraftEditInput>,
     ) -> Result<Json<Value>, McpError> {
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.draft_edit_inner(input)
-        }))
-        .unwrap_or_else(|panic| {
-            let message = panic
-                .downcast_ref::<String>()
-                .cloned()
-                .or_else(|| panic.downcast_ref::<&str>().map(|value| (*value).to_string()))
-                .unwrap_or_else(|| "unknown panic payload".to_string());
-            let log_path = self.workspace.join("logs").join("hl-mcp-errors.log");
-            if let Some(parent) = log_path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            let _ = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&log_path)
-                .map(|mut file| {
-                    use std::io::Write;
-                    writeln!(file, "draft_edit panic: {message}")
-                });
-            Err(McpError::internal_error(
-                format!("draft_edit internal panic: {message}"),
-                Some(structured_error_data(
-                    "internal_panic",
-                    None,
-                    &format!("draft_edit internal panic: {message}"),
-                    "Retry once; if it repeats, inspect the logPath and simplify the inputs. The MCP server process remains alive.",
-                    true,
-                    Some(json!({"logPath": log_path.to_string_lossy(), "processAlive": true})),
-                )),
-            ))
-        })
-    }
-
-    fn draft_edit_inner(&self, input: DraftEditInput) -> Result<Json<Value>, McpError> {
-        let wants_write = input.write.unwrap_or(false);
-        let stored = input
-            .preview_token
-            .as_ref()
-            .and_then(|token| self.drafts.lock().unwrap().get(token).cloned());
-        if wants_write
-            && let Some(stored) = &stored
-            && (input.editlist_path.is_empty() || input.analysis_paths.is_empty())
-        {
-            let editlist_path = stored.editlist_path.clone();
-            if !input.editlist_path.is_empty() {
-                let supplied = self.read_path(&input.editlist_path).map_err(err)?;
-                if supplied != editlist_path {
-                    return Err(invalid_input(
-                        "editlistPath",
-                        "previewToken belongs to a different EditList",
-                        "Omit editlistPath when adopting a retained preview, or pass the original path",
-                        Some(
-                            json!({"code": "preview_editlist_mismatch", "expectedEditlistPath": editlist_path.to_string_lossy()}),
-                        ),
-                    ));
+        let server = self.clone();
+        tokio::task::spawn_blocking(move || {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                server.draft_edit_inner(input)
+            }))
+            .unwrap_or_else(|panic| {
+                let message = panic
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .or_else(|| panic.downcast_ref::<&str>().map(|value| (*value).to_string()))
+                    .unwrap_or_else(|| "unknown panic payload".to_string());
+                let log_path = server.workspace_path().join("logs").join("hl-mcp-errors.log");
+                if let Some(parent) = log_path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
                 }
-            }
-            let current = read_editlist(&editlist_path).map_err(err)?;
-            let current_hash = hash_json(&current).map_err(err)?;
-            if current_hash != stored.base_hash {
-                return Err(invalid_input(
-                    "previewToken",
-                    "the base EditList changed after this preview was generated",
-                    "Generate a fresh draft_edit preview and adopt that new previewToken",
-                    Some(json!({"code": "preview_base_hash_mismatch", "retryable": false})),
-                ));
-            }
-            let (_, transaction_id, receipt) = self
-                .write_editlist_transaction(
-                    &editlist_path,
-                    &stored.plan.edit,
-                    "draft_edit",
-                    json!({"editlistPath": editlist_path.to_string_lossy(), "previewTokenOnly": input.editlist_path.is_empty()}),
-                    json!({"previewToken": input.preview_token, "clipCount": stored.plan.clips.len()}),
-                    validation_json(&stored.plan.validation),
-                )
-                .map_err(err)?;
-            return Ok(Json(json!({
-                "applied": true,
-                "written": true,
-                "transactionId": transaction_id,
-                "path": editlist_path.to_string_lossy(),
-                "editlistHash": stored.draft_hash.clone(),
-                "receiptPath": receipt.to_string_lossy(),
-                "previewToken": input.preview_token,
-                "draftWritten": false,
-                "draftPath": Value::Null,
-                "draft": stored.plan.clone(),
-                "next": "Draft adopted from the server-retained preview. Use validate_editlist or render_proxy_segment for verification, then render_export for final output."
-            })));
-        }
-        if input.editlist_path.is_empty() {
-            return Err(invalid_input(
-                "editlistPath",
-                "editlistPath is required for a fresh draft preview",
-                "Pass editlistPath and analysisPaths, or pass only write=true plus a previewToken returned by this server",
-                Some(json!({"code": "missing_editlist_path"})),
-            ));
-        }
-        let editlist_path = self.read_path(&input.editlist_path).map_err(err)?;
-        if !editlist_path.starts_with(&self.workspace) {
-            return Err(invalid_input(
-                "editlistPath",
-                "editlistPath must be inside the workspace",
-                "Save the EditList inside the MCP workspace before drafting it",
-                Some(json!({"code": "outside_workspace"})),
-            ));
-        }
-        if input.analysis_paths.is_empty() || input.analysis_paths.len() > ANALYSIS_BATCH_MAX_ITEMS
-        {
-            return Err(invalid_input(
-                "analysisPaths",
-                format!("analysisPaths must contain 1..={ANALYSIS_BATCH_MAX_ITEMS} entries"),
-                "Run analyze_media or analyze_media_batch for the video sources and pass their outputPath values",
+                let _ = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&log_path)
+                    .map(|mut file| {
+                        use std::io::Write;
+                        writeln!(file, "draft_edit panic: {message}")
+                    });
+                Err(McpError::internal_error(
+                    format!("draft_edit internal panic: {message}"),
+                    Some(structured_error_data(
+                        "internal_panic",
+                        None,
+                        &format!("draft_edit internal panic: {message}"),
+                        "Retry once; if it repeats, inspect the logPath and simplify the inputs. The MCP server process remains alive.",
+                        true,
+                        Some(json!({"logPath": log_path.to_string_lossy(), "processAlive": true})),
+                    )),
+                ))
+            })
+        })
+        .await
+        .map_err(|join| {
+            internal_error_with_context(
+                anyhow!("blocking draft-planning task failed to join: {join}"),
+                "draft_task_join_failed",
                 None,
-            ));
-        }
-        let edit = read_editlist(&editlist_path).map_err(err)?;
-        let editlist_base = editlist_path.parent().unwrap_or_else(|| Path::new("."));
-        let mut analyses = Vec::new();
-        for analysis_input in &input.analysis_paths {
-            let analysis_path = self.read_path(analysis_input).map_err(err)?;
-            let document = read_analysis_document(&analysis_path).map_err(err)?;
-            analyses.push(auto_draft_analysis(
-                &edit,
-                &editlist_path,
-                &analysis_path,
-                &document,
-            ));
-        }
-
-        let mut beat_markers = Vec::new();
-        if let Some(music_analysis_input) = &input.music_analysis_path {
-            let music_analysis_path = self.read_path(music_analysis_input).map_err(err)?;
-            let music = read_analysis_document(&music_analysis_path).map_err(err)?;
-            let Some(audio) = &music.audio else {
-                return Err(invalid_input(
-                    "musicAnalysisPath",
-                    "music analysis has no audio beat data",
-                    "Run analyze_media on the music/audio file itself and pass that outputPath",
-                    Some(json!({"code": "missing_audio_analysis"})),
-                ));
-            };
-            let music_media = PathBuf::from(&music.media.path);
-            let track = edit
-                .audio_tracks
-                .iter()
-                .find(|track| media_path_matches(editlist_base, &track.path, &music_media))
-                .or_else(|| edit.audio_tracks.first())
-                .ok_or_else(|| {
-                    invalid_input(
-                        "musicAnalysisPath",
-                        "the EditList has no audio track for the analyzed music bed",
-                        "Add the music bed with add_audio_track, run analyze_media on that audio file, then retry draft_edit with musicAnalysisPath",
-                        Some(json!({"code": "missing_audio_track", "missingAudioTrack": true})),
-                    )
-                })?;
-            beat_markers = audio_track_marker_beats(
-                track,
-                audio,
-                shared_timeline_duration(&edit).max(audio.duration_seconds),
-            );
-        }
-
-        let (library, style_base) = if let Some(path) = &input.style_path {
-            let path = self.read_path(path).map_err(err)?;
-            let base = path.parent().map(Path::to_path_buf);
-            (
-                load_style_library(&path).map_err(|e| err(anyhow::Error::from(e)))?,
-                base,
+                "Retry the tool; the MCP stdio reader remained responsive while the blocking task ran",
             )
-        } else {
-            (builtin_style_library(), None)
-        };
-        let mut library = library;
-        for style in &mut library.styles {
-            *style = resolve_style_paths(style, style_base.as_deref());
-        }
-        let options = input.options.clone().unwrap_or_default();
-        let plan = build_auto_draft(&edit, &analyses, &beat_markers, &library, &options).map_err(|error| {
-            invalid_input(
-                "analysisPaths",
-                error.to_string(),
-                "Confirm that the analyses contain usable own-kill events and that beat markers exist (pass musicAnalysisPath or import beats first)",
-                Some(json!({"code": "draft_planning_failed"})),
-            )
-        })?;
-        if !plan.validation.errors.is_empty() {
-            return Err(editlist_validation_error("editlistPath", &plan.validation));
-        }
-        let base_hash = hash_json(&edit).map_err(err)?;
-        let draft_hash = hash_json(&plan.edit).map_err(err)?;
-        let preview_token =
-            hash_json(&json!({"baseHash": base_hash, "draftHash": draft_hash})).map_err(err)?;
-        self.drafts.lock().unwrap().insert(
-            preview_token.clone(),
-            StoredDraft {
-                editlist_path: editlist_path.clone(),
-                base_hash: base_hash.clone(),
-                draft_hash: draft_hash.clone(),
-                plan: plan.clone(),
-            },
-        );
-        let mut draft_written = false;
-        let mut draft_path_json = Value::Null;
-        if let Some(path) = &input.draft_path {
-            let draft_path = self.write_path(path).map_err(err)?;
-            if draft_path == editlist_path {
-                return Err(invalid_input(
-                    "draftPath",
-                    "draftPath must be different from editlistPath",
-                    "Write the preview draft to a separate file, inspect/render it, then adopt it with write=true and previewToken",
-                    Some(json!({"code": "draft_path_is_editlist"})),
-                ));
-            }
-            let validation = validation_json(&plan.validation);
-            let (_, _, _) = self
-                .write_editlist_transaction(
-                    &draft_path,
-                    &plan.edit,
-                    "draft_edit_preview",
-                    json!({"editlistPath": input.editlist_path, "analysisPaths": input.analysis_paths}),
-                    json!({"previewToken": preview_token}),
-                    validation,
-                )
-                .map_err(err)?;
-            draft_written = true;
-            draft_path_json = json!(draft_path.to_string_lossy());
-        }
-
-        let mut applied = false;
-        let mut transaction_id = Value::Null;
-        let mut receipt_path = Value::Null;
-        if input.write.unwrap_or(false) {
-            let supplied = input.preview_token.as_deref().unwrap_or("");
-            if supplied != preview_token {
-                return Err(invalid_input(
-                    "previewToken",
-                    "previewToken does not match the draft generated from the current EditList",
-                    "Call draft_edit without write, inspect or render the returned draft, then pass its previewToken with write=true before changing the base EditList",
-                    Some(
-                        json!({"code": "preview_token_mismatch", "expectedPreviewToken": preview_token}),
-                    ),
-                ));
-            }
-            let (hash, id, receipt) = self
-                .write_editlist_transaction(
-                    &editlist_path,
-                    &plan.edit,
-                    "draft_edit",
-                    json!({"editlistPath": input.editlist_path, "analysisPaths": input.analysis_paths, "musicAnalysisPath": input.music_analysis_path}),
-                    json!({"previewToken": preview_token, "clipCount": plan.clips.len()}),
-                    validation_json(&plan.validation),
-                )
-                .map_err(err)?;
-            applied = true;
-            transaction_id = json!(id);
-            receipt_path = json!(receipt.to_string_lossy());
-            debug_assert_eq!(hash, draft_hash);
-        }
-
-        Ok(Json(json!({
-            "applied": applied,
-            "written": applied,
-            "transactionId": transaction_id,
-            "path": editlist_path.to_string_lossy(),
-            "editlistHash": if applied { json!(draft_hash) } else { Value::Null },
-            "receiptPath": receipt_path,
-            "previewToken": preview_token,
-            "draftWritten": draft_written,
-            "draftPath": draft_path_json,
-            "draft": plan,
-            "next": if applied {
-                "Draft adopted. Use validate_editlist or render_proxy_segment on editlistPath for final verification."
-            } else {
-                "Preview this draft (draftPath can be passed to render_proxy_segment), then call draft_edit again with write=true and this previewToken to adopt it."
-            }
-        })))
+        })?
     }
 
     #[tool(
@@ -1865,248 +1810,157 @@ impl HlMcpServer {
         &self,
         Parameters(input): Parameters<ApplyStyleInput>,
     ) -> Result<Json<Value>, McpError> {
-        let editlist_path = self.read_path(&input.editlist_path).map_err(err)?;
-        if !editlist_path.starts_with(&self.workspace) {
-            return Err(invalid_input(
-                "editlistPath",
-                "editlistPath must be inside the workspace",
-                "Save the EditList inside the MCP workspace before editing it",
-                Some(json!({"code": "outside_workspace"})),
-            ));
-        }
-        let mut edit = read_editlist(&editlist_path).map_err(err)?;
-        let (library, style_base) = if let Some(path) = &input.style_path {
-            let path = self.read_path(path).map_err(err)?;
-            let base = path.parent().map(Path::to_path_buf);
-            (
-                load_style_library(&path).map_err(|e| err(anyhow::Error::from(e)))?,
-                base,
-            )
-        } else {
-            (builtin_style_library(), None)
-        };
-        let style = library.style(&input.style_id).ok_or_else(|| {
-            invalid_input(
-                "styleId",
-                format!("unknown styleId '{}'", input.style_id),
-                "Call list_styles and choose one of the returned ids",
-                Some(json!({"code": "unknown_style_id"})),
-            )
-        })?;
-        let style = resolve_style_paths(style, style_base.as_deref());
-        let grade = input.grade.unwrap_or_default();
-        let target = if let Some(clip_id) = input.clip_id.clone() {
-            let clip = edit
-                .tracks
-                .first()
-                .and_then(|track| track.clips.iter().find(|clip| clip.id == clip_id))
-                .ok_or_else(|| {
-                    invalid_input(
-                        "clipId",
-                        format!("unknown clipId '{clip_id}'"),
-                        "Use a clip id returned by inspect_editlist or create_clip_from_kill_event",
-                        Some(json!({"code": "unknown_clip_id"})),
-                    )
-                })?;
-            let anchor = input.anchor_source_time.unwrap_or_else(|| {
-                clip.source_range.start.seconds() + clip.source_range.duration.seconds() * 0.5
-            });
-            StyleTarget::Clip {
-                clip_id,
-                anchor_source_time: anchor,
-                grade,
-            }
-        } else {
-            let source_id = input.source_id.clone().ok_or_else(|| {
-                invalid_input(
-                    "clipId",
-                    "clipId or sourceId/sourceTime is required",
-                    "Pass clipId for an existing clip, or sourceId plus sourceTime for a kill event",
-                    Some(json!({"code": "missing_style_target"})),
-                )
-            })?;
-            let source_time = input.source_time.ok_or_else(|| {
-                invalid_input(
-                    "clipId",
-                    "clipId or sourceId/sourceTime is required",
-                    "Pass clipId for an existing clip, or sourceId plus sourceTime for a kill event",
-                    Some(json!({"code": "missing_style_target"})),
-                )
-            })?;
-            StyleTarget::Kill {
-                source_id,
-                source_time,
-                pre_seconds: input.pre_seconds.unwrap_or(3.0),
-                post_seconds: input.post_seconds.unwrap_or(2.0),
-                grade,
-                create_if_missing: input.create_clip_if_missing.unwrap_or(true),
-            }
-        };
-        let application = apply_style_to_editlist(&mut edit, &style, target)
-            .map_err(|e| err(anyhow::Error::from(e)))?;
-        let validation = validate_editlist(&edit);
-        if !validation.errors.is_empty() {
-            return Ok(Json(
-                json!({"transactionId": Value::Null, "written": false, "validation": validation_json(&validation)}),
-            ));
-        }
-        let event_output_time = hl_editlist::clip_start_times(&edit)
-            .get(application.clip_index)
-            .copied()
-            .unwrap_or(0.0)
-            + application.event_output_time;
-        let mut application_json = serde_json::to_value(&application).map_err(|e| err(e.into()))?;
-        application_json["eventOutputTime"] = json!(event_output_time);
-        let hash = hash_json(&edit).map_err(err)?;
-        atomic_json::write(&editlist_path, &edit).map_err(|e| err(e.into()))?;
-        let readback: EditList = atomic_json::read(&editlist_path)
-            .map_err(|e| err(e.into()))?
-            .ok_or_else(|| {
-                internal_error_with_context(
-                    anyhow!("EditList readback missing"),
-                    "write_verification_failed",
-                    Some("path"),
-                    "Do not retry blindly; inspect the target file and workspace permissions",
-                )
-            })?;
-        let _ = readback;
-        let transaction_id = Uuid::new_v4().to_string();
-        let receipt = Self::write_receipt(
-            &editlist_path,
-            &transaction_id,
-            "apply_style",
-            json!({"editlistPath": input.editlist_path, "styleId": input.style_id, "clipId": input.clip_id, "sourceId": input.source_id, "sourceTime": input.source_time, "grade": grade}),
-            &hash,
-            json!({"stylePath": input.style_path, "preSeconds": input.pre_seconds, "postSeconds": input.post_seconds}),
-            validation_json(&validation),
-        ).map_err(err)?;
-        Ok(Json(json!({
-            "transactionId": transaction_id,
-            "written": true,
-            "path": editlist_path.to_string_lossy(),
-            "editlistHash": hash,
-            "application": application_json,
-            "validation": validation_json(&validation),
-            "receiptPath": receipt.to_string_lossy(),
-        })))
+        self.apply_style_inner(input)
     }
 
     #[tool(
         name = "render_proxy_segment",
         description = "Render one output-time segment at reduced resolution/fps for visual feedback"
     )]
-    fn render_proxy_segment(
+    async fn render_proxy_segment(
         &self,
         Parameters(input): Parameters<RenderProxySegmentInput>,
     ) -> Result<Json<Value>, McpError> {
-        let editlist_path = self.read_path(&input.editlist_path).map_err(err)?;
-        if !editlist_path.starts_with(&self.workspace) {
-            return Err(invalid_input(
-                "editlistPath",
-                "editlistPath must be inside the workspace because rendering writes receipts",
-                "Save the EditList inside the MCP workspace before rendering",
-                Some(json!({"code": "outside_workspace"})),
-            ));
-        }
-        let edit = read_editlist(&editlist_path).map_err(err)?;
-        let validation = validate_editlist(&edit);
-        if !validation.errors.is_empty() {
-            return Ok(Json(
-                json!({"transactionId": Value::Null, "rendered": false, "validation": validation_json(&validation)}),
-            ));
-        }
-        let transaction_id = Uuid::new_v4().to_string();
-        let width = input.width.unwrap_or(640);
-        let height = input.height.unwrap_or(360);
-        let fps = input.fps.unwrap_or(30.0);
-        if width == 0
-            || height == 0
-            || width % 2 != 0
-            || height % 2 != 0
-            || !(1.0..=120.0).contains(&fps)
-        {
-            return Err(invalid_input(
-                "width",
-                "width/height must be positive even values and fps must be 1..=120",
-                "Use the defaults (640x360 at 30fps) or even positive dimensions",
-                None,
-            ));
-        }
-        let timeline_duration = shared_timeline_duration(&edit);
-        let start = input.start.unwrap_or(0.0);
-        let mut end = input.end.unwrap_or(timeline_duration);
-        let clamped_end = end > timeline_duration;
-        if clamped_end {
-            end = timeline_duration;
-        }
-        if !start.is_finite()
-            || !end.is_finite()
-            || start < 0.0
-            || end <= start
-            || start >= timeline_duration
-        {
-            return Err(invalid_input(
-                if input.start.is_some() {
-                    "start"
-                } else {
-                    "end"
+        let server = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let editlist_path = server.read_path(&input.editlist_path).map_err(err)?;
+            if !editlist_path.starts_with(server.workspace_path()) {
+                return Err(invalid_input(
+                    "editlistPath",
+                    "editlistPath must be inside the workspace because rendering writes receipts",
+                    "Save the EditList inside the MCP workspace before rendering",
+                    Some(json!({"code": "outside_workspace"})),
+                ));
+            }
+            let edit = read_editlist(&editlist_path).map_err(err)?;
+            let validation = validate_editlist(&edit);
+            if !validation.errors.is_empty() {
+                return Ok(Json(
+                    json!({"transactionId": Value::Null, "rendered": false, "validation": validation_json(&validation)}),
+                ));
+            }
+            let transaction_id = Uuid::new_v4().to_string();
+            let width = input.width.unwrap_or(640);
+            let height = input.height.unwrap_or(360);
+            let fps = input.fps.unwrap_or(30.0);
+            if width == 0
+                || height == 0
+                || width % 2 != 0
+                || height % 2 != 0
+                || !(1.0..=120.0).contains(&fps)
+            {
+                return Err(invalid_input(
+                    "width",
+                    "width/height must be positive even values and fps must be 1..=120",
+                    "Use the defaults (640x360 at 30fps) or even positive dimensions",
+                    None,
+                ));
+            }
+            let timeline_duration = shared_timeline_duration(&edit);
+            let start = input.start.unwrap_or(0.0);
+            let mut end = input.end.unwrap_or(timeline_duration);
+            let clamped_end = end > timeline_duration;
+            if clamped_end {
+                end = timeline_duration;
+            }
+            if !start.is_finite()
+                || !end.is_finite()
+                || start < 0.0
+                || end <= start
+                || start >= timeline_duration
+            {
+                return Err(invalid_input(
+                    if input.start.is_some() {
+                        "start"
+                    } else {
+                        "end"
+                    },
+                    format!(
+                        "invalid output-time range {start}..{end} for timeline duration {timeline_duration:.3}s"
+                    ),
+                    "Omit start/end to render the whole timeline, or pass a range inside 0..timelineDurationSeconds",
+                    Some(
+                        json!({"code": "invalid_render_range", "timelineDurationSeconds": timeline_duration}),
+                    ),
+                ));
+            }
+            let requested_output = match &input.output_path {
+                Some(path) => server.artifact_write_path(path).map_err(err)?,
+                None => server.artifact_write_path("renders/proxy.mp4").map_err(err)?,
+            };
+            let (output, segment_path) = job_artifact_paths(&requested_output, &transaction_id);
+            if output.exists() || segment_path.exists() {
+                return Err(internal_error_with_context(
+                    anyhow!("job artifact collision; refusing to overwrite existing files"),
+                    "artifact_collision",
+                    Some("outputPath"),
+                    "Choose a different outputPath or remove the conflicting artifact outside the repo",
+                ));
+            }
+            if let Some(parent) = output.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| err(e.into()))?;
+            }
+            let mut segment = segment_editlist(&edit, start, end).map_err(err)?;
+            segment.project.output.bitrate = segment.project.output.bitrate.min(4_000_000);
+            let original_base = editlist_path.parent().unwrap_or_else(|| Path::new("."));
+            let segment_base = segment_path.parent().unwrap_or_else(|| Path::new("."));
+            rebase_editlist_paths(&mut segment, original_base, segment_base);
+            let proxy_fps = RationalRate::new((fps * 1000.0).round() as u32, 1000);
+            atomic_json::write(&segment_path, &segment).map_err(|e| err(e.into()))?;
+            let report = render_editlist(
+                &segment_path,
+                &output,
+                &RenderOptions {
+                    output_size_override: Some((width, height)),
+                    output_fps_override: Some(proxy_fps),
+                    ..RenderOptions::default()
                 },
-                format!(
-                    "invalid output-time range {start}..{end} for timeline duration {timeline_duration:.3}s"
-                ),
-                "Omit start/end to render the whole timeline, or pass a range inside 0..timelineDurationSeconds",
-                Some(
-                    json!({"code": "invalid_render_range", "timelineDurationSeconds": timeline_duration}),
-                ),
-            ));
-        }
-        let requested_output = match &input.output_path {
-            Some(path) => self.write_path(path).map_err(err)?,
-            None => self.write_path("renders/proxy.mp4").map_err(err)?,
-        };
-        let (output, segment_path) = job_artifact_paths(&requested_output, &transaction_id);
-        if output.exists() || segment_path.exists() {
-            return Err(internal_error_with_context(
-                anyhow!("job artifact collision; refusing to overwrite existing files"),
-                "artifact_collision",
-                Some("outputPath"),
-                "Choose a different outputPath or remove the conflicting artifact outside the repo",
-            ));
-        }
-        if let Some(parent) = output.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| err(e.into()))?;
-        }
-        let mut segment = segment_editlist(&edit, start, end).map_err(err)?;
-        segment.project.output.bitrate = segment.project.output.bitrate.min(4_000_000);
-        let original_base = editlist_path.parent().unwrap_or_else(|| Path::new("."));
-        let segment_base = segment_path.parent().unwrap_or_else(|| Path::new("."));
-        rebase_editlist_paths(&mut segment, original_base, segment_base);
-        let proxy_fps = RationalRate::new((fps * 1000.0).round() as u32, 1000);
-        atomic_json::write(&segment_path, &segment).map_err(|e| err(e.into()))?;
-        let report = render_editlist(
-            &segment_path,
-            &output,
-            &RenderOptions {
-                output_size_override: Some((width, height)),
-                output_fps_override: Some(proxy_fps),
-                ..RenderOptions::default()
-            },
-        )
-        .map_err(err)?;
-        let hash = hash_json(&edit).map_err(err)?;
-        let receipt = Self::write_receipt(
-            &editlist_path,
-            &transaction_id,
-            "render_proxy_segment",
-            json!({"editlistPath": input.editlist_path, "start": start, "end": end}),
-            &hash,
-            json!({"width": width, "height": height, "fps": fps, "requestedOutputPath": requested_output.to_string_lossy(), "outputPath": output.to_string_lossy(), "segmentEditlistPath": segment_path.to_string_lossy()}),
-            validation_json(&validation),
-        )
-        .map_err(err)?;
-        Ok(Json(
-            json!({"transactionId": transaction_id, "rendered": true, "start": start, "end": end, "wholeTimeline": input.start.is_none() && input.end.is_none(), "clampedEndToTimeline": clamped_end, "outputPath": output.to_string_lossy(), "segmentEditlistPath": segment_path.to_string_lossy(), "report": report, "receiptPath": receipt.to_string_lossy()}),
-        ))
+            )
+            .map_err(err)?;
+            let hash = hash_json(&edit).map_err(err)?;
+            let receipt = Self::write_receipt(
+                &editlist_path,
+                &transaction_id,
+                "render_proxy_segment",
+                json!({"editlistPath": input.editlist_path, "start": start, "end": end}),
+                &hash,
+                json!({"width": width, "height": height, "fps": fps, "requestedOutputPath": requested_output.to_string_lossy(), "outputPath": output.to_string_lossy(), "segmentEditlistPath": segment_path.to_string_lossy()}),
+                validation_json(&validation),
+            )
+            .map_err(err)?;
+            Ok(Json(
+                json!({"transactionId": transaction_id, "rendered": true, "start": start, "end": end, "wholeTimeline": input.start.is_none() && input.end.is_none(), "clampedEndToTimeline": clamped_end, "outputPath": output.to_string_lossy(), "segmentEditlistPath": segment_path.to_string_lossy(), "report": report, "receiptPath": receipt.to_string_lossy()}),
+            ))
+        })
+        .await
+        .map_err(|join| {
+            internal_error_with_context(
+                anyhow!("blocking proxy-render task failed to join: {join}"),
+                "proxy_render_task_join_failed",
+                None,
+                "Retry the tool; the MCP stdio reader remained responsive while the blocking task ran",
+            )
+        })?
+    }
+
+    #[tool(
+        name = "preview_delivery_modes",
+        description = "Render a short representative-kill segment in cropCenter and fitOverBlur, then return per-mode frames plus a side-by-side comparison PNG (left=cropCenter, right=fitOverBlur)"
+    )]
+    fn preview_delivery_modes(
+        &self,
+        Parameters(input): Parameters<PreviewDeliveryModesInput>,
+    ) -> Result<Json<Value>, McpError> {
+        let editlist_path = self.workspace_editlist_path(&input.editlist_path)?;
+        let output_dir = self
+            .artifact_write_path(
+                input
+                    .output_dir
+                    .as_deref()
+                    .unwrap_or("renders/delivery-preview"),
+            )
+            .map_err(err)?;
+        preview_delivery_modes_response(&editlist_path, &output_dir, input)
     }
 
     #[tool(
@@ -2117,9 +1971,12 @@ impl HlMcpServer {
         &self,
         Parameters(input): Parameters<RenderExportInput>,
     ) -> Result<Json<Value>, McpError> {
-        start_render_export(&self.render_export_jobs, input, |path| {
-            self.write_path(path)
-        })
+        start_render_export(
+            &self.render_export_jobs,
+            input,
+            |path| self.read_path(path),
+            |path| self.artifact_write_path(path),
+        )
         .await
     }
 
@@ -2146,6 +2003,21 @@ impl HlMcpServer {
     }
 
     #[tool(
+        name = "copy_artifacts",
+        description = "Copy generated files or artifact directories to a destination outside or inside the workspace; validates collisions before copying and never copies symlinks"
+    )]
+    fn copy_artifacts(
+        &self,
+        Parameters(input): Parameters<CopyArtifactsInput>,
+    ) -> Result<Json<Value>, McpError> {
+        copy_artifacts_response(
+            input,
+            |path| self.read_path(path),
+            |path| self.artifact_write_path(path),
+        )
+    }
+
+    #[tool(
         name = "synthesize_bgm",
         description = "Generate a copyright-safe procedural WAV music bed from only bpm, durationSeconds, and intensity; output is exact outputPath"
     )]
@@ -2153,7 +2025,7 @@ impl HlMcpServer {
         &self,
         Parameters(input): Parameters<SynthesizeBgmInput>,
     ) -> Result<Json<Value>, McpError> {
-        let path = self.write_path(&input.output_path).map_err(err)?;
+        let path = self.artifact_write_path(&input.output_path).map_err(err)?;
         synthesize_bgm_response(&path, &input)
     }
 
@@ -2161,19 +2033,31 @@ impl HlMcpServer {
         name = "inspect_rendered_media",
         description = "Inspect a rendered media file: streams, duration, audio mean/max volume, black frames, and frozen frames. Use exact paths returned by render_export"
     )]
-    fn inspect_rendered_media(
+    async fn inspect_rendered_media(
         &self,
         Parameters(input): Parameters<InspectRenderedMediaInput>,
     ) -> Result<Json<Value>, McpError> {
-        let path = self.read_path(&input.path).map_err(err)?;
-        inspect_rendered_media_response(&path, &input)
+        let server = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let path = server.read_path(&input.path).map_err(err)?;
+            inspect_rendered_media_response(&path, &input)
+        })
+        .await
+        .map_err(|join| {
+            internal_error_with_context(
+                anyhow!("blocking media-inspection task failed to join: {join}"),
+                "inspect_task_join_failed",
+                None,
+                "Retry the tool; the MCP stdio reader remained responsive while the blocking task ran",
+            )
+        })?
     }
 
     #[tool(
         name = "get_rendered_frames",
         description = "Extract PNG frames from a rendered proxy/output video for inspection"
     )]
-    fn get_rendered_frames(
+    async fn get_rendered_frames(
         &self,
         Parameters(input): Parameters<GetRenderedFramesInput>,
     ) -> Result<Json<Value>, McpError> {
@@ -2192,6 +2076,7 @@ impl HlMcpServer {
             width: input.width,
             contact_sheet: input.contact_sheet,
         }))
+        .await
     }
 }
 

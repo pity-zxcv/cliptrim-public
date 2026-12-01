@@ -11,7 +11,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
-use hl_editlist::{Delivery, DeliveryAspect, DeliveryMode, EditList, RationalRate};
+use hl_editlist::{
+    Delivery, DeliveryAspect, DeliveryMode, EditList, RationalRate, resolve_editlist_path,
+};
 use hl_render::render::{
     RenderCancelCallback, RenderOptions, RenderStage, render_typed_editlist_with_progress,
 };
@@ -30,7 +32,7 @@ use crate::tool_support::{
 pub struct RenderExportVariantInput {
     /// Stable variant name used in progress and default output file names.
     pub name: Option<String>,
-    /// Exact output file for this variant. Required to be inside the workspace.
+    /// Exact output file for this variant. Generated artifacts may be outside the workspace, but source media/EditLists are never overwritten.
     pub output_path: Option<String>,
     pub width: Option<u32>,
     pub height: Option<u32>,
@@ -314,21 +316,30 @@ fn validate_variant_inputs(input: &RenderExportInput) -> std::result::Result<(),
     Ok(())
 }
 
+fn normalized_compare_path(path: &Path) -> String {
+    let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let text = path.to_string_lossy().replace('\\', "/");
+    text.strip_prefix("//?/")
+        .unwrap_or(&text)
+        .trim_end_matches('/')
+        .to_ascii_lowercase()
+}
+
 fn variant_output_path(
-    workspace_write_path: &dyn Fn(&str) -> Result<PathBuf>,
+    artifact_write_path: &dyn Fn(&str) -> Result<PathBuf>,
     input_output: Option<&str>,
     variant_output: Option<&str>,
     multiple: bool,
     name: &str,
 ) -> Result<PathBuf> {
     if let Some(path) = variant_output {
-        return workspace_write_path(path);
+        return artifact_write_path(path);
     }
     let base = input_output.unwrap_or("renders/export.mp4");
     if !multiple {
-        return workspace_write_path(base);
+        return artifact_write_path(base);
     }
-    let base_path = workspace_write_path(base)?;
+    let base_path = artifact_write_path(base)?;
     let looks_like_file = base_path.extension().is_some();
     let (directory, stem, extension) = if looks_like_file {
         (
@@ -356,10 +367,11 @@ fn variant_output_path(
 pub(crate) async fn start_render_export(
     jobs: &RenderExportJobs,
     input: RenderExportInput,
-    write_path: impl Fn(&str) -> Result<PathBuf>,
+    read_path: impl Fn(&str) -> Result<PathBuf>,
+    artifact_write_path: impl Fn(&str) -> Result<PathBuf>,
 ) -> std::result::Result<Json<Value>, McpError> {
     validate_variant_inputs(&input)?;
-    let editlist_path = write_path(&input.editlist_path).map_err(|error| {
+    let editlist_path = read_path(&input.editlist_path).map_err(|error| {
         internal_error_with_context(
             error,
             "editlist_path_read_failed",
@@ -413,7 +425,7 @@ pub(crate) async fn start_render_export(
             ));
         }
         let output_path = variant_output_path(
-            &write_path,
+            &artifact_write_path,
             input.output_path.as_deref(),
             variant_input.output_path.as_deref(),
             multiple,
@@ -424,9 +436,44 @@ pub(crate) async fn start_render_export(
                 error,
                 "output_path_invalid",
                 Some("outputPath"),
-                "Choose an output path inside the MCP workspace",
+                "Choose a writable .mp4 artifact path; generated exports may be outside the workspace but must not overwrite inputs",
             )
         })?;
+        let output_key = normalized_compare_path(&output_path);
+        if output_key == normalized_compare_path(&editlist_path) {
+            return Err(invalid_input(
+                "outputPath",
+                "outputPath would overwrite the source EditList",
+                "Choose a separate .mp4 artifact path",
+                Some(json!({"code": "output_would_overwrite_input", "inputKind": "editlist"})),
+            ));
+        }
+        if output_path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_none_or(|extension| !extension.eq_ignore_ascii_case("mp4"))
+        {
+            return Err(invalid_input(
+                "outputPath",
+                "render_export outputPath must end in .mp4",
+                "Choose an .mp4 artifact path; render_export writes MP4 files",
+                Some(json!({"code": "invalid_output_extension"})),
+            ));
+        }
+        let editlist_base = editlist_path.parent().unwrap_or_else(|| Path::new("."));
+        if let Some(source) = edit.sources.iter().find(|source| {
+            normalized_compare_path(&resolve_editlist_path(editlist_base, &source.path))
+                == output_key
+        }) {
+            return Err(invalid_input(
+                "outputPath",
+                format!("outputPath would overwrite source media '{}'", source.path),
+                "Choose a separate .mp4 artifact path; source media is never overwritten",
+                Some(
+                    json!({"code": "output_would_overwrite_input", "inputKind": "sourceMedia", "sourceId": source.id}),
+                ),
+            ));
+        }
         if !output_paths.insert(output_path.clone()) {
             return Err(invalid_input(
                 "outputPath",

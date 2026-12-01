@@ -11,9 +11,8 @@ use hl_analysis::{
 };
 use hl_editlist::{
     AudioPolicy, AudioTrack, AutoDraftOptions, AutoDraftPlan, Codec, ColorSpace, EditList, Effect,
-    KillGrade, RationalTime, SourceType, effect_density,
-    output_clip_durations as shared_output_clip_durations, rational_time, relative_editlist_path,
-    resolve_editlist_path, validate_editlist,
+    KillGrade, RationalTime, SourceType, output_clip_durations as shared_output_clip_durations,
+    rational_time, relative_editlist_path, resolve_editlist_path, validate_editlist,
 };
 use rmcp::ErrorData as McpError;
 use rmcp::handler::server::wrapper::Json;
@@ -56,7 +55,8 @@ pub(crate) struct AnalysisWorkItem {
     pub(crate) use_cache: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct StoredDraft {
     pub(crate) editlist_path: PathBuf,
     pub(crate) base_hash: String,
@@ -1009,129 +1009,6 @@ pub(crate) fn add_audio_track_tool(
     )
 }
 
-pub(crate) fn validation_details(edit: &EditList, base_dir: &Path) -> Value {
-    let report = validate_editlist(edit);
-    let durations = output_clip_durations(edit);
-    let _total_duration: f64 = durations.iter().sum();
-    let density = effect_density(edit);
-    let mut alignment = Vec::new();
-    let mut beat_event_alignment = Vec::new();
-    if let Some(track) = edit.tracks.first() {
-        let clip_starts = hl_editlist::clip_start_times(edit);
-        for (clip_index, clip) in track.clips.iter().enumerate() {
-            let clip_output_duration = durations.get(clip_index).copied().unwrap_or(0.0);
-            let clip_start = clip_starts.get(clip_index).copied().unwrap_or(0.0);
-            if let Some(analysis_ref) = &clip.analysis_ref {
-                let path = base_dir.join(&analysis_ref.path);
-                if let Ok(text) = std::fs::read_to_string(&path)
-                    && let Ok(analysis) = serde_json::from_str::<AnalysisDocument>(&text)
-                {
-                    let video_events = analysis
-                        .events
-                        .iter()
-                        .filter(|event| {
-                            let kind = event.kind.to_ascii_lowercase();
-                            kind.contains("kill") || kind.contains("hit") || kind.contains("fire")
-                        })
-                        .collect::<Vec<_>>();
-                    for event in video_events {
-                        let source_offset = event.time - clip.source_range.start.seconds();
-                        if source_offset < 0.0
-                            || source_offset > clip.source_range.duration.seconds()
-                        {
-                            continue;
-                        }
-                        let local_output_time = clip.time_map.invert(source_offset);
-                        if local_output_time > clip_output_duration + 1e-6 {
-                            continue;
-                        }
-                        let output_time = clip_start + local_output_time;
-                        let nearest_marker = edit.markers.iter().min_by(|a, b| {
-                            (a.at.seconds() - output_time)
-                                .abs()
-                                .partial_cmp(&(b.at.seconds() - output_time).abs())
-                                .unwrap_or(std::cmp::Ordering::Equal)
-                        });
-                        let (marker, signed_delta_ms) = nearest_marker
-                            .map(|marker| {
-                                (
-                                    json!({
-                                        "id": marker.id,
-                                        "kind": marker.kind,
-                                        "at": marker.at.seconds(),
-                                    }),
-                                    (marker.at.seconds() - output_time) * 1000.0,
-                                )
-                            })
-                            .unwrap_or((Value::Null, f64::NAN));
-                        beat_event_alignment.push(json!({
-                            "clipId": clip.id,
-                            "eventType": event.kind,
-                            "eventConfidence": event.confidence,
-                            "eventSourceTime": event.time,
-                            "sourceOffsetSeconds": source_offset,
-                            "eventLocalOutputTime": local_output_time,
-                            "eventOutputTime": output_time,
-                            "timeMapped": true,
-                            "nearestMarker": marker,
-                            "markerMinusEventMs": if signed_delta_ms.is_finite() { Value::from(signed_delta_ms) } else { Value::Null },
-                            "absDeltaMs": if signed_delta_ms.is_finite() { Value::from(signed_delta_ms.abs()) } else { Value::Null },
-                            "markerMinusEventFrames": if signed_delta_ms.is_finite() { Value::from(signed_delta_ms / 1000.0 * edit.project.output.fps.fps()) } else { Value::Null },
-                        }));
-                    }
-                    for effect in &clip.effects {
-                        let Effect::Impact { at, .. } = effect;
-                        let output_time = clip_start + at.seconds();
-                        let nearest_event = analysis
-                            .events
-                            .iter()
-                            .filter(|event| {
-                                let kind = event.kind.to_ascii_lowercase();
-                                kind.contains("kill")
-                                    || kind.contains("hit")
-                                    || kind.contains("fire")
-                            })
-                            .filter_map(|event| {
-                                let source_offset = event.time - clip.source_range.start.seconds();
-                                if source_offset < 0.0
-                                    || source_offset > clip.source_range.duration.seconds()
-                                {
-                                    return None;
-                                }
-                                let event_output = clip_start + clip.time_map.invert(source_offset);
-                                Some((event_output - output_time).abs() * 1000.0)
-                            })
-                            .fold(f64::INFINITY, f64::min);
-                        let nearest_beat = (!edit.markers.is_empty()).then(|| {
-                            edit.markers
-                                .iter()
-                                .map(|marker| (marker.at.seconds() - output_time).abs() * 1000.0)
-                                .fold(f64::INFINITY, f64::min)
-                        });
-                        alignment.push(json!({
-                            "clipId": clip.id,
-                            "effectTime": output_time,
-                            "nearestEventDeltaMs": if nearest_event.is_finite() { Value::from(nearest_event) } else { Value::Null },
-                            "nearestBeatDeltaMs": nearest_beat.filter(|v| v.is_finite()).map(Value::from).unwrap_or(Value::Null),
-                        }));
-                    }
-                }
-            }
-        }
-    }
-    json!({
-        "validation": validation_json(&report),
-        "effectDensity": density,
-        "audioAlignment": alignment,
-        "beatEventAlignment": beat_event_alignment,
-        "beatEventAlignmentUnits": {
-            "deltaMs": "nearest marker output time minus timeMapped video-event output time using clip_start_times (transition overlaps subtracted), the same timeline algorithm as align_clip_to_beat; positive means the marker is later",
-            "deltaFrames": "deltaMs converted at project output fps",
-        },
-        "effectiveFpsWarnings": report.warnings.iter().filter(|w| w.message.contains("effective fps")).map(|w| json!({"path": w.path, "message": w.message})).collect::<Vec<_>>(),
-    })
-}
-
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct InspectEditlistInput {
@@ -1313,6 +1190,10 @@ pub struct SetLutInput {
 pub struct ValidateEditlistInput {
     pub path: Option<String>,
     pub editlist: Option<Value>,
+    /// Include complete audio/beat alignment rows inline. Default false; details are always written to detailsPath.
+    pub include_details: Option<bool>,
+    /// Optional generated details JSON destination. Relative paths resolve in the workspace; absolute artifact paths are allowed.
+    pub details_path: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -1364,6 +1245,9 @@ pub struct SetKillReviewStatusInput {
     pub status: Option<String>,
     /// 人が確認した補正時刻。候補そのものの同一性は time に残る。
     pub corrected_time: Option<f64>,
+    /// When true, also records this human-approved row as a trusted manual own-kill so draft_edit can use it.
+    #[serde(default)]
+    pub mark_as_own_kill: bool,
     #[serde(default)]
     pub confidence: f64,
 }
@@ -1380,6 +1264,9 @@ pub struct KillReviewStatusUpdateInput {
     /// Allowed statuses: unreviewed, confirmed, hold, rejected.
     pub status: Option<String>,
     pub corrected_time: Option<f64>,
+    /// When true, also records this human-approved row as a trusted manual own-kill so draft_edit can use it.
+    #[serde(default)]
+    pub mark_as_own_kill: bool,
     #[serde(default)]
     pub confidence: f64,
 }
@@ -1401,6 +1288,14 @@ pub struct AddManualKillInput {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
+pub struct AddManualKillsInput {
+    pub analysis_path: String,
+    /// Source times in seconds. All times are validated first, then written to the shared review sidecar in one atomic batch.
+    pub times: Vec<f64>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
 pub struct DraftEditInput {
     /// Required for a fresh preview. May be omitted when adopting a retained server draft with previewToken.
     #[serde(default)]
@@ -1417,6 +1312,8 @@ pub struct DraftEditInput {
     pub preview_token: Option<String>,
     pub style_path: Option<String>,
     pub options: Option<AutoDraftOptions>,
+    /// Include the complete draft plan inline. Default false; the full plan is persisted in previewRecordPath/detailsPath.
+    pub include_details: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]

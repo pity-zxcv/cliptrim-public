@@ -4,6 +4,8 @@
 //! size budget while GUI/MCP review behavior remains shared.
 
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 use anyhow::Result;
 use hl_analysis::{
@@ -16,7 +18,7 @@ use serde_json::{Value, json};
 
 use crate::tool_support::{
     AddManualKillInput, SetKillReviewStatusInput, analysis_ref_for_editlist, err, invalid_input,
-    media_path_matches, read_analysis_document, review_for_analysis,
+    media_path_matches, read_analysis_document, review_for_analysis, structured_error_data,
 };
 
 /// 学習用ラベルは fail-open。保存できなくても確認操作自体は成功させる。
@@ -109,6 +111,87 @@ fn missing_shared_cache_error() -> McpError {
     )
 }
 
+fn retryable_windows_write_error(error: &anyhow::Error) -> Option<i32> {
+    error
+        .chain()
+        .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
+        .filter_map(|io| io.raw_os_error())
+        .find(|code| matches!(code, 5 | 32))
+}
+
+fn ascii_error(error: &anyhow::Error) -> String {
+    format!("{error:#}")
+        .chars()
+        .map(|ch| if ch.is_ascii() { ch } else { '?' })
+        .collect()
+}
+
+/// Serialize review sidecar writes inside this process and retry the short
+/// Windows sharing/access races seen when the GUI or another MCP process has
+/// just opened the same cache directory.
+pub(crate) fn save_kill_review_with_retry(
+    cache_path: &Path,
+    review: &hl_analysis::KillReviewStore,
+) -> std::result::Result<(), McpError> {
+    static WRITE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    let _guard = WRITE_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    const ATTEMPTS: usize = 10;
+    for attempt in 1..=ATTEMPTS {
+        match save_kill_review(cache_path, review) {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                let os_error = retryable_windows_write_error(&error);
+                if os_error.is_some() && attempt < ATTEMPTS {
+                    std::thread::sleep(Duration::from_millis((25 * attempt) as u64));
+                    continue;
+                }
+                let data = structured_error_data(
+                    "sidecar_write_failed",
+                    Some("reviewMetaPath"),
+                    "The shared review sidecar could not be replaced.",
+                    "Close other writers if this persists, then retry.",
+                    os_error.is_some(),
+                    Some(json!({
+                        "attempts": attempt,
+                        "osError": os_error,
+                        "detailAscii": ascii_error(&error),
+                    })),
+                );
+                return Err(McpError::internal_error(
+                    format!(
+                        "kill review sidecar write failed after {attempt} attempt(s){}",
+                        os_error
+                            .map(|code| format!("; Windows os error {code}"))
+                            .unwrap_or_default()
+                    ),
+                    Some(data),
+                ));
+            }
+        }
+    }
+    unreachable!("retry loop always returns")
+}
+
+fn mark_effective_time_as_own_kill(
+    review: &mut hl_analysis::KillReviewStore,
+    time: f64,
+    kind: &str,
+    manual: bool,
+) -> f64 {
+    let effective_time = review.effective_time_for(time, kind, manual);
+    review.upsert_manual(effective_time);
+    review.set_status(
+        effective_time,
+        hl_analysis::MANUAL_KILL_KIND,
+        true,
+        KillReviewStatus::Confirmed,
+    );
+    effective_time
+}
+
 pub(crate) fn set_kill_review_status_response(
     analysis_path: &Path,
     input: SetKillReviewStatusInput,
@@ -132,12 +215,20 @@ pub(crate) fn set_kill_review_status_response(
             })
         })
         .transpose()?;
-    if status.is_none() && input.corrected_time.is_none() {
+    if status.is_none() && input.corrected_time.is_none() && !input.mark_as_own_kill {
         return Err(invalid_input(
             "status",
-            "status or correctedTime is required",
-            "Pass a review status, a corrected time, or both",
+            "status, correctedTime, or markAsOwnKill is required",
+            "Pass a review status, a corrected time, or markAsOwnKill=true",
             Some(json!({"code": "empty_review_update"})),
+        ));
+    }
+    if input.mark_as_own_kill && status == Some(KillReviewStatus::Rejected) {
+        return Err(invalid_input(
+            "markAsOwnKill",
+            "markAsOwnKill cannot be combined with status=rejected",
+            "Reject the row, or confirm it with markAsOwnKill=true",
+            Some(json!({"code": "conflicting_review_update"})),
         ));
     }
     if let Some(status) = status {
@@ -153,7 +244,10 @@ pub(crate) fn set_kill_review_status_response(
             Some(json!({"code": "invalid_corrected_time"})),
         ));
     }
-    save_kill_review(&cache_path, &review).map_err(err)?;
+    let marked_own_time = input.mark_as_own_kill.then(|| {
+        mark_effective_time_as_own_kill(&mut review, input.time, &input.kind, input.manual)
+    });
+    save_kill_review_with_retry(&cache_path, &review)?;
     let meta = review
         .meta_for(input.time, &input.kind, input.manual)
         .cloned();
@@ -182,6 +276,8 @@ pub(crate) fn set_kill_review_status_response(
         "sharedCachePath": cache_path.to_string_lossy(),
         "reviewMetaPath": hl_analysis::review_meta_path(&cache_path).to_string_lossy(),
         "candidate": meta,
+        "markAsOwnKill": input.mark_as_own_kill,
+        "ownKillCandidate": marked_own_time.and_then(|time| review.meta_for(time, hl_analysis::MANUAL_KILL_KIND, true).cloned()),
         "labelPath": label_path,
         "labelWrite": "fail-open",
     }))
@@ -205,7 +301,7 @@ pub(crate) fn add_manual_kill_response(
         return Err(missing_shared_cache_error());
     };
     let added = review.upsert_manual(input.time);
-    save_kill_review(&cache_path, &review).map_err(err)?;
+    save_kill_review_with_retry(&cache_path, &review)?;
     let label_path = if added {
         record_review_label_fail_open(
             &document,
@@ -226,6 +322,78 @@ pub(crate) fn add_manual_kill_response(
         "reviewMetaPath": hl_analysis::review_meta_path(&cache_path).to_string_lossy(),
         "candidate": review.meta_for(input.time, hl_analysis::MANUAL_KILL_KIND, true),
         "labelPath": label_path,
+        "labelWrite": "fail-open",
+    }))
+}
+
+pub(crate) fn add_manual_kills_response(
+    analysis_path: &Path,
+    input: crate::tool_support::AddManualKillsInput,
+) -> std::result::Result<Value, McpError> {
+    if input.times.is_empty() || input.times.len() > 500 {
+        return Err(invalid_input(
+            "times",
+            "times must contain 1..=500 entries",
+            "Pass one or more source times; split very large batches",
+            Some(
+                json!({"code": "invalid_manual_kill_batch_size", "atomic": true, "written": false}),
+            ),
+        ));
+    }
+    if let Some((index, _)) = input
+        .times
+        .iter()
+        .enumerate()
+        .find(|(_, time)| !time.is_finite() || **time < 0.0)
+    {
+        return Err(invalid_input(
+            &format!("times[{index}]"),
+            "time must be finite and non-negative",
+            "Pass source times in seconds; no review sidecar write was performed",
+            Some(json!({"code": "invalid_time", "atomic": true, "written": false})),
+        ));
+    }
+    let document = read_analysis_document(analysis_path).map_err(err)?;
+    let (cache_path, mut review) = review_for_analysis(analysis_path, &document);
+    let Some(cache_path) = cache_path else {
+        return Err(missing_shared_cache_error());
+    };
+    let mut added_times = Vec::new();
+    let mut existing_times = Vec::new();
+    for time in input.times {
+        if review.upsert_manual(time) {
+            added_times.push(time);
+        } else {
+            existing_times.push(time);
+        }
+    }
+    save_kill_review_with_retry(&cache_path, &review)?;
+    let mut label_paths = Vec::new();
+    for time in &added_times {
+        if let Some(path) = record_review_label_fail_open(
+            &document,
+            KillLabelAction::Manual,
+            *time,
+            Some(*time),
+            Some(hl_analysis::MANUAL_KILL_KIND.to_string()),
+            1.0,
+            true,
+        ) {
+            label_paths.push(json!({"time": time, "labelPath": path}));
+        }
+    }
+    Ok(json!({
+        "written": true,
+        "atomic": true,
+        "requestedCount": added_times.len() + existing_times.len(),
+        "addedCount": added_times.len(),
+        "existingCount": existing_times.len(),
+        "addedTimes": added_times,
+        "existingTimes": existing_times,
+        "sharedCachePath": cache_path.to_string_lossy(),
+        "reviewMetaPath": hl_analysis::review_meta_path(&cache_path).to_string_lossy(),
+        "candidates": review.manual_candidates().collect::<Vec<_>>(),
+        "labels": label_paths,
         "labelWrite": "fail-open",
     }))
 }
@@ -281,12 +449,22 @@ pub(crate) fn set_kill_review_statuses_response(
                 })
             })
             .transpose()?;
-        if status.is_none() && update.corrected_time.is_none() {
+        if status.is_none() && update.corrected_time.is_none() && !update.mark_as_own_kill {
             return Err(invalid_input(
                 &format!("updates[{index}].status"),
-                "status or correctedTime is required",
-                "Pass a review status, a corrected time, or both; no review sidecar write was performed",
+                "status, correctedTime, or markAsOwnKill is required",
+                "Pass a review status, a corrected time, or markAsOwnKill=true; no review sidecar write was performed",
                 Some(json!({"code": "empty_review_update", "atomic": true, "written": false})),
+            ));
+        }
+        if update.mark_as_own_kill && status == Some(KillReviewStatus::Rejected) {
+            return Err(invalid_input(
+                &format!("updates[{index}].markAsOwnKill"),
+                "markAsOwnKill cannot be combined with status=rejected",
+                "Reject the row, or confirm it with markAsOwnKill=true; no review sidecar write was performed",
+                Some(
+                    json!({"code": "conflicting_review_update", "atomic": true, "written": false}),
+                ),
             ));
         }
         parsed.push((update, status));
@@ -301,8 +479,11 @@ pub(crate) fn set_kill_review_statuses_response(
         if let Some(corrected) = update.corrected_time {
             let _ = review.correct_time(update.time, &update.kind, update.manual, corrected);
         }
+        if update.mark_as_own_kill {
+            mark_effective_time_as_own_kill(&mut review, update.time, &update.kind, update.manual);
+        }
     }
-    save_kill_review(&cache_path, &review).map_err(err)?;
+    save_kill_review_with_retry(&cache_path, &review)?;
     let mut results = Vec::new();
     for (update, status) in parsed {
         let meta = review
@@ -328,7 +509,16 @@ pub(crate) fn set_kill_review_statuses_response(
             update.confidence,
             update.manual,
         );
-        results.push(json!({"time": update.time, "kind": update.kind, "candidate": meta, "labelPath": label_path}));
+        let own_kill_candidate = update
+            .mark_as_own_kill
+            .then(|| {
+                let time = review.effective_time_for(update.time, &update.kind, update.manual);
+                review
+                    .meta_for(time, hl_analysis::MANUAL_KILL_KIND, true)
+                    .cloned()
+            })
+            .flatten();
+        results.push(json!({"time": update.time, "kind": update.kind, "candidate": meta, "markAsOwnKill": update.mark_as_own_kill, "ownKillCandidate": own_kill_candidate, "labelPath": label_path}));
     }
     Ok(json!({
         "written": true,

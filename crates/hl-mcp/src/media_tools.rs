@@ -238,25 +238,30 @@ pub(crate) fn inspect_media_file(path: &Path, sample_count: usize) -> Value {
     match VideoInput::open(path) {
         Ok(video) => {
             let frames = frame_stats_json(path, video.duration_seconds, sample_count);
+            let decoded_channels = volume.get("channels").and_then(Value::as_u64);
+            let decoded_rate = volume.get("sampleRate").and_then(Value::as_u64);
             json!({
                 "path": path.to_string_lossy(),
                 "durationSeconds": video.duration_seconds,
                 "streams": [
                     {"type": "video", "width": video.width, "height": video.height, "fps": video.fps, "frameCount": video.frame_count, "bitrateMbps": video.bitrate_mbps},
-                    {"type": "audio", "present": video.audio_track_count > 0, "trackCount": video.audio_track_count},
+                    {"type": "audio", "present": video.audio_track_count > 0, "trackCount": video.audio_track_count, "codecName": video.audio_codec_name(), "channels": video.audio_channels().map(|v| v as u64).or(decoded_channels), "sampleRate": video.audio_sample_rate().map(|v| v as u64).or(decoded_rate)},
                 ],
                 "video": {"width": video.width, "height": video.height, "fps": video.fps, "frameCount": video.frame_count, "bitrateMbps": video.bitrate_mbps, "gopMeanFrames": video.gop_mean_frames, "gopMaxFrames": video.gop_max_frames},
                 "audio": volume,
                 "frames": frames,
             })
         }
-        Err(video_error) => json!({
-            "path": path.to_string_lossy(),
-            "streams": [{"type": "audio", "present": true}],
-            "video": {"error": format!("{video_error:#}")},
-            "audio": volume,
-            "frames": {"sampleCount": 0, "hasBlackFrames": false, "appearsFrozen": false},
-        }),
+        Err(video_error) => {
+            let decoded = volume.get("error").is_none();
+            json!({
+                "path": path.to_string_lossy(),
+                "streams": [{"type": "audio", "present": decoded, "codecName": decoded.then_some("pcm_s16le"), "channels": volume.get("channels").cloned().unwrap_or(Value::Null), "sampleRate": volume.get("sampleRate").cloned().unwrap_or(Value::Null)}],
+                "video": {"error": format!("{video_error:#}")},
+                "audio": volume,
+                "frames": {"sampleCount": 0, "hasBlackFrames": false, "appearsFrozen": false},
+            })
+        }
     }
 }
 

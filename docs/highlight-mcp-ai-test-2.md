@@ -204,3 +204,31 @@ draft 時点で `frost-velocity` / `clean-impact` / `cinematic-push` / `final-fl
 修正版 MCP は、道具説明だけを頼りに **解析 → scaffold → BGM 合成 → budget 付き自動 draft → batch review → proxy → style/beat 調整 → production export → rendered inspection** まで通せる状態に近づいた。特に `synthesize_bgm`、`set_kill_review_statuses`、`render_export`、export variant、summary/list 系 API は、1 回目の改善要求に対して実際に効いていた。
 
 一方で、AI 利用者の体感を最も悪くしたのは、断続的な `Failed to connect`、process をまたげない previewToken、killfeed confirm と ownKill の semantic mismatch だった。次に優先するなら、(1) host/server error の診断可能性、(2) previewToken の永続化、(3) killfeed confirm から ownKill への明確な昇格、(4) `inspect_rendered_media` の音声 fallback、(5) 9:16 auto reframe の 5 点が効く。
+
+## 対応（2026-12-01）
+
+今回の修正では、高優先の 4 件を中心に 12 件へ対応した。
+
+1. **接続失敗の切り分けと耐性**: 実際の MCP initialize/stdio 接続は短時間で成功しており、AI から見えた `Failed to connect` の多くは tool error `-32603`（workspace 外書き込み、draft panic、不足入力、Windows エラー文字化け）が host 側で接続失敗のように表示されたものだった。hl-mcp 側は panic を構造化して server process を残し、`get_frames` / `draft_edit` / `render_proxy_segment` / `inspect_rendered_media` を blocking worker へ逃がして stdio reader を止めないようにした。直接 stdio の通し試験では initialize 後に `list_styles` を 50 連続呼び出し、失敗 0 だった。Devin host の誤表示そのものは hl-mcp だけでは消せないため、今後も `-32603` を connection failure と混同しない診断が必要である。
+2. **previewToken 永続化**: draft preview は `workspace/previews/drafts/<token>.json` へ schemaVersion/TTL 付きで保存する。server restart 後も token だけで adopt でき、不明・期限切れは `preview_token_not_found` を返す。stdio 統合試験と直接通し試験で server 再起動またぎ adopt を確認した。
+3. **confirmed killfeed / own-kill semantics**: `set_kill_review_status` / `set_kill_review_statuses` に `markAsOwnKill` を追加し、confirmed と同時に trusted manual own-kill へ昇格できるようにした。一括 `add_manual_kills` も追加した。draft の no-usable-kill error には ownKillCandidate・`markAsOwnKill`・`add_manual_kills` の 3 つの解決策を含める。
+4. **負 preroll**: `event.time < preSeconds` の採用候補を draft 前に弾き、`event_before_preroll`、event key/source/time/preSeconds/必要最小時刻を返す。panic や部分 draft は出さない。
+5. **sidecar 書き込み**: process-local lock と Windows sharing violation (os error 5/32) の retry/backoff を入れ、失敗は ASCII-safe な構造化 `sidecar_write_failed` にした。`add_manual_kills` は全件検証後に 1 回だけ atomic write する。
+6. **音声 inspect**: Media Foundation には `\?\` / `\?\UNC\` を外したパスを渡すようにした。MP4 sample entry から AAC codec/channel/sampleRate を読み、decode 失敗時でも stream metadata を返す。stdio 試験で export 済み MP4 の AAC/channels/sampleRate を確認した。
+7. **ownKill 自動検出**: 規則凍結のため変更していない。
+8. **apply_style grade**: grade 省略時は既存の effective grade を保持し、保持できない場合や推定時は warning/source を返す。省略再適用で `multi` が `normal` に戻らないことを stdio 試験で確認した。
+9. **workspace 外 artifact**: render output と generated output は validated artifact path として workspace 外 absolute path を許可し、`copy_artifacts` で file/directory を collision 検査付きでコピーできるようにした。symlink はコピーしない。直接通し試験では workspace 外への render export 成功を確認した。
+10. **validate の拍ずれ分類**: `validate_editlist` は inline では要約を返し、詳細 JSON を `detailsPath` へ書く。詳細では primary kill、style primary impact、secondary impact を区別する。
+11. **delivery mode preview**: `preview_delivery_modes` を追加し、代表時刻について cropCenter / fitOverBlur の短い MP4、代表 PNG、左右比較 PNG（left=cropCenter/right=fitOverBlur）を生成する。
+12. **大きな応答の要約**: `validate_editlist` / `draft_edit` は既定で詳細を inline に含めず、summary + detailsPath を返す。`includeDetails=true` で従来の詳細 JSON を得られる。
+
+### 検証
+
+- `powershell -File tools/rust-check.ps1`: build / clippy `-D warnings` / fmt / deslop / workspace tests を実行。最終ログは `%LOCALAPPDATA%\ClipTrim-dev-artifacts\hl-mcp-fix2\rustcheck-final.log`。
+- stdio 統合試験を拡張し、tools/list、要約応答、grade 保持、delivery preview、音声 stream metadata、workspace 外 export/copy、`markAsOwnKill`、`add_manual_kills`、負 preroll、token-only adopt、server restart 後 adopt、unknown token error を確認した。
+- 直接 stdio 通し試験（コピーした試験用 `hl-mcp-test.exe`）: analyze → manualKill → scaffold → audio track → draft preview → server restart → token-only adopt → workspace 外 render export → inspect → validate → `list_styles` 50 連続。結果は `%LOCALAPPDATA%\ClipTrim-dev-artifacts\hl-mcp-fix2\live\e2e-result.json` で `ok=true`、50 連続失敗 0。
+- 現行 Devin セッションの `highlight` 接続は起動済みの旧 binary（新 tool `add_manual_kills` / `copy_artifacts` / `preview_delivery_modes` を持たない 29 tool 版）に接続されたままで、CLI 内から安全に再接続できなかった。このため「Devin 自身の MCP 接続で新 binary を使う通し試験」は今回は直接 stdio の同一ワークフローで代替した。恒久利用時は `%LOCALAPPDATA%\Programs\Highlight\hl-mcp.exe` を通常の更新手順で置き換えて Devin セッションを再起動する必要がある。
+
+### 構造
+
+`hl-mcp` 本体を `draft_tools` / `style_tools` / `validation_tools` / `artifact_tools` / `delivery_tools` / `draft_store` などへ分割し、`crates/hl-mcp/src/lib.rs` は約 2600 行から約 2090 行へ減らした。deslop の例外は増やしていない。
