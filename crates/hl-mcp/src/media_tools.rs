@@ -156,6 +156,11 @@ fn volume_json(path: &Path) -> Value {
             } else {
                 sum / pcm.samples.len() as f64
             };
+            let loudness = hl_render::audio_mastering::measure_pcm16_loudness(
+                &pcm.samples,
+                pcm.sample_rate,
+                pcm.channels,
+            );
             json!({
                 "durationSeconds": pcm.duration_seconds(),
                 "sampleRate": pcm.sample_rate,
@@ -164,6 +169,12 @@ fn volume_json(path: &Path) -> Value {
                 "maxLinear": max,
                 "meanDbfs": dbfs(mean),
                 "maxDbfs": dbfs(max),
+                "integratedLoudnessLufs": loudness.integrated_loudness_lufs,
+                "loudnessRangeLu": loudness.loudness_range_lu,
+                "samplePeakDbfs": loudness.sample_peak_dbfs,
+                "truePeakDbtp": loudness.true_peak_dbtp,
+                "clippingSampleCount": loudness.clipping_sample_count,
+                "loudnessGuide": {"targetLufs": -14.0, "truePeakLimitDbtp": -1.0},
                 "silent": max < 0.0005,
             })
         }

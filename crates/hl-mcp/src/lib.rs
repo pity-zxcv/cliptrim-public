@@ -101,7 +101,11 @@ impl HlMcpServer {
             self.workspace.join(path)
         };
         if path.exists() && !path.canonicalize()?.starts_with(&self.workspace) {
-            bail!("write path is outside the workspace: {}", path.display());
+            bail!(
+                "write path is outside the workspace: {}. Workspace is {}. EditList writes accept a workspace-relative path such as edit.json or an absolute path inside the workspace",
+                path.display(),
+                self.workspace.display()
+            );
         }
         let mut ancestor = path.parent().ok_or_else(|| anyhow!("path has no parent"))?;
         while !ancestor.exists() {
@@ -110,7 +114,11 @@ impl HlMcpServer {
                 .ok_or_else(|| anyhow!("no existing parent for {}", path.display()))?;
         }
         if !ancestor.canonicalize()?.starts_with(&self.workspace) {
-            bail!("write path is outside the workspace: {}", path.display());
+            bail!(
+                "write path is outside the workspace: {}. Workspace is {}. Use a relative path resolved inside the workspace, or an absolute path below that workspace",
+                path.display(),
+                self.workspace.display()
+            );
         }
         Ok(path)
     }
@@ -716,6 +724,26 @@ impl HlMcpServer {
     }
 
     #[tool(
+        name = "get_workspace",
+        description = "Return the MCP workspace root and the exact path rules for reads, EditList writes, and generated artifact writes"
+    )]
+    fn get_workspace(&self) -> Result<Json<Value>, ToolError> {
+        Ok(Json(json!({
+            "workspacePath": self.workspace.to_string_lossy(),
+            "pathRules": {
+                "relativePaths": "resolved against workspacePath",
+                "readPaths": "absolute paths inside or outside the workspace are accepted for source media, analysis JSON, and rendered media reads",
+                "editlistWritePaths": "relative workspace paths or absolute paths inside workspacePath are accepted; absolute paths outside workspacePath are rejected",
+                "artifactWritePaths": "relative workspace paths or absolute paths inside or outside the workspace are accepted for generated frames, proxy renders, exports, and copied artifacts"
+            },
+            "examples": {
+                "editlistRelative": "edit.json",
+                "editlistAbsoluteInsideWorkspace": self.workspace.join("edit.json").to_string_lossy()
+            }
+        })))
+    }
+
+    #[tool(
         name = "scaffold_editlist",
         description = "Build an EditList scaffold from analyze_media output JSON files, filling source width/height/fps/duration/colorSpace/sourceType"
     )]
@@ -857,6 +885,7 @@ impl HlMcpServer {
         };
         let validation = validate_editlist(&edit);
         let mut response = json!({
+            "workspacePath": self.workspace.to_string_lossy(),
             "editlist": edit,
             "validation": validation_json(&validation),
             "warnings": warnings,
@@ -1293,22 +1322,29 @@ impl HlMcpServer {
                 .map_err(err)?;
             std::fs::create_dir_all(&out_dir).map_err(|e| err(e.into()))?;
             let width = input.width.unwrap_or(320);
-            let frames = extract_video_frames(&video, &input.times, width).map_err(err)?;
+            let extraction = extract_frames_with_keyframe_fallback(&video, &input.times, width)
+                .map_err(err)?;
+            let batch_id = Uuid::new_v4().simple().to_string()[..8].to_string();
+            let prefix = format!("frames-{batch_id}");
             let mut paths = Vec::new();
-            for (index, timed) in frames.iter().enumerate() {
-                let path = out_dir.join(format!("frame-{index:03}-{:.3}s.png", timed.time));
+            let mut frame_details = Vec::new();
+            for (index, timed) in extraction.frames.iter().enumerate() {
+                let path = out_dir.join(format!("{prefix}-frame-{index:03}-{:.3}s.png", timed.time));
                 write_rgb_png(&timed.frame, &path).map_err(err)?;
                 paths.push(path.to_string_lossy().to_string());
+                let mut detail = extraction.details[index].clone();
+                detail["path"] = json!(path.to_string_lossy());
+                frame_details.push(detail);
             }
-            let sheet_path = if input.contact_sheet.unwrap_or(true) {
-                let path = out_dir.join("contact-sheet.png");
-                write_contact_sheet(&frames, &path, 4).map_err(err)?;
+            let sheet_path = if input.contact_sheet.unwrap_or(true) && !extraction.frames.is_empty() {
+                let path = out_dir.join(format!("{prefix}-contact-sheet.png"));
+                write_contact_sheet(&extraction.frames, &path, 4).map_err(err)?;
                 Some(path.to_string_lossy().to_string())
             } else {
                 None
             };
             Ok(Json(
-                json!({"videoPath": video.to_string_lossy(), "frames": paths, "contactSheet": sheet_path, "width": width}),
+                json!({"videoPath": video.to_string_lossy(), "frames": paths, "frameDetails": frame_details, "missingTimes": extraction.missing_times, "batchId": batch_id, "contactSheet": sheet_path, "width": width}),
             ))
         })
         .await
@@ -2073,6 +2109,112 @@ impl HlMcpServer {
         }))
         .await
     }
+}
+
+struct FrameExtractionOutcome {
+    frames: Vec<hl_analysis::TimedRgbFrame>,
+    details: Vec<Value>,
+    missing_times: Vec<f64>,
+}
+
+fn extract_one_frame(
+    video: &Path,
+    time: f64,
+    width: u32,
+) -> std::result::Result<hl_analysis::TimedRgbFrame, anyhow::Error> {
+    let mut frames = extract_video_frames(video, &[time], width)?;
+    frames
+        .pop()
+        .ok_or_else(|| anyhow!("frame extraction returned no frame"))
+}
+
+/// MF decoding cannot start some H.264 outputs exactly on their non-zero IDR
+/// keyframes. Frame extraction is inspection-only, so when the batch decoder
+/// misses a presentation index, retry the timestamp independently and accept
+/// the nearest decodable frame within a few frames to either side. Response
+/// details record both requested and actual times instead of silently
+/// substituting.
+fn extract_frames_with_keyframe_fallback(
+    video: &Path,
+    times: &[f64],
+    width: u32,
+) -> Result<FrameExtractionOutcome> {
+    match extract_video_frames(video, times, width) {
+        Ok(frames) => {
+            let details = frames
+                .iter()
+                .map(|frame| {
+                    json!({
+                        "requestedTime": frame.time,
+                        "actualTime": frame.time,
+                        "presentationIndex": frame.frame_index,
+                        "fallback": false,
+                    })
+                })
+                .collect();
+            return Ok(FrameExtractionOutcome {
+                frames,
+                details,
+                missing_times: Vec::new(),
+            });
+        }
+        Err(error) if !format!("{error:#}").contains("missing presentation indices") => {
+            return Err(error);
+        }
+        _ => {}
+    }
+
+    let probe = VideoInput::open(video)?;
+    let max_index = probe.frame_count.saturating_sub(1);
+    let mut frames = Vec::new();
+    let mut details = Vec::new();
+    let mut missing = Vec::new();
+    for requested_time in times.iter().copied() {
+        let requested_index = ((requested_time * probe.fps) + 1e-7)
+            .round()
+            .clamp(0.0, max_index as f64) as usize;
+        let mut offsets = vec![0isize];
+        for distance in 1..=4isize {
+            offsets.push(distance);
+            offsets.push(-distance);
+        }
+        let mut decoded = None;
+        for offset in offsets {
+            let index = requested_index as isize + offset;
+            if index < 0 || index as usize > max_index {
+                continue;
+            }
+            let index = index as usize;
+            let candidate_time = index as f64 / probe.fps;
+            if let Ok(frame) = extract_one_frame(video, candidate_time, width) {
+                decoded = Some((frame, index, offset));
+                break;
+            }
+        }
+        if let Some((frame, index, offset)) = decoded {
+            details.push(json!({
+                "requestedTime": requested_time,
+                "actualTime": frame.time,
+                "requestedPresentationIndex": requested_index,
+                "presentationIndex": frame.frame_index,
+                "fallback": offset != 0 || index != requested_index,
+                "fallbackFrameOffset": offset,
+            }));
+            frames.push(frame);
+        } else {
+            missing.push(requested_time);
+        }
+    }
+    if frames.is_empty() {
+        bail!(
+            "no requested frames could be decoded, including nearest-frame fallback within +/-4 frames"
+        );
+    }
+    Ok(FrameExtractionOutcome {
+        frames,
+        details,
+        missing_times: missing,
+    })
 }
 
 pub async fn serve_stdio(workspace: impl AsRef<Path>) -> Result<()> {

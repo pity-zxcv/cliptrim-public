@@ -181,3 +181,59 @@
 3 回目の MCP は、道具説明とエラーだけを頼りに **解析 → batch review → scaffold → BGM 合成 → budget 付き draft → proxy 確認 → server 再起動またぎ token adopt → style/beat 調整 → delivery preview → 16:9/9:16 production export → rendered inspection → artifact copy** まで、大きな破綻なく通せた。
 
 特に、2 回目の最大課題だった previewToken の再起動喪失、killfeed confirm の semantics、manualKill の連続書き込み、音声 inspect は実際に改善を確認できた。tool 呼び出し回数も減り、AI 利用者としての操作はかなり滑らかになっている。残る優先課題は、(1) workspace root の提示と試験ごとの分離、(2) delivery preview の一時 variant 化、(3) rendered frame decode の fallback、(4) loudness/headroom 管理、(5) 9:16 auto reframe、(6) ownKill 判定精度である。
+
+## 対応（hl-mcp-fix4）
+
+「つまずきと改善案」の中・低 1〜7 と弱い点への対応。変更は `crates/hl-mcp` と音声のみ `crates/hl-render`（`hl-render/src/audio_mastering.rs` 新設）。hl-app には触れていないが、GUI 書き出しは同じ render pipeline を通るため同じ音声処理が効く。
+
+### 1. workspace の不透明さ → `get_workspace` 追加とエラー改善
+
+- 新 tool `get_workspace`（全 33 tool）が `workspacePath`・パス規則（相対パスは workspace 基準、read は内外の絶対パス可、EditList 書き込みは workspace 内のみ、生成 artifact は内外どちらも可）・具体例を返す
+- `scaffold_editlist` などの workspace 外書き込みエラーに workspace のパスと許可される書き方（相対または workspace 内絶対パス）を本文へ入れた。`scaffold_editlist` の応答にも `workspacePath` を含める
+- 統合試験: workspace 外絶対パスの scaffold が workspace 言及付きで失敗することを確認
+
+### 2. `preview_delivery_modes` の一時 variant 化
+
+- 水平 1920x1080 の authored EditList のままでも 9:16 比較が出せるようにした。segment 化した一時 variant の output を schema 上有効な 1080x1920（または 1920x1080）に合わせ、delivery aspect と矛盾しない状態で描く。authored EditList は不変で、応答に `temporaryVariant: true` / `authoredEditlistUnchanged: true` を出す
+- 統合試験: 水平 EditList で preview 実行 → authored ファイルのバイト一致（不変）を確認
+
+### 3. proxy の presentation index decode 欠損 → 再現と fallback
+
+- 再現: 3 回目の draft proxy（H.264 15fps、キーフレーム 30 間隔）で presentation index がちょうど非先頭 IDR キーフレーム（30/60/120/210/630…）のとき 0 枚 decode になることを確認した。±1 フレームは decode できる。MF デコーダがストリーム先頭以外の IDR 単独入力を drain しても出力しないのが直接因で、デコード器自体は `hl-analysis`/`hl-render` 側の共有実装のため、今回はスコープ内の hl-mcp 側で吸収した
+- 修正: batch 抽出が `missing presentation indices` で失敗したとき、各時刻を独立に retry し、±1〜±4 フレームの nearest decodable frame へ fallback する。応答の `frameDetails` に requestedTime/actualTime/presentationIndex/fallbackFrameOffset を記録し、沈黙の置き換えにはしない。decode 不能な時刻だけ `missingTimes` に列挙する部分成功も返す
+- 実アーティファクト検証: 失敗していた index 120/210/630（8/14/42 秒）がすべて +1 フレーム fallback で 3/3 枚出力され、contact sheet も生成された（`%LOCALAPPDATA%\ClipTrim-dev-artifacts\hl-mcp-fix4\repro-fixed`）
+
+### 4. manualKill の昇格元 lineage
+
+- `set_kill_review_status` / `set_kill_review_statuses` の応答に `promotionLineage`（promotedFrom: time/kind/manual）を追加。`markAsOwnKill` 時にどの行から昇格したかが即座に分かる
+- `get_kill_review` の manual 候補に、同一時刻（±80ms）の最も近い検出行を `promotedFrom` として付記する。sidecar モデル（hl-analysis）は変えられないため再構成ベースであり、`inferred: true` と注記を明示した
+- 統合試験: 昇格後の review で manualKill 0.82 秒に `promotedFrom.kind == ownKillCandidate` が付くことを確認
+
+### 5. 音声リミッター・ラウドネス（hl-render 音声書き出し）
+
+- `audio_mastering.rs` を新設: BS.1770 系 K-weighting（48kHz shelf + high-pass）の integrated LUFS 測定、4x cubic oversampling の true peak 推定、lookahead 5ms / release 50ms のリミッター
+- 最終 mix 段（i16 変換の直前）に適用: -14 LUFS 目標でゲイン調整（ブースト上限 +12dB）、-1 dBTP 天井でリミット。GUI・CLI・MCP はすべて同じ `RenderOptions` 既定で有効。`RenderOptions.audio_mastering.enabled = false`、または MCP `render_export` の `audioMastering: {"enabled": false}` で無効化でき、target/ceiling も変更できる
+- `inspect_rendered_media` の audio に `integratedLoudnessLufs` / `loudnessRangeLu` / `truePeakDbtp` / `samplePeakDbfs` / `clippingSampleCount` を追加
+- 実測試験: 実レンダリング AAC 出力の true peak が -1 dBTP 以下であることを stdio 統合試験で assert。unit 試験で 0.95 全開 mix が -1 dBTP 以下に下がること・disabled で無変更であることを確認
+- 注: true peak は cubic 4x 補間の推定であり、厳密な BS.1770 アップサンプリングフィルタではない。リミッター側に 0.25dB のマージンを持たせて AAC の intersample overshoot を吸収する設計
+
+### 6. validate の拍ずれ要約の短縮
+
+- `beatAlignmentSummary` の各 role から冗長な `worst` 行全体を取り除き、`count` と `maxAbsDeltaMs` だけにした。新たに `fixToleranceMs`（1.5 フレーム相当）・`needsFixCount`・`needsFix` を返す
+- `needsFix` には直すべきものだけ: primary kill が tolerance 超過、または style primary impact が「イベント上に乗っているのに拍から外れている」場合。副 impact は演出意図のリズムオフセットなので情報扱い（max のみ）で列挙しない。詳細行は従来どおり detailsPath に残る
+
+### 7. `get_frames` の一意な接頭辞
+
+- 呼び出しごとに `frames-{8hex}` の batch 接頭辞を全出力（各 frame・contact sheet）へ付け、応答に `batchId` を返す。同じ outputDir に何度出しても衝突しない
+- 統合試験: 同一 outputDir へ 2 回呼び出し、全パスが一意で両セットが共存することを確認
+
+### 9:16 auto reframe の設計案（実装は今回のスコープ外）
+
+- 入力: キル/ヒットイベント（analysisRef）・killfeed 行の画面上位置・HUD アンカー（クロスヘア中心・ヘルス/アビリティバー・キルフィード領域）
+- アプローチ: (1) replay POV のクロスヘア中心は固定なので、kill 発生時の照準位置ではなく「被弾/撃破対象が画面内で動く方向」を optical flow またはキルフィード行のタイミング列から推定し、1080 幅の切り出し窓の x を output 時間で補間する。(2) HUD 保護: Valorant 等の HUD 安全領域プリセットを sourceType ごとに持ち、窓が HUD 帯を切らないよう制約として課す。(3) EditList 表現: `delivery` に `reframe: {mode: "auto", keyframes: [{t, centerX, ease}]}` を追加し、レンダラは cropCenter の拡張として時間変動 crop を行う。MCP には `preview_delivery_modes` と同じ一時 variant で auto reframe 版の比較プレビューを返す tool を足し、AI が cropCenter/fitOverBlur/autoReframe の 3 択を実画像で選べるようにする
+- 段階: まず手動 keyframes（centerX の時間変化）を schema とレンダラに入れ、auto 推定は後段とするとリスクが小さい
+
+### 検証
+
+- `powershell -File tools/rust-check.ps1`（build 警告 0 / clippy -D warnings / fmt / deslop / workspace test）を完走
+- 生成物・再現証拠は `%LOCALAPPDATA%\ClipTrim-dev-artifacts\hl-mcp-fix4\` 以下

@@ -11,6 +11,7 @@ use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::core::Interface;
 
+use crate::audio_mastering::{AudioMasteringOptions, apply_mastering};
 use crate::mf::MediaFoundationLease;
 
 pub const AUDIO_SAMPLE_RATE: u32 = 48_000;
@@ -763,7 +764,13 @@ pub fn build_audio_timeline(
     music_audio: &HashMap<String, PcmAudio>,
     output_duration: f64,
 ) -> Result<AudioTimeline> {
-    build_audio_timeline_impl(edit, game_audio, music_audio, output_duration)
+    build_audio_timeline_impl(
+        edit,
+        game_audio,
+        music_audio,
+        output_duration,
+        AudioMasteringOptions::default(),
+    )
 }
 
 fn build_audio_timeline_impl<G: PcmSource, M: PcmSource>(
@@ -771,6 +778,7 @@ fn build_audio_timeline_impl<G: PcmSource, M: PcmSource>(
     game_audio: &HashMap<String, G>,
     music_audio: &HashMap<String, M>,
     output_duration: f64,
+    mastering: AudioMasteringOptions,
 ) -> Result<AudioTimeline> {
     if output_duration <= 0.0 || !output_duration.is_finite() {
         bail!("output duration must be positive to build audio");
@@ -877,6 +885,7 @@ fn build_audio_timeline_impl<G: PcmSource, M: PcmSource>(
         mix_sfx_event(event, output_duration, &mut mix);
     }
 
+    apply_mastering(&mut mix, mastering);
     let mut samples = vec![0i16; mix.len()];
     for (dst, value) in samples.iter_mut().zip(mix) {
         *dst = (value.clamp(-1.0, 1.0) * 32767.0).round() as i16;
@@ -1095,6 +1104,7 @@ pub(crate) fn prepare_audio(
     edit: &EditList,
     base_dir: &Path,
     output_duration: f64,
+    mastering: AudioMasteringOptions,
 ) -> Result<Option<AudioTimeline>> {
     if edit.project.audio_policy != AudioPolicy::Keep
         && edit.audio_tracks.is_empty()
@@ -1170,6 +1180,7 @@ pub(crate) fn prepare_audio(
         &game_audio,
         &music_audio,
         output_duration,
+        mastering,
     )?))
 }
 

@@ -115,14 +115,28 @@ fn render_mode_frame(spec: &ModeFrameSpec<'_>) -> Result<(PathBuf, PathBuf, Valu
     };
     let mut segment = segment_editlist(edit, start, end)?;
     segment.project.output.bitrate = segment.project.output.bitrate.min(2_000_000);
+    let vertical = height >= width;
     segment.delivery = Some(Delivery {
-        aspect: if height >= width {
+        aspect: if vertical {
             DeliveryAspect::Vertical9x16
         } else {
             DeliveryAspect::Wide16x9
         },
         mode,
     });
+    // The authored EditList may be horizontal 16:9, but delivery-aspect and
+    // output dimensions are validated together. This preview intentionally
+    // renders a temporary in-memory variant: its file on disk is a generated
+    // artifact, never the authored EditList. Give the variant schema-valid
+    // dimensions matching the requested comparison orientation; RenderOptions
+    // overrides then shrink the actual encode to the small proxy size.
+    if vertical {
+        segment.project.output.width = 1080;
+        segment.project.output.height = 1920;
+    } else {
+        segment.project.output.width = 1920;
+        segment.project.output.height = 1080;
+    }
     let original_base = editlist_path.parent().unwrap_or_else(|| Path::new("."));
     rebase_editlist_paths(&mut segment, original_base, output_dir);
     let segment_path = output_dir.join(format!("delivery-{mode_name}.editlist.json"));
@@ -149,6 +163,8 @@ fn render_mode_frame(spec: &ModeFrameSpec<'_>) -> Result<(PathBuf, PathBuf, Valu
         png_path.clone(),
         json!({
             "mode": mode,
+            "temporaryVariant": true,
+            "authoredEditlistUnchanged": true,
             "videoPath": mp4_path.to_string_lossy(),
             "framePath": png_path.to_string_lossy(),
             "frameTime": frame.time,

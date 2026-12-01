@@ -43,10 +43,27 @@ pub struct RenderExportVariantInput {
     pub delivery_mode: Option<DeliveryMode>,
 }
 
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioMasteringExportInput {
+    /// Set false to disable final loudness normalization/true-peak limiting
+    /// for this export. Default true.
+    pub enabled: Option<bool>,
+    /// Integrated loudness target. Default -14.0.
+    pub target_loudness_lufs: Option<f64>,
+    /// True-peak ceiling. Default -1.0.
+    pub true_peak_limit_dbtp: Option<f64>,
+    /// Cap for positive loudness correction. Default +12 dB.
+    pub max_gain_db: Option<f64>,
+}
+
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct RenderExportInput {
     pub editlist_path: String,
+    /// Final master-bus loudness/peak safety for every variant in this export.
+    /// Omit for defaults (-14 LUFS guide, -1 dBTP ceiling); enabled=false restores legacy clipping.
+    pub audio_mastering: Option<AudioMasteringExportInput>,
     /// Exact output file for one variant. With multiple variants this is a
     /// directory or base file path; per-variant outputPath values win.
     pub output_path: Option<String>,
@@ -92,6 +109,7 @@ pub(crate) struct RenderExportJobState {
 pub(crate) struct RenderExportJobControl {
     pub(crate) state: Mutex<RenderExportJobState>,
     pub(crate) cancel: AtomicBool,
+    pub(crate) audio_mastering: hl_render::audio_mastering::AudioMasteringOptions,
 }
 
 pub(crate) type RenderExportJobs = Arc<Mutex<HashMap<String, Arc<RenderExportJobControl>>>>;
@@ -247,6 +265,7 @@ fn render_one_variant(
     let mut options = RenderOptions {
         parallel_encode: false,
         cancel: Some(RenderCancelCallback(cancel)),
+        audio_mastering: job.audio_mastering,
         ..RenderOptions::default()
     };
     options.amf_queue_depth = options.amf_queue_depth.max(1);
@@ -391,6 +410,22 @@ pub(crate) async fn start_render_export(
         ));
     }
     let overwrite = input.overwrite.unwrap_or(false);
+    let mastering = {
+        let defaults = hl_render::audio_mastering::AudioMasteringOptions::default();
+        match &input.audio_mastering {
+            None => defaults,
+            Some(requested) => hl_render::audio_mastering::AudioMasteringOptions {
+                enabled: requested.enabled.unwrap_or(defaults.enabled),
+                target_loudness_lufs: requested
+                    .target_loudness_lufs
+                    .unwrap_or(defaults.target_loudness_lufs),
+                true_peak_limit_dbtp: requested
+                    .true_peak_limit_dbtp
+                    .unwrap_or(defaults.true_peak_limit_dbtp),
+                max_gain_db: requested.max_gain_db.unwrap_or(defaults.max_gain_db),
+            },
+        }
+    };
     let variant_inputs = input.variants.clone().unwrap_or_else(|| {
         vec![RenderExportVariantInput {
             name: Some("default".into()),
@@ -571,6 +606,7 @@ pub(crate) async fn start_render_export(
                 .collect(),
         }),
         cancel: AtomicBool::new(false),
+        audio_mastering: mastering,
     });
     jobs.lock().unwrap().insert(job_id.clone(), job.clone());
     let base_dir = editlist_path
