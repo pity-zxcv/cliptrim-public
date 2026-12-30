@@ -13,6 +13,7 @@ use hl_editlist::{
     AudioPolicy, AudioTrack, AutoDraftOptions, AutoDraftPlan, Codec, ColorSpace, EditList, Effect,
     KillGrade, RationalTime, SourceType, output_clip_durations as shared_output_clip_durations,
     rational_time, relative_editlist_path, resolve_editlist_path, validate_editlist,
+    validate_editlist_for_editing,
 };
 use rmcp::handler::server::tool::IntoCallToolResult;
 use rmcp::handler::server::wrapper::Json;
@@ -627,7 +628,7 @@ fn segment_source_range(
     }
 }
 
-pub(crate) fn segment_editlist(edit: &EditList, start: f64, end: f64) -> Result<EditList> {
+pub(crate) fn segment_editlist(edit: &EditList, start: f64, end: f64) -> Result<(EditList, f64)> {
     if !(start.is_finite() && end.is_finite() && start >= 0.0 && end > start) {
         bail!("invalid segment range");
     }
@@ -715,6 +716,8 @@ pub(crate) fn segment_editlist(edit: &EditList, start: f64, end: f64) -> Result<
     }
     out.tracks[0].clips = clips;
 
+    // 遷移の補正に必要な元の幾何をサイドカーとして集める（監査 hl#21）。
+    let mut transition_geometry = Vec::new();
     out.transitions = edit
         .transitions
         .iter()
@@ -741,39 +744,83 @@ pub(crate) fn segment_editlist(edit: &EditList, start: f64, end: f64) -> Result<
                 return None;
             }
             let after_segment = original_to_segment.get(&after_index)?;
-            let _before_segment = original_to_segment.get(&before_index)?;
+            let before_segment = original_to_segment.get(&before_index)?;
             let mut next = transition.clone();
             next.after_clip_id = out.tracks[0].clips[*after_segment].id.clone();
             next.duration = rational_seconds((mapped_end - mapped_start) as f64 / output_fps);
+            transition_geometry.push((
+                *after_segment,
+                *before_segment,
+                before_start,
+                overlap_end - overlap_start,
+                transition.duration.seconds(),
+            ));
             Some(next)
         })
         .collect();
 
+    // 区間の端で重なりが切り詰められた遷移は、区間の幾何で計算した重みが
+    // 0% から始まってしまう。元の位相を再現する affine 補正を付ける（監査 hl#21）。
+    // 補正は実際のレイアウト（元・区間）から求めるので、フレーム丸めのずれも吸収する。
+    let segment_layout = hl_editlist::timeline_frame_layout(&out);
+    for (transition, (after_seg, before_seg, younger_orig, overlap_orig, original_secs)) in
+        out.transitions.iter_mut().zip(transition_geometry)
+    {
+        let overlap_orig = overlap_orig.max(1) as f64;
+        let younger_seg_start = segment_layout
+            .clip_starts
+            .get(before_seg)
+            .copied()
+            .unwrap_or(0) as f64;
+        let overlap_seg = segment_layout
+            .overlap_frames
+            .get(after_seg)
+            .copied()
+            .unwrap_or(1)
+            .max(1) as f64;
+        let scale = overlap_seg / overlap_orig;
+        let offset =
+            (younger_seg_start + segment_start_frame as f64 - younger_orig as f64) / overlap_orig;
+        if (scale - 1.0).abs() > 1e-9 || offset.abs() > 1e-9 {
+            transition.segment_progress = Some(hl_editlist::TransitionSegmentProgress {
+                weight_scale: scale,
+                weight_offset: offset,
+                original_duration_seconds: original_secs,
+            });
+        }
+    }
+
+    // 音声床は元の出力時間軸のままコピーする（監査 hl#21）。フェードの経過と
+    // ダッキング区間は絶対時刻で評価されるため、ここでずらすとプロキシで
+    // 減音の位置がずれ、フェードが最初からかかり直す。描画側が
+    // output_time_offset_seconds 分だけ時刻を戻して評価する。
+    // セグメントと交差しないトラックだけ落とす。
+    let timeline_seconds = layout.total_frames as f64 / output_fps;
     out.audio_tracks = edit
         .audio_tracks
         .iter()
-        .filter_map(|track| {
-            let mut next = track.clone();
+        .filter(|track| {
             let track_start = track.start.seconds();
-            let track_end = track
-                .duration
-                .map(|duration| track_start + duration.seconds());
-            let overlap_start = track_start.max(segment_start_seconds);
-            if let Some(track_end) = track_end {
-                let overlap_end = track_end.min(segment_end_seconds);
-                if overlap_end <= overlap_start {
-                    return None;
-                }
-                next.duration = Some(rational_seconds(overlap_end - overlap_start));
-            } else if track_start >= segment_end_seconds {
-                return None;
+            if track_start >= segment_end_seconds {
+                return false;
             }
-            if overlap_start > track_start {
-                next.source_start =
-                    rational_seconds(track.source_start.seconds() + (overlap_start - track_start));
+            if let Some(duration) = track.duration
+                && track_start + duration.seconds() <= segment_start_seconds
+            {
+                return false;
             }
-            next.start = rational_seconds((overlap_start - segment_start_seconds).max(0.0));
-            Some(next)
+            true
+        })
+        .map(|track| {
+            let mut next = track.clone();
+            if next.duration.is_none() {
+                // 省略時は「ファイル終端または出力終端まで」。出力終端を元の
+                // タイムラインで確定させないと、区間の長さでフェードアウトが
+                // かかり直す（監査 hl#21）。
+                let remaining = (timeline_seconds - track.start.seconds()).max(0.001);
+                next.duration = Some(rational_seconds(remaining));
+            }
+            next
         })
         .collect();
 
@@ -801,7 +848,7 @@ pub(crate) fn segment_editlist(edit: &EditList, start: f64, end: f64) -> Result<
             })
         })
         .collect();
-    Ok(out)
+    Ok((out, segment_start_seconds))
 }
 
 pub(crate) fn write_editlist_transaction(
@@ -884,16 +931,15 @@ pub(crate) fn mutate_editlist_transaction(
         )
     })?;
     let extra = mutate(&mut edit)?;
-    let validation = validate_editlist(&edit);
-    let mut blocking = validation.clone();
-    if allow_empty_video {
-        blocking.errors.retain(|issue| {
-            !(issue.path == "tracks[0].clips"
-                && issue.message == "a video track must contain at least one clip")
-        });
-    }
-    if !blocking.errors.is_empty() {
-        return Err(editlist_validation_error("editlistPath", &blocking));
+    // 空の動画トラックを許すかは英語のエラー文字列ではなく検証モードで選ぶ
+    //（監査 hl#1。allow_empty_video は編集中の検証に対応する）。
+    let validation = if allow_empty_video {
+        validate_editlist_for_editing(&edit)
+    } else {
+        validate_editlist(&edit)
+    };
+    if !validation.errors.is_empty() {
+        return Err(editlist_validation_error("editlistPath", &validation));
     }
     let (hash, transaction_id, receipt) = write_editlist_transaction(
         path,
@@ -1322,6 +1368,8 @@ pub struct DraftEditInput {
     pub analysis_paths: Vec<String>,
     /// Optional analyzed music bed. Beats are converted exactly like import_beat_markers.
     pub music_analysis_path: Option<String>,
+    /// Target audioTrackId for the music bed when the same song is placed multiple times.
+    pub music_audio_track_id: Option<String>,
     /// Optional draft destination. The draft is written here for proxy rendering even before adoption.
     pub draft_path: Option<String>,
     /// Adopt the draft into editlistPath. Requires previewToken from a draft response.

@@ -38,8 +38,22 @@
         "$ref": "#/$defs/AudioTrack"
       }
     },
+    "transitions": {
+      "description": "Cut-crossing transitions keyed by the clip after which they start.\nA transition overlaps the end of that clip with the start of the next.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/TransitionEdge"
+      }
+    },
+    "sfxEvents": {
+      "description": "Lightweight synthesized one-shot sound effects on the output timeline.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/SfxEvent"
+      }
+    },
     "delivery": {
-      "description": "Reserved for vertical/horizontal delivery layouts. Phase 1 rejects it.",
+      "description": "Vertical/horizontal delivery layout. Absent means the legacy horizontal\nfull-frame output path.",
       "anyOf": [
         {
           "$ref": "#/$defs/Delivery"
@@ -122,6 +136,11 @@
           "$ref": "#/$defs/EncoderKind",
           "default": "hardware"
         },
+        "encoderQuality": {
+          "description": "Hardware H.264 finishing mode. `speed` keeps the Phase 0 AMF\ntranscoding/speed path; `quality` selects AMF quality/VBR settings.",
+          "$ref": "#/$defs/EncoderQuality",
+          "default": "speed"
+        },
         "bitDepth": {
           "description": "Encoded luma/chroma bit depth. Version-1 documents that predate this\nfield are 8-bit SDR BT.709 output.",
           "type": "integer",
@@ -177,6 +196,13 @@
       "enum": [
         "hardware",
         "software"
+      ]
+    },
+    "EncoderQuality": {
+      "type": "string",
+      "enum": [
+        "speed",
+        "quality"
       ]
     },
     "OutputTransfer": {
@@ -646,6 +672,18 @@
             "intensity": {
               "type": "number",
               "format": "double"
+            },
+            "radialBlur": {
+              "description": "Radial zoom-blur strength multiplier, evaluated in source pixels.",
+              "type": "number",
+              "format": "double",
+              "default": 0.0
+            },
+            "chromaticAberration": {
+              "description": "Chromatic-aberration (RGB split) strength multiplier.",
+              "type": "number",
+              "format": "double",
+              "default": 0.0
             }
           },
           "required": [
@@ -867,19 +905,191 @@
         "gain"
       ]
     },
+    "TransitionEdge": {
+      "description": "A transition starts at the end of `after_clip_id` and overlaps that clip\nwith the next clip in the single video track.",
+      "type": "object",
+      "properties": {
+        "afterClipId": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/TransitionKind"
+        },
+        "duration": {
+          "$ref": "#/$defs/RationalTime"
+        },
+        "segmentProgress": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TransitionSegmentProgress"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "punch": {
+          "type": "number",
+          "format": "double",
+          "default": 0.0
+        },
+        "shake": {
+          "type": "number",
+          "format": "double",
+          "default": 0.0
+        },
+        "shakeParams": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ShakeParams"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "flash": {
+          "type": "number",
+          "format": "double",
+          "default": 0.0
+        },
+        "intensity": {
+          "type": "number",
+          "format": "double",
+          "default": 1.0
+        },
+        "radialBlur": {
+          "type": "number",
+          "format": "double",
+          "default": 0.0
+        },
+        "chromaticAberration": {
+          "type": "number",
+          "format": "double",
+          "default": 0.0
+        }
+      },
+      "required": [
+        "afterClipId",
+        "kind",
+        "duration"
+      ]
+    },
+    "TransitionKind": {
+      "oneOf": [
+        {
+          "description": "Plain crossfade over the overlapping tail/head of adjacent clips.",
+          "type": "string",
+          "const": "crossfade"
+        },
+        {
+          "description": "Crossfade plus a cut-crossing adjustment impact (flash/zoom/shake and\noptional radial blur / chromatic aberration).",
+          "type": "string",
+          "const": "impact"
+        }
+      ]
+    },
+    "TransitionSegmentProgress": {
+      "description": "区間プロキシ用の進行補正（監査 hl#21）。区間の幾何で計算した重み w に\n`weight_scale * w + weight_offset` を適用すると、元のタイムラインでの\n位相（0..1）を再現できる。元の重なりが区間の端で切り詰められたときだけ付く。",
+      "type": "object",
+      "properties": {
+        "weightScale": {
+          "type": "number",
+          "format": "double"
+        },
+        "weightOffset": {
+          "type": "number",
+          "format": "double"
+        },
+        "originalDurationSeconds": {
+          "description": "元の遷移の長さ（秒）。シェイクの時間基準は区間で切り詰められた\nduration ではなくこちらを使う。",
+          "type": "number",
+          "format": "double"
+        }
+      },
+      "required": [
+        "weightScale",
+        "weightOffset",
+        "originalDurationSeconds"
+      ]
+    },
+    "SfxEvent": {
+      "description": "A deterministic synthesized one-shot at an output-timeline position.\nThe renderer generates these locally; no external copyrighted sample is used.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "at": {
+          "$ref": "#/$defs/RationalTime"
+        },
+        "kind": {
+          "$ref": "#/$defs/SfxKind"
+        },
+        "gain": {
+          "type": "number",
+          "format": "double",
+          "default": 0.8
+        },
+        "duration": {
+          "description": "Optional duration override. Defaults are chosen per synthesized kind.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RationalTime"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "at",
+        "kind"
+      ]
+    },
+    "SfxKind": {
+      "type": "string",
+      "enum": [
+        "bassDrop",
+        "whoosh"
+      ]
+    },
     "Delivery": {
       "type": "object",
       "properties": {
         "aspect": {
-          "type": "string"
+          "$ref": "#/$defs/DeliveryAspect"
         },
         "mode": {
-          "type": "string"
+          "$ref": "#/$defs/DeliveryMode"
         }
       },
       "required": [
         "aspect",
         "mode"
+      ]
+    },
+    "DeliveryAspect": {
+      "type": "string",
+      "enum": [
+        "16:9",
+        "9:16"
+      ]
+    },
+    "DeliveryMode": {
+      "oneOf": [
+        {
+          "description": "Scale to cover the delivery frame and crop around the source center.",
+          "type": "string",
+          "const": "cropCenter"
+        },
+        {
+          "description": "Fit the sharp source frame in the center over a blurred cover background.",
+          "type": "string",
+          "const": "fitOverBlur"
+        }
       ]
     },
     "SmartRender": {

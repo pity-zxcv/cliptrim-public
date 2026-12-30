@@ -1,6 +1,7 @@
 mod density;
 mod draft;
 mod effects;
+mod layout;
 mod model;
 mod operations;
 mod paths;
@@ -17,19 +18,23 @@ pub use draft::{
     AutoDraftError, AutoDraftEvent, AutoDraftOptions, AutoDraftPlan, build_auto_draft,
 };
 pub use effects::{TransformSample, evaluate_effect, evaluate_effects, evaluate_transition};
+pub use layout::{
+    TimelineFrameLayout, clip_output_duration, clip_start_times, timeline_duration,
+    timeline_frame_layout, transition_after_clip,
+};
 pub use model::{
     AnalysisRef, AudioPolicy, AudioTrack, Clip, Codec, ColorSpace, Delivery, DeliveryAspect,
     DeliveryMode, DuckingRegion, EditList, Effect, EncoderKind, EncoderQuality, FrameSynthesis,
     Interpolate, Lut, Marker, MarkerKind, OutputSettings, OutputTransfer, Project, PunchKind,
     SCHEMA_VERSION, SfxEvent, SfxKind, ShakeParams, SmartRender, Source, SourceType, TimeRange,
-    Track, TrackKind, TransitionEdge, TransitionKind,
+    Track, TrackKind, TransitionEdge, TransitionKind, TransitionSegmentProgress,
+    editlist_has_audio,
 };
 pub use operations::{
     BeatImportResult, EditOperationError, EventAlignmentResult, EventClipPlacement, MAX_SPEED,
-    MIN_SPEED, TIME_RATE, TimelineFrameLayout, align_clip_event_to_output_time,
-    clip_output_duration, clip_start_times, create_clip_for_event, import_beat_markers,
-    nearest_marker_time, output_clip_durations, rational_time, source_time_to_output,
-    timeline_duration, timeline_frame_layout, transition_after_clip,
+    MIN_SPEED, TIME_RATE, align_clip_event_to_output_time, create_clip_for_event,
+    import_beat_markers, nearest_marker_time, output_clip_durations, rational_time,
+    source_time_to_output,
 };
 pub use paths::{
     absolutize_editlist_paths, editlist_path_text, normalize_editlist_path_text,
@@ -48,7 +53,10 @@ pub use style::{
     validate_style_library,
 };
 pub use timemap::{Ease, SpeedKeyframe, TimeMap};
-pub use validate::{ValidationIssue, ValidationReport, validate_editlist};
+pub use validate::{
+    ValidationIssue, ValidationMode, ValidationReport, validate_editlist,
+    validate_editlist_for_editing, validate_editlist_with_mode,
+};
 pub use weights::{Weighting, window_frame_count, window_weights};
 
 /// JSON Schema for the current EditList version.

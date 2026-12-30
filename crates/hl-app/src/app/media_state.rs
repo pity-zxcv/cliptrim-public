@@ -56,11 +56,25 @@ impl HlAppView {
     }
 
     pub(in crate::app) fn push_bin_unique(&mut self, meta: SourceMeta) -> usize {
+        // 実体キーは登録・更新時にだけ stat し、描画では保持値を使う（監査 hl#10）。
+        let path_text = meta.path.to_string_lossy().into_owned();
+        self.remember_media_key(&path_text);
         if let Some(i) = self.bin.iter().position(|m| same_path(&m.path, &meta.path)) {
             return i;
         }
         self.bin.push(meta);
         self.bin.len() - 1
+    }
+
+    /// 描画用の実体キー。登録済みならキャッシュを返し、stat しない。
+    /// 未登録のパスだけ従来どおり計算する（描画経路では通常起きない）。
+    pub(in crate::app) fn cached_media_key(&self, path: &Path) -> String {
+        // 登録時と同じ正規化を通さないとトークンが食い違う。
+        let token = self.media_token(&path.to_string_lossy());
+        self.media_keys
+            .get(&token)
+            .cloned()
+            .unwrap_or_else(|| media_key_for_path(path))
     }
 
     pub(in crate::app) fn scan_folder(&mut self, dir: PathBuf) {
@@ -298,7 +312,12 @@ impl HlAppView {
     }
 
     pub(in crate::app) fn analysis_key_for_text(&self, path: &str) -> String {
-        media_key_for_text(&self.model.base_dir(), path)
+        // 登録・更新時に保持した実体キーを優先し、描画で stat しない（監査 hl#10）。
+        let token = self.media_token(path);
+        self.media_keys
+            .get(&token)
+            .cloned()
+            .unwrap_or_else(|| media_key_for_text(&self.model.base_dir(), path))
     }
 
     pub(in crate::app) fn analysis_entry_for_text(&self, path: &str) -> Option<&AnalysisEntry> {

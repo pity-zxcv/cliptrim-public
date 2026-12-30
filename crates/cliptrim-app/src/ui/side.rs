@@ -9,19 +9,6 @@ use super::{glass, paint};
 use crate::model::{RecStatus, Screen, fmt_bytes, fmt_time};
 use crate::theme;
 
-/// 行の id（ホバーの記録に &'static str が要る）。リプレイのフォルダーは数十〜数百本あるので、
-/// 番号ごとに 1 度だけ作って使い回す。
-fn row_id(i: usize) -> &'static str {
-    use std::sync::{Mutex, OnceLock};
-    static IDS: OnceLock<Mutex<Vec<&'static str>>> = OnceLock::new();
-    let mut ids = IDS.get_or_init(|| Mutex::new(Vec::new())).lock().unwrap();
-    while ids.len() <= i {
-        let n = ids.len();
-        ids.push(Box::leak(format!("rec-{n}").into_boxed_str()));
-    }
-    ids[i]
-}
-
 /// 見出しの高さ（pt 24 + 文字 16 + pb 8）。
 const GROUP_H: f32 = 48.0;
 /// 行の占有高さ（border を含む 58 + margin-top 2）。
@@ -59,8 +46,8 @@ impl AppView {
 
     fn rec_row(&mut self, i: usize, cx: &mut Context<Self>) -> AnyElement {
         let p = self.pal;
-        let r = &self.m.recs[i];
-        let id = row_id(i);
+        let r = &self.m.recording(i);
+        let id = super::fx::id_at("rec", i);
         let cur = self.m.cur == Some(i) && self.m.screen != Screen::Tidy;
         let k = self.fx.k(id);
         let bg = if cur {
@@ -69,12 +56,7 @@ impl AppView {
             theme::mix(theme::alpha(p.fill, 0.0), p.fill, k)
         };
         let done = r.status.is_saved();
-        let thumb = self
-            .ctl
-            .assets
-            .row_thumbs
-            .get(&r.path)
-            .and_then(|t| self.images.get(t));
+        let thumb = self.ctl.row_image(&r.path).and_then(|t| self.images.get(t));
         let ranges: Vec<(f32, f32)> = if r.status == RecStatus::Live || r.dur <= 0.0 {
             Vec::new()
         } else {
@@ -105,7 +87,11 @@ impl AppView {
             RecStatus::Live => div().text_color(p.red).child("録画中").into_any_element(),
             RecStatus::Failed => div()
                 .text_color(p.red)
-                .child("保存できませんでした")
+                .child(match &r.save_error {
+                    // 短い理由は行に残す（監査 ux#20）。
+                    Some(err) => format!("保存できませんでした・{err}"),
+                    None => "保存できませんでした".to_string(),
+                })
                 .into_any_element(),
             RecStatus::Skipped => h_flex()
                 .gap(px(4.))
@@ -355,6 +341,12 @@ impl AppView {
             })
             .collect();
         self.fx.retain_rows(|i| visible_rows.contains(&i));
+        // 退避済みの行の絵は、可視範囲に入ったときだけ取り直す（perf#10）。
+        // 未取得の行は backend 側で無視される（裏の巡回が拾う）。
+        for &i in &visible_rows {
+            let path = &self.m.recording(i).path;
+            self.ctl.request_row_thumb(path);
+        }
 
         let mut rows: Vec<AnyElement> = Vec::new();
         if before > 0.0 {
@@ -472,6 +464,13 @@ impl AppView {
                             .child(format!(
                                 "保存を確かめた {verified} 本を削除すると {} 空きます",
                                 fmt_bytes(freed)
+                            ))
+                            .child(div().text_color(p.label_3).child(
+                                match self.m.verification_failed_count() {
+                                    0 => String::new(),
+                                    1 => "照合できなかった録画が 1 本あります".to_string(),
+                                    n => format!("照合できなかった録画が {n} 本あります"),
+                                },
                             )),
                     )
                     .child(

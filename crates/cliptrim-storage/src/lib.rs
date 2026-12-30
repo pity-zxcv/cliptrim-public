@@ -18,23 +18,11 @@
 //! 読めない・壊れた記録は学習側では「無いもの」として扱い（fail-open）、
 //! 削除判定側では「記録不足」として拒否する（fail-closed）。
 
-pub mod atomic_json;
 pub mod cache;
 pub mod domain;
-pub mod dotnet_time;
-pub mod feature_store;
 pub mod inspector;
 pub mod journal;
-pub mod learning_domain;
-pub mod learning_metrics_store;
-pub mod learning_store;
-pub mod lease;
-pub mod log_async;
-pub mod log_rotate;
 pub mod model;
-pub mod model_store;
-pub mod paths;
-pub mod pathutil;
 pub mod receipts;
 pub mod removal;
 pub mod scanner;
@@ -42,6 +30,13 @@ pub mod session;
 pub mod settings;
 pub mod transaction;
 pub mod verified_removal;
-pub mod win32;
 
 pub use pathutil::guid_n;
+
+mod learning;
+pub use learning::{
+    feature_store, learning_domain, learning_metrics_store, learning_store, model_store,
+};
+
+mod io;
+pub use io::{atomic_json, dotnet_time, lease, log_async, log_rotate, paths, pathutil, win32};

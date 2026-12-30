@@ -1,0 +1,445 @@
+<!doctype html>
+<html lang="ja" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ClipTrim 新しい画面の案</title>
+<style>
+/* 決まりごと
+   - 黄色 = 残す。枠・残す長さ・保存ボタンだけに使う
+   - 赤 = 元に戻せない削除だけ
+   - 背景は再生中の映像のぼかし、面はすりガラス。真っ白・真っ黒の映像でも文字は 4.5:1 以上 */
+:root {
+  --bg: #0b0c0e; --panel: rgba(20,21,24,.66); --solid: #1d1f22; --raise: rgba(255,255,255,.09); --raise-2: rgba(255,255,255,.16); --line: rgba(255,255,255,.13);
+  --amb: blur(64px) saturate(1.3) brightness(.52); --amb-op: .8;
+  --text: #f5f6f7; --text-2: #cdd1d6;
+  --keep: #ffd60a; --keep-hover: #ffe14d; --on-keep: #17150a; --keep-text: #ffd60a;
+  --danger: #d93a3f; --danger-hover: #c22f34; --ok: #7fe3b2; --cut: rgba(12,13,15,.68);
+  --font: "Segoe UI Variable Text", "Segoe UI", "Yu Gothic UI", "Meiryo", system-ui, sans-serif;
+  color-scheme: dark;
+}
+[data-theme="light"] {
+  --bg: #eeeff1; --panel: rgba(255,255,255,.7); --solid: #ffffff; --raise: rgba(0,0,0,.06); --raise-2: rgba(0,0,0,.11); --line: rgba(0,0,0,.13);
+  --amb: blur(64px) saturate(1.2) brightness(1.1); --amb-op: .42;
+  --text: #101214; --text-2: #3d4247;
+  --keep: #ffcf00; --keep-hover: #f5c400; --on-keep: #17150a; --keep-text: #654900;
+  --danger: #c72f35; --danger-hover: #ad252b; --ok: #075c34; --cut: rgba(241,242,243,.72);
+  color-scheme: light;
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body { background: var(--bg); color: var(--text); font: 400 14px/20px var(--font); font-variant-numeric: tabular-nums; overflow: hidden; }
+button { font: inherit; color: inherit; border: 0; background: none; padding: 0; cursor: pointer; }
+button:focus-visible, .handle:focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }
+[hidden] { display: none !important; }
+svg { display: block; }
+
+.amb { position: fixed; inset: -12%; width: 124%; height: 124%; filter: var(--amb); opacity: var(--amb-op); z-index: -1; pointer-events: none; }
+.glass { background: var(--panel); backdrop-filter: blur(34px) saturate(1.3); box-shadow: inset 0 0 0 1px var(--line); }
+.app { height: 100%; min-width: 960px; display: grid; grid-template-rows: 48px minmax(0,1fr); }
+
+/* 上の帯 */
+.top { display: flex; align-items: center; gap: 16px; padding-left: 16px; }
+.tabs { display: flex; gap: 4px; }
+.tab { height: 32px; padding: 0 12px; border-radius: 8px; color: var(--text); display: flex; align-items: center; gap: 8px; }
+.tab:hover { background: var(--raise); color: var(--text); }
+.tab[aria-selected="true"] { background: var(--raise); color: var(--text); font-weight: 600; }
+.sp { flex: 1; }
+.icon { width: 36px; height: 32px; border-radius: 8px; display: grid; place-items: center; color: var(--text); }
+.icon:hover { background: var(--raise); color: var(--text); }
+.caps { display: flex; }
+.caps i { width: 46px; height: 48px; display: grid; place-items: center; }
+
+/* 決める画面 */
+.decide { display: grid; grid-template-columns: 236px minmax(0,1fr); min-height: 0; }
+.rail { display: flex; flex-direction: column; min-height: 0; margin: 0 4px 16px 16px; padding: 12px 6px; border-radius: 14px; }
+.rail h2 { margin: 0; padding: 4px 8px 12px; font: 600 14px/20px var(--font); }
+.queue { flex: 1; overflow-y: auto; display: grid; align-content: start; gap: 4px; scrollbar-width: thin; padding: 2px; }
+.item { display: grid; grid-template-columns: 88px 1fr; gap: 12px; align-items: center; text-align: left; padding: 8px; border-radius: 10px; width: 100%; }
+.item:hover { background: var(--raise); }
+.item[aria-current="true"] { background: var(--raise); }
+.thumb { width: 88px; height: 50px; border-radius: 6px; background-size: 1600% 100%; background-color: #000; position: relative; overflow: hidden; }
+.item b { display: block; font-weight: 600; }
+.item span { font-size: 12px; line-height: 16px; color: var(--text-2); display: block; }
+.queue h3 { margin: 12px 8px 4px; font: 400 12px/16px var(--font); color: var(--text-2); }
+.item .kept { color: var(--keep-text); }
+
+.stage { display: grid; grid-template-columns: minmax(0,1fr); grid-template-rows: minmax(0,1fr) auto; min-height: 0; padding: 0 16px 16px 8px; gap: 12px; }
+.screen { position: relative; min-height: 0; display: grid; place-items: center; container-type: size; }
+.frame { position: relative; width: min(100cqw, 177.78cqh); aspect-ratio: 16/9; background: #000; border-radius: 10px; overflow: hidden; }
+.frame video { width: 100%; height: 100%; display: block; }
+
+.dock { border-radius: 14px; padding: 16px 20px 20px; }
+.say { display: flex; align-items: center; gap: 24px; min-height: 36px; }
+.say p { margin: 0; font: 400 20px/32px var(--font); white-space: nowrap; }
+.say p strong { font-weight: 700; font-size: 26px; color: var(--keep-text); }
+.say small { font-size: 13px; color: var(--text-2); white-space: nowrap; }
+.lens { margin-left: auto; display: flex; align-items: center; gap: 4px; }
+.lens button { height: 32px; padding: 0 12px; border-radius: 8px; background: var(--raise); white-space: nowrap; }
+.lens button:hover { background: var(--raise-2); }
+.lens button[aria-pressed="true"] { box-shadow: inset 0 0 0 2px var(--text); font-weight: 600; }
+.lens .gap { width: 8px; }
+
+.tl { position: relative; height: 112px; margin: 8px 14px 0; touch-action: none; user-select: none; }
+.strip { position: absolute; left: 0; right: 0; top: 24px; height: 56px; border-radius: 6px; overflow: hidden; display: flex; cursor: pointer; }
+.strip i { flex: 1; background-size: 1600% 100%; }
+.shade { position: absolute; top: 24px; height: 56px; background: var(--cut); pointer-events: none; }
+.keep.off { opacity: .55; } .keep { box-shadow: 0 0 0 1px rgba(0,0,0,.7); position: absolute; top: 20px; height: 64px; border: 4px solid var(--keep); border-width: 4px 0; pointer-events: none; }
+.handle { position: absolute; top: -4px; bottom: -4px; width: 14px; background: var(--keep); cursor: ew-resize; pointer-events: auto; display: grid; place-items: center; }
+.handle::before { content: ""; position: absolute; inset: 0 -8px; }
+.handle::after { content: ""; width: 2px; height: 20px; border-radius: 1px; background: var(--on-keep); }
+.handle.l { right: 100%; border-radius: 8px 0 0 8px; }
+.handle.r { left: 100%; border-radius: 0 8px 8px 0; }
+.tag { position: absolute; top: -27px; font-weight: 500; font-size: 12px; line-height: 16px; white-space: nowrap; color: var(--text); }
+.tag.l { left: -14px; } .tag.r { right: -14px; }
+.wave { position: absolute; left: 0; right: 0; top: 88px; height: 24px; width: 100%; color: var(--text); pointer-events: none; }
+.head { position: absolute; top: 14px; height: 98px; width: 2px; margin-left: -1px; background: var(--text); pointer-events: none; box-shadow: 0 0 0 1px rgba(0,0,0,.35); }
+
+.act { display: flex; align-items: center; gap: 12px; margin-top: 12px; }
+.play { width: 48px; height: 48px; border-radius: 24px; background: var(--raise); display: grid; place-items: center; }
+.play:hover { background: var(--raise-2); }
+.clock { color: var(--text-2); white-space: nowrap; } .clock small { display: block; font-size: 13px; line-height: 18px; color: var(--text); min-height: 18px; }
+.vol { display: flex; align-items: center; gap: 4px; margin-left: 8px; } .vol input { width: 80px; accent-color: var(--text); }
+.clock b { color: var(--text); font-weight: 600; }
+.big { height: 48px; padding: 0 20px; border-radius: 10px; background: var(--raise); font: 600 15px/20px var(--font); display: flex; align-items: center; gap: 12px; white-space: nowrap; }
+.big:hover { background: var(--raise-2); }
+kbd { font: 400 12px/18px var(--font); padding: 0 6px; border-radius: 4px; border: 1px solid currentColor; opacity: .72; }
+.save { min-width: 208px; justify-content: center; }
+.save.ready { background: var(--keep); color: var(--on-keep); }
+.save.ready:hover { background: var(--keep-hover); }
+
+/* 空ける画面・終わり・初回 */
+.page { overflow-y: auto; min-height: 0; padding: 24px 32px 0; display: flex; flex-direction: column; }
+.sheet { border-radius: 14px; padding: 24px 24px 8px; } .wrap { width: 100%; max-width: 1008px; margin: 0 auto; }
+.page h1 { margin: 0 0 8px; font: 600 28px/36px var(--font); letter-spacing: -.01em; }
+.page .lead { margin: 0 0 24px; font-size: 15px; line-height: 24px; color: var(--text-2); text-wrap: pretty; }
+.rows { display: grid; }
+.row input { width: 18px; height: 18px; margin: 0; accent-color: var(--text); }
+.row { display: grid; grid-template-columns: 18px 108px minmax(0,1fr) 232px; gap: 20px; align-items: center; padding: 16px 0; border-top: 1px solid var(--line); }
+.row b { font-weight: 600; display: block; }
+.row span { color: var(--text-2); font-size: 13px; }
+.bar { position: relative; height: 40px; border-radius: 6px; overflow: hidden; display: flex; }
+.bar i { flex: 1; background-size: 1600% 100%; }
+.bar .shade { top: 0; height: 40px; }
+.bar .keepbar { position: absolute; top: 0; height: 40px; border: 3px solid var(--keep); border-radius: 4px; }
+.bar .loud { position: absolute; top: 0; width: 3px; height: 40px; background: var(--text); }
+.state { display: grid; gap: 8px; justify-items: end; text-align: right; }
+.state .ok { color: var(--ok); }
+.state div { display: flex; gap: 8px; }
+.sm { height: 32px; padding: 0 12px; border-radius: 8px; background: var(--raise); }
+.sm:hover { background: var(--raise-2); }
+.foot { position: sticky; bottom: 16px; margin-top: auto; padding-top: 16px; } .foot .glass { border-radius: 14px; padding: 12px 12px 12px 24px; }
+.foot .wrap { display: flex; align-items: center; gap: 16px; }
+.danger { background: var(--danger); color: #fff; }
+.danger:hover { background: var(--danger-hover); }
+.danger:disabled { background: var(--raise); color: var(--text-2); cursor: default; }
+.mid { display: grid; place-items: center; min-height: 0; padding: 32px; }
+.mid > div { width: 100%; max-width: 560px; border-radius: 14px; padding: 32px; }
+.mid h1 { margin: 0 0 12px; font: 600 28px/36px var(--font); }
+.mid p { margin: 0 0 24px; font-size: 15px; line-height: 24px; color: var(--text-2); }
+.mid .btns { display: flex; gap: 12px; }
+.main { background: var(--text); color: var(--solid); }
+.main:hover { background: var(--text-2); }
+
+/* 浮くもの */
+.toast { position: fixed; left: 50%; top: 60px; transform: translateX(-50%); background: var(--text); color: var(--solid); border-radius: 10px; padding: 12px 16px; display: flex; gap: 16px; align-items: center; z-index: 10; box-shadow: 0 8px 24px rgba(0,0,0,.3); }
+.toast button { font-weight: 600; text-decoration: underline; text-underline-offset: 3px; white-space: nowrap; }
+dialog { border: 1px solid var(--line); border-radius: 14px; background: var(--solid); color: var(--text); padding: 24px; width: 480px; }
+dialog::backdrop { background: rgba(0,0,0,.5); }
+dialog h2 { margin: 0 0 16px; font: 600 18px/24px var(--font); }
+.keys { gap: 8px 20px; } dl { margin: 0; display: grid; grid-template-columns: auto 1fr; gap: 12px 20px; align-items: center; }
+dt { color: var(--text-2); } dd { margin: 0; display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+dialog .sm { margin-top: 20px; } dialog p { margin: 0 0 20px; line-height: 24px; } dialog .btns { display: flex; justify-content: flex-end; gap: 12px; } dd .sm { margin: 0; }
+
+@media (max-width: 1260px) { .say small, .vol input, .big kbd { display: none; } .save { min-width: 168px; } .big { padding: 0 16px; } .decide { grid-template-columns: 224px minmax(0,1fr); } .item { gap: 8px; } .item b { font-size: 13px; white-space: nowrap; } .say { gap: 12px; } .lens button { padding: 0 7px; font-size: 13px; } .lens { gap: 3px; } }
+@media (max-height: 700px) { .dock { padding: 12px 20px 16px; } }
+@media (prefers-reduced-motion: no-preference) { button { transition: background-color 120ms ease-out; } }
+</style>
+</head>
+<body>
+<canvas class="amb" id="amb" width="64" height="36" aria-hidden="true"></canvas>
+<div class="app">
+  <header class="top">
+    <nav class="tabs" role="tablist">
+      <button class="tab" role="tab" id="tabDecide"></button>
+      <button class="tab" role="tab" id="tabFree"></button>
+    </nav>
+    <span class="sp"></span>
+    <button class="icon" id="theme" aria-label="明るさを切り替える"><svg width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="9" cy="9" r="6.5"/><path d="M9 2.5a6.5 6.5 0 0 1 0 13z" fill="currentColor"/></svg></button>
+    <button class="icon" id="gear" aria-label="設定とキー操作"><svg width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M2 5h6M12 5h4M2 13h3M9 13h7"/><circle cx="10" cy="5" r="2"/><circle cx="7" cy="13" r="2"/></svg></button>
+    <div class="caps" aria-hidden="true"><i><svg width="10" height="10"><path d="M0 5h10" stroke="currentColor"/></svg></i><i><svg width="10" height="10"><path d="M.5.5h9v9h-9z" fill="none" stroke="currentColor"/></svg></i><i><svg width="10" height="10"><path d="M0 0l10 10M10 0L0 10" stroke="currentColor"/></svg></i></div>
+  </header>
+
+  <main class="decide" id="vDecide">
+    <aside class="rail glass"><h2 id="left"></h2><div class="queue" id="queue"></div></aside>
+    <section class="stage">
+      <div class="screen"><div class="frame"><video id="video" muted playsinline preload="auto"></video></div></div>
+      <div class="dock glass">
+        <div class="say">
+          <p id="say"></p><small id="size"></small>
+          <div class="lens" id="lens"></div>
+        </div>
+        <div class="tl" id="tl"></div>
+        <div class="act">
+          <button class="play" id="play" aria-label="再生と停止"></button>
+          <span class="clock"><span id="clock"></span><small id="status" role="status"></small></span>
+          <span class="vol"><button class="icon" id="mute" aria-label="ミュート"><svg width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"><path d="M2 7v4h3l4 3V4L5 7zM12 6.5a3.5 3.5 0 0 1 0 5"/></svg></button><input type="range" value="40" aria-label="音量"></span>
+          <span class="sp"></span>
+          <button class="big" id="trash">ごみ箱に入れる <kbd>Del</kbd></button>
+          <button class="big" id="later">保留 <kbd>N</kbd></button>
+          <button class="big save" id="save"></button>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <main class="page" id="vFree" hidden>
+    <div class="wrap glass sheet">
+      <h1 id="freeTitle"></h1>
+      <p class="lead">保存した動画は残ります。元の録画はごみ箱に入らず、完全に削除されます。</p>
+      <div class="rows" id="rows"></div>
+    </div>
+    <div class="foot"><div class="wrap glass"><span id="freeNote"></span><span class="sp"></span><button class="big danger" id="wipe"></button></div></div>
+  </main>
+
+  <main class="mid" id="vDone" hidden><div class="glass">
+    <h1>すべて確認しました</h1><p id="doneText"></p>
+    <div class="btns"><button class="big main" id="goFree"></button><button class="big" id="again">保留中の録画を見る</button></div>
+  </div></main>
+
+  <main class="mid" id="vFirst" hidden><div class="glass">
+    <h1>OBSの録画フォルダを選んでください</h1>
+    <p>フォルダ内のリプレイを新しい順に表示します。</p>
+    <div class="btns"><button class="big main" id="pick">フォルダを選択</button></div>
+  </div></main>
+</div>
+<div class="toast" id="toast" role="status" hidden></div>
+<dialog id="dlg">
+  <h2>設定</h2>
+  <dl>
+    <dt>OBSの録画フォルダ</dt><dd>D:\obs <button class="sm">変更</button></dd>
+    <dt>動画の保存先</dt><dd>D:\obs\Clips <button class="sm">変更</button></dd>
+    <dt>標準の長さ</dt><dd>自動（現在38秒） <button class="sm">変更</button></dd>
+  </dl>
+  <h2 style="margin-top:24px">ショートカットキー</h2>
+  <dl class="keys">
+    <dt>保存して次へ</dt><dd><kbd>Enter</kbd></dd>
+    <dt>ごみ箱に入れる</dt><dd><kbd>Del</kbd></dd>
+    <dt>保留</dt><dd><kbd>N</kbd></dd>
+    <dt>元に戻す</dt><dd><kbd>Ctrl+Z</kbd></dd>
+    <dt>再生／一時停止</dt><dd><kbd>Space</kbd></dd>
+    <dt>1秒戻る／進む</dt><dd><span><kbd>←</kbd> <kbd>→</kbd></span></dd>
+    <dt>5秒長く／短く</dt><dd><span><kbd>Shift+←</kbd> <kbd>Shift+→</kbd></span></dd>
+    <dt>長さを切り替え</dt><dd><span><kbd>1</kbd> ～ <kbd>4</kbd></span></dd>
+    <dt>前／次の録画</dt><dd><span><kbd>↑</kbd> <kbd>↓</kbd></span></dd>
+  </dl>
+  <button class="sm" id="dlgClose">閉じる</button>
+</dialog>
+<dialog id="ask"><h2 id="askTitle"></h2><p>ごみ箱に入らず、元に戻せません。保存した動画は残ります。</p><div class="btns"><button class="big" id="askNo">キャンセル</button><button class="big danger" id="askYes">完全に削除</button></div></dialog>
+<script>
+const $ = id => document.getElementById(id), M = 'decide-media/';
+const EDGE = 3, USUAL = 38;
+const R = [['a','今日 5:42',2.23],['b','11/29 10:38',1.54],['c','11/26 20:51',2.27],['d','11/23 3:35',1.98]]
+  .map(([k,n,gb]) => ({k,n,gb,dur:80,st:'todo',keep:[[80-USUAL,80]],sel:0,ok:null}));
+R.push({k:'e',n:'11/22 23:38',gb:1.82,dur:80,st:'saved',keep:[[36,80]],check:1},
+       {k:'f',n:'11/17 18:26',gb:1.81,dur:80,st:'saved',keep:[[50,80]],check:1,loud:22});
+let cur = R[0], view = 'decide', booked = false, check = null, undo = null, drag = null, timer;
+const v = $('video');
+const f = t => `${Math.floor(t/60)}:${String(Math.floor(t%60)).padStart(2,'0')}`;
+const gb = x => x >= 1 ? x.toFixed(2)+' GB' : Math.round(x*1000)+' MB';
+const len = r => r.keep.reduce((s,[a,b]) => s+b-a, 0);
+const kept = r => r.gb*len(r)/r.dur, freed = r => r.gb-kept(r);
+const cell = (r,i) => `background-image:url(${M}${r.k}.jpg);background-position:${i/15*100}% 0`;
+const strip = (r,n=16) => Array.from({length:n},(_,i)=>`<i style="${cell(r,Math.round(i*15/(n-1)))}"></i>`).join('');
+const todo = () => R.filter(r => r.st==='todo'), saved = () => R.filter(r => r.st==='saved');
+const clear = r => r.check>=1 && r.loud==null, picked = r => clear(r) && !r.hold;
+const wave = r => { let h = r.k.charCodeAt(0)*97, d = ''; for (let i=0;i<240;i++) { h = (h*1103515245+12345)&0x7fffffff; const t = i/240*r.dur, a = 1+(h%100)/100*4+(Math.sin(t/3+r.k.charCodeAt(0))>.75?(h%7)+3:0)+(r.loud!=null&&Math.abs(t-r.loud)<1?7:0); d += `M${i*4+2} ${12-a}v${2*a}`; } return `<svg class="wave" viewBox="0 0 960 24" preserveAspectRatio="none"><path d="${d}" stroke="currentColor" stroke-width="2" opacity=".7"/></svg>`; };
+const confirmed = () => cur.ok === JSON.stringify(cur.keep);
+
+function toast(msg, back) {
+  $('toast').innerHTML = `<span>${msg}</span>${back?'<button>元に戻す</button>':''}`;
+  $('toast').hidden = false; undo = back || null;
+  if (back) $('toast').querySelector('button').onclick = doUndo;
+  clearTimeout(timer); timer = setTimeout(() => { $('toast').hidden = true; undo = null; }, 6000);
+}
+function doUndo() { if (!undo) return; const u = undo; undo = null; $('toast').hidden = true; u(); }
+
+/* 確認: 始まり 3 秒と終わり 3 秒を流す */
+function startCheck() {
+  const parts = cur.keep.flatMap(([a,b]) => b-a <= EDGE*2 ? [[a,b]] : [[a,a+EDGE],[b-EDGE,b]]);
+  check = {parts, i:0, total: parts.reduce((s,[a,b])=>s+b-a,0)};
+  v.currentTime = parts[0][0]; v.play().catch(()=>{});
+}
+function tick() {
+  if (view === 'decide' && cur) {
+    if (check && !v.seeking) {
+      const [,b] = check.parts[check.i];
+      if (v.currentTime >= b-.06 || v.ended) {
+        if (++check.i >= check.parts.length) {
+          v.pause(); check = null; cur.ok = JSON.stringify(cur.keep);
+          if (booked) save();
+        } else { v.currentTime = check.parts[check.i][0]; v.play().catch(()=>{}); }
+      }
+    }
+    live();
+  }
+  requestAnimationFrame(tick);
+}
+function live() {
+  if (!cur) return;
+  const h = $('head'); if (h) h.style.left = v.currentTime/cur.dur*100+'%';
+  $('clock').innerHTML = `<b>${f(v.currentTime)}</b> / ${f(cur.dur)}`;
+  const icon = v.paused ? '<svg width="18" height="18"><path d="M4 2l12 7-12 7z" fill="currentColor"/></svg>' : '<svg width="18" height="18"><path d="M4 2h4v14H4zM11 2h4v14h-4z" fill="currentColor"/></svg>';
+  if ($('play').dataset.s !== String(v.paused)) { $('play').innerHTML = icon; $('play').dataset.s = v.paused; }
+  let html, cls = '', st = '';
+  if (booked) { html = 'キャンセル <kbd>Esc</kbd>'; st = '再生後に自動で保存します'; }
+  else if (confirmed()) { html = '保存して次へ <kbd>Enter</kbd>'; cls = 'ready'; st = '元の録画は残ります'; }
+  else if (check) {
+    const done = check.parts.slice(0,check.i).reduce((s,[a,b])=>s+b-a,0) + Math.max(0, v.currentTime-check.parts[check.i][0]);
+    html = '再生後に保存 <kbd>Enter</kbd>'; st = `${check.i%2?'最後':'最初'}を再生中（残り${Math.max(1,Math.ceil(check.total-done))}秒）`;
+  } else { html = '再生後に保存 <kbd>Enter</kbd>'; st = '最初と最後を再生すると保存できます'; }
+  if ($('status').textContent !== st) $('status').textContent = st;
+  if ($('save').dataset.h !== html) { $('save').innerHTML = html; $('save').dataset.h = html; $('save').className = 'big save '+cls; }
+}
+
+function render() {
+  const n = todo().length, sum = saved().filter(picked).reduce((s,r)=>s+freed(r),0);
+  $('tabDecide').textContent = 'リプレイ';
+  $('tabFree').textContent = `容量を整理${sum?`（${gb(sum)}）`:''}`;
+  $('tabDecide').setAttribute('aria-selected', view==='decide'||view==='done');
+  $('tabFree').setAttribute('aria-selected', view==='free');
+  for (const [k,id] of [['decide','vDecide'],['free','vFree'],['done','vDone'],['first','vFirst']]) $(id).hidden = view!==k;
+  if (view==='decide') renderDecide();
+  if (view==='free') renderFree(sum);
+  if (view==='done') {
+    const later = R.filter(r=>r.st==='later').length, tr = R.filter(r=>r.st==='trash').length;
+    $('doneText').textContent = [`保存：${saved().length}本`, later&&`保留：${later}本`, tr&&`ごみ箱：${tr}本`].filter(Boolean).join('　');
+    $('goFree').textContent = '容量を整理'; $('again').hidden = !later;
+  }
+}
+function renderDecide() {
+  $('left').textContent = `残り${todo().length}本`;
+  const row = r => `<button class="item" data-k="${r.k}" aria-current="${r===cur}">
+    <div class="thumb" style="${cell(r,14)}"></div><div><b>${r.n}</b><span>${r.st==='saved'?`<span class="kept">${Math.round(len(r))}秒</span>`:f(r.dur)}</span></div></button>`;
+  const group = (h,a) => a.length ? `<h3>${h}</h3>`+a.map(row).join('') : '';
+  $('queue').innerHTML = todo().map(row).join('') + group('保留中', R.filter(r=>r.st==='later')) + group('保存済み', saved());
+  $('queue').querySelectorAll('.item').forEach(b => b.onclick = () => open(R.find(r=>r.k===b.dataset.k)));
+  bar();
+}
+function bar() {
+  const r = cur, ks = r.keep, L = Math.round(len(r)), tail = ks.length===1 && ks[0][1]>=r.dur-.05;
+  $('say').innerHTML = ks.length>1 ? `${ks.length}か所を保存（計<strong>${L}秒</strong>）` : `${tail?'最後の':''}<strong>${L}秒</strong>を保存`;
+  $('size').textContent = `保存サイズ：${gb(kept(r))}（元の録画：${gb(r.gb)}）`;
+  const opts = [15,30,USUAL,60];
+  $('lens').innerHTML = `<button data-d="-5">5秒短く</button><button data-d="5">5秒長く</button><span class="gap"></span>` +
+    (ks.length===1 ? opts.map(o=>`<button data-l="${o}" aria-pressed="${tail&&L===o}">${o===USUAL?`標準（${o}秒）`:`${o}秒`}</button>`).join('')
+                   : `<button data-x>選択範囲を解除</button>`) + `<span class="gap"></span><button data-a>範囲を追加</button>`;
+  $('lens').onclick = e => {
+    const b = e.target.closest('button'); if (!b) return;
+    if (b.dataset.d) nudge(+b.dataset.d);
+    if (b.dataset.l) { r.keep = [[r.dur-b.dataset.l, r.dur]]; r.sel = 0; changed(); }
+    if ('x' in b.dataset) { r.keep.splice(r.sel,1); r.sel = 0; changed(); }
+    if ('a' in b.dataset) add();
+  };
+  const p = t => t/r.dur*100; let at = 0, sh = '';
+  const s = [...ks].sort((a,b)=>a[0]-b[0]);
+  for (const [a,b] of [...s,[r.dur,r.dur]]) { if (a>at) sh += `<div class="shade" style="left:${p(at)}%;width:${p(a-at)}%"></div>`; at = b; }
+  $('tl').innerHTML = `<div class="strip">${strip(r)}</div>${sh}` + ks.map(([a,b],i)=>`<div class="keep ${i===r.sel?'':'off'}" style="left:${p(a)}%;width:${p(b-a)}%">
+    <div class="handle l" tabindex="0" role="slider" aria-label="開始" aria-valuenow="${Math.round(a)}" data-i="${i}" data-e="0"></div><span class="tag l">${ks.length>1?`範囲${s.indexOf(ks[i])+1}　`:'開始：'}${f(a)}</span>
+    <div class="handle r" tabindex="0" role="slider" aria-label="終了" aria-valuenow="${Math.round(b)}" data-i="${i}" data-e="1"></div>${b-a>r.dur*.2?`<span class="tag r">${ks.length>1?'':'終了：'}${f(b)}</span>`:''}</div>`).join('') + wave(r) + '<div class="head" id="head"></div>';
+  live();
+}
+function changed() { booked = false; bar(); startCheck(); }
+function nudge(d) { const k = cur.keep[cur.sel], lo = Math.max(0,...cur.keep.filter(x=>x!==k&&x[1]<=k[0]).map(x=>x[1])); k[0] = Math.min(k[1]-2, Math.max(lo, k[0]-d)); changed(); }
+function add() {
+  const s = [...cur.keep].sort((a,b)=>a[0]-b[0]), t = v.currentTime; let at = 0, g = [];
+  for (const [a,b] of [...s,[cur.dur,cur.dur]]) { if (a-at>=6) g.push([at,a]); at = b; }
+  if (!g.length) return toast('これ以上範囲を追加できません');
+  const h = g.find(([a,b])=>t>=a&&t<=b) || g[0], m = Math.min(h[1]-5, Math.max(h[0]+5, t>=h[0]&&t<=h[1]?t:(h[0]+h[1])/2));
+  cur.keep.push([Math.max(h[0],m-5), Math.min(h[1],m+5)]); cur.sel = cur.keep.length-1; changed();
+}
+$('tl').onpointerdown = e => {
+  const h = e.target.closest('.handle'), box = $('tl').getBoundingClientRect(), T = x => Math.max(0,Math.min(cur.dur,(x-box.left)/box.width*cur.dur));
+  check = null; booked = false; v.pause();
+  if (h) { cur.sel = +h.dataset.i; drag = {i:+h.dataset.i,e:+h.dataset.e}; }
+  else { const t = T(e.clientX), i = cur.keep.findIndex(([a,b])=>t>=a&&t<=b); if (i>=0 && i!==cur.sel) { cur.sel = i; bar(); } v.currentTime = t; }
+  const move = ev => {
+    if (!drag) { v.currentTime = T(ev.clientX); return; }
+    const k = cur.keep[drag.i], o = cur.keep.filter(x=>x!==k), t = Math.round(T(ev.clientX)*2)/2;
+    if (drag.e) k[1] = Math.max(k[0]+2, Math.min(t, ...o.filter(x=>x[0]>=k[1]).map(x=>x[0])));
+    else k[0] = Math.min(k[1]-2, Math.max(t, ...o.filter(x=>x[1]<=k[0]).map(x=>x[1])));
+    v.currentTime = Math.min(k[drag.e], cur.dur-.05); bar();
+  };
+  const up = () => { removeEventListener('pointermove',move); removeEventListener('pointerup',up); if (drag) { drag = null; changed(); } };
+  addEventListener('pointermove',move); addEventListener('pointerup',up); e.preventDefault();
+};
+
+function open(r, at) {
+    if (r.st==='saved' && at==null) toast('保存済みです。範囲を変更すると再保存できます');
+  cur = r; r.sel = 0; booked = false; check = null; view = 'decide';
+  v.src = M+r.k+'.mp4'; v.load(); render();
+  v.onloadeddata = () => { v.onloadeddata = null; at!=null ? v.currentTime = at : startCheck(); };
+}
+const actx = $('amb').getContext('2d');
+function ambient() { if (v.readyState>=2) actx.drawImage(v,0,0,64,36); }
+setInterval(ambient, 66);
+function next() { const n = todo()[0]; if (n) open(n); else { v.pause(); check = null; view = 'done'; render(); } }
+function save() {
+  if (!confirmed()) { if (booked) { booked = false; return live(); } if (!check) startCheck(); booked = true; return live(); }
+  const r = cur; booked = false; r.st = 'saved'; r.check = 0; r.loud = null;
+  const t = setInterval(()=>{ r.check = Math.min(1,r.check+.1); if (r.check>=1) clearInterval(t); if (view!=='decide') render(); else tabs(); }, 600);
+  next(); toast(`${Math.round(len(r))}秒の動画を保存しました`);
+}
+function tabs() { const s = saved().filter(picked).reduce((a,r)=>a+freed(r),0); $('tabFree').textContent = `容量を整理${s?`（${gb(s)}）`:''}`; }
+function leave(st, msg) { const r = cur, old = r.st; r.st = st; next(); toast(msg, () => { r.st = old; open(r); }); }
+$('trash').onclick = () => leave('trash', `「${cur.n}」をごみ箱に入れました`);
+$('later').onclick = () => leave('later', `「${cur.n}」を保留にしました`);
+$('save').onclick = save;
+$('play').onclick = () => { booked = false; if (check) { check = null; v.pause(); } else v.paused ? v.play() : v.pause(); };
+
+function renderFree(sum) {
+  const rs = saved(), ok = rs.filter(picked);
+  $('freeTitle').textContent = '元の録画を削除';
+  $('rows').innerHTML = rs.map(r => { const p = t=>t/r.dur*100, [a,b] = r.keep[0], c = clear(r);
+    const st = r.check<1 ? `<span>保存した動画を確認中（${Math.round(r.check*100)}%）</span>`
+      : r.loud!=null ? `<span>${f(r.loud)}付近に大きな音（保存範囲外）</span><div><button class="sm" data-look="${r.k}">再生</button><button class="sm" data-no="${r.k}">問題なし</button></div>`
+      : `<span class="ok">削除できます</span>`;
+    return `<div class="row"><input type="checkbox" data-c="${r.k}" aria-label="${r.n}を削除する" ${c&&!r.hold?'checked':''} ${c?'':'disabled'}><div><b>${r.n}</b><span>${gb(freed(r))}</span></div><div class="bar">${strip(r,12)}<div class="shade" style="left:0;width:${p(a)}%"></div><div class="keepbar" style="left:${p(a)}%;width:${p(b-a)}%"></div>${r.loud!=null?`<div class="loud" style="left:${p(r.loud)}%"></div>`:''}</div><div class="state">${st}</div></div>`; }).join('') || '<p class="lead">削除できる録画はありません</p>';
+  $('rows').onclick = e => { const {look:l,no:n,c} = e.target.dataset;
+    if (l) { const r = R.find(x=>x.k===l); open(r, Math.max(0,r.loud-3)); toast('ここも保存するには、黄色い枠をここまで広げてください'); }
+    if (n) { R.find(x=>x.k===n).loud = null; render(); }
+    if (c) { const r = R.find(x=>x.k===c); r.hold = !r.hold; render(); } };
+  $('freeNote').textContent = ok.length ? `空き容量が${gb(sum)}増えます` : '';
+  $('wipe').textContent = ok.length ? `元の録画${ok.length}本を完全に削除` : '元の録画を完全に削除'; $('wipe').disabled = !ok.length;
+  $('wipe').onclick = () => { $('askTitle').textContent = `元の録画${ok.length}本を完全に削除しますか？`; $('ask').showModal(); $('askNo').focus();
+    $('askYes').onclick = () => { $('ask').close(); ok.forEach(r=>r.st='gone'); render(); toast(`元の録画${ok.length}本を削除しました`); }; };
+}
+$('askNo').onclick = () => $('ask').close();
+$('mute').onclick = () => { const i = document.querySelector('.vol input'); i.value = +i.value ? 0 : 40; };
+$('tabDecide').onclick = () => { if (todo().length) open(cur.st==='todo'?cur:todo()[0]); else { view='done'; render(); } };
+$('tabFree').onclick = $('goFree').onclick = () => { v.pause(); check = null; booked = false; view = 'free'; render(); };
+$('again').onclick = () => { R.forEach(r=>{ if (r.st==='later') r.st='todo'; }); next(); };
+$('pick').onclick = () => open(R[0]);
+$('theme').onclick = () => { const d = document.documentElement; d.dataset.theme = d.dataset.theme==='dark'?'light':'dark'; };
+$('gear').onclick = () => $('dlg').showModal(); $('dlgClose').onclick = () => $('dlg').close();
+addEventListener('keydown', e => {
+  if ($('dlg').open || $('ask').open) return;
+  if (e.ctrlKey && e.key==='z') { e.preventDefault(); return doUndo(); }
+  if (view!=='decide') return;
+  const k = e.key; if (e.repeat && !k.startsWith('Arrow')) return e.preventDefault();
+  if (k==='Enter') save(); else if (k==='Delete') $('trash').click(); else if (k==='n') $('later').click();
+  else if (k===' ') $('play').click(); else if (k==='Escape') booked = false;
+  else if (k==='ArrowUp'||k==='ArrowDown') { const a = [...todo(), ...R.filter(r=>r.st==='later'), ...saved()], n = a[a.indexOf(cur)+(k==='ArrowUp'?-1:1)]; if (n && !e.repeat) open(n); }
+  else if (k>='1'&&k<='4'&&cur.keep.length===1) { cur.keep = [[cur.dur-[15,30,USUAL,60][k-1], cur.dur]]; changed(); }
+  else if (e.shiftKey && k.startsWith('Arrow')) nudge(k==='ArrowLeft'?5:-5);
+  else if (k==='ArrowLeft'||k==='ArrowRight') { check = null; booked = false; v.pause(); v.currentTime += k==='ArrowLeft'?-1:1; }
+  else return; e.preventDefault();
+});
+const q = new URLSearchParams(location.search);
+if (q.get('theme')) document.documentElement.dataset.theme = q.get('theme');
+if (q.get('view')==='first') { view = 'first'; render(); } else open(R[0]);
+if (q.get('view')==='free') $('tabFree').click();
+tick();
+</script>
+</body>
+</html>

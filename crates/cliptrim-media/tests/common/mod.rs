@@ -392,14 +392,7 @@ impl Drop for TemporaryOutputDirectory {
 
 /// GUID 風の一意な接尾辞（外部依存を増やさない簡易版）。
 pub fn uuid_like() -> String {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let counter = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    format!("{nanos:x}{:04x}{:x}", std::process::id() as u64, counter)
+    uuid::Uuid::new_v4().simple().to_string()
 }
 
 // ============================== 時刻 ==============================
@@ -532,17 +525,10 @@ pub mod pipe_server {
         /// StallAfterFirstRead の先頭バイト到着を待つ。到着したら true。
         pub fn wait_first_bytes(&self, timeout: Duration) -> bool {
             let (lock, condvar) = &*self.first_bytes;
-            let mut arrived = lock.lock().unwrap();
-            let deadline = std::time::Instant::now() + timeout;
-            while !*arrived {
-                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-                if remaining.is_zero() {
-                    return false;
-                }
-                let (guard, _) = condvar.wait_timeout(arrived, remaining).unwrap();
-                arrived = guard;
-            }
-            true
+            let (arrived, _) = condvar
+                .wait_timeout_while(lock.lock().unwrap(), timeout, |ready| !*ready)
+                .unwrap();
+            *arrived
         }
     }
 

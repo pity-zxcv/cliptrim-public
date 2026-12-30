@@ -20,6 +20,16 @@ pub struct PacketIndex {
 }
 
 impl PacketIndex {
+    pub fn recording_key(&self) -> String {
+        self.source.key_of()
+    }
+    pub fn source_path(&self) -> &str {
+        &self.source.canonical_path
+    }
+    pub fn iter_tracks(&self) -> impl ExactSizeIterator<Item = &PacketTrack> {
+        self.tracks.iter()
+    }
+
     /// 索引フォーマットの現行版（C# `PacketIndex.CurrentVersion`）。
     pub const CURRENT_VERSION: i32 = 1;
 

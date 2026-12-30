@@ -10,36 +10,60 @@ pub use ffprobe_indexer::FfprobePacketIndexer;
 pub use json_reader::PacketJsonStreamReader;
 pub use packet::{PacketDraft, PacketIndexFormat};
 
-use std::time::Duration;
+pub use crate::inspection::PacketIndexBuildResult;
 
-use cliptrim_core::{EligibilityResult, PacketIndex};
+use crate::error::MediaResult;
+use cliptrim_core::{IndexProgress, PacketIndex, PacketIndexBuildOutcome};
 
-use crate::probe::ProbeOutcome;
-use crate::probe::eligibility;
+/// パケット索引の構築（C# `IPacketIndexer`）。
+pub trait PacketIndexer {
+    /// 索引だけを返す。
+    fn build(
+        &self,
+        path: &str,
+        progress: Option<&(dyn Fn(IndexProgress) + Sync)>,
+    ) -> MediaResult<PacketIndex>;
 
-/// 索引構築の結果と、判定に使った事実（C# `PacketIndexBuildResult`）。
-#[derive(Debug, Clone)]
-pub struct PacketIndexBuildResult {
-    pub index: PacketIndex,
-    pub probe: ProbeOutcome,
-    pub elapsed: Duration,
-    pub packets_read: i32,
-    pub packet_payload_bytes: i64,
-    pub non_monotonic_dts_packets: i32,
-    pub unknown_stream_packets: i32,
-    pub first_video_packet_is_key: bool,
-    pub head_frame_boundary_fallback: bool,
-    pub diagnostics: Vec<String>,
-    pub from_cache: bool,
-    pub from_disk_cache: bool,
+    /// 索引と、判定に使った事実を返す（C# `BuildDetailedAsync`）。
+    fn build_detailed(
+        &self,
+        path: &str,
+        progress: Option<&(dyn Fn(IndexProgress) + Sync)>,
+    ) -> MediaResult<PacketIndexBuildResult>;
 }
 
-impl PacketIndexBuildResult {
-    /// 索引から分かる事実を含めた総合的な適格性（C# `Eligibility` プロパティ）。
-    pub fn eligibility(&self) -> EligibilityResult {
-        eligibility::combine(&[
-            self.probe.result.eligibility.clone(),
-            eligibility::validate_index(&self.index, self.first_video_packet_is_key),
-        ])
+/// 適格性まで含めた索引構築（C# `IValidatedPacketIndexer`）。
+pub trait ValidatedPacketIndexer: PacketIndexer {
+    fn build_validated(
+        &self,
+        path: &str,
+        progress: Option<&(dyn Fn(IndexProgress) + Sync)>,
+    ) -> MediaResult<PacketIndexBuildOutcome> {
+        let result = self.build_detailed(path, progress)?;
+        let eligibility = result.eligibility();
+        Ok(PacketIndexBuildOutcome {
+            index: result.index,
+            eligibility,
+        })
     }
 }
+
+impl PacketIndexer for FfprobePacketIndexer {
+    fn build(
+        &self,
+        path: &str,
+        progress: Option<&(dyn Fn(IndexProgress) + Sync)>,
+    ) -> MediaResult<PacketIndex> {
+        self.build(path, progress)
+    }
+
+    fn build_detailed(
+        &self,
+        path: &str,
+        progress: Option<&(dyn Fn(IndexProgress) + Sync)>,
+    ) -> MediaResult<PacketIndexBuildResult> {
+        self.build_detailed(path, progress)
+    }
+}
+
+impl ValidatedPacketIndexer for FfprobePacketIndexer {}

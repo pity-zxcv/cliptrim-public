@@ -127,9 +127,7 @@ impl AudioFeatureExtractor for FfmpegAudioFeatureExtractor {
         video_time_base: TimeBase,
         cancel: &CancelToken,
     ) -> MediaResult<Vec<TrackFeatures>> {
-        assert!(!path.trim().is_empty(), "パスが空です");
-
-        if audio_stream_indices.is_empty() {
+        if path.trim().is_empty() || audio_stream_indices.is_empty() {
             return Ok(Vec::new());
         }
 

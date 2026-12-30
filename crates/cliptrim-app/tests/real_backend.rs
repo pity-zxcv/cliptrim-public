@@ -6,9 +6,10 @@
 //!   保存 → 強検証 → アプリの再起動 → 片付け（削除）まで本物の部品で通す。
 //!   実素材は使わない（削除は合成素材のコピーだけ）。
 
+use cliptrim_test_support::attempts;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use cliptrim_app::RealBackend;
 use cliptrim_app::backend::*;
@@ -49,11 +50,10 @@ impl Workspace {
 impl Drop for Workspace {
     fn drop(&mut self) {
         // 子プロセス（ffmpeg）が離すのを少し待ってから消す。
-        for _ in 0..20 {
+        for () in attempts(Duration::from_secs(2)) {
             if std::fs::remove_dir_all(&self.root).is_ok() || !self.root.exists() {
                 return;
             }
-            std::thread::sleep(Duration::from_millis(100));
         }
     }
 }
@@ -63,13 +63,11 @@ fn wait_until(
     limit: Duration,
     mut done: impl FnMut(&RealBackend) -> bool,
 ) -> bool {
-    let t0 = Instant::now();
-    while t0.elapsed() < limit {
+    for () in attempts(limit) {
         b.drain_events();
         if done(b) {
             return true;
         }
-        std::thread::sleep(Duration::from_millis(50));
     }
     false
 }
@@ -110,7 +108,7 @@ fn rejects_unconfirmed_export_and_unrecorded_delete() {
         .write(true)
         .open(&rec)
         .unwrap()
-        .set_modified(std::time::SystemTime::now() - Duration::from_secs(60))
+        .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000))
         .unwrap();
     let b = RealBackend::open(ws.paths());
     assert!(b.recordings_dir().is_none(), "初回はフォルダー未選択");
@@ -187,6 +185,140 @@ fn rejects_unconfirmed_export_and_unrecorded_delete() {
     assert!(!b2.output_dir().unwrap().is_default);
 }
 
+/// ごみ箱への移動: 一覧にある録画は確認・照合なしでフォルダーから出せる。
+/// 一覧に無いものは拒否し、何も消さない。
+#[test]
+fn trash_moves_listed_recording_out_of_the_folder() {
+    let ws = Workspace::new("trash");
+    let rec = ws.replays().join("Replay 2026-11-07 15-19-02.mp4");
+    std::fs::write(&rec, b"not a real mp4").unwrap();
+    // 書いた直後は「録画中」扱いになるので、更新時刻を 1 分前にしておく。
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&rec)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000))
+        .unwrap();
+    let b = RealBackend::open(ws.paths());
+    b.set_recordings_dir(ws.replays()).unwrap();
+    assert!(
+        wait_until(&b, Duration::from_secs(5), |b| {
+            b.list_recordings()
+                .map(|items| items.iter().any(|i| i.path == rec))
+                .unwrap_or(false)
+        }),
+        "一覧に並ぶ"
+    );
+    let item = b
+        .list_recordings()
+        .unwrap()
+        .into_iter()
+        .find(|i| i.path == rec)
+        .unwrap();
+    let id = cliptrim_storage::win32::read_file_identity(&rec).unwrap();
+    let mut source = cliptrim_core::SourceIdentity::new(
+        rec.to_string_lossy(),
+        id.volume_serial,
+        id.file_id,
+        item.size,
+        item.last_write_time,
+        item.last_write_time,
+        "",
+    );
+    // 一覧に無いパスは拒否し、何も消さない。
+    assert!(matches!(
+        b.trash_source(&cliptrim_core::SourceIdentity {
+            canonical_path: ws.root.join("outside.mp4").to_string_lossy().into_owned(),
+            ..source.clone()
+        }),
+        Err(BackendError::RemovalRejected(_))
+    ));
+    source.last_write_utc_ticks -= 1;
+    assert!(matches!(
+        b.trash_source(&source),
+        Err(BackendError::RemovalRejected(_))
+    ));
+    assert!(rec.is_file());
+    // 一覧にある録画はごみ箱へ移せる（強検証・照合は要らない）。
+    source.last_write_utc_ticks += 1;
+    b.trash_source(&source).expect("trash_source");
+    // 終わるまで待ちながら通知を集める（wait_until は通知を読み捨てるので手で回す）。
+    // ファイルが消えるのと SourceRemoved の通知は前後することがあるので、両方そろうまで待つ。
+    let mut events = Vec::new();
+
+    for () in attempts(Duration::from_secs(10)) {
+        events.extend(b.drain_events());
+        let removed_notice = events.iter().any(|e| {
+            matches!(
+                e,
+                BackendEvent::SourceRemoved { path, removed: true, .. } if *path == rec
+            )
+        });
+        if !rec.exists() && removed_notice {
+            break;
+        }
+    }
+    events.extend(b.drain_events());
+    assert!(!rec.exists(), "ごみ箱へ移すとフォルダーから消える");
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            BackendEvent::SourceRemoved {
+                path,
+                removed: true,
+                ..
+            } if *path == rec
+        )),
+        "SourceRemoved(removed) が出る: {events:?}"
+    );
+    assert!(
+        wait_until(&b, Duration::from_secs(10), |b| {
+            b.list_recordings()
+                .map(|items| items.iter().all(|i| i.path != rec))
+                .unwrap_or(false)
+        }),
+        "一覧からも外れる"
+    );
+
+    // 同じ名前が埋まっていれば上書きしない。衝突を解消したら再試行できる。
+    std::fs::write(&rec, b"replacement").unwrap();
+    b.restore_trashed(&rec).unwrap();
+    let failed = attempts(Duration::from_secs(10)).any(|()| {
+        b.drain_events().iter().any(|event| {
+            matches!(
+                event,
+                BackendEvent::SourceRestored { path, message: Some(_) } if path == &rec
+            )
+        })
+    });
+    assert!(failed);
+    assert_eq!(std::fs::read(&rec).unwrap(), b"replacement");
+    std::fs::rename(&rec, ws.root.join("replacement")).unwrap();
+
+    // 元に戻す: ごみ箱から出して、同じ名前・同じ中身で一覧へ戻す。
+    b.restore_trashed(&rec).expect("restore_trashed");
+    let mut restored = None;
+    for () in attempts(Duration::from_secs(20)) {
+        restored = b.drain_events().into_iter().find_map(|e| match e {
+            BackendEvent::SourceRestored { path, message } if path == rec => Some(message),
+            _ => None,
+        });
+        if restored.is_some() {
+            break;
+        }
+    }
+    assert_eq!(restored, Some(None), "戻せた");
+    assert_eq!(std::fs::read(&rec).unwrap(), b"not a real mp4");
+    assert_eq!(
+        std::fs::read_dir(ws.replays()).unwrap().count(),
+        1,
+        "途中の名前のファイルを残さない"
+    );
+    let back = b.list_recordings().unwrap();
+    assert!(back.iter().any(|i| i.path == rec), "一覧に戻る");
+    assert!(b.restore_trashed(&rec).is_err(), "もう戻すものは無い");
+}
+
 /// 確認が終わったあとに同じパスへ別の録画を置いたら、保存計画を作る前に拒否する。
 #[test]
 fn export_rejects_recording_replaced_after_confirmation() {
@@ -197,7 +329,7 @@ fn export_rejects_recording_replaced_after_confirmation() {
         .write(true)
         .open(&rec)
         .unwrap()
-        .set_modified(std::time::SystemTime::now() - Duration::from_secs(60))
+        .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000))
         .unwrap();
     let b = RealBackend::open(ws.paths());
     b.set_recordings_dir(ws.replays()).unwrap();
@@ -243,11 +375,13 @@ fn emits_wake_the_screen() {
     b.set_keep_last_seconds(30);
     assert!(woke.load(Ordering::SeqCst) > before, "設定の通知で起こす");
     b.set_recordings_dir(ws.replays()).unwrap();
-    let t0 = Instant::now();
+
     let after_dir = woke.load(Ordering::SeqCst);
     std::fs::write(ws.replays().join("Replay 2026-11-07 16-00-00.mp4"), b"x").unwrap();
-    while woke.load(Ordering::SeqCst) == after_dir && t0.elapsed() < Duration::from_secs(10) {
-        std::thread::sleep(Duration::from_millis(50));
+    for () in attempts(Duration::from_secs(10)) {
+        if woke.load(Ordering::SeqCst) > after_dir {
+            break;
+        }
     }
     assert!(
         woke.load(Ordering::SeqCst) > after_dir,
@@ -409,8 +543,11 @@ fn full_flow_on_synthetic_recordings() {
     };
     b.start_export(&request).unwrap();
     let mut finished = None;
-    let t0 = Instant::now();
-    while finished.is_none() && t0.elapsed() < Duration::from_secs(120) {
+
+    for () in attempts(Duration::from_secs(120)) {
+        if finished.is_some() {
+            break;
+        }
         for e in b.drain_events() {
             if let BackendEvent::ExportFinished {
                 path,
@@ -422,7 +559,6 @@ fn full_flow_on_synthetic_recordings() {
                 finished = Some((succeeded, message));
             }
         }
-        std::thread::sleep(Duration::from_millis(50));
     }
     let (ok, msg) = finished.expect("保存が終わる");
     assert!(ok, "保存できない: {msg:?}");
@@ -492,8 +628,11 @@ fn full_flow_on_synthetic_recordings() {
     )
     .unwrap();
     let mut removed = None;
-    let t0 = Instant::now();
-    while removed.is_none() && t0.elapsed() < Duration::from_secs(60) {
+
+    for () in attempts(Duration::from_secs(60)) {
+        if removed.is_some() {
+            break;
+        }
         for e in b.drain_events() {
             if let BackendEvent::SourceRemoved {
                 path,
@@ -506,7 +645,6 @@ fn full_flow_on_synthetic_recordings() {
                 removed = Some((r, message));
             }
         }
-        std::thread::sleep(Duration::from_millis(50));
     }
     let (r, message) = removed.expect("削除が終わる");
     assert!(r, "削除できない: {message:?}");
@@ -534,6 +672,13 @@ fn resaving_one_range_as_two_ranges_excludes_learning_after_restart() {
     let source_file = make_fixture(&ws.replays(), "Replay 2026-11-07 16-19-02.mp4");
     let b = RealBackend::open(ws.paths());
     b.set_recordings_dir(ws.replays()).unwrap();
+    // 作成直後の合成素材も録画中の保護期間が終わるまで開かない。
+    assert!(wait_until(&b, Duration::from_secs(20), |b| {
+        b.list_recordings()
+            .unwrap()
+            .iter()
+            .any(|item| item.path == source_file && !item.is_writing && item.duration.is_some())
+    }));
     let summary = b.open_recording(&source_file).unwrap();
     b.start_index(&source_file);
     assert!(wait_until(&b, Duration::from_secs(30), |b| b
@@ -556,8 +701,11 @@ fn resaving_one_range_as_two_ranges_excludes_learning_after_restart() {
         };
         b.start_export(&request).unwrap();
         let mut finished = None;
-        let t0 = Instant::now();
-        while finished.is_none() && t0.elapsed() < Duration::from_secs(120) {
+
+        for () in attempts(Duration::from_secs(120)) {
+            if finished.is_some() {
+                break;
+            }
             for event in b.drain_events() {
                 if let BackendEvent::ExportFinished {
                     path,
@@ -569,7 +717,6 @@ fn resaving_one_range_as_two_ranges_excludes_learning_after_restart() {
                     finished = Some((succeeded, message));
                 }
             }
-            std::thread::sleep(Duration::from_millis(50));
         }
         let (ok, message) = finished.expect("保存が終わる");
         assert!(ok, "保存できない: {message:?}");
@@ -588,6 +735,7 @@ fn resaving_one_range_as_two_ranges_excludes_learning_after_restart() {
     let key = summary.identity.key_of();
     assert!(wait_until(&b, Duration::from_secs(20), |_| {
         examples.exclusion_reason(&key) == Some(ExclusionReason::MultipleRanges)
+            && examples.load_all().iter().all(|e| !e.is_training_input())
     }));
     assert!(
         examples.load_all().iter().all(|e| !e.is_training_input()),

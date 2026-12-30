@@ -11,7 +11,7 @@ use std::sync::{Arc, mpsc};
 
 use anyhow::{Context, Result, anyhow, bail};
 use hl_editlist::{
-    AudioPolicy, Clip, EditList, OutputTransfer, TimelineFrameLayout, evaluate_transition,
+    Clip, EditList, OutputTransfer, TimelineFrameLayout, evaluate_transition,
     timeline_frame_layout, transition_after_clip, validate_editlist,
 };
 use windows::Win32::Graphics::Direct3D::D3D_SRV_DIMENSION_TEXTURE2D;
@@ -31,6 +31,10 @@ use crate::render::{
     PreviewFrame, TapSpan, clip_output_frame_count, effective_colorimetry, load_lut_binding,
     resolve_source_path, tap_indices, tap_transforms,
 };
+
+/// 停止画シークでこのフレーム数以内の前進なら順送りのほうが速い。
+/// それ以上はキーフレームからの再オープンを選ぶ（監査 hl#13）。
+const STILL_SKIP_FORWARD: usize = 12;
 
 const BGRA_SHADER: &str = r#"
 Texture2D<float4> src : register(t0);
@@ -613,6 +617,28 @@ impl TimelinePreviewRenderer {
         self.prefetch = None;
     }
 
+    /// 停止画用に任意フレームを合成する。近距離の前進はデコーダーを
+    /// 開き直さず順送りで消化し、後退や遠距離だけシークする。
+    /// 保持した GPU・入力・合成器を再利用するため、コマ送りで初期化が
+    /// 繰り返されない（監査 hl#13）。
+    pub fn render_frame_at(&mut self, frame: usize) -> Result<Option<PlaybackPreviewFrame>> {
+        if self.total_frames == 0 {
+            return Ok(None);
+        }
+        let target = frame.min(self.total_frames - 1);
+        let next = self.next_output_frame();
+        if target < next || target - next > STILL_SKIP_FORWARD {
+            self.seek_output_frame(target);
+        } else {
+            while self.next_output_frame() < target {
+                if self.skip_next()?.is_none() {
+                    break;
+                }
+            }
+        }
+        self.render_next()
+    }
+
     pub fn render_next(&mut self) -> Result<Option<PlaybackPreviewFrame>> {
         self.produce_next(true)
     }
@@ -658,9 +684,15 @@ impl TimelinePreviewRenderer {
                 .unwrap_or(0)
                 .max(1);
             let younger_start = self.layout.clip_starts[younger];
-            let weight = ((timeline_frame as f64 + 0.5) - younger_start as f64) / overlap as f64;
-            let weight = weight.clamp(0.0, 1.0);
+            let base_weight =
+                ((timeline_frame as f64 + 0.5) - younger_start as f64) / overlap as f64;
             let clips = &self.edit.tracks[0].clips;
+            // 区間プロキシでは元の位相へ補正してから混ぜる（監査 hl#21）。
+            let weight = match transition_after_clip(&self.edit, &clips[older].id) {
+                Some(transition) => transition.corrected_weight(base_weight),
+                None => base_weight,
+            };
+            let weight = weight.clamp(0.0, 1.0);
             if let Some(transition) = transition_after_clip(&self.edit, &clips[older].id) {
                 adjustment = evaluate_transition(transition, weight, self.output_fps);
             }
@@ -1165,7 +1197,7 @@ pub fn build_preview_audio_timeline(
     edit: &EditList,
     base_dir: &Path,
 ) -> Result<Option<AudioTimeline>> {
-    if edit.project.audio_policy != AudioPolicy::Keep && edit.audio_tracks.is_empty() {
+    if !hl_editlist::editlist_has_audio(edit) {
         return Ok(None);
     }
     let output_fps = edit.project.output.fps.fps();
@@ -1180,6 +1212,8 @@ pub fn build_preview_audio_timeline(
         base_dir,
         output_duration,
         crate::audio_mastering::AudioMasteringOptions::default(),
+        // 再生プレビューは常に全体を頭からなので時刻のずらしはない。
+        0.0,
     )
 }
 

@@ -216,13 +216,29 @@ impl LearningRecorder {
     /// 画面へ出した提案一式を控える（提案との差分を保存時に計算するため）。
     /// 提案が無い（学習不足・失敗）ときは `None` を渡すと、次の保存は「提案なし」として記録される。
     pub fn note_suggestion(&self, source: &SourceIdentity, suggestion: Option<PendingSuggestion>) {
-        let key = LearningSignalCache::key_of(source);
-        let mut map = self.suggestions.lock().unwrap();
+        self.note_for_key(LearningSignalCache::key_of(source), suggestion)
+    }
+    pub fn note_index_suggestion(
+        &self,
+        index: &cliptrim_core::PacketIndex,
+        suggestion: PendingSuggestion,
+    ) {
+        self.note_for_key(index.recording_key(), Some(suggestion))
+    }
+    fn note_for_key(&self, key: String, suggestion: Option<PendingSuggestion>) {
+        const MAX_PENDING_SUGGESTIONS: usize = 256;
+        let mut map = self.suggestions.lock().unwrap_or_else(|e| e.into_inner());
         match suggestion {
             None => {
                 map.remove(&key);
             }
             Some(suggestion) => {
+                if !map.contains_key(&key)
+                    && map.len() >= MAX_PENDING_SUGGESTIONS
+                    && let Some(evict) = map.keys().next().cloned()
+                {
+                    map.remove(&evict);
+                }
                 map.insert(key, suggestion);
             }
         }
@@ -263,7 +279,10 @@ impl LearningRecorder {
             )
         }));
         match result {
-            Ok(message) => self.write_owned(&message),
+            Ok(message) => {
+                self.write_owned(&message);
+                self.fire_retrain_listeners();
+            }
             Err(_) => self.write_owned("learning: set training excluded failed"),
         }
     }
@@ -281,7 +300,7 @@ impl LearningRecorder {
     /// 保存が全成功したときに呼ぶ。保存範囲を学習例へ足し、提案との差分を残す。
     /// 失敗しても例外を投げない（I5）。
     pub fn record_commit(&self, plan: &ExportPlan, run: &ExportRunResult) {
-        if !run.all_succeeded() {
+        if !run.completed_plan(plan) {
             // 1 件でも失敗したら「保存できた範囲」を確定できない。学習例にしない（計画書 §4.3）。
             return;
         }
@@ -302,7 +321,11 @@ impl LearningRecorder {
                 .lock()
                 .unwrap()
                 .remove(&LearningSignalCache::key_of(&plan.source));
-            let commit = build_commit(plan, &ranges, suggestion.as_ref());
+            // この製品で同じ録画の学習例が既にあるときの保存は
+            // 「もう一度保存し直す」の経路だけなので、存在をもって訂正と定める
+            // （監査 learn#8）。
+            let is_resave = self.examples.try_load(&plan.source.sha256).is_some();
+            let commit = build_commit(plan, &ranges, suggestion.as_ref(), is_resave);
             let eligibility = if ranges.len() >= 2 {
                 LearningMetricEligibility::MultipleRanges
             } else if self.is_training_excluded(&plan.source) {
@@ -341,6 +364,9 @@ impl LearningRecorder {
                 self.write_owned(
                     "record commit: 範囲が 2 つ以上のため学習例にしません（MultipleRanges）",
                 );
+                // 既存の例を学習入力から外したので再学習を予約する
+                //（監査 learn#7。通知なしだと除外が世代へ反映されない）。
+                self.fire_retrain_listeners();
                 return;
             }
 
@@ -558,15 +584,35 @@ impl LearningRecorder {
                     updated_at: now,
                 }),
                 Some(current) => {
-                    let mut merged = current.kept_ranges.clone();
-                    for range in &ranges_owned {
-                        merged = LearningExample::merge(&merged, *range);
-                    }
+                    // 監査 learn#8: 単一範囲の訂正が明確な場合（開き直しの保存で、
+                    // 新しい範囲も既存の教師も 1 つ）に限り、教師は直近の確定範囲に
+                    // 置き換わる。それ以外（追加保存・複数範囲）は従来どおり和集合。
+                    // 履歴は各コミットの ranges に残る。
+                    // 重ならない範囲の保存は訂正ではなく追加なので和集合のまま
+                    // （既存の不変条件「追加保存は範囲を増やす」を保つ）。
+                    let correction = commit.is_resave
+                        && ranges_owned.len() == 1
+                        && current.kept_ranges.len() == 1
+                        && ranges_owned[0].start_pts < current.kept_ranges[0].end_pts
+                        && current.kept_ranges[0].start_pts < ranges_owned[0].end_pts;
+                    let merged = if correction {
+                        ranges_owned.clone()
+                    } else {
+                        let mut merged = current.kept_ranges.clone();
+                        for range in &ranges_owned {
+                            merged = LearningExample::merge(&merged, *range);
+                        }
+                        merged
+                    };
                     let mut commits = current.commits.clone();
                     commits.push(commit.clone());
+                    let became_multiple = merged.len() >= 2;
                     let mut next = current.clone();
                     next.kept_ranges = merged;
                     next.commits = commits;
+                    if became_multiple {
+                        next.excluded_from_training = true;
+                    }
                     next.updated_at = now;
                     Some(next)
                 }
@@ -574,6 +620,11 @@ impl LearningRecorder {
         });
         if let Err(error) = result {
             self.write_owned(&format!("record example failed: {error}"));
+        } else if let Some(saved) = self.examples.try_load(&source.sha256)
+            && saved.kept_ranges.len() >= 2
+        {
+            self.examples
+                .set_source_excluded(&LearningSignalCache::key_of(source), true);
         }
     }
 
@@ -684,6 +735,27 @@ impl LearningRecorder {
     }
 
     /// 特徴量タスクの完了を待ち、特徴がディスクへあり端点ずれの埋め直しまで終えてから
+    /// 既存例の除外など、特徴の新規抽出を待たずに必要な再学習を別スレッドで通知する。
+    /// 学習の失敗で保存・除外を止めない（I5）。
+    fn fire_retrain_listeners(&self) {
+        let listeners = self.retrain_listeners.clone();
+        let spawned = std::thread::Builder::new()
+            .name("cliptrim-learn-retrain".to_string())
+            .spawn(move || {
+                let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                    let listeners = listeners.lock().unwrap();
+                    for listener in listeners.iter() {
+                        let _ = std::panic::catch_unwind(AssertUnwindSafe(listener));
+                    }
+                }));
+            });
+        if let Err(error) = spawned {
+            self.write_owned(&format!(
+                "learning: retrain 通知を起動できませんでした: {error}"
+            ));
+        }
+    }
+
     /// 再学習を要求する。同じ抽出を共有する連続した保存でも、保存ごとにここで待つため
     /// 「通知だけが先に走る」レースにならない。
     fn notify_retrain_when_features_ready(&self, source: &SourceIdentity, task: PendingTask) {
@@ -745,6 +817,7 @@ fn build_commit(
     plan: &ExportPlan,
     ranges: &[LearningRange],
     suggestion: Option<&PendingSuggestion>,
+    is_resave: bool,
 ) -> LearningCommit {
     let mut outcomes = Vec::new();
     let mut matched = vec![false; ranges.len()];
@@ -805,6 +878,9 @@ fn build_commit(
         }),
         outcomes,
         manual_added,
+        // ずれはこの保存時点の範囲で固定する（監査 learn#8）。和集合へ寄せない。
+        ranges: ranges.to_vec(),
+        is_resave,
     }
 }
 
@@ -853,8 +929,15 @@ fn refine_outcome_shifts(
                     continue;
                 }
 
-                let final_range = current
-                    .kept_ranges
+                // ずれはその保存時点の範囲で固定する（監査 learn#8）。
+                // 後からの短縮・拡張で過去の提案にずれが付いたり消えたりしない。
+                // 範囲を持たない旧形式の記録は和集合で復元する（復元可能な分だけ使う）。
+                let final_ranges: &[LearningRange] = if commit.ranges.is_empty() {
+                    &current.kept_ranges
+                } else {
+                    &commit.ranges
+                };
+                let final_range = final_ranges
                     .iter()
                     .map(|range| (range, LearningRange::iou(range, &proposed_range)))
                     .filter(|(_, iou)| *iou >= MATCH_IOU)
@@ -891,9 +974,11 @@ fn refine_outcome_shifts(
             commits.push(next_commit);
         }
 
+        if !changed {
+            return None;
+        }
         let mut next = current.clone();
         next.commits = commits;
-        let _ = changed;
         Some(next)
     });
     if let Err(error) = result {

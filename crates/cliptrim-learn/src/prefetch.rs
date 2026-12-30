@@ -83,9 +83,22 @@ pub struct PrefetchCoordinator {
     item_ready: Arc<Mutex<Vec<ItemReadyListener>>>,
 }
 
-/// パスの比較キー（C# `StringComparer.OrdinalIgnoreCase` 相当。区切り文字も揃える）。
+/// パスの比較キー（C# `StringComparer.OrdinalIgnoreCase` 相当。実ファイルが存在する場合は
+/// サイズと更新時刻も組み込んで同名差し替えによるキャッシュ汚染を防ぐ）。
 fn path_key(path: &str) -> String {
-    path.to_lowercase().replace('/', "\\")
+    let normalized = path.to_lowercase().replace('/', "\\");
+    if let Ok(meta) = std::fs::metadata(path) {
+        let len = meta.len();
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        format!("{normalized}|{len}|{mtime}")
+    } else {
+        normalized
+    }
 }
 
 impl PrefetchCoordinator {

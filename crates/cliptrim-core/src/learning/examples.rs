@@ -131,6 +131,14 @@ impl LearningExample {
         self.kept_ranges.len() > 1
     }
 
+    /// 実際に学習・提案の入力へ入れてよいか（製品ルール: 範囲が 2 つ以上の
+    /// 録画は学習に使わない）。旧形式・C# 取り込みの複数範囲例は作成時の
+    /// 除外をすり抜けて残り得るため、入力選別ではこちらを使う
+    /// （監査 2026-12-18 #2。`is_trainable` は C# 互換のまま変えない）。
+    pub fn is_training_input(&self) -> bool {
+        self.is_trainable() && !self.has_multiple_ranges()
+    }
+
     /// 保存できた範囲の合計秒。特徴量と突き合わせて奇妙な例を見つけるのに使う。
     /// （映像 time_base 1/15360 前提の近似値。C# 版と同じ換算。）
     pub fn kept_seconds(&self) -> f64 {

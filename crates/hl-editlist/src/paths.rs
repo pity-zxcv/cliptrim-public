@@ -261,10 +261,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!(
             "hl-editlist-paths-{}-{}",
             std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
+            uuid::Uuid::new_v4().simple()
         ));
         let old_base = root.join("old/project");
         let new_base = root.join("shared/elsewhere");
@@ -310,10 +307,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!(
             "hl-editlist-paths-abs-{}-{}",
             std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
+            uuid::Uuid::new_v4().simple()
         ));
         let absolute = root.join("media/input.mp4");
         let mut edit = edit_with_paths();
@@ -328,10 +322,7 @@ mod tests {
         let base = std::env::temp_dir().join(format!(
             "hl-editlist-absolutize-{}-{}",
             std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
+            uuid::Uuid::new_v4().simple()
         ));
         let mut edit = edit_with_paths();
         let changed = absolutize_editlist_paths(&mut edit, &base);

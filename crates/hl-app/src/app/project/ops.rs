@@ -16,6 +16,7 @@ impl HlAppView {
         self.stop_playback();
         self.preview_img = None;
         self.reset_project_preview_generation();
+        self.detach_project_scoped_export_state();
         self.notice = "新規 EditList".into();
     }
 

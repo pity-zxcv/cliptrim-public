@@ -5,6 +5,7 @@
 
 use thiserror::Error;
 
+use crate::layout::{clip_output_duration, clip_start_times, timeline_duration};
 use crate::{
     AnalysisRef, Clip, Ease, EditList, FrameSynthesis, Marker, MarkerKind, RationalTime,
     SpeedCurveStyle, TimeMap, TimeRange, TrackKind,
@@ -95,116 +96,6 @@ pub fn output_clip_durations(edit: &EditList) -> Vec<f64> {
                 .collect()
         })
         .unwrap_or_default()
-}
-
-pub fn clip_output_duration(clip: &Clip) -> f64 {
-    clip.time_map
-        .output_duration_for_source_duration(clip.source_range.duration.seconds())
-}
-
-pub fn transition_after_clip<'a>(
-    edit: &'a EditList,
-    clip_id: &str,
-) -> Option<&'a crate::TransitionEdge> {
-    edit.transitions
-        .iter()
-        .find(|transition| transition.after_clip_id == clip_id)
-}
-
-pub fn timeline_duration(edit: &EditList) -> f64 {
-    let Some(track) = edit
-        .tracks
-        .iter()
-        .find(|track| track.kind == TrackKind::Video)
-    else {
-        return 0.0;
-    };
-    let mut total = 0.0;
-    for clip in &track.clips {
-        total += clip_output_duration(clip);
-        if let Some(transition) = transition_after_clip(edit, &clip.id) {
-            total -= transition.duration.seconds();
-        }
-    }
-    total.max(0.0)
-}
-
-pub fn clip_start_times(edit: &EditList) -> Vec<f64> {
-    let durations = output_clip_durations(edit);
-    let Some(track) = edit
-        .tracks
-        .iter()
-        .find(|track| track.kind == TrackKind::Video)
-    else {
-        return Vec::new();
-    };
-    let mut starts = Vec::with_capacity(durations.len());
-    let mut cursor = 0.0;
-    for (clip, duration) in track.clips.iter().zip(durations) {
-        starts.push(cursor);
-        cursor += duration;
-        if let Some(transition) = transition_after_clip(edit, &clip.id) {
-            cursor -= transition.duration.seconds();
-        }
-    }
-    starts
-}
-
-/// Frame-exact output layout used by the final renderer and playback preview.
-/// Adjacent clips overlap by the transition after the earlier clip; without a
-/// transition the layout is the legacy concatenation.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct TimelineFrameLayout {
-    pub clip_starts: Vec<usize>,
-    pub clip_frames: Vec<usize>,
-    /// Overlap after clip `i`; empty when there is no following clip.
-    pub overlap_frames: Vec<usize>,
-    pub total_frames: usize,
-}
-
-pub fn timeline_frame_layout(edit: &EditList) -> TimelineFrameLayout {
-    let output_fps = edit.project.output.fps.fps();
-    let Some(track) = edit
-        .tracks
-        .iter()
-        .find(|track| track.kind == TrackKind::Video)
-    else {
-        return TimelineFrameLayout::default();
-    };
-    let clip_frames = track
-        .clips
-        .iter()
-        .map(|clip| (clip_output_duration(clip) * output_fps).round().max(1.0) as usize)
-        .collect::<Vec<_>>();
-    let mut overlap_frames = Vec::with_capacity(clip_frames.len().saturating_sub(1));
-    for index in 0..clip_frames.len().saturating_sub(1) {
-        let overlap = transition_after_clip(edit, &track.clips[index].id)
-            .map(|transition| {
-                (transition.duration.seconds() * output_fps)
-                    .round()
-                    .max(1.0) as usize
-            })
-            .unwrap_or(0)
-            .min(clip_frames[index].min(clip_frames[index + 1]));
-        overlap_frames.push(overlap);
-    }
-    let mut clip_starts = Vec::with_capacity(clip_frames.len());
-    let mut cursor = 0usize;
-    for (index, frames) in clip_frames.iter().copied().enumerate() {
-        clip_starts.push(cursor);
-        cursor = cursor + frames - overlap_frames.get(index).copied().unwrap_or(0);
-    }
-    let total_frames = clip_starts
-        .last()
-        .zip(clip_frames.last())
-        .map(|(start, frames)| start + frames)
-        .unwrap_or(0);
-    TimelineFrameLayout {
-        clip_starts,
-        clip_frames,
-        overlap_frames,
-        total_frames,
-    }
 }
 
 /// ソース時刻がこのクリップ内で出力タイムラインのどこへ出るかを返す。
@@ -615,6 +506,7 @@ pub fn align_clip_event_to_output_time(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::layout::timeline_frame_layout;
     use crate::{
         AudioPolicy, Codec, ColorSpace, OutputSettings, Project, SCHEMA_VERSION, Source,
         SourceType, Track,
@@ -679,6 +571,42 @@ mod tests {
         assert_eq!(layout.overlap_frames, vec![30]);
         assert_eq!(layout.clip_starts, vec![0, 90]);
         assert_eq!(layout.total_frames, 210);
+    }
+
+    #[test]
+    fn clip_starts_follow_the_output_frame_grid_not_fractional_accumulation() {
+        // 監査 hl#16 の例: 240fps 由来の 241 フレーム（1.004166..秒）のクリップを
+        // 60fps 出力で並べると、映像は 1 本 60 フレーム（ちょうど 1 秒）に丸まる。
+        // 9 本目の開始は映像と同じ 8.0 秒でなければならない（端数の累積なら
+        // 約 8.033 秒へずれる）。
+        let mut edit = edit();
+        let clip_seconds = 241.0 / 240.0;
+        for index in 0..9 {
+            create_clip_for_event(
+                &mut edit,
+                "src-1",
+                index as f64 * 2.0 + 1.0,
+                clip_seconds / 2.0,
+                clip_seconds / 2.0,
+                None,
+                false,
+            )
+            .unwrap();
+        }
+        let starts = clip_start_times(&edit);
+        assert_eq!(starts.len(), 9);
+        assert!(
+            (starts[8] - 8.0).abs() < 1e-9,
+            "9th clip starts at the video frame position 8.0s, got {}",
+            starts[8]
+        );
+        let fractional = clip_seconds * 8.0;
+        assert!(
+            (fractional - 8.0).abs() > 0.02,
+            "test must reproduce the fractional drift"
+        );
+        // 全体長もフレーム格子と一致する。
+        assert!((timeline_duration(&edit) - 9.0).abs() < 1e-9);
     }
 
     #[test]

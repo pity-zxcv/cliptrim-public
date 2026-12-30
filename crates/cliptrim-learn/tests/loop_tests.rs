@@ -219,6 +219,8 @@ fn model(id: &str) -> TrainedModel {
         nodes: Vec::new(),
         tree_roots: Vec::new(),
         tree_weights: Vec::new(),
+        calibration_a: 1.0,
+        calibration_b: 0.0,
         decoder: DecoderParameters::default(),
         metrics: EvaluationMetrics::empty(),
         baseline_metrics: EvaluationMetrics::empty(),

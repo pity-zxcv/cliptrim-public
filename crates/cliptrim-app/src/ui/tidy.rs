@@ -9,20 +9,32 @@ use super::{AppView, Btn, BtnSize};
 use crate::model::{fmt_bytes, fmt_time};
 use crate::theme;
 
-const LOOK_IDS: [&str; 16] = [
+pub(crate) const LOOK_IDS: [&str; 16] = [
     "look-0", "look-1", "look-2", "look-3", "look-4", "look-5", "look-6", "look-7", "look-8",
     "look-9", "look-10", "look-11", "look-12", "look-13", "look-14", "look-15",
 ];
-const OK_IDS: [&str; 16] = [
+pub(crate) const OK_IDS: [&str; 16] = [
     "ok-0", "ok-1", "ok-2", "ok-3", "ok-4", "ok-5", "ok-6", "ok-7", "ok-8", "ok-9", "ok-10",
     "ok-11", "ok-12", "ok-13", "ok-14", "ok-15",
 ];
 
+/// 片付けの行の高さ。仮想化の位置計算がずれないよう固定にする（perf#8）。
+const TIDY_ROW_H: f32 = 64.0;
+/// 行と行の間の隙間を含めた 1 行分の歩幅。
+const TIDY_SLOT: f32 = 72.0;
+/// 可視の前後に多めに組み立てる幅（見出しの高さの読み誤差を吸収する）。
+const TIDY_OVERDRAW: f32 = 240.0;
+
 impl AppView {
     fn tidy_row(&mut self, n: usize, i: usize, cx: &mut Context<Self>) -> AnyElement {
         let p = self.pal;
-        let r = self.m.recs[i].clone();
-        let detail = if r.verified {
+        let r = self.m.recording(i).clone();
+        let detail = if let Some(err) = &r.delete_error {
+            // まとめて削除の失敗は行に理由を残す（監査 ux#11）。
+            format!("削除できませんでした・{err}")
+        } else if r.verification_failed {
+            "照合できません・元の録画は残ります".to_string()
+        } else if r.verified {
             format!(
                 "残す {}{}・{} 空く",
                 fmt_time(r.keep_len(), false),
@@ -37,7 +49,7 @@ impl AppView {
             "確認中…".to_string()
         };
         // ミニタイムライン（5 枚の絵 + 範囲の外の暗転 + 黄色の枠）
-        let thumbs: Vec<_> = match self.ctl.assets.thumbs.get(&r.path) {
+        let thumbs: Vec<_> = match self.ctl.strip(&r.path) {
             Some(list) if !list.is_empty() => (0..5)
                 .filter_map(|k| {
                     let at = r.dur * (k as f64 + 0.5) / 5.0;
@@ -51,9 +63,7 @@ impl AppView {
                 .collect(),
             _ => self
                 .ctl
-                .assets
-                .row_thumbs
-                .get(&r.path)
+                .row_image(&r.path)
                 .and_then(|t| self.images.get(t))
                 .map(|img| vec![img; 5])
                 .unwrap_or_default(),
@@ -116,16 +126,20 @@ impl AppView {
         .h(px(24.));
 
         let miss: AnyElement = match r.blocking_attention() {
-            Some(_) => {
+            Some(att) => {
                 let look = LOOK_IDS.get(n).copied().unwrap_or("look-x");
                 let ok = OK_IDS.get(n).copied().unwrap_or("ok-x");
+                // 現在の候補の時刻と未確認の件数を示す（監査 ux#9）。
+                // 「不要」は先頭の 1 件だけ進むので、押すたびに時刻と件数が変わる。
+                let left = r.attention.iter().filter(|a| !a.dismissed).count();
+                let caption = format!("枠の外 {}・残り {} 件", fmt_time(att.at, false), left);
                 h_flex()
                     .gap(px(8.))
                     .justify_end()
                     .text_size(theme::T12)
                     .text_color(p.label_2)
                     .whitespace_nowrap()
-                    .child("枠の外に盛り上がり 1 か所")
+                    .child(caption)
                     .child(self.button(
                         look,
                         Btn::Plain,
@@ -154,17 +168,20 @@ impl AppView {
                     ))
                     .into_any_element()
             }
-            None => h_flex()
+            None if r.verified => h_flex()
                 .justify_end()
                 .text_size(theme::T12)
                 .text_color(p.label_3)
                 .child("問題なし")
                 .into_any_element(),
+            // 確認中・照合失敗では「問題なし」と言わない（照合の状態は左の行に出る）。
+            None => h_flex().justify_end().into_any_element(),
         };
-        h_flex()
+        let card = h_flex()
             .gap(px(16.))
+            .h(px(TIDY_ROW_H))
+            .items_center()
             .px(px(16.))
-            .py(px(12.))
             .rounded(theme::R12)
             .bg(p.fill)
             .border_1()
@@ -173,17 +190,30 @@ impl AppView {
                 v_flex()
                     .flex_1()
                     .min_w_0()
-                    .child(div().font_weight(theme::W500).child(r.short_name()))
+                    .child(
+                        div()
+                            .font_weight(theme::W500)
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .child(r.short_name()),
+                    )
                     .child(
                         div()
                             .text_size(theme::T12)
                             .line_height(px(16.))
                             .text_color(p.label_3)
+                            .whitespace_nowrap()
+                            .overflow_hidden()
                             .child(detail),
                     ),
             )
             .child(mini)
-            .child(div().w(px(280.)).flex_shrink_0().child(miss))
+            .child(div().w(px(280.)).flex_shrink_0().child(miss));
+        // 歩幅を正確にするため、隙間も込みの固定高の枠に入れる。
+        div()
+            .h(px(TIDY_SLOT))
+            .flex_shrink_0()
+            .child(card)
             .into_any_element()
     }
 
@@ -192,12 +222,51 @@ impl AppView {
         let rows_idx = self.m.tidy_rows();
         let ready = self.m.tidy_ready();
         let blocked = self.m.tidy_blocked();
-        let freed: f64 = ready.iter().map(|&i| self.m.recs[i].freed_bytes()).sum();
-        let rows: Vec<AnyElement> = rows_idx
+        let freed: f64 = ready
             .iter()
-            .enumerate()
-            .map(|(n, &i)| self.tidy_row(n, i, cx))
-            .collect();
+            .map(|&i| self.m.recording(i).freed_bytes())
+            .sum();
+        // 可視行と前後だけ組み立てる（perf#8）。全行を組み立てると、
+        // 各行 5 枚の画像変換がキャッシュをあふれさせて描画ごとに全件コピーが走る。
+        let scroll_y = (-f32::from(self.tidy_scroll.offset().y)).max(0.0);
+        let measured = f32::from(self.tidy_scroll.bounds().size.height);
+        let viewport_h = if measured > 1.0 { measured } else { 800.0 };
+        // 見出し（題・説明・余白）の分だけ行の並びは下に始まる。読み誤差は
+        // オーバードローで吸収する（ずれても多めに組み立てるだけ）。
+        let list_top = 110.0f32;
+        let total = rows_idx.len();
+        let first = ((scroll_y - TIDY_OVERDRAW - list_top) / TIDY_SLOT)
+            .floor()
+            .max(0.0) as usize;
+        let last = (((scroll_y + viewport_h + TIDY_OVERDRAW - list_top) / TIDY_SLOT).ceil()
+            as usize)
+            .min(total);
+        let first = first.min(last);
+        // 可視行の帯を先回りする（作成済み・作成中・失敗では backend が無視する）。
+        for &i in rows_idx.iter().skip(first).take(last - first) {
+            let path = self.m.recording(i).path.clone();
+            self.ctl.ensure_tidy_strip(&path);
+        }
+        let mut rows: Vec<AnyElement> = Vec::new();
+        if first > 0 {
+            rows.push(
+                div()
+                    .h(px(first as f32 * TIDY_SLOT))
+                    .flex_shrink_0()
+                    .into_any_element(),
+            );
+        }
+        for (n, &i) in rows_idx.iter().enumerate().skip(first).take(last - first) {
+            rows.push(self.tidy_row(n, i, cx));
+        }
+        if last < total {
+            rows.push(
+                div()
+                    .h(px((total - last) as f32 * TIDY_SLOT))
+                    .flex_shrink_0()
+                    .into_any_element(),
+            );
+        }
         let can = self.m.can_delete();
         let foot_text = if blocked > 0 {
             "盛り上がりを確かめると削除できます".to_string()
@@ -208,6 +277,7 @@ impl AppView {
             .id("tidy")
             .size_full()
             .overflow_y_scroll()
+            .track_scroll(&self.tidy_scroll)
             .p(px(32.))
             .child(
                 div()
@@ -223,7 +293,7 @@ impl AppView {
                     .text_color(p.label_2)
                     .child("保存したクリップが元の録画と一致することを確かめました。黄色の枠の外は元に戻せません"),
             )
-            .child(v_flex().mt(px(24.)).gap(px(8.)).children(rows).when(rows_idx.is_empty(), |d| {
+            .child(v_flex().mt(px(24.)).children(rows).when(rows_idx.is_empty(), |d| {
                 d.child(
                     div()
                         .text_color(p.label_3)
@@ -259,7 +329,11 @@ impl AppView {
                                 "tidy-delete",
                                 Btn::Danger,
                                 BtnSize::Lg,
-                                format!("{} 本を削除", ready.len()),
+                                if self.m.is_deleting() {
+                                    "削除中…".to_string()
+                                } else {
+                                    format!("{} 本を削除", ready.len())
+                                },
                                 None,
                                 can,
                                 cx,

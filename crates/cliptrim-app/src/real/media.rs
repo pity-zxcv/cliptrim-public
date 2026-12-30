@@ -122,13 +122,14 @@ impl WatchControl {
 
 // ───────────────────────── 一覧 ─────────────────────────
 
-/// フォルダーを読む（録画中の判定つき）。
-fn read_dir(dir: &Path) -> Vec<Listed> {
+/// フォルダーを読む（録画中の判定つき）。読めなかったときは Err（監査 ux#7:
+/// 「フォルダーを開けません」と本当に空なときを区別する）。
+fn read_dir(dir: &Path) -> Result<Vec<Listed>, ()> {
     let service = RecordingFolderService::default();
     // list は「このファイルと同じフォルダー」を読む口なので、フォルダーの中の名前を渡す。
     let probe = dir.join("__cliptrim__.mp4");
     match service.list(&probe.to_string_lossy()) {
-        Ok(items) => items
+        Ok(items) => Ok(items
             .into_iter()
             .map(|i| Listed {
                 path: PathBuf::from(&i.path),
@@ -137,8 +138,8 @@ fn read_dir(dir: &Path) -> Vec<Listed> {
                 last_write: i.last_write_time,
                 is_writing: i.is_writing,
             })
-            .collect(),
-        Err(_) => Vec::new(),
+            .collect()),
+        Err(_) => Err(()),
     }
 }
 
@@ -180,14 +181,28 @@ pub(super) fn refresh_listing(s: &Arc<Shared>) -> bool {
             return false;
         }
     }
-    let listing = read_dir(&dir);
-    s.st.lock().unwrap().listing_sig = sig;
-    let mut st = s.st.lock().unwrap();
-    if st.dir.as_deref() != Some(dir.as_path()) || st.listing == listing {
-        return false;
+    match read_dir(&dir) {
+        Ok(listing) => {
+            let mut st = s.st.lock().unwrap();
+            let was_error = st.listing_error;
+            st.listing_error = false;
+            st.listing_sig = sig;
+            if st.dir.as_deref() != Some(dir.as_path()) || st.listing == listing {
+                // エラーが解けただけでも描画し直す。
+                return was_error;
+            }
+            st.listing = listing;
+            true
+        }
+        Err(_) => {
+            // 読めないときは前の一覧を残し、失敗したことだけ記録する。
+            let mut st = s.st.lock().unwrap();
+            st.listing_sig = sig;
+            let was = st.listing_error;
+            st.listing_error = true;
+            !was
+        }
     }
-    st.listing = listing;
-    true
 }
 
 fn image_bytes(image: &ThumbnailImage) -> usize {
@@ -195,13 +210,24 @@ fn image_bytes(image: &ThumbnailImage) -> usize {
 }
 
 fn entry_image_bytes(entry: &super::MediaEntry) -> usize {
-    entry.hover.values().map(image_bytes).sum::<usize>()
-        + entry
-            .strip
-            .iter()
-            .map(|t| image_bytes(&t.image))
-            .sum::<usize>()
-        + entry.row_thumb.as_ref().map_or(0, image_bytes)
+    // 帯とホバーは同じ Arc の画像を共有するので、実体（画素の Arc）ごとに 1 回だけ数える。
+    let mut seen = std::collections::HashSet::new();
+    let mut total = 0usize;
+    let mut count = |img: &ThumbnailImage| {
+        if seen.insert(Arc::as_ptr(&img.bgra)) {
+            total += image_bytes(img);
+        }
+    };
+    for img in entry.hover.values() {
+        count(img);
+    }
+    for t in &entry.strip {
+        count(&t.image);
+    }
+    if let Some(img) = &entry.row_thumb {
+        count(img);
+    }
+    total
 }
 
 fn enforce_image_cache_limit(st: &mut super::State, limit: usize) {
@@ -245,7 +271,10 @@ fn enforce_image_cache_limit(st: &mut super::State, limit: usize) {
             entry.hover_center = None;
             entry.strip.clear();
             entry.row_thumb = None;
-            entry.row_thumb_tried = false;
+            entry.strip_done = false;
+            // row_thumb_tried は戻さない: 戻すと裏処理が退避済みの行を再生成し、
+            // 別の行をさらに退避させる巡回が起きる。退避済みの再取得は
+            // 可視範囲に入ったときの request_row_thumb だけが行う。
         }
         if let Some(position) = st.image_recent.iter().position(|p| p == &path) {
             st.image_recent.remove(position);
@@ -268,8 +297,7 @@ fn note_image_use(s: &Arc<Shared>, path: &Path) {
 
 fn packet_index_bytes(index: &PacketIndex) -> usize {
     index
-        .tracks()
-        .iter()
+        .iter_tracks()
         .map(|track| track.count() * std::mem::size_of::<cliptrim_core::PacketEntry>())
         .sum::<usize>()
         + std::mem::size_of_val(index.safe_boundary_pts())
@@ -347,7 +375,8 @@ pub(super) fn items(s: &Arc<Shared>) -> Vec<RecordingItem> {
         let media = st.media.get(&l.path).filter(|m| m.key == key);
         let record = s.ledger.get(&l.path, l.size, l.last_write.utc_ticks());
         let saved = record.as_ref().is_some_and(|r| !r.deleted);
-        let exporting = st.exporting.get(&l.path).is_some_and(|e| e.running);
+        let exporting = st.export_keys.get(&l.path) == Some(&key)
+            && st.exporting.get(&l.path).is_some_and(|e| e.running);
         let state = if l.is_writing {
             RecordingState::Recording
         } else if exporting {
@@ -356,12 +385,12 @@ pub(super) fn items(s: &Arc<Shared>) -> Vec<RecordingItem> {
             RecordingState::Deleted
         } else if saved {
             RecordingState::Saved
-        } else if st.failed.contains_key(&l.path) {
+        } else if st.skipped.get(&l.path) == Some(&key) {
+            RecordingState::Skipped
+        } else if st.failed.get(&l.path) == Some(&key) {
             RecordingState::Failed
         } else if st.current.as_deref() == Some(l.path.as_path()) {
             RecordingState::Editing
-        } else if st.skipped.contains(&l.path) {
-            RecordingState::Skipped
         } else if media.is_some_and(|m| m.sug_running || m.index_running) {
             RecordingState::Preparing
         } else if media.is_some_and(|m| m.suggestion.is_some()) {
@@ -404,10 +433,14 @@ pub(super) fn items(s: &Arc<Shared>) -> Vec<RecordingItem> {
                     .collect()
             })
             .unwrap_or_default();
-        let verified = matches!(
-            st.verify.get(&l.path).map(|v| &v.state),
-            Some(VerificationState::Ready)
-        );
+        let verified = saved
+            && st.verify.get(&l.path).is_some_and(|v| {
+                v.state == VerificationState::Ready
+                    && record.as_ref().is_some_and(|r| {
+                        v.plan_id.as_deref() == Some(r.plan_id.as_str())
+                            && v.generation == Some(r.generation)
+                    })
+            });
         out.push(RecordingItem {
             path: l.path.clone(),
             file_name: l.file_name.clone(),
@@ -478,14 +511,15 @@ pub(super) fn probe(path: &Path) -> Option<Probed> {
 }
 
 fn ensure_probe(s: &Arc<Shared>, path: &Path) -> Option<Probed> {
-    if let Some(p) = s.with_media(path, |m| m.probe.clone()) {
+    let (key, cached) = s.with_media(path, |m| (m.key, m.probe.clone()));
+    if let Some(p) = cached {
         return Some(p);
     }
     let p = probe(path);
-    s.with_media(path, |m| {
+    s.with_media_if_key(path, key, |m| {
         m.probe = p.clone();
         m.probe_failed = p.is_none();
-    });
+    })?;
     p
 }
 
@@ -546,6 +580,14 @@ pub(crate) fn build_index(
 
 /// 索引を作る（済んでいれば何もしない）。呼び出したスレッドで走る。
 fn ensure_index(s: &Arc<Shared>, path: &Path) -> Option<Arc<PacketIndex>> {
+    ensure_index_with_join(s, path, || {})
+}
+
+fn ensure_index_with_join(
+    s: &Arc<Shared>,
+    path: &Path,
+    joined: impl FnOnce(),
+) -> Option<Arc<PacketIndex>> {
     let (key, have, start) = {
         let mut st = s.st.lock().unwrap();
         let key = super::file_key(path);
@@ -571,6 +613,7 @@ fn ensure_index(s: &Arc<Shared>, path: &Path) -> Option<Arc<PacketIndex>> {
         return Some(index);
     }
     if !start {
+        joined();
         let waited = wait_index(s, path, key, Duration::from_secs(120));
         if waited.is_some() {
             note_index_use(s, path);
@@ -669,8 +712,11 @@ fn requests(path: &Path, tb: TimeBase, pts: &[i64], width: i32) -> Vec<Thumbnail
 }
 
 pub(super) fn start_thumbnails(s: &Arc<Shared>, path: &Path) -> JobId {
-    let (have, running) = s.with_media(path, |m| (!m.strip.is_empty(), m.strip_running));
-    if have || running {
+    // 失敗・完了済みでは何もしない: 可視行に入るたびの呼び出し（片付け画面）で
+    // スレッドを毎回起こさないようにする。退避で strip だけ消えたときは
+    // strip_done が戻っているのでここで取り直せる。
+    let idle = s.with_media(path, |m| m.strip_done || m.strip_running || m.strip_failed);
+    if idle {
         return s.done_job();
     }
     s.with_media(path, |m| m.strip_running = true);
@@ -679,7 +725,10 @@ pub(super) fn start_thumbnails(s: &Arc<Shared>, path: &Path) -> JobId {
     let (s2, p) = (s.clone(), path.to_path_buf());
     std::thread::spawn(move || {
         let Some(index) = ensure_index(&s2, &p) else {
-            s2.with_media(&p, |m| m.strip_running = false);
+            s2.with_media(&p, |m| {
+                m.strip_running = false;
+                m.strip_failed = true;
+            });
             s2.set_job(
                 job,
                 JobStatus::Failed {
@@ -708,24 +757,26 @@ pub(super) fn start_thumbnails(s: &Arc<Shared>, path: &Path) -> JobId {
             .thumbs
             .batch(&requests(&p, tb, &pts, STRIP_WIDTH), None, &cancel)
         {
-            let strip: Vec<TimelineThumbnail> = items
-                .iter()
-                .filter_map(|it| {
-                    Some(TimelineThumbnail {
-                        at: MediaTime::new(it.actual_video_pts, tb),
-                        image: thumbnail_image_of(&it.result)?,
-                    })
-                })
-                .collect();
+            // 画像化は 1 枚につき 1 回だけ: 帯とホバーで同じ Arc を使う
+            //（thumbnail_image_of は画素をコピーするので、2 回呼ぶと倍になる）。
             s2.with_media(&p, |m| {
+                let mut strip: Vec<TimelineThumbnail> = Vec::with_capacity(items.len());
                 for it in &items {
                     if let Some(img) = thumbnail_image_of(&it.result) {
-                        m.hover.insert(it.request.video_pts, img);
+                        m.hover.insert(it.request.video_pts, img.clone());
+                        strip.push(TimelineThumbnail {
+                            at: MediaTime::new(it.actual_video_pts, tb),
+                            image: img,
+                        });
                     }
                 }
                 m.strip = strip;
+                m.strip_done = true;
             });
             s2.emit(BackendEvent::ThumbnailsChanged { path: p.clone() });
+        } else {
+            // 復号に失敗した: 可視のたびにスレッドを起こさないよう失敗を記録する。
+            s2.with_media(&p, |m| m.strip_failed = true);
         }
         s2.set_job(job, JobStatus::Completed);
         s2.with_media(&p, |m| m.strip_running = false);
@@ -937,17 +988,33 @@ fn chip_label(len_s: f64, typical: Option<(u32, u32)>) -> String {
 
 /// 提案を計算する（索引を待ってから。学習は fail-open: 失敗・時間切れは「提案なし」）。
 fn compute_suggestion(s: &Arc<Shared>, path: &Path, cancel: &CancelToken) {
+    let key = super::file_key(path);
     let Some(learning) = s.learning.get() else {
-        s.with_media(path, |m| m.sug_done = true);
+        s.with_media_if_key(path, key, |m| m.sug_done = true);
         return;
     };
     let Some(index) = ensure_index(s, path) else {
-        s.with_media(path, |m| m.sug_done = true);
+        s.with_media_if_key(path, key, |m| m.sug_done = true);
         return;
     };
-    let typical =
-        cliptrim_learn::status::learning_summary(&learning.service, &learning.examples.load_all())
-            .typical_keep_seconds;
+    // 典型秒数は集計キャッシュを使う（提案ごとの全件読みをやめる）。
+    // まだ無ければこのスレッドは裏なので、その場で読んでしまう。
+    let typical = {
+        let cached = s
+            .learning_info
+            .lock()
+            .unwrap()
+            .snapshot
+            .as_ref()
+            .and_then(|i| i.typical_keep_seconds);
+        cached.or_else(|| {
+            cliptrim_learn::status::learning_summary(
+                &learning.service,
+                &learning.examples.load_all(),
+            )
+            .typical_keep_seconds
+        })
+    };
     let c = cancel.clone();
     let task = learning
         .service
@@ -957,7 +1024,9 @@ fn compute_suggestion(s: &Arc<Shared>, path: &Path, cancel: &CancelToken) {
     let outcome = task.wait_cancel(&move || c.is_cancelled() || t0.elapsed() > SUGGESTION_TIMEOUT);
     let set = match outcome {
         WaitOutcome::Done(Ok(SuggestionOutcome::Done(Some(set)))) => Some(set),
-        _ => None,
+        WaitOutcome::Done(Ok(SuggestionOutcome::Done(None))) | WaitOutcome::Done(Err(_)) => None,
+        // 中断・時間切れ時は完了扱いにせず、再訪時に再計算できるようにする。
+        _ => return,
     };
     let view = set.as_ref().map(|set| {
         let tb = index.video().time_base();
@@ -987,20 +1056,22 @@ fn compute_suggestion(s: &Arc<Shared>, path: &Path, cancel: &CancelToken) {
         // 保存のときに「提案をそのまま保存した」かを数えるための控え（学習の記録係）。
         learning
             .recorder
-            .note_suggestion(index.source(), Some(pending_suggestion_of(set)));
+            .note_index_suggestion(&index, pending_suggestion_of(set));
     }
     let view = view.filter(|v| !v.ranges.is_empty());
     let got = view.is_some();
-    s.with_media(path, |m| {
+    let applied = s.with_media_if_key(path, key, |m| {
         m.suggestion = view;
         m.sug_done = true;
     });
-    if got {
-        s.emit(BackendEvent::SuggestionChanged {
-            path: path.to_path_buf(),
-        });
+    if applied.is_some() {
+        if got {
+            s.emit(BackendEvent::SuggestionChanged {
+                path: path.to_path_buf(),
+            });
+        }
+        s.emit(BackendEvent::RecordingsChanged);
     }
-    s.emit(BackendEvent::RecordingsChanged);
 }
 
 pub(super) fn start_suggestion(s: &Arc<Shared>, path: &Path) -> JobId {
@@ -1278,12 +1349,6 @@ pub(super) fn spawn_background(s: &Arc<Shared>) {
         .expect("裏の作業のスレッドを作れません");
 }
 
-fn push_order(order: &mut Vec<usize>, index: usize) {
-    if !order.contains(&index) {
-        order.push(index);
-    }
-}
-
 fn background_order(listing: &[Listed], current: Option<&Path>) -> Vec<usize> {
     if listing.is_empty() {
         return Vec::new();
@@ -1292,16 +1357,23 @@ fn background_order(listing: &[Listed], current: Option<&Path>) -> Vec<usize> {
         .and_then(|path| listing.iter().position(|l| l.path == path))
         .unwrap_or(0);
     let mut order = Vec::with_capacity(listing.len());
-    push_order(&mut order, anchor);
+    let mut seen = vec![false; listing.len()];
+    let push_order = |order: &mut Vec<usize>, seen: &mut [bool], index: usize| {
+        if !seen[index] {
+            seen[index] = true;
+            order.push(index);
+        }
+    };
+    push_order(&mut order, &mut seen, anchor);
     if let Some(next) = (anchor + 1..listing.len()).find(|&i| !listing[i].is_writing) {
-        push_order(&mut order, next);
+        push_order(&mut order, &mut seen, next);
     }
     let visible_end = (anchor + VISIBLE_ROW_BUDGET).min(listing.len());
     for i in anchor..visible_end {
-        push_order(&mut order, i);
+        push_order(&mut order, &mut seen, i);
     }
     for i in 0..listing.len() {
-        push_order(&mut order, i);
+        push_order(&mut order, &mut seen, i);
     }
     order
 }
@@ -1328,6 +1400,48 @@ fn fill_row(s: &Arc<Shared>, l: &Listed, changed: &mut usize) {
             *changed += 1;
         }
     }
+}
+
+/// 退避済みの行のサムネイルを、可視範囲に入ったときだけ取り直す（perf#10）。
+/// 裏の巡回では取り直さないので、取得に失敗してもここでは 60 秒に 1 回まで。
+pub(super) fn request_row_thumb(s: &Arc<Shared>, path: &Path) {
+    const RETRY_INTERVAL: Duration = Duration::from_secs(60);
+    let start = s.with_media(path, |m| {
+        let ready = m.probe.is_some()
+            && m.row_thumb_tried
+            && m.row_thumb.is_none()
+            && !m.row_thumb_running
+            && m.row_thumb_refetched_at
+                .is_none_or(|at| at.elapsed() >= RETRY_INTERVAL);
+        if ready {
+            m.row_thumb_running = true;
+            m.row_thumb_refetched_at = Some(Instant::now());
+        }
+        ready
+    });
+    if !start {
+        return;
+    }
+    let (s2, p) = (s.clone(), path.to_path_buf());
+    std::thread::spawn(move || {
+        let probe = s2.with_media(&p, |m| m.probe.clone());
+        if let Some(probe) = probe {
+            let at = (probe.duration_ticks - probe.time_base.from_seconds(3.0)).max(0);
+            let req = ThumbnailRequest {
+                path: p.to_string_lossy().into_owned(),
+                video_pts: at,
+                video_time_base: probe.time_base,
+                max_width: ROW_WIDTH,
+            };
+            if let Ok(r) = s2.thumbs.get(&req, CancelToken::none()) {
+                let img = thumbnail_image_of(&r);
+                s2.with_media(&p, |m| m.row_thumb = img);
+                note_image_use(&s2, &p);
+                s2.emit(BackendEvent::RecordingsChanged);
+            }
+        }
+        s2.with_media(&p, |m| m.row_thumb_running = false);
+    });
 }
 
 fn entry_needs_row_work(entry: Option<&super::MediaEntry>, key: (i64, i64)) -> bool {
@@ -1402,10 +1516,14 @@ fn background_pass(s: &Arc<Shared>) -> bool {
 /// 「これから」の先頭から数本の提案を先に計算しておく（一覧の「提案 0:37」と、開いた
 /// ときの待ち時間を減らす）。保存済み・録画中・いま開いている録画はしない。
 fn prefetch(s: &Arc<Shared>, listing: &[Listed]) {
-    if s.learning.get().is_none() {
+    let Some(learning) = s.learning.get() else {
+        return;
+    };
+    // 収集中はモデルが無い（または提案停止中）ため先回りしない。
+    if learning.service.current().level == cliptrim_core::learning::AutomationLevel::Collecting {
         return;
     }
-    let targets: Vec<PathBuf> = {
+    let targets: Vec<(PathBuf, i64, i64)> = {
         let st = s.st.lock().unwrap();
         let order = background_order(listing, st.current.as_deref());
         order
@@ -1417,21 +1535,26 @@ fn prefetch(s: &Arc<Shared>, listing: &[Listed]) {
                     .get(&l.path, l.size, l.last_write.utc_ticks())
                     .is_none()
             })
-            .filter(|l| !st.skipped.contains(&l.path))
+            .filter(|l| st.skipped.get(&l.path) != Some(&(l.size, l.last_write.utc_ticks())))
             .take(PREFETCH_COUNT + 1)
             .filter(|l| st.current.as_deref() != Some(l.path.as_path()))
-            .filter(|l| !st.prefetched.contains(&l.path))
-            .map(|l| l.path.clone())
+            .filter(|l| {
+                !st.prefetched
+                    .contains(&(l.path.clone(), l.size, l.last_write.utc_ticks()))
+            })
+            .map(|l| (l.path.clone(), l.size, l.last_write.utc_ticks()))
             .take(PREFETCH_COUNT)
             .collect()
     };
-    for p in targets {
+    for (p, size, mtime) in targets {
         if s.shutdown.load(std::sync::atomic::Ordering::SeqCst) {
             return;
         }
-        s.st.lock().unwrap().prefetched.insert(p.clone());
-        let (done, running) = s.with_media(&p, |m| (m.sug_done, m.sug_running));
-        if done || running {
+        s.st.lock()
+            .unwrap()
+            .prefetched
+            .insert((p.clone(), size, mtime));
+        if s.with_media(&p, |m| m.sug_done || m.sug_running) {
             continue;
         }
         s.with_media(&p, |m| m.sug_running = true);
@@ -1493,6 +1616,7 @@ mod tests {
             services: None,
             thumbs,
             learning: std::sync::OnceLock::new(),
+            learning_info: Mutex::new(crate::real::LearningInfoState::default()),
             ledger: Ledger::open(&paths),
             index_builder,
             watch_control: Arc::new(WatchControl::new()),
@@ -1532,7 +1656,12 @@ mod tests {
         let builder: IndexBuilder = Arc::new(move |_| {
             builder_count.fetch_add(1, Ordering::SeqCst);
             let _ = started_tx.send(());
-            let _ = release_rx.lock().unwrap().recv();
+            // 負荷で joiner が間に合わずビルドが 2 回走ったときでも、2 回目は
+            // 解除を待ち続けてテスト全体をハングさせないよう期限つきで待つ。
+            let _ = release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(10));
             Err("test index".to_string())
         });
         let s = shared_for_test(&dir.0, builder);
@@ -1542,13 +1671,16 @@ mod tests {
         });
         started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         let mut handles = Vec::new();
+        let (join_tx, join_rx) = std::sync::mpsc::channel();
         for _ in 0..2 {
-            let (s, path) = (s.clone(), recording.clone());
+            let (s, path, tx) = (s.clone(), recording.clone(), join_tx.clone());
             handles.push(std::thread::spawn(move || {
-                ensure_index(&s, &path);
+                ensure_index_with_join(&s, &path, || tx.send(()).unwrap());
             }));
         }
-        std::thread::sleep(Duration::from_millis(100));
+        for _ in 0..2 {
+            join_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        }
         release_tx.send(()).unwrap();
         first.join().unwrap();
         for handle in handles {
@@ -1564,9 +1696,18 @@ mod tests {
         std::fs::write(&recording, b"video").unwrap();
         let count = Arc::new(AtomicUsize::new(0));
         let builder_count = count.clone();
+        let (started, ready) = std::sync::mpsc::channel();
+        let (release, proceed) = std::sync::mpsc::channel();
+        let proceed = Mutex::new(proceed);
         let builder: IndexBuilder = Arc::new(move |_| {
-            builder_count.fetch_add(1, Ordering::SeqCst);
-            std::thread::sleep(Duration::from_millis(120));
+            if builder_count.fetch_add(1, Ordering::SeqCst) == 0 {
+                started.send(()).unwrap();
+                proceed
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(3))
+                    .unwrap();
+            }
             Err("test index".to_string())
         });
         let s = shared_for_test(&dir.0, builder);
@@ -1574,8 +1715,9 @@ mod tests {
         let handle = std::thread::spawn(move || {
             ensure_index(&s2, &path);
         });
-        std::thread::sleep(Duration::from_millis(20));
+        ready.recv_timeout(Duration::from_secs(3)).unwrap();
         std::fs::write(&recording, b"video-with-more-bytes").unwrap();
+        release.send(()).unwrap();
         handle.join().unwrap();
         let st = s.st.lock().unwrap();
         let entry = st.media.get(&recording).unwrap();
@@ -1786,7 +1928,71 @@ mod tests {
         let st = s.st.lock().unwrap();
         assert!(st.media[&paths[0]].row_thumb.is_some());
         assert!(st.media[&paths[1]].row_thumb.is_none());
-        assert!(!st.media[&paths[1]].row_thumb_tried);
+        // 退避で tried は戻らない: 戻すと裏処理が再生成して別の行を退避させる
+        // 巡回が起きる。取り直しは可視時の request_row_thumb だけが行う。
+        assert!(st.media[&paths[1]].row_thumb_tried);
         assert!(st.media[&paths[2]].row_thumb.is_some());
+    }
+
+    #[test]
+    fn eviction_resets_strip_done_but_not_row_thumb_tried() {
+        let dir = TestDir::new("evict-flags");
+        let s = shared_for_test(&dir.0, default_index_builder());
+        let image = || ThumbnailImage {
+            width: 16,
+            height: 16,
+            bgra: vec![0u8; 16 * 16 * 4].into(),
+        };
+        let path = dir.0.join("r0.mp4");
+        {
+            let mut st = s.st.lock().unwrap();
+            st.media.insert(
+                path.clone(),
+                MediaEntry {
+                    row_thumb: Some(image()),
+                    row_thumb_tried: true,
+                    strip: vec![TimelineThumbnail {
+                        at: MediaTime::new(0, cliptrim_core::TimeBase::SECONDS),
+                        image: image(),
+                    }],
+                    strip_done: true,
+                    ..Default::default()
+                },
+            );
+        }
+        {
+            let mut st = s.st.lock().unwrap();
+            enforce_image_cache_limit(&mut st, 1);
+        }
+        let st = s.st.lock().unwrap();
+        let m = &st.media[&path];
+        assert!(m.row_thumb.is_none() && m.strip.is_empty());
+        assert!(m.row_thumb_tried, "行の絵は裏処理で再生成しない");
+        assert!(
+            !m.strip_done,
+            "帯は可視トリガーで取り直せるよう未完了に戻す"
+        );
+    }
+
+    #[test]
+    fn shared_strip_and_hover_pixels_are_counted_once() {
+        let dir = TestDir::new("dedupe-bytes");
+        let s = shared_for_test(&dir.0, default_index_builder());
+        let img = ThumbnailImage {
+            width: 16,
+            height: 16,
+            bgra: vec![0u8; 16 * 16 * 4].into(),
+        };
+        let mut entry = MediaEntry::default();
+        // 帯とホバーで同じ Arc を共有する配置（perf#9 の運用どおり）。
+        entry.strip.push(TimelineThumbnail {
+            at: MediaTime::new(0, cliptrim_core::TimeBase::SECONDS),
+            image: img.clone(),
+        });
+        entry.hover.insert(0, img.clone());
+        entry.hover.insert(100, img);
+        // 実体は 1 枚分だけ数える（3 か所に入っていても 16*16*4 の 1 回）。
+        assert_eq!(entry_image_bytes(&entry), 16 * 16 * 4);
+        let _ = s;
     }
 }

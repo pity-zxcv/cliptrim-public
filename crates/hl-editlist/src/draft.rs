@@ -737,6 +737,9 @@ pub fn build_auto_draft(
         let track = video_track_mut(&mut edit)?;
         track.clips.clear();
     }
+    // クリップを全て入れ替えるので、以前の接続に紐づく遷移は持ち込まない
+    // （監査 hl#15。吊るしの参照が残り検証に落ちるのを防ぐ）。
+    edit.transitions.clear();
     if !beat_markers.is_empty() {
         import_beat_markers(&mut edit, beat_markers);
     }
@@ -908,7 +911,13 @@ pub fn build_auto_draft(
 
     let mut active_clusters = Vec::new();
     for cluster in clusters {
-        if options.excluded_cluster_keys.contains(&cluster.key) {
+        // 強制候補（「追加」）を含むクラスタは除外を張り直さない（監査 hl#5）。
+        // 除外はクラスタ単位、追加はイベント単位なので、追加がなければ除外が勝つ。
+        let has_forced = cluster
+            .events
+            .iter()
+            .any(|event| options.force_event_keys.contains(&event.key));
+        if options.excluded_cluster_keys.contains(&cluster.key) && !has_forced {
             for event in &cluster.events {
                 candidates[event.candidate_index].status =
                     AutoDraftCandidateStatus::SkippedExcluded;
@@ -1456,6 +1465,29 @@ mod tests {
                 .any(|candidate| candidate.key == first_key
                     && candidate.status == AutoDraftCandidateStatus::SkippedExcluded)
         );
+    }
+
+    #[test]
+    fn forced_event_inside_excluded_cluster_reactivates_the_cluster() {
+        // 「除外」したクラスタの候補を「追加」で指定し直したとき、
+        // 除外指定に負けずに戻ること（監査 hl#5）。
+        let base = edit(&[("a.mp4", 30.0)]);
+        let analyses = [analysis("a.mp4", &[(8.0, 0.8)])];
+        let mut options = AutoDraftOptions::default();
+        options
+            .excluded_cluster_keys
+            .insert(cluster_key("source-1", 8.0, 8.0));
+        options.force_event_keys.insert(event_key("source-1", 8.0));
+        let plan = build_auto_draft(
+            &base,
+            &analyses,
+            &beats(),
+            &builtin_style_library(),
+            &options,
+        )
+        .expect("forced event reactivates its cluster");
+        assert_eq!(plan.clips.len(), 1);
+        assert_eq!(plan.clips[0].hero_source_time, 8.0);
     }
 
     #[test]

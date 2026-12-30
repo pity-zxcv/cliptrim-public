@@ -587,7 +587,8 @@ impl HlAppView {
                 cx,
                 |this, _, cx| {
                     if let Some(i) = this.model.selected_clip() {
-                        this.model.reorder_clip(i, i - 1);
+                        this.model
+                            .apply_edit(crate::model::Edit::ReorderClip(i, i - 1));
                     }
                     cx.notify();
                 },
@@ -602,7 +603,8 @@ impl HlAppView {
                     cx,
                     |this, _, cx| {
                         if let Some(i) = this.model.selected_clip() {
-                            this.model.reorder_clip(i, i + 1);
+                            this.model
+                                .apply_edit(crate::model::Edit::ReorderClip(i, i + 1));
                         }
                         cx.notify();
                     },

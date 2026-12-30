@@ -3,10 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{Context, Result, anyhow, bail};
-use hl_editlist::{
-    AudioPolicy, AudioTrack, EditList, Effect, SfxEvent, SfxKind, clip_start_times,
-    transition_after_clip,
-};
+use hl_editlist::{AudioPolicy, AudioTrack, EditList, Effect, SfxEvent, SfxKind, clip_start_times};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::core::Interface;
@@ -770,6 +767,7 @@ pub fn build_audio_timeline(
         music_audio,
         output_duration,
         AudioMasteringOptions::default(),
+        0.0,
     )
 }
 
@@ -779,6 +777,7 @@ fn build_audio_timeline_impl<G: PcmSource, M: PcmSource>(
     music_audio: &HashMap<String, M>,
     output_duration: f64,
     mastering: AudioMasteringOptions,
+    output_time_offset: f64,
 ) -> Result<AudioTimeline> {
     if output_duration <= 0.0 || !output_duration.is_finite() {
         bail!("output duration must be positive to build audio");
@@ -787,21 +786,33 @@ fn build_audio_timeline_impl<G: PcmSource, M: PcmSource>(
     let mut mix = vec![0.0f32; frame_count * AUDIO_CHANNELS as usize];
     let mut ranges = Vec::new();
     let starts = clip_start_times(edit);
+    // クリップの終端と重なりは映像と同じフレーム格子から秒へ直す
+    // （監査 hl#16。端数の秒を累積すると映像とゲーム音がずれた）。
+    let fps = edit.project.output.fps.fps();
+    let layout = hl_editlist::timeline_frame_layout(edit);
     for (clip_index, clip) in edit.tracks[0].clips.iter().enumerate() {
-        let duration = clip
-            .time_map
-            .output_duration_for_source_duration(clip.source_range.duration.seconds());
+        let duration = layout
+            .clip_frames
+            .get(clip_index)
+            .map(|frames| *frames as f64 / fps)
+            .unwrap_or_else(|| {
+                clip.time_map
+                    .output_duration_for_source_duration(clip.source_range.duration.seconds())
+            });
         let output_start = starts.get(clip_index).copied().unwrap_or(0.0);
-        let transition_in = if clip_index > 0 {
-            transition_after_clip(edit, &edit.tracks[0].clips[clip_index - 1].id)
-                .map(|transition| transition.duration.seconds())
+        let overlap_seconds = |index: usize| {
+            layout
+                .overlap_frames
+                .get(index)
+                .map(|frames| *frames as f64 / fps)
                 .unwrap_or(0.0)
+        };
+        let transition_in = if clip_index > 0 {
+            overlap_seconds(clip_index - 1)
         } else {
             0.0
         };
-        let transition_out = transition_after_clip(edit, &clip.id)
-            .map(|transition| transition.duration.seconds())
-            .unwrap_or(0.0);
+        let transition_out = overlap_seconds(clip_index);
         ranges.push(ClipAudioRange {
             clip,
             output_start,
@@ -818,15 +829,31 @@ fn build_audio_timeline_impl<G: PcmSource, M: PcmSource>(
             .collect::<Vec<_>>();
         let mut gain_states = vec![0.0f64; ranges.len()];
         let fade_step = 1.0 / (GAME_AUDIO_FADE_SECONDS * AUDIO_SAMPLE_RATE as f64);
-        for frame in 0..frame_count {
-            let t = frame as f64 / AUDIO_SAMPLE_RATE as f64;
-            let out = frame * AUDIO_CHANNELS as usize;
-            for (range_index, range) in ranges.iter().enumerate() {
+        // 区間ごとに準備済みの写像・PCM 参照を持ち、その区間のサンプルだけを
+        // 走査する（監査 hl#12）。重なる区間は従来どおり区間番号順に加算
+        // される（外側が区間のループなので標本ごとの加算順は変わらない）。
+        for (range_index, range) in ranges.iter().enumerate() {
+            let prepared = range.clip.time_map.prepare();
+            let Some(pcm) = game_audio.get(&range.clip.source_id) else {
+                // PCM がなくても速度状態機械は進める必要はない
+                //（従来も lookup 失敗で加算されないだけで状態は進んでいたが、
+                // 出力には寄与しないため結果は同じ）。
+                continue;
+            };
+            // 所属判定は標本ごとに従来どおり行うため、走査幅は包含するだけ
+            // 広く取ればよい。
+            let first_frame = ((range.output_start * AUDIO_SAMPLE_RATE as f64).floor() as isize - 1)
+                .max(0) as usize;
+            let last_frame = ((range.output_end * AUDIO_SAMPLE_RATE as f64).ceil() as usize + 1)
+                .min(frame_count);
+            for frame in first_frame..last_frame {
+                let t = frame as f64 / AUDIO_SAMPLE_RATE as f64;
                 if t < range.output_start || t >= range.output_end {
                     continue;
                 }
+                let out = frame * AUDIO_CHANNELS as usize;
                 let clip_time = t - range.output_start;
-                let speed = range.clip.time_map.speed_at(clip_time);
+                let speed = prepared.speed_at(clip_time);
                 let oneshot = oneshots[range_index]
                     .iter()
                     .find(|oneshot| t >= oneshot.output_start && t < oneshot.output_end);
@@ -858,15 +885,12 @@ fn build_audio_timeline_impl<G: PcmSource, M: PcmSource>(
                         .clamp(0.0, 1.0);
                     oneshot.source_start + (t - oneshot.output_start)
                 } else {
-                    let mapped = range.clip.time_map.map_output_time(clip_time);
+                    let mapped = prepared.map_output_time(clip_time);
                     range.clip.source_range.start.seconds() + mapped
                 };
                 if gain <= 0.0 {
                     continue;
                 }
-                let Some(pcm) = game_audio.get(&range.clip.source_id) else {
-                    continue;
-                };
                 if let Some((left, right)) = pcm_frame_linear(pcm, source_time) {
                     mix[out] += left * gain as f32;
                     mix[out + 1] += right * gain as f32;
@@ -879,7 +903,7 @@ fn build_audio_timeline_impl<G: PcmSource, M: PcmSource>(
         let Some(pcm) = music_audio.get(&track.id) else {
             continue;
         };
-        mix_music_track(track, pcm, output_duration, &mut mix);
+        mix_music_track(track, pcm, output_duration, output_time_offset, &mut mix);
     }
     for event in &edit.sfx_events {
         mix_sfx_event(event, output_duration, &mut mix);
@@ -901,19 +925,29 @@ fn mix_music_track<P: PcmSource + ?Sized>(
     track: &AudioTrack,
     pcm: &P,
     output_duration: f64,
+    output_time_offset: f64,
     mix: &mut [f32],
 ) {
-    let output_start = track.start.seconds();
+    // 区間プロキシでは音声床の時刻は元の出力時間軸のまま保持され、
+    // 描画で offset 分だけ戻す（監査 hl#21）。負の start はセグメント開始前から
+    // 鳴っていることを意味し、フェードの経過時間が正しく再現される。
+    let output_start = track.start.seconds() - output_time_offset;
     let source_start = track.source_start.seconds();
     if output_start >= output_duration || source_start >= pcm.duration_seconds() {
         return;
     }
     let file_available = pcm.duration_seconds() - source_start;
-    let available = track
-        .duration
-        .map(|duration| duration.seconds().min(file_available))
-        .unwrap_or(file_available);
-    let effective_end = (output_start + available).min(output_duration);
+    // duration 省略時は「ファイル終端または出力終端まで」。出力終端は全体
+    // タイムラインの長さなので、全体出力ではここで確定する。区間プロキシでは
+    // 抽出側が元の終端で duration を確定済みなのでこの分岐には入らない（監査 hl#21）。
+    let available = match track.duration {
+        Some(duration) => duration.seconds().min(file_available),
+        None => file_available.min(output_duration - output_start),
+    };
+    // フェードアウトは実効終端に対して評価する。区間プロキシでは実効終端が
+    // 区間の外にありうるため出力長では切らない。ループの打ち切りだけ出力長で行う。
+    let fade_end = output_start + available;
+    let effective_end = fade_end.min(output_duration);
     if effective_end <= output_start {
         return;
     }
@@ -939,10 +973,10 @@ fn mix_music_track<P: PcmSource + ?Sized>(
             gain *= (elapsed / fade_in).clamp(0.0, 1.0);
         }
         if fade_out > 0.0 {
-            gain *= ((effective_end - t) / fade_out).clamp(0.0, 1.0);
+            gain *= ((fade_end - t) / fade_out).clamp(0.0, 1.0);
         }
         for duck in &track.ducking {
-            let start = duck.start.seconds();
+            let start = duck.start.seconds() - output_time_offset;
             let end = start + duck.duration.seconds();
             gain *= smooth_duck_gain(t, start, end, duck.gain);
         }
@@ -1105,11 +1139,9 @@ pub(crate) fn prepare_audio(
     base_dir: &Path,
     output_duration: f64,
     mastering: AudioMasteringOptions,
+    output_time_offset: f64,
 ) -> Result<Option<AudioTimeline>> {
-    if edit.project.audio_policy != AudioPolicy::Keep
-        && edit.audio_tracks.is_empty()
-        && edit.sfx_events.is_empty()
-    {
+    if !hl_editlist::editlist_has_audio(edit) {
         return Ok(None);
     }
 
@@ -1137,7 +1169,8 @@ pub(crate) fn prepare_audio(
         }
     }
     for track in &edit.audio_tracks {
-        let Some((start, end)) = music_source_range(track, output_duration) else {
+        let Some((start, end)) = music_source_range(track, output_duration, output_time_offset)
+        else {
             continue;
         };
         let path = resolve_path(base_dir, &track.path);
@@ -1181,6 +1214,7 @@ pub(crate) fn prepare_audio(
         &music_audio,
         output_duration,
         mastering,
+        output_time_offset,
     )?))
 }
 
@@ -1204,21 +1238,33 @@ fn merge_ranges(mut ranges: Vec<(f64, f64)>) -> Vec<(f64, f64)> {
     merged
 }
 
-fn music_source_range(track: &AudioTrack, output_duration: f64) -> Option<(f64, f64)> {
-    let output_start = track.start.seconds();
+fn music_source_range(
+    track: &AudioTrack,
+    output_duration: f64,
+    output_time_offset: f64,
+) -> Option<(f64, f64)> {
+    // 出力の窓はローカル [0, output_duration)、トラックの時刻は offset を引いた
+    // ローカル時間軸で評価する。セグメント開始時点で既に経過した分だけ
+    // ソースの読み始めも進む（監査 hl#21）。
+    let output_start = track.start.seconds() - output_time_offset;
     if output_start >= output_duration {
         return None;
     }
-    let output_available = output_duration - output_start;
-    let wanted = track
+    let output_end = track
         .duration
-        .map(|duration| duration.seconds().min(output_available))
-        .unwrap_or(output_available);
-    if wanted <= 0.0 || !wanted.is_finite() {
+        .map(|duration| output_start + duration.seconds())
+        .unwrap_or(f64::INFINITY)
+        .min(output_duration);
+    if output_end <= 0.0 || output_end <= output_start {
+        return None;
+    }
+    let elapsed_start = (0.0 - output_start).max(0.0);
+    let elapsed_end = output_end - output_start;
+    if elapsed_end <= elapsed_start {
         return None;
     }
     let source_start = track.source_start.seconds();
-    Some((source_start, source_start + wanted))
+    Some((source_start + elapsed_start, source_start + elapsed_end))
 }
 
 fn resolve_path(base_dir: &Path, raw: &str) -> PathBuf {
@@ -1484,5 +1530,82 @@ mod tests {
         let duration = probe_audio_duration_seconds(&wav).unwrap();
         assert!((duration - 0.5).abs() < 0.03, "duration {duration}");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn pcm_varying(frames: usize) -> PcmAudio {
+        // 位置のずれを検出できるよう、時間で変化する値を入れる。
+        let mut samples = vec![0i16; frames * 2];
+        for frame in 0..frames {
+            let value = ((frame / 7) % 1800) as i16 - 900;
+            samples[frame * 2] = value;
+            samples[frame * 2 + 1] = value;
+        }
+        PcmAudio {
+            samples,
+            sample_rate: AUDIO_SAMPLE_RATE,
+            channels: AUDIO_CHANNELS,
+        }
+    }
+
+    fn mastering_off() -> AudioMasteringOptions {
+        AudioMasteringOptions {
+            enabled: false,
+            ..AudioMasteringOptions::default()
+        }
+    }
+
+    #[test]
+    fn segment_offset_mixing_matches_full_timeline_sample_for_sample() {
+        // 監査 hl#21: 区間プロキシの音声は、全体出力の同時刻と一致しなければ
+        // ならない。フェード途中・ダッキング跨ぎ・ソース位置のずれを確かめる。
+        let track = |duration: Option<RationalTime>| AudioTrack {
+            id: "bgm".into(),
+            path: "bgm.wav".into(),
+            start: RationalTime::new(1, 2),
+            source_start: RationalTime::new(1, 1),
+            duration,
+            volume: 1.0,
+            fade_in: RationalTime::new(5, 2),
+            fade_out: RationalTime::new(3, 2),
+            ducking: vec![DuckingRegion {
+                start: RationalTime::new(11, 5),
+                duration: RationalTime::new(2, 5),
+                gain: 0.3,
+            }],
+        };
+        let mut full_edit = base_edit(1.0);
+        full_edit.audio_tracks.push(track(None));
+        // 抽出後の区間: 音声は元の時間軸のまま、duration は元の終端(4.0)で確定。
+        let mut segment_edit = base_edit(1.0);
+        segment_edit
+            .audio_tracks
+            .push(track(Some(RationalTime::new(7, 2))));
+
+        let game: HashMap<String, PcmAudio> = HashMap::new();
+        let mut music = HashMap::new();
+        music.insert(
+            "bgm".to_string(),
+            pcm_varying(AUDIO_SAMPLE_RATE as usize * 8),
+        );
+
+        let full = build_audio_timeline_impl(&full_edit, &game, &music, 4.0, mastering_off(), 0.0)
+            .unwrap();
+        // 区間 [2.0, 3.0)。ダッキング(2.2-2.6)とフェードイン残りを跨ぐ。
+        let segment =
+            build_audio_timeline_impl(&segment_edit, &game, &music, 1.0, mastering_off(), 2.0)
+                .unwrap();
+
+        let offset_frames = (2.0 * AUDIO_SAMPLE_RATE as f64) as usize;
+        let mut compared = 0usize;
+        for frame in 1000..(AUDIO_SAMPLE_RATE as usize - 1000) {
+            let local = segment.samples[frame * 2];
+            let reference = full.samples[(frame + offset_frames) * 2];
+            assert!(
+                (local as i32 - reference as i32).abs() <= 2,
+                "frame {frame}: segment {local} != full {reference}"
+            );
+            compared += 1;
+        }
+        assert!(compared > 40_000);
     }
 }

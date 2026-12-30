@@ -40,6 +40,14 @@ pub struct FfprobeProbe {
 }
 
 impl FfprobeProbe {
+    pub(crate) fn resolve_ffprobe(&self) -> MediaResult<crate::tools::MediaTool> {
+        self.locator
+            .resolve(MediaToolKind::Ffprobe, CancelToken::none())
+    }
+    pub(crate) fn tool_identity(&self) -> Option<MediaToolIdentity> {
+        MediaToolIdentity::try_read(self.locator.find_executable(MediaToolKind::Ffprobe))
+    }
+
     pub fn new(locator: Option<MediaToolLocator>) -> Self {
         Self {
             locator: locator.unwrap_or_else(MediaToolLocator::create_default),

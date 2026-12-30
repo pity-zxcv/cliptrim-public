@@ -5,11 +5,14 @@
 //! 空の状態）/ 浮く部品（通知・ポップオーバー。この file）。
 
 mod background;
+mod clear;
+mod ending;
 mod fx;
 mod glass;
 mod paint;
 mod perf;
 mod review;
+mod sheets;
 mod side;
 mod tidy;
 
@@ -28,7 +31,7 @@ use crate::backend::Backend;
 use crate::controller::{Controller, PlayerCmd};
 use crate::model::{Key, Model, Pop, Screen, Toast};
 use crate::player::{PhysRect, Player};
-use crate::theme::{self, Palette};
+use crate::theme::Palette;
 use fx::HoverFx;
 use paint::{Icon, ImageCache};
 use perf::Bench;
@@ -80,6 +83,8 @@ pub struct Options {
     pub no_mpv: bool,
     /// Some(true/false) でガラスのオン/オフを固定。None は設定。
     pub glass: Option<bool>,
+    /// 作りかけのガラスの画面（design/mock/clear.html）を使う。
+    pub look_clear: bool,
     /// タイムラインのこの割合の位置にポインタがあるものとする（ホバーの確認用）。
     pub hover: Option<f32>,
     pub pop: Option<Pop>,
@@ -88,9 +93,41 @@ pub struct Options {
     /// 実機確認の自動操作: 確認再生が済むたびに「保存して次へ」を押す（N 本まで）。
     /// 画面と同じゲート（`can_save`）を通る。
     pub auto_save: Option<u32>,
-    /// 実機確認の自動操作: 保存し終えたら片付けを開き、照合が済んだら盛り上がりを「不要」にして
-    /// 「N 本を削除」を押す（画面と同じゲート）。
+    /// 合成データ限定。片付けで「不要」と「N 本を削除」を自動操作する。
     pub auto_delete: bool,
+}
+
+impl Options {
+    fn constrain_to_backend(&mut self, demo: bool) {
+        if !demo {
+            self.auto_delete = false;
+            self.no_mpv = false;
+            if matches!(self.scene, Scene::Ready | Scene::Multi) {
+                self.scene = Scene::Review;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod option_tests {
+    use super::{Options, Scene};
+
+    #[test]
+    fn real_recordings_require_real_playback_and_manual_cleanup() {
+        for scene in [Scene::Review, Scene::Ready, Scene::Multi] {
+            let mut opts = Options {
+                scene,
+                no_mpv: true,
+                auto_delete: true,
+                auto_save: Some(0),
+                ..Default::default()
+            };
+            opts.constrain_to_backend(false);
+            assert!(!opts.no_mpv && !opts.auto_delete);
+            assert!(matches!(opts.scene, Scene::Review));
+        }
+    }
 }
 
 pub(crate) const SIDEBAR_W: f32 = 288.0;
@@ -123,6 +160,10 @@ pub struct AppView {
     pub(crate) video_img_pts: Option<f64>,
     retired_video_imgs: Vec<Arc<RenderImage>>,
     pub(crate) ambient: background::Ambient,
+    /// ガラスの画面の状態。`None` は従来の画面。
+    pub(crate) look: Option<clear::Look>,
+    sheets: sheets::Sheets,
+    session: ending::Session,
     pub(crate) glass: bool,
     pub(crate) preanalysis: bool,
     pub(crate) fx: HoverFx,
@@ -138,7 +179,13 @@ pub struct AppView {
     pub(crate) hover_thumbs: fx::HoverThumbs,
     /// リプレイ一覧のスクロール（見えている行だけを組み立てる）。
     pub(crate) side_scroll: ScrollHandle,
+    pub(crate) tidy_scroll: ScrollHandle,
     pop_anim: PopAnim,
+    /// キーボードのフォーカスが載っている部品の id（監査 ux#13）。
+    /// タイムラインは "tl"。`None` はどこにも載っていない。
+    pub(crate) kbd_focus: Option<&'static str>,
+    /// 初期フォーカスを決めた画面。画面が変わったら初期フォーカスへ戻す。
+    kbd_focus_screen: Option<Screen>,
     toast_last: Option<Toast>,
     toast_gone_at: Option<f64>,
     perf: Rc<std::cell::RefCell<Perf>>,
@@ -148,6 +195,8 @@ pub struct AppView {
     wake_tx: async_channel::Sender<()>,
     /// 予約してある起こしの時刻（ms）。それより早い予約が要るときだけ足す。
     wake_at: Option<f64>,
+    /// 書き出しが終わったら閉じる。
+    close_after_export: bool,
     /// `CLIPTRIM_DEBUG_REVIEW=1`: 確認再生の段の移り変わりを標準エラーへ（実機確認用）。
     review_log: Option<ReviewLog>,
     _tasks: Vec<Task<()>>,
@@ -157,17 +206,21 @@ pub struct AppView {
 impl AppView {
     pub fn new(
         backend: AppBackend,
-        opts: Options,
+        mut opts: Options,
         perf: Rc<std::cell::RefCell<Perf>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let theme_dark = opts.dark.or(backend.settings().theme_dark);
+        // mpv の子ウィンドウには重ねて描けないので、直接描ける再生のときだけ使う。
+        let look_clear = opts.look_clear && (opts.no_mpv || Player::draws_in_view());
         let pal = match theme_dark {
+            _ if look_clear => Palette::clear(),
             Some(true) => Palette::dark(),
             Some(false) => Palette::light(),
             None => Palette::for_appearance(window.appearance()),
         };
+        opts.constrain_to_backend(backend.is_demo());
         let settings = backend.settings();
         let glass0 = opts.glass.unwrap_or(settings.glass);
         let preanalysis0 = settings.highlight_preanalysis_enabled;
@@ -175,11 +228,11 @@ impl AppView {
         // 通知が積まれたら起こす（溜まった合図は 1 つにまとまる）。
         let (wake_tx, wake_rx) = async_channel::bounded::<()>(1);
         let tx = wake_tx.clone();
-        ctl.backend.set_waker(Arc::new(move || {
+        ctl.set_waker(Arc::new(move || {
             let _ = tx.try_send(());
         }));
         let mut m = Model::new();
-        m.preview_frozen_at = opts.preview_at;
+        m = m.with_preview_frame(opts.preview_at);
         let mut player = Player::new(hwnd_of(window), opts.no_mpv);
         for c in ctl.init(&mut m) {
             player.handle(c);
@@ -195,6 +248,9 @@ impl AppView {
             video_img_pts: None,
             retired_video_imgs: Vec::new(),
             ambient: background::Ambient::default(),
+            look: look_clear.then(clear::Look::default),
+            sheets: Default::default(),
+            session: Default::default(),
             glass: glass0,
             preanalysis: preanalysis0,
             fx: HoverFx::default(),
@@ -205,7 +261,10 @@ impl AppView {
             vol_drag: false,
             hover_thumbs: fx::HoverThumbs::default(),
             side_scroll: ScrollHandle::new(),
+            tidy_scroll: ScrollHandle::new(),
             pop_anim: PopAnim::default(),
+            kbd_focus: None,
+            kbd_focus_screen: None,
             toast_last: None,
             toast_gone_at: None,
             bench: opts
@@ -216,6 +275,7 @@ impl AppView {
             opts: opts.clone(),
             wake_tx,
             wake_at: None,
+            close_after_export: false,
             review_log: std::env::var("CLIPTRIM_DEBUG_REVIEW")
                 .ok()
                 .map(|v| ReviewLog {
@@ -225,12 +285,21 @@ impl AppView {
             _tasks: Vec::new(),
             _subs: Vec::new(),
         };
-        this.m.now_ms = this.ctl.now_ms();
+        this.m.initialize_scene(this.ctl.now_ms(), this.opts.pop);
         this.apply_scene();
         if !opts.background {
             this.focus.focus(window, cx);
         }
-        if opts.dark.is_none() {
+        this.release_look();
+        if look_clear {
+            this.m.end_with_summary();
+            window.set_background_appearance(WindowBackgroundAppearance::Blurred);
+            this._subs
+                .push(cx.observe_window_activation(window, |this, _, cx| {
+                    this.release_look();
+                    cx.notify();
+                }));
+        } else if opts.dark.is_none() {
             this._subs
                 .push(cx.observe_window_appearance(window, |this, window, cx| {
                     if this.opts.dark.is_none() {
@@ -239,6 +308,10 @@ impl AppView {
                     }
                 }));
         }
+        let view = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |_, cx| {
+            view.update(cx, |v, cx| v.may_close(cx)).unwrap_or(true)
+        });
         this.start_listening(wake_rx, cx);
         this.schedule_wake(cx);
         this
@@ -246,7 +319,6 @@ impl AppView {
 
     /// 起動時の場面を作る（`--scene`）。
     fn apply_scene(&mut self) {
-        self.m.pop = self.opts.pop;
         match self.opts.scene {
             Scene::Review | Scene::Empty => {}
             Scene::Ready => self.m.finish_preview_now(),
@@ -254,7 +326,7 @@ impl AppView {
                 self.m.seek(40.0);
                 self.m.add_range();
                 self.m.finish_preview_now();
-                self.m.toast = None;
+                self.m.clear_toast();
             }
             Scene::Tidy => self.m.enter_tidy(),
         }
@@ -266,13 +338,21 @@ impl AppView {
             self.m.freeze_frame_at_fraction(f);
         }
         if let Some(f) = self.opts.play_at {
-            // 確認再生は終わらないうちに止まってしまうので、計測は通常再生にする。
-            self.m.finish_preview_now();
-            let t = self.m.dur() * f.clamp(0.0, 1.0);
-            self.m.seek(t);
-            self.m.toggle_play();
+            self.m.play_for_measurement(f);
         }
         self.flush();
+    }
+
+    /// 閉じてよいか。書き出し中は 1 度だけ引き留め、終わったら自分で閉じる。
+    /// もう一度閉じれば待たない（終わらない書き出しで閉じられなくしない）。
+    fn may_close(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.close_after_export || !self.ctl.is_exporting() {
+            return true;
+        }
+        self.close_after_export = true;
+        self.m.toast("保存が終わると閉じます");
+        self.after(cx);
+        false
     }
 
     pub(crate) fn now(&self) -> f64 {
@@ -299,11 +379,11 @@ impl AppView {
         let mut due: Option<f64> = None;
         let mut want = |t: f64| due = Some(due.map_or(t, |d: f64| d.min(t)));
         if !self.m.is_animating()
-            && let Some(t) = self.m.next_deadline_ms()
+            && let Some(t) = self.m.next_deadline_ms().filter(|t| t.is_finite())
         {
             want(t);
         }
-        if let Some(d) = self.ctl.backend.next_poll() {
+        if let Some(d) = self.ctl.next_poll() {
             want(now + d.as_secs_f64() * 1000.0);
         }
         if self.opts.auto_save.is_some_and(|n| n > 0) || self.opts.auto_delete {
@@ -344,7 +424,7 @@ impl AppView {
             let rows = self.m.tidy_rows();
             if !rows.is_empty() && self.m.tidy_ready().len() == rows.len() {
                 for i in rows {
-                    while self.m.recs[i].blocking_attention().is_some() {
+                    while self.m.recording(i).blocking_attention().is_some() {
                         self.m.tidy_dismiss(i);
                     }
                 }
@@ -363,13 +443,21 @@ impl AppView {
         }
         let auto = self.drive_auto();
         let changed = self.ctl.pump(&mut self.m) || auto;
-        let had_toast = self.m.toast.is_some();
+        if self.close_after_export && !self.ctl.is_exporting() {
+            self.close_after_export = false;
+            cx.defer(|cx| {
+                for w in cx.windows() {
+                    let _ = w.update(cx, |_, window, _| window.remove_window());
+                }
+            });
+        }
+        let had_toast = self.m.has_toast();
         let now = self.now();
         if had_toast && !self.m.is_animating() {
             self.m.tick(now, self.player.time());
         }
         self.flush();
-        if changed || had_toast != self.m.toast.is_some() {
+        if changed || had_toast != self.m.has_toast() {
             cx.notify();
         }
         self.schedule_wake(cx);
@@ -383,11 +471,10 @@ impl AppView {
                 break;
             }
             for c in self.ctl.apply(&mut self.m, fx) {
-                if matches!(&c, PlayerCmd::Unload) {
-                    if let Some(img) = self.video_img.take() {
-                        self.retired_video_imgs.push(img);
-                    }
-                    self.video_img_pts = None;
+                if matches!(&c, PlayerCmd::Unload)
+                    || (self.look.is_some() && matches!(&c, PlayerCmd::Load(_)))
+                {
+                    self.keep_last_frame();
                 }
                 self.player.handle(c);
             }
@@ -396,13 +483,156 @@ impl AppView {
 
     /// 入力で Model を変えたあと。
     pub(crate) fn after(&mut self, cx: &mut Context<Self>) {
+        self.sync_focus_screen();
         self.flush();
         cx.notify();
         self.schedule_wake(cx);
     }
 
+    /// 画面が変わっていたら初期フォーカスへ戻す（監査 ux#13）。
+    fn sync_focus_screen(&mut self) {
+        let scr = self.m.screen;
+        if self.kbd_focus_screen != Some(scr) {
+            self.kbd_focus_screen = Some(scr);
+            self.kbd_focus = match scr {
+                // ガラスの画面は、Tab を押すまで枠を出さない。
+                _ if self.look.is_some() => None,
+                Screen::Empty => Some("empty-pick"),
+                Screen::Review => Some("tl"),
+                Screen::Tidy => Some("tidy-back"),
+            };
+        }
+    }
+
+    /// 操作できる部品を Tab 順に（監査 ux#13）。描画の並びと同じ順にする。
+    fn focus_order(&self) -> Vec<&'static str> {
+        if self.look.is_some() {
+            if self.m.has_popup() {
+                return self.sheet_focus();
+            }
+            if self.m.screen == Screen::Tidy {
+                return self.ending_focus();
+            }
+        }
+        match self.m.screen {
+            Screen::Empty => vec!["empty-pick"],
+            Screen::Review => {
+                let saved = self.m.rec().is_some_and(|r| r.status.is_saved());
+                let mut v = vec!["tl"];
+                if saved {
+                    v.extend(["reopen", "next"]);
+                } else {
+                    v.extend(["trash", "skip", "save"]);
+                }
+                v
+            }
+            Screen::Tidy => {
+                let mut v = Vec::new();
+                for (n, &i) in self.m.tidy_rows().iter().enumerate() {
+                    if self.m.recording(i).blocking_attention().is_some() {
+                        if let Some(id) = tidy::LOOK_IDS.get(n) {
+                            v.push(*id);
+                        }
+                        if let Some(id) = tidy::OK_IDS.get(n) {
+                            v.push(*id);
+                        }
+                    }
+                }
+                v.extend(["tidy-back", "tidy-delete"]);
+                v
+            }
+        }
+    }
+
+    /// フォーカスを次 / 前の部品へ進める。
+    fn move_focus(&mut self, back: bool) {
+        let order = self.focus_order();
+        if order.is_empty() {
+            self.kbd_focus = None;
+            return;
+        }
+        let n = order.len();
+        let cur = self
+            .kbd_focus
+            .and_then(|f| order.iter().position(|x| *x == f));
+        let next = match cur {
+            Some(i) => (i + if back { n - 1 } else { 1 }) % n,
+            None => {
+                if back {
+                    n - 1
+                } else {
+                    0
+                }
+            }
+        };
+        self.kbd_focus = Some(order[next]);
+    }
+
+    /// フォーカスの載った部品を Enter / Space で動かす。動かせなければ false。
+    fn activate_focus(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(f) = self.kbd_focus else {
+            return false;
+        };
+        if self.look.is_some() && self.m.has_popup() {
+            return self.activate_sheet(f, cx);
+        }
+        if self.look.is_some() && self.activate_ending(f) {
+            return true;
+        }
+        match f {
+            "empty-pick" => self.pick_folder(cx),
+            "save" if self.look.is_some() => self.m.key(Key::Save),
+            "save" => {
+                self.m.save_next();
+            }
+            "next" => {
+                self.m.go_next();
+            }
+            "reopen" => {
+                self.m.reopen();
+            }
+            "skip" if self.look.is_some() => self.m.key(Key::Hold),
+            "trash" if self.look.is_some() => self.m.key(Key::Discard),
+            "skip" => {
+                self.m.skip();
+            }
+            "trash" => {
+                self.m.trash_press();
+            }
+            "tidy-back" => {
+                self.m.leave_tidy();
+            }
+            "tidy-delete" => {
+                self.m.tidy_delete();
+            }
+            _ => {
+                if let Some(n) = tidy::LOOK_IDS.iter().position(|x| *x == f) {
+                    if let Some(&i) = self.m.tidy_rows().get(n) {
+                        self.m.tidy_look(i);
+                        return true;
+                    }
+                    return false;
+                }
+                if let Some(n) = tidy::OK_IDS.iter().position(|x| *x == f) {
+                    if let Some(&i) = self.m.tidy_rows().get(n) {
+                        self.m.tidy_dismiss(i);
+                        return true;
+                    }
+                    return false;
+                }
+                return false;
+            }
+        }
+        true
+    }
+
     fn on_key(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let k = &ev.keystroke;
+        if self.sheet_key(k.key.as_str(), ev.is_held, cx) {
+            cx.stop_propagation();
+            self.after(cx);
+            return;
+        }
         if k.modifiers.control && !k.modifiers.alt {
             // Ctrl+Z / Ctrl+Y（Ctrl+Shift+Z）: 範囲の編集を戻す・やり直す（ui-spec v4 §13.1-8）。
             let key = match (k.key.as_str(), k.modifiers.shift) {
@@ -416,6 +646,11 @@ impl AppView {
             return;
         }
         if k.modifiers.control || k.modifiers.alt || k.modifiers.platform {
+            return;
+        }
+        if self.look_key(k.key.as_str(), k.modifiers.shift, ev.is_held) {
+            cx.stop_propagation();
+            self.after(cx);
             return;
         }
         let shift = k.modifiers.shift;
@@ -438,6 +673,50 @@ impl AppView {
             ("escape", _) => Key::Escape,
             _ => return,
         };
+        // 押しっぱなしで録画や範囲を次々に進めない。コマ送りと音量だけ繰り返す。
+        if ev.is_held
+            && !matches!(
+                key,
+                Key::Left { .. } | Key::Right { .. } | Key::Up | Key::Down | Key::Tab { .. }
+            )
+        {
+            cx.stop_propagation();
+            return;
+        }
+        // ── フォーカス移動と部品の操作（監査 ux#13） ──
+        // Tab: 複数範囲のタイムラインにフォーカスがある間だけ範囲切り替え（Model へ渡す）。
+        // それ以外はフォーカスを進める。
+        if let Key::Tab { shift } = key {
+            let timeline_switch = self.kbd_focus == Some("tl")
+                && !self.m.has_popup()
+                && self.m.rec().is_some_and(|r| r.is_multi());
+            if !timeline_switch {
+                self.move_focus(shift);
+                cx.stop_propagation();
+                self.after(cx);
+                return;
+            }
+        }
+        // Enter / Space: 部品にフォーカスがあればその部品の動作を優先する。
+        // 長押し（オートリピート）では進めない — 削除の 2 段階を 1 回の押下で通さない。
+        if matches!(key, Key::Enter | Key::Space)
+            && self.kbd_focus.is_some_and(|f| f != "tl")
+            && !self.m.has_popup()
+        {
+            if !ev.is_held {
+                self.activate_focus(cx);
+            }
+            cx.stop_propagation();
+            self.after(cx);
+            return;
+        }
+        // Esc: ポップオーバーが開いていなければ、タイムラインのフォーカスを抜ける。
+        if matches!(key, Key::Escape) && !self.m.has_popup() && self.kbd_focus == Some("tl") {
+            self.kbd_focus = None;
+            cx.stop_propagation();
+            self.after(cx);
+            return;
+        }
         self.m.key(key);
         cx.stop_propagation();
         self.after(cx);
@@ -499,7 +778,7 @@ impl AppView {
             h: (f32::from(b.size.height) * scale).ceil() as i32 + 1,
         };
         let mut v = Vec::new();
-        if self.m.hover.is_some()
+        if self.m.hovering()
             && let Some(b) = self.tip_bounds.get()
         {
             v.push(to_phys(b));
@@ -545,7 +824,7 @@ impl AppView {
         enabled: bool,
         cx: &mut Context<Self>,
         on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
-    ) -> Stateful<Div> {
+    ) -> gpui_kit::base::ObservedElement<Stateful<Div>> {
         let p = &self.pal;
         let k = if enabled { self.fx.k(id) } else { 0.0 };
         let (bg, bg_h, fg, fg_h, weight) = match kind {
@@ -558,8 +837,8 @@ impl AppView {
                 theme::W500,
             ),
             Btn::Danger => (
-                p.red,
-                theme::mix(p.red, theme::hex(0x000000), 0.06),
+                p.danger,
+                theme::mix(p.danger, theme::hex(0x000000), 0.06),
                 p.on_color,
                 p.on_color,
                 theme::W500,
@@ -578,8 +857,21 @@ impl AppView {
             BtnSize::Lg => (44.0, theme::R10, 20.0, theme::T14),
         };
         let fg_now = theme::mix(fg, fg_h, k);
+        // キーボードのフォーカスが載っている部品には輪を出す（監査 ux#13）。
+        // 太さ 2px・色は --label。border-box なので内側に入り、配置は動かない。
+        let focused = self.kbd_focus == Some(id);
+        let label: SharedString = label.into();
         let mut el = div()
             .id(id)
+            .test_support()
+            // 読み上げ: ボタンの役割と表示文言をそのまま名前にする（監査 ux#17 残）。
+            // Click は gpui がノード中心へのマウス合成で処理するので個別配線は要らない。
+            .role(Role::Button)
+            .aria_label(label.clone())
+            .when_some(hint, |d, hint| d.aria_keyshortcuts(hint))
+            .when(!enabled, |d| {
+                d.on_a11y_action(gpui_kit::accesskit::Action::Click, |_, _, _| {})
+            })
             .h(px(h))
             .px(px(pad))
             .rounded(r)
@@ -593,7 +885,7 @@ impl AppView {
             .text_size(ts)
             .font_weight(weight)
             .whitespace_nowrap()
-            .child(label.into())
+            .child(label)
             .when_some(hint, |d, hint| {
                 d.child(
                     div()
@@ -604,6 +896,9 @@ impl AppView {
                         .child(hint),
                 )
             });
+        if focused {
+            el = el.border_2().border_color(p.label);
+        }
         if enabled {
             el = el
                 .cursor_pointer()
@@ -619,17 +914,22 @@ impl AppView {
     }
 
     /// ツールバーの小さな丸ボタン（`.pill`）。押してもポップオーバーを閉じない。
+    /// a11y_label は読み上げ名（内容がアイコンや点数だけのときの名前）。
     fn pill(
         &self,
         id: &'static str,
+        a11y_label: &'static str,
         content: impl IntoElement,
         cx: &mut Context<Self>,
         on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
-    ) -> Stateful<Div> {
+    ) -> gpui_kit::base::ObservedElement<Stateful<Div>> {
         let p = &self.pal;
         let k = self.fx.k(id);
         div()
             .id(id)
+            .test_support()
+            .role(Role::Button)
+            .aria_label(a11y_label)
             .h(px(28.))
             .px(px(8.))
             .rounded(theme::R8)
@@ -649,6 +949,35 @@ impl AppView {
             .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)))
     }
 
+    /// ホバーの色と押したときの動作。
+    fn pressable(
+        &self,
+        el: Stateful<Div>,
+        id: &'static str,
+        cx: &mut Context<Self>,
+        run: impl Fn(&mut Self) + 'static,
+    ) -> Stateful<Div> {
+        self.pressable_with(el, id, cx, move |this, _| run(this))
+    }
+
+    fn pressable_with(
+        &self,
+        el: Stateful<Div>,
+        id: &'static str,
+        cx: &mut Context<Self>,
+        run: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+    ) -> Stateful<Div> {
+        el.cursor_pointer()
+            .on_hover(cx.listener(move |this, h: &bool, _, cx| {
+                this.fx.set(id, *h);
+                cx.notify();
+            }))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                run(this, cx);
+                this.after(cx);
+            }))
+    }
+
     /// 点（6px の丸）。
     pub(crate) fn dot(color: Hsla) -> Div {
         div()
@@ -660,6 +989,50 @@ impl AppView {
     }
 
     // ───────────────────────── ツールバー ─────────────────────────
+
+    /// 最小化・最大化・閉じる。
+    fn captions(&self) -> impl IntoElement + use<> {
+        let p = self.pal;
+        let caption = |id: &'static str, icon: Icon, area: WindowControlArea, close: bool| {
+            div()
+                .id(id)
+                .w(px(46.))
+                .h(px(TOOLBAR_H))
+                .flex()
+                .items_center()
+                .justify_center()
+                .window_control_area(area)
+                .hover(move |s| {
+                    if close {
+                        s.bg(p.close_hover)
+                    } else {
+                        s.bg(p.fill_2)
+                    }
+                })
+                .child(paint::icon(icon, 10.0, p.label_2))
+        };
+        h_flex()
+            .ml(px(4.))
+            .h_full()
+            .child(caption(
+                "cap-min",
+                Icon::Minimize,
+                WindowControlArea::Min,
+                false,
+            ))
+            .child(caption(
+                "cap-max",
+                Icon::Maximize,
+                WindowControlArea::Max,
+                false,
+            ))
+            .child(caption(
+                "cap-close",
+                Icon::Close,
+                WindowControlArea::Close,
+                true,
+            ))
+    }
 
     fn render_toolbar(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let p = self.pal;
@@ -682,29 +1055,9 @@ impl AppView {
         // 学習のピル: 無効なら出さない、収集中は灰色の点（ui-spec v4 §13.1-13）。
         let learning = self
             .ctl
-            .assets
-            .learning
-            .as_ref()
+            .learning_info()
             .filter(|l| l.enabled)
             .map(|l| (l.status.example_count, l.is_collecting()));
-        let caption = |id: &'static str, icon: Icon, area: WindowControlArea, close: bool| {
-            div()
-                .id(id)
-                .w(px(46.))
-                .h(px(TOOLBAR_H))
-                .flex()
-                .items_center()
-                .justify_center()
-                .window_control_area(area)
-                .hover(move |s| {
-                    if close {
-                        s.bg(p.close_hover)
-                    } else {
-                        s.bg(p.fill_2)
-                    }
-                })
-                .child(paint::icon(icon, 10.0, p.label_2))
-        };
         h_flex()
             .h(px(TOOLBAR_H))
             .flex_shrink_0()
@@ -774,6 +1127,7 @@ impl AppView {
                         d.child(
                             self.pill(
                                 "pill-learn",
+                                "学習の説明",
                                 h_flex()
                                     .gap(px(8.))
                                     .child(Self::dot(if collecting { p.label_3 } else { p.green }))
@@ -786,34 +1140,18 @@ impl AppView {
                             ),
                         )
                     })
-                    .child(self.pill("pill-keys", div().child("?"), cx, |this, _, cx| {
-                        this.m.toggle_pop(Pop::Keys);
-                        cx.notify();
-                    }))
+                    .child(self.pill(
+                        "pill-keys",
+                        "ショートカットの一覧",
+                        div().child("?"),
+                        cx,
+                        |this, _, cx| {
+                            this.m.toggle_pop(Pop::Keys);
+                            cx.notify();
+                        },
+                    ))
                     .child(self.theme_switch(cx))
-                    .child(
-                        h_flex()
-                            .ml(px(4.))
-                            .h_full()
-                            .child(caption(
-                                "cap-min",
-                                Icon::Minimize,
-                                WindowControlArea::Min,
-                                false,
-                            ))
-                            .child(caption(
-                                "cap-max",
-                                Icon::Maximize,
-                                WindowControlArea::Max,
-                                false,
-                            ))
-                            .child(caption(
-                                "cap-close",
-                                Icon::Close,
-                                WindowControlArea::Close,
-                                true,
-                            )),
-                    ),
+                    .child(self.captions()),
             )
     }
 
@@ -909,12 +1247,12 @@ impl AppView {
         let p = self.pal;
         let (right, width) = match pop {
             Pop::Learn => (160.0, 320.0),
-            Pop::Keys => (120.0, 280.0),
+            _ => (120.0, 280.0),
         };
         let bounds_cell = self.pop_bounds.clone();
         let content = match pop {
             Pop::Learn => self.learn_content().into_any_element(),
-            Pop::Keys => self.keys_content(cx).into_any_element(),
+            _ => self.keys_content(cx).into_any_element(),
         };
         let mut el = div()
             .id("pop")
@@ -949,7 +1287,7 @@ impl AppView {
 
     fn learn_content(&self) -> impl IntoElement + use<> {
         let p = self.pal;
-        let info = self.ctl.assets.learning.clone();
+        let info = self.ctl.learning_info().cloned();
         let count = info.as_ref().map(|l| l.status.example_count).unwrap_or(0);
         let hist = info
             .as_ref()
@@ -1006,7 +1344,9 @@ impl AppView {
                     .child("あなたの切り方"),
             )
             .child(
-                small(if collecting && count < 3 {
+                small(if count == 0 {
+                    "保存した範囲をもとに、次の切り方を提案します".to_string()
+                } else if collecting && count < 3 {
                     format!("保存した {count} 本から、どこを残すかを覚え始めています")
                 } else {
                     format!("保存した {count} 本から、どこを残すかを覚えています{typical}")
@@ -1045,7 +1385,7 @@ impl AppView {
                 let mut section = v_flex().mt(px(12.));
                 if let Some(rate) = effectiveness.adoption_rate {
                     section = section.child(small(format!(
-                        "直近 {} 本の採用率 {}%",
+                        "直近 {} 本・提案どおりに保存 {}%",
                         effectiveness.proposal_count,
                         (rate * 100.0).round() as i64
                     )));
@@ -1211,20 +1551,20 @@ impl AppView {
         } else {
             Palette::light()
         };
-        self.ctl.backend.set_theme_dark(Some(dark));
+        self.ctl.set_theme_dark(Some(dark));
         cx.notify();
     }
 
     fn set_glass(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.glass = enabled;
         self.opts.glass = Some(enabled);
-        self.ctl.backend.set_glass(enabled);
+        self.ctl.set_glass(enabled);
         cx.notify();
     }
 
     fn set_preanalysis(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.preanalysis = enabled;
-        self.ctl.backend.set_highlight_preanalysis_enabled(enabled);
+        self.ctl.set_highlight_preanalysis_enabled(enabled);
         cx.notify();
     }
 
@@ -1260,10 +1600,10 @@ impl AppView {
             .child(btn("theme-dark", Icon::Moon, dark, true, cx))
     }
 
-    fn render_toast(&mut self, now: f64) -> Option<AnyElement> {
+    fn render_toast(&mut self, now: f64, cx: &mut Context<Self>) -> Option<AnyElement> {
         let p = self.pal;
         // 出るときは 8px 上がって現れ、消えるときは逆。
-        let (toast, e) = match (&self.m.toast, &self.toast_last) {
+        let (toast, e) = match (self.m.notification().as_ref(), &self.toast_last) {
             (Some(t), _) => {
                 self.toast_last = Some(t.clone());
                 self.toast_gone_at = None;
@@ -1282,12 +1622,15 @@ impl AppView {
             }
             (None, None) => return None,
         };
+        if self.look.is_some() {
+            return Some(self.look_toast(&toast, e, cx));
+        }
         let mut card = h_flex()
             .gap(px(8.))
             .pl(px(12.))
             .pr(px(16.))
             .py(px(8.))
-            .rounded(theme::R12)
+            .rounded(px(20.))
             .bg(p.elevated)
             .border_1()
             .border_color(p.float_line)
@@ -1326,8 +1669,8 @@ impl AppView {
         Some(
             h_flex()
                 .absolute()
-                .left(px(SIDEBAR_W))
                 .right_0()
+                .left(px(SIDEBAR_W))
                 .bottom(px(bottom))
                 .justify_center()
                 .child(card)
@@ -1335,21 +1678,55 @@ impl AppView {
         )
     }
 
+    /// 従来の画面: 背景・上の帯・一覧・中央。
+    fn render_frost(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let window_h = f32::from(window.viewport_size().height);
+        let main: AnyElement = match self.m.screen {
+            Screen::Empty => self.render_empty(cx).into_any_element(),
+            Screen::Tidy => self.render_tidy(cx).into_any_element(),
+            Screen::Review => self.render_review(window, cx).into_any_element(),
+        };
+        let seed = self.m.rec().map(|r| r.seed).unwrap_or(1);
+        let real = self
+            .player
+            .frame()
+            .map(|f| (f.width, f.height, f.bgra, f.pts));
+        let ambient = self
+            .ambient
+            .get(self.m.t, seed, real, &self.pal, self.glass);
+        div()
+            .size_full()
+            .child(background::layer(ambient))
+            .child(
+                v_flex().size_full().child(self.render_toolbar(cx)).child(
+                    h_flex()
+                        .flex_1()
+                        .min_h_0()
+                        .items_start()
+                        .gap(px(12.))
+                        .px(px(12.))
+                        .pb(px(12.))
+                        .child(self.render_sidebar(cx, window_h))
+                        .child(div().flex_1().min_w_0().h_full().child(main)),
+                ),
+            )
+            .into_any_element()
+    }
+
     fn anim_running(&self, now: f64) -> bool {
         let pop = self.pop_anim.shown.is_some() && now - self.pop_anim.since < theme::T_POP_MS;
         let toast_in = self
             .m
-            .toast
-            .as_ref()
+            .notification()
             .is_some_and(|t| now - t.shown_ms < theme::T_POP_MS);
         let toast_out =
-            self.toast_gone_at.is_some() || (self.m.toast.is_none() && self.toast_last.is_some());
+            self.toast_gone_at.is_some() || (!self.m.has_toast() && self.toast_last.is_some());
         pop || toast_in || toast_out || self.fx.animating()
     }
 }
 
 /// 確認再生の段の移り変わりの記録（`CLIPTRIM_DEBUG_REVIEW=1`）。段が変わるたびに 1 行:
-/// 経過 ms・文言・再生位置（プレーヤーの報告）・範囲。実機で 3 段の長さと速度を数値で確かめる。
+/// 経過 ms・文言・再生位置（プレーヤーの報告）・範囲。実機で 3 段の長さを数値で確かめる。
 #[derive(Default)]
 struct ReviewLog {
     last: Option<(String, Option<(u64, usize)>)>,
@@ -1360,10 +1737,10 @@ struct ReviewLog {
 
 impl ReviewLog {
     fn observe(&mut self, m: &Model, now: f64) {
-        let run = m.preview.as_ref();
+        let run = m.active_review();
         let key = (
             m.status_text().to_string(),
-            run.map(|r| (r.plan.range.s.to_bits(), r.span)),
+            run.map(|r| (r.0.s.to_bits(), r.1)),
         );
         if self.last.as_ref() == Some(&key) && !(self.all && run.is_some()) {
             return;
@@ -1373,14 +1750,7 @@ impl ReviewLog {
         }
         let since = self.started.map(|s| now - s).unwrap_or(0.0);
         let range = run
-            .map(|r| {
-                format!(
-                    "{:.3}-{:.3} speed={}",
-                    r.plan.range.s,
-                    r.plan.range.e,
-                    r.current().speed
-                )
-            })
+            .map(|r| format!("{:.3}-{:.3}", r.0.s, r.0.e))
             .unwrap_or_default();
         eprintln!(
             "[review] +{since:>7.0} ms  {:<12} t={:.3}  {range}",
@@ -1407,7 +1777,7 @@ impl Render for AppView {
         // 確認再生も通常再生も、プレーヤー（mpv の time-pos の通知・無ければ模擬の再生）の位置で進む。
         // 停止中も time だけは読み、シーク完了を待って遅らせた出力サイズの変更を確定させる。
         let player_time = self.player.time();
-        let pt = if self.m.playing || self.m.preview.is_some() {
+        let pt = if self.m.playing || self.m.reviewing() {
             player_time
         } else {
             None
@@ -1435,60 +1805,52 @@ impl Render for AppView {
 
         let p = self.pal;
         let window_w = f32::from(window.viewport_size().width);
-        let window_h = f32::from(window.viewport_size().height);
-        let main: AnyElement = match self.m.screen {
-            Screen::Empty => self.render_empty(cx).into_any_element(),
-            Screen::Tidy => self.render_tidy(cx).into_any_element(),
-            Screen::Review => self.render_review(window, cx).into_any_element(),
-        };
         if self.m.screen != Screen::Review {
             self.player.place(None);
         }
-        let pop = self.render_pop(now, window_w, cx);
-        let toast = self.render_toast(now);
+        let pop: Vec<AnyElement> = if self.look.is_some() {
+            self.look_sheets(window, cx)
+        } else {
+            self.render_pop(now, window_w, cx).into_iter().collect()
+        };
+        let toast = self.render_toast(now, cx);
         let perf = self.perf.clone();
-        let seed = self.m.rec().map(|r| r.seed).unwrap_or(1);
-        let real = self.player.frame().map(|f| (f.width, f.height, f.bgra));
-        let ambient_img = self.ambient.get(self.m.t, seed, real, &p, self.glass);
+        let body = if self.look.is_some() {
+            self.render_look(now, window, cx)
+        } else {
+            self.render_frost(window, cx)
+        };
 
         crate::frame::client_frame(p.dark).child(
             div()
                 .id("root")
                 .relative()
                 .size_full()
-                .bg(p.bg)
+                .when(self.look.is_none(), |d| d.bg(p.bg))
                 .text_color(p.label)
                 .font_family(theme::FONT)
                 .text_size(theme::T13)
                 .line_height(px(20.))
                 .track_focus(&self.focus)
                 .on_key_down(cx.listener(Self::on_key))
+                .when(self.look.is_some(), |d| {
+                    d.on_key_up(cx.listener(Self::on_key_up)).on_mouse_move(
+                        cx.listener(|this, _: &MouseMoveEvent, _, _| this.touch_look()),
+                    )
+                })
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _, window, cx| {
                         this.focus.focus(window, cx);
-                        if this.m.pop.is_some() {
-                            this.m.pop = None;
+                        if this.m.has_popup() && !this.sheet_is_modal() {
+                            this.m.key(Key::Escape);
                             cx.notify();
                         }
                     }),
                 )
-                .child(background::layer(ambient_img))
-                .child(
-                    v_flex().size_full().child(self.render_toolbar(cx)).child(
-                        h_flex()
-                            .flex_1()
-                            .min_h_0()
-                            .items_start()
-                            .gap(px(12.))
-                            .px(px(12.))
-                            .pb(px(12.))
-                            .child(self.render_sidebar(cx, window_h))
-                            .child(div().flex_1().min_w_0().h_full().child(main)),
-                    ),
-                )
-                .children(toast)
+                .child(body)
                 .children(pop)
+                .children(toast)
                 .child(
                     // 最後に描かれる要素: ここでフレームの作業時間を締める。
                     canvas(
@@ -1507,3 +1869,9 @@ impl Focusable for AppView {
         self.focus.clone()
     }
 }
+
+pub mod frame;
+
+pub mod theme;
+
+pub mod ui_prefs;

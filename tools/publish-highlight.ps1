@@ -35,7 +35,7 @@ if ($env:CLIPTRIM_USE_SCCACHE -ne '1') {
 # One fixed shared target dir for every clone/worktree/session copy. This must
 # stay in sync with rust-check.ps1 and must not be overridden by the caller.
 if (-not $env:CARGO_TARGET_DIR) {
-    $env:CARGO_TARGET_DIR = Join-Path $env:LOCALAPPDATA 'cliptrim-target\shared'
+    $env:CARGO_TARGET_DIR = Join-Path $env:LOCALAPPDATA 'cargo-targets\cliptrim'
     Write-Host "CARGO_TARGET_DIR is unset; using $env:CARGO_TARGET_DIR"
 }
 

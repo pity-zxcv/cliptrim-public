@@ -68,6 +68,7 @@ pub type SuggestionTask = SharedTask<SuggestionOutcome>;
 /// 購読者（C# `Changed` / `ILearningPanelProvider.Changed`）。
 type StatusListener = Box<dyn Fn(&LearningStatus) + Send + Sync>;
 type PanelListener = Box<dyn Fn(&LearningPanelView) + Send + Sync>;
+type RetrainListener = Box<dyn Fn() + Send + Sync>;
 
 /// サービスの内部状態（`SharedTask::spawn` の 'static クロージャへ渡せるよう Arc で共有する）。
 struct Inner {
@@ -77,6 +78,8 @@ struct Inner {
     /// 基礎信号の抽出（記録側と共有）。
     signals: Arc<LearningSignalCache>,
     level_settings: Option<Arc<dyn AutomationLevelSettingsSource>>,
+    /// 学習例の除外・復帰で再学習を予約するための通知先（監査 learn#7）。
+    retrain_listeners: Mutex<Vec<RetrainListener>>,
     gate: Mutex<Gate>,
 }
 
@@ -86,11 +89,14 @@ struct Gate {
     snapshot: Option<LearningPanelView>,
     snapshot_model_id: String,
     snapshot_trainable: i64,
+    snapshot_fingerprint: i64,
     snapshot_settings: String,
     cached_model: Option<TrainedModel>,
     cached_model_id: Option<String>,
     /// 層 A の組み立てに使う学習例と信号（モデルと同じもの）。
     cached_prior: Option<PositionPrior>,
+    /// `cached_prior` を組み立てたモデルの id。世代とずれた再利用を防ぐ。
+    cached_prior_model_id: Option<String>,
     log: VecDeque<String>,
     status_listeners: Vec<StatusListener>,
     panel_listeners: Vec<PanelListener>,
@@ -116,21 +122,56 @@ impl LearningSuggestionService {
                 models,
                 signals,
                 level_settings,
+                retrain_listeners: Mutex::new(Vec::new()),
                 gate: Mutex::new(Gate {
                     level: AutomationLevel::Collecting,
                     snapshot: None,
                     snapshot_model_id: String::new(),
                     snapshot_trainable: -1,
+                    snapshot_fingerprint: 0,
                     snapshot_settings: String::new(),
                     cached_model: None,
                     cached_model_id: None,
                     cached_prior: None,
+                    cached_prior_model_id: None,
                     log: VecDeque::new(),
                     status_listeners: Vec::new(),
                     panel_listeners: Vec::new(),
                 }),
             }),
         })
+    }
+
+    /// 再学習の要求を受け取る購読者を足す。学習例の除外・復帰で世代が変わるとき呼ぶ
+    ///（監査 learn#7「除外時は影響を受ける世代を利用対象から外して再学習を予約し」）。
+    pub fn on_retrain_requested(&self, listener: RetrainListener) {
+        self.inner.retrain_listeners.lock().unwrap().push(listener);
+    }
+
+    /// 除外・復帰で世代が変わったあとに再学習を別スレッドで通知する。
+    /// リスナー内の学習が例外・パニックでも呼び出し側へ伝えない（I5: fail-open）。
+    fn fire_retrain_listeners(&self) {
+        if self.inner.retrain_listeners.lock().unwrap().is_empty() {
+            return;
+        }
+        let inner = self.inner.clone();
+        let thread_inner = inner.clone();
+        let spawned = std::thread::Builder::new()
+            .name("cliptrim-learn-retrain".to_string())
+            .spawn(move || {
+                let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                    let list = thread_inner.retrain_listeners.lock().unwrap();
+                    for listener in list.iter() {
+                        let _ = std::panic::catch_unwind(AssertUnwindSafe(listener));
+                    }
+                }));
+            });
+        if let Err(error) = spawned {
+            write_log(
+                &inner,
+                &format!("learning: retrain 通知を起動できませんでした: {error}"),
+            );
+        }
     }
 
     /// `LearningStatus` の購読者を足す（C# `Changed +=`）。
@@ -155,45 +196,86 @@ impl LearningSuggestionService {
 
     /// 学習の状態が変わったことを購読者へ知らせる（モデルを採用した・巻き戻した・消去したとき）。
     /// 購読者の呼び出しはロックの外で行う（購読側が状態を読み返してもデッドロックしない）。
-    /// 購読者がパニックしたら呼び出し側へ伝播する（C# のイベントと同じ。トレーナー側で catch される）。
+    /// パニックで抜けても RAII ガードで必ず購読者を戻すため購読者を失わない。
     pub fn notify_changed(&self) {
+        struct RestoreStatus<'a> {
+            gate: &'a Mutex<Gate>,
+            listener: Option<StatusListener>,
+        }
+        impl Drop for RestoreStatus<'_> {
+            fn drop(&mut self) {
+                if let Some(listener) = self.listener.take() {
+                    self.gate
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .status_listeners
+                        .push(listener);
+                }
+            }
+        }
+        struct RestorePanel<'a> {
+            gate: &'a Mutex<Gate>,
+            listener: Option<PanelListener>,
+        }
+        impl Drop for RestorePanel<'_> {
+            fn drop(&mut self) {
+                if let Some(listener) = self.listener.take() {
+                    self.gate
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .panel_listeners
+                        .push(listener);
+                }
+            }
+        }
+
         let status = self.current();
         let panel = self.panel();
-        // 通知開始時点の購読者にだけ送る（送信中に増えた分は次回の通知へ）。
-        // 先頭から取り出して末尾へ戻す巡回にし、パニックで抜けても購読者を失わない。
-        let status_count = self.inner.gate.lock().unwrap().status_listeners.len();
+        let status_count = self
+            .inner
+            .gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .status_listeners
+            .len();
         for _ in 0..status_count {
             let listener = {
-                let mut gate = self.inner.gate.lock().unwrap();
+                let mut gate = self.inner.gate.lock().unwrap_or_else(|e| e.into_inner());
                 if gate.status_listeners.is_empty() {
                     break;
                 }
                 gate.status_listeners.remove(0)
             };
-            listener(&status);
-            self.inner
-                .gate
-                .lock()
-                .unwrap()
-                .status_listeners
-                .push(listener);
+            let guard = RestoreStatus {
+                gate: &self.inner.gate,
+                listener: Some(listener),
+            };
+            if let Some(f) = guard.listener.as_ref() {
+                f(&status);
+            }
         }
-        let panel_count = self.inner.gate.lock().unwrap().panel_listeners.len();
+        let panel_count = self
+            .inner
+            .gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .panel_listeners
+            .len();
         for _ in 0..panel_count {
             let listener = {
-                let mut gate = self.inner.gate.lock().unwrap();
+                let mut gate = self.inner.gate.lock().unwrap_or_else(|e| e.into_inner());
                 if gate.panel_listeners.is_empty() {
                     break;
                 }
                 gate.panel_listeners.remove(0)
             };
-            listener(&panel);
-            self.inner
-                .gate
-                .lock()
-                .unwrap()
-                .panel_listeners
-                .push(listener);
+            let guard = RestorePanel {
+                gate: &self.inner.gate,
+                listener: Some(listener),
+            };
+            if let Some(f) = guard.listener.as_ref() {
+                f(&panel);
+            }
         }
     }
 
@@ -271,6 +353,9 @@ impl LearningSuggestionService {
             Ok(changed) => {
                 if changed {
                     self.invalidate_learning_cache();
+                    // 世代が変わるので再学習を予約する（監査 learn#7）。
+                    // 再学習が済むまでは世代の有効例だけで位置分布を組み直す。
+                    self.fire_retrain_listeners();
                 }
                 self.write(&format!(
                     "learning: {verb}: {} -> {}",
@@ -353,6 +438,7 @@ impl LearningSuggestionService {
                 gate.cached_model = None;
                 gate.cached_model_id = None;
                 gate.cached_prior = None;
+                gate.cached_prior_model_id = None;
                 gate.snapshot = None;
                 // 学習データが無くなったので、レベルも収集へ戻す（しきい値の判定をやり直す）。
                 gate.level = AutomationLevel::Collecting;
@@ -365,7 +451,7 @@ impl LearningSuggestionService {
                 panic_message(&*payload)
             ));
         }
-        self.notify_changed();
+        let _ = std::panic::catch_unwind(AssertUnwindSafe(|| self.notify_changed()));
     }
 
     /// 1 つ前のモデルへ戻す。
@@ -381,6 +467,7 @@ impl LearningSuggestionService {
                 gate.cached_model = None;
                 gate.cached_model_id = None;
                 gate.cached_prior = None;
+                gate.cached_prior_model_id = None;
                 gate.snapshot = None;
             }
             write_log(&inner, &format!("learning: モデルを戻しました: {model_id}"));
@@ -391,7 +478,7 @@ impl LearningSuggestionService {
                 panic_message(&*payload)
             ));
         }
-        self.notify_changed();
+        let _ = std::panic::catch_unwind(AssertUnwindSafe(|| self.notify_changed()));
     }
 
     /// 新しいモデルを採用したときに呼ぶ。キャッシュを捨てて次の `current` から
@@ -402,6 +489,7 @@ impl LearningSuggestionService {
             gate.cached_model = None;
             gate.cached_model_id = None;
             gate.cached_prior = None;
+            gate.cached_prior_model_id = None;
             gate.snapshot = None;
         }
         self.notify_changed();
@@ -426,6 +514,7 @@ impl LearningSuggestionService {
             gate.cached_model = None;
             gate.cached_model_id = None;
             gate.cached_prior = None;
+            gate.cached_prior_model_id = None;
             gate.snapshot = None;
         }
         self.notify_changed();
@@ -447,7 +536,7 @@ fn suggest_core(
         }
 
         let model = {
-            let mut gate = inner.gate.lock().unwrap();
+            let mut gate = inner.gate.lock().unwrap_or_else(|e| e.into_inner());
             current_model(inner, &mut gate)
         };
         let Some(model) = model.filter(|m| m.is_valid()) else {
@@ -468,6 +557,17 @@ fn suggest_core(
             }
         };
 
+        let level = {
+            let mut gate = inner.gate.lock().unwrap_or_else(|e| e.into_inner());
+            let model_now = current_model(inner, &mut gate);
+            build_snapshot(inner, &mut gate, model_now.as_ref()).level
+        };
+        // 収集中なら特徴量構築・推論・復号を省いて早期終了する（信号キャッシュのウォームアップは完了済み）。
+        if level == AutomationLevel::Collecting {
+            write_log(inner, "suggestion: 収集中なので提案しません");
+            return SuggestionOutcome::Done(None);
+        }
+
         if signals.grid.count() == 0 {
             write_log(inner, "suggestion: セグメントが無いので提案しません");
             return SuggestionOutcome::Done(None);
@@ -475,7 +575,7 @@ fn suggest_core(
 
         let feature_vector = features::build(&signals);
         let core_model = convert::to_core_model(&model);
-        let prior = prior_for(inner, core_model.anchor);
+        let prior = prior_for(inner, &model);
         let seconds_per_tick = if signals.header.video_time_base_denominator > 0 {
             signals.header.video_time_base_numerator as f64
                 / signals.header.video_time_base_denominator as f64
@@ -484,7 +584,10 @@ fn suggest_core(
         };
 
         let probabilities = core_model.score(&feature_vector, &prior, seconds_per_tick);
-        let ranges = learning::decode_ranges(&feature_vector, &probabilities, &core_model.decoder);
+        let decoded = learning::decode_ranges(&feature_vector, &probabilities, &core_model.decoder);
+        // 画面に出す 1 件にそろえる（監査 learn#1。全候補を控えに入れると
+        // 採用判定の件数一致が実態とずれる）。
+        let ranges: Vec<_> = learning::select_primary(&decoded).into_iter().collect();
         if ranges.is_empty() {
             write_log(inner, "suggestion: 復号結果が空でした");
             return SuggestionOutcome::Done(None);
@@ -495,6 +598,14 @@ fn suggest_core(
             let model_now = current_model(inner, &mut gate);
             build_snapshot(inner, &mut gate, model_now.as_ref()).level
         };
+        // 収集中（件数・再現率が昇格に足りない、または上限設定）なら提案を出さない
+        //（AutomationLevel::Collecting「記録のみで提案は出さない」）。
+        // 出すと初期の偏りが無修正保存を通して学習を強めてしまう。
+        // 提案の控えも作られず、画面は設定の末尾秒数に戻る。
+        if level == AutomationLevel::Collecting {
+            write_log(inner, "suggestion: 収集中なので提案しません");
+            return SuggestionOutcome::Done(None);
+        }
 
         let suggestion_set = SuggestionSet {
             source,
@@ -533,38 +644,61 @@ fn suggest_core(
 }
 
 fn current_model(inner: &Inner, gate: &mut Gate) -> Option<TrainedModel> {
-    let model_id = inner.models.current_model_id()?;
+    let latest_id = inner.models.current_model_id()?;
     if let (Some(cached), Some(cached_id)) = (&gate.cached_model, &gate.cached_model_id)
-        && *cached_id == model_id
+        && *cached_id == latest_id
     {
         return Some(cached.clone());
     }
 
-    let model = inner.models.try_load(&model_id);
-    if model.is_none() {
-        write_log_locked(gate, &format!("learning: モデルを読めません: {model_id}"));
+    // 最新世代が破損・欠損・旧スキーマなら、世代履歴を遡って最初の有効モデルへフォールバックする。
+    let mut chosen: Option<TrainedModel> = None;
+    for candidate_id in inner.models.generations().into_iter().rev() {
+        if let Some(loaded) = inner.models.try_load(&candidate_id)
+            && loaded.is_valid()
+        {
+            chosen = Some(loaded);
+            break;
+        }
+        write_log_locked(
+            gate,
+            &format!("learning: モデルを読めないため前世代を確認します: {candidate_id}"),
+        );
     }
 
-    gate.cached_model = model.clone();
-    gate.cached_model_id = Some(model_id);
-    model
+    gate.cached_model = chosen.clone();
+    gate.cached_model_id = Some(latest_id);
+    chosen
 }
 
 /// 層 A を組み立てる。モデルは層 A を持たないので、学習例と信号から毎回作る。
 /// 学習例が 3 本未満なら `PositionPrior::empty`（＝学習不足）。
-fn prior_for(inner: &Arc<Inner>, anchor: learning::PositionAnchor) -> PositionPrior {
+///
+/// 監査 learn#7: 分布は採用モデルの世代（`source_sha256` の一覧）に固定する。
+/// 現在の全対象例から組み直すと、不採用・巻き戻し・再起動で予測が変わり得た。
+/// 世代内でも除外された例は使わない（除外条件を優先）。除外で世代の有効例が
+/// 下限を割ると学習不足となり、再学習が済むまで通常の末尾範囲へ戻る。
+fn prior_for(inner: &Arc<Inner>, model: &TrainedModel) -> PositionPrior {
+    let anchor = convert::to_core_model(model).anchor;
     {
         let gate = inner.gate.lock().unwrap();
-        if let Some(prior) = &gate.cached_prior
+        if let (Some(prior), Some(cached_id)) = (&gate.cached_prior, &gate.cached_prior_model_id)
+            && *cached_id == model.model_id
             && prior.example_count() >= learning::models::prior::MINIMUM_EXAMPLES
         {
             return prior.clone().with_preferred_anchor(anchor);
         }
     }
 
+    // 世代に属する例だけを使う。世代に無い新しい例は採用済みモデルの予測を変えない。
+    let generation: std::collections::HashSet<&str> =
+        model.source_sha256.iter().map(|sha| sha.as_str()).collect();
     let mut examples_core = Vec::new();
     let mut signals = Vec::new();
     for example in inner.examples.load_all() {
+        if !generation.contains(example.source_sha256.as_str()) {
+            continue;
+        }
         if !example.is_training_input() {
             continue;
         }
@@ -580,7 +714,9 @@ fn prior_for(inner: &Arc<Inner>, anchor: learning::PositionAnchor) -> PositionPr
     }
 
     let prior = PositionPrior::train(&examples_core, &signals).with_preferred_anchor(anchor);
-    inner.gate.lock().unwrap().cached_prior = Some(prior.clone());
+    let mut gate = inner.gate.lock().unwrap();
+    gate.cached_prior = Some(prior.clone());
+    gate.cached_prior_model_id = Some(model.model_id.clone());
     prior
 }
 
@@ -598,6 +734,7 @@ fn build_snapshot(
     let model_id = model.map(|m| m.model_id.clone()).unwrap_or_default();
     let examples = inner.examples.load_all();
     let trainable = examples.iter().filter(|e| e.is_training_input()).count() as i64;
+    let fingerprint = examples_fingerprint(&examples);
     let settings = inner
         .level_settings
         .as_ref()
@@ -605,11 +742,12 @@ fn build_snapshot(
         .unwrap_or_default();
     let settings_key = settings_key(&settings);
 
-    // 同じモデル・同じ学習例・同じ設定なら、前回の判定をそのまま返す。
+    // 同じモデル・同じ学習例（更新内容含む）・同じ設定なら、前回の判定をそのまま返す。
     // これをしないと「1 段ずつ」の意味が無くなり、画面の再読み込みだけでレベルが進む。
     if let Some(snapshot) = &gate.snapshot
         && gate.snapshot_model_id == model_id
         && gate.snapshot_trainable == trainable
+        && gate.snapshot_fingerprint == fingerprint
         && gate.snapshot_settings == settings_key
     {
         return snapshot.clone();
@@ -650,8 +788,29 @@ fn build_snapshot(
     gate.snapshot = Some(snapshot.clone());
     gate.snapshot_model_id = model_id;
     gate.snapshot_trainable = trainable;
+    gate.snapshot_fingerprint = fingerprint;
     gate.snapshot_settings = settings_key;
     snapshot
+}
+
+fn examples_fingerprint(examples: &[cliptrim_storage::learning_domain::LearningExample]) -> i64 {
+    let mut hash: u64 = 14695981039346656037;
+    let mut mix = |value: u64| {
+        hash ^= value;
+        hash = hash.wrapping_mul(1099511628211);
+    };
+    for example in examples.iter().filter(|e| e.is_training_input()) {
+        mix(example.updated_at.utc_ticks() as u64);
+        mix(example.commits.len() as u64);
+        if let Some(last) = example.commits.last() {
+            mix(last.manual_added as u64);
+            for o in &last.outcomes {
+                mix(o.start_shift_segments as u64);
+                mix(o.end_shift_segments as u64);
+            }
+        }
+    }
+    hash as i64
 }
 
 /// 設定の違いで判定が変わるものだけを集めたキー（C# `SettingsKey`）。

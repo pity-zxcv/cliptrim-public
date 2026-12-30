@@ -1,7 +1,5 @@
 //! MF ネイティブサムネイルの実素材検証（N4）。
 
-use std::time::Instant;
-
 use cliptrim_media::cancel::CancelToken;
 use cliptrim_media::imaging::mf_thumbnail;
 
@@ -30,9 +28,9 @@ fn native_keyframe_thumbnails_are_valid() {
     if !std::path::Path::new(&src).is_file() {
         return;
     }
-    let started = Instant::now();
-    let result = mf_thumbnail::decode_keyframes_native(&src, 320, 0.0, 31.0, &CancelToken::new());
-    let elapsed = started.elapsed();
+    let (result, elapsed) = cliptrim_test_support::measure(|| {
+        mf_thumbnail::decode_keyframes_native(&src, 320, 0.0, 31.0, &CancelToken::new())
+    });
     let frames = result.expect("MF 復号の前提が合いません");
     eprintln!("{} フレームを {:?} で復号+変換", frames.len(), elapsed);
     assert!(
@@ -139,4 +137,60 @@ fn native_keyframe_thumbnails_support_10bit() {
         );
     }
     eprintln!("10-bit: {} フレーム健全", frames.len());
+}
+
+/// 疎キー復号は要求に最も近いキーだけを返し、窓での復号と画素が一致する（監査 perf#8）。
+#[test]
+fn sparse_keys_decode_only_nearest_and_match_windowed() {
+    if !enabled() {
+        return;
+    }
+    let dir = std::env::temp_dir().join("cliptrim-mf-sparse");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("sparse8bit.mp4");
+    if !path.is_file() {
+        // 10 秒・keyint=30（60fps で 0.5 秒ごとにキー。計 20 キー）。
+        let status = std::process::Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=1280x720:rate=60:duration=10",
+                "-c:v",
+                "libx265",
+                "-pix_fmt",
+                "yuv420p",
+                "-x265-params",
+                "keyint=30:min-keyint=30",
+                "-tag:v",
+                "hvc1",
+                "-y",
+            ])
+            .arg(&path)
+            .status();
+        if !matches!(status, Ok(s) if s.success()) {
+            eprintln!("ffmpeg が無いので疎キー試験を飛ばす（開発環境依存）");
+            return;
+        }
+    }
+    let src = path.to_str().unwrap();
+    let cancel = CancelToken::new();
+    // 疎な要求（1.0s・5.0s・9.0s）は 3 キーだけを返す。窓なら 20 キー。
+    let sparse = mf_thumbnail::decode_sparse_keys_native(src, 320, &[1.0, 5.0, 9.0], &cancel)
+        .expect("MF 復号の前提が合いません");
+    assert_eq!(sparse.len(), 3, "疎キーは要求分だけ: {}", sparse.len());
+    // 窓での復号と同じ pts の画素が一致する。
+    let windowed = mf_thumbnail::decode_keyframes_native(src, 320, 0.0, 10.5, &cancel)
+        .expect("MF 復号の前提が合いません");
+    assert!(windowed.len() >= 15, "窓には全キー: {}", windowed.len());
+    for (pts, frame) in &sparse {
+        let reference = windowed.get(pts).expect("疎キーの pts は窓にもある");
+        assert_eq!(
+            frame.bgra_pixels, reference.bgra_pixels,
+            "pts={pts} の画素が窓と一致しない"
+        );
+    }
 }

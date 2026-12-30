@@ -1,7 +1,6 @@
 //! キーフレーム復号コストの実測スパイク（N4 の判断材料。実素材）。
 
 use std::io::{Read, Seek, SeekFrom};
-use std::time::Instant;
 
 use crate::export::sample_table;
 
@@ -41,22 +40,22 @@ fn measure_keyframe_decode_cost() {
     let n = 20.min(keys.len());
     let mut buffer = Vec::new();
     let mut decoded = 0u64;
-    let started = Instant::now();
-    for &k in keys.iter().take(n) {
-        let sample = track.sample_at(k);
-        buffer.resize(sample.size as usize, 0);
-        file.seek(SeekFrom::Start(sample.position as u64)).unwrap();
-        file.read_exact(&mut buffer).unwrap();
-        for nal in rust_h265::nal::parse_hvcc(&buffer, 4) {
-            if let Ok(Some(_)) = decoder.decode_nal(&nal) {
-                decoded += 1;
-            }
-            while decoder.next_output().is_some() {
-                decoded += 1;
+    let ((), elapsed) = cliptrim_test_support::measure(|| {
+        for &k in keys.iter().take(n) {
+            let sample = track.sample_at(k);
+            buffer.resize(sample.size as usize, 0);
+            file.seek(SeekFrom::Start(sample.position as u64)).unwrap();
+            file.read_exact(&mut buffer).unwrap();
+            for nal in rust_h265::nal::parse_hvcc(&buffer, 4) {
+                if let Ok(Some(_)) = decoder.decode_nal(&nal) {
+                    decoded += 1;
+                }
+                while decoder.next_output().is_some() {
+                    decoded += 1;
+                }
             }
         }
-    }
-    let elapsed = started.elapsed();
+    });
     let per = elapsed.as_secs_f64() / n as f64;
     eprintln!(
         "{} キーフレーム復号: {:?}（1枚 {:.1}ms、出力 {} フレーム）/ 3600枚なら直列 {:.0}s・8並列 {:.0}s",

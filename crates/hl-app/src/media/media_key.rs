@@ -95,4 +95,13 @@ mod tests {
         assert_ne!(a, media_key_for_text(&a_dir, "music.wav"));
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn resolve_media_path_is_idempotent_for_cache_tokens() {
+        // 監査 hl#10: 登録時と描画時で同じトークンになることがキャッシュ命中の前提。
+        let base = std::path::Path::new("D:/obs");
+        let once = resolve_media_path(base, "D:/obs/a/../clip.mp4");
+        let twice = resolve_media_path(base, &once.to_string_lossy());
+        assert_eq!(normalized_path_text(&once), normalized_path_text(&twice));
+    }
 }

@@ -17,6 +17,7 @@
 //! - スキップ（今は保存しない。学習には記録しない）→ [`Backend::skip_recording`]
 //! - 片付け（検証済み・空く容量・枠外の盛り上がり）→ `verification` /
 //!   `deletable_recordings` / `dismiss_attention` / `delete_source`
+//! - いらない録画をごみ箱へ移す（片付けより軽い口。強検証は要らない）→ [`Backend::trash_source`]
 //! - 学習のピルとポップオーバー（本数・残す長さの分布・「たいてい」・採用率）→ [`Backend::learning`]
 //! - 保存先の 1 行（表示と変更・空き不足の理由）→ [`Backend::output_dir`] / `set_last_output_dir`
 //! - 設定（プレビュー音量・リプレイのフォルダー）→ [`Backend::settings`] と各 setter
@@ -62,6 +63,12 @@ pub enum BackendError {
     #[error("{0}")]
     Other(String),
 }
+
+/// 保存できない理由の文言（監査 ux#20）。即時の拒否でも実行時の失敗でも
+/// 同じ文言に統一し、通知では前置きを足さずこのまま出す。
+pub const REASON_SOURCE_CHANGED: &str = "録画が変わりました・開き直してください";
+/// 保存先の空きが足りないときの文言（同上）。
+pub const REASON_NO_SPACE: &str = "保存先の空きが足りません";
 
 pub type BackendResult<T> = std::result::Result<T, BackendError>;
 
@@ -132,6 +139,11 @@ pub enum BackendEvent {
         path: PathBuf,
         removed: bool,
         freed_bytes: i64,
+        message: Option<String>,
+    },
+    /// ごみ箱から元に戻す処理が終わった。`message` は戻せなかった理由。
+    SourceRestored {
+        path: PathBuf,
         message: Option<String>,
     },
     /// 学習の状態が変わった（`learning` を見る）。
@@ -491,6 +503,11 @@ impl Default for AppSettings {
 /// 進行は `job_status`・完了は `drain_events` で受け取る。getter 系（`index` / `suggestion`
 /// など）は「まだ無い」を None で返す。
 pub trait Backend {
+    /// 合成データだけを扱い、実ファイルを操作しない場合に限り true。
+    fn is_demo(&self) -> bool {
+        false
+    }
+
     // ---- 録画フォルダー ----
 
     /// いま見ている録画フォルダー。未選択なら None（空画面）。
@@ -501,6 +518,10 @@ pub trait Backend {
 
     /// 録画一覧（`RecordingState` つき）。再取得はこの呼び出しの都度行う。
     fn list_recordings(&self) -> BackendResult<Vec<RecordingItem>>;
+    /// 直近の一覧の読み取りに失敗した（監査 ux#7。本当に空なときと区別する）。
+    fn listing_failed(&self) -> bool {
+        false
+    }
 
     // ---- 録画を開く ----
 
@@ -519,6 +540,9 @@ pub trait Backend {
 
     /// サムネイル帯の生成を始める（安全境界のフレームをまとめて）。
     fn start_thumbnails(&self, path: &Path) -> JobId;
+    /// 退避済みの行のサムネイルを可視範囲に入ったときだけ取り直す。
+    /// 未試行の行（裏処理が拾うもの）・取得中・直近に失敗した行では何もしない。
+    fn request_row_thumb(&self, path: &Path);
 
     /// できている分だけのサムネイル（時刻順）。
     fn thumbnails(&self, path: &Path) -> Vec<TimelineThumbnail>;
@@ -567,6 +591,9 @@ pub trait Backend {
     /// 録画の状態は `Skipped` になり、「これから」の末尾に残る。
     fn skip_recording(&self, path: &Path);
 
+    /// スキップをやめて、普通の「これから」に戻す。
+    fn unskip_recording(&self, path: &Path);
+
     /// その録画の保存実行の状態。走っていなければ `running == false`。
     fn export_state(&self, path: &Path) -> ExportState;
 
@@ -592,6 +619,16 @@ pub trait Backend {
         path: &Path,
         confirmation: &RemovalConfirmation,
     ) -> BackendResult<JobId>;
+
+    /// 元の録画をごみ箱に移す（いらないと決めたときの軽い削除）。
+    /// `delete_source` と違って強検証・照合・保存の記録は要らない（ごみ箱から戻せる）。
+    /// 一覧に無い・書き込み中の録画は `RemovalRejected` で即拒否する。
+    /// 終わったら `SourceRemoved` を出す。
+    fn trash_source(&self, source: &SourceIdentity) -> BackendResult<JobId>;
+
+    /// この起動の間に `trash_source` で移した録画を、元の場所と名前に戻す。
+    /// 同じ名前のファイルがあれば何も動かさない。終わったら `SourceRestored` を出す。
+    fn restore_trashed(&self, path: &Path) -> BackendResult<()>;
 
     /// 枠の外の盛り上がりを「不要」と記録する（片付け画面の確認ゲート。U1 で追加）。
     /// `at` が一致する `AttentionFlag` の `dismissed` を立てる。知らない録画・時刻は無視。

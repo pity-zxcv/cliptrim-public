@@ -547,10 +547,11 @@ pub fn summarize_recent_outcomes(
     examples: &[LearningExample],
     window: usize,
 ) -> RecentOutcomeSummary {
-    // 更新順（新しい順）に window 本。同時刻は元の並びを保つ（安定ソート＝決定的）。
+    // 更新順（新しい順）に window 本。除外済み・学習不能は数えない。
+    // 同時刻は元の並びを保つ（安定ソート＝決定的）。
     let mut ordered: Vec<&LearningExample> = examples
         .iter()
-        .filter(|example| !example.commits.is_empty())
+        .filter(|example| example.is_trainable() && !example.commits.is_empty())
         .collect();
     ordered.sort_by_key(|example| std::cmp::Reverse(example.updated_at));
     ordered.truncate(window.max(1));
@@ -596,11 +597,12 @@ pub fn summarize_recent_outcomes(
             }
         }
 
+        // 提案 0 件（outcomes が空）で見逃し手動追加した録画は「無修正でそのまま使えた」に数えない。
         if any_rejected {
             rejected_recordings += 1;
         } else if any_edited {
             edited += 1;
-        } else {
+        } else if !last.outcomes.is_empty() {
             unchanged += 1;
         }
     }

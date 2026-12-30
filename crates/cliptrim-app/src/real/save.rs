@@ -92,7 +92,7 @@ fn validate_export_approval(req: &ExportRequest) -> Result<(), String> {
     }
     let (size, mtime) = file_key(&req.source);
     if size != req.approval.size || mtime != req.approval.last_write_time.utc_ticks() {
-        return Err("録画が変わりました・開き直して確かめてください".to_string());
+        return Err(crate::backend::REASON_SOURCE_CHANGED.to_string());
     }
     Ok(())
 }
@@ -120,13 +120,20 @@ pub(super) fn start_export(s: &Arc<Shared>, req: &ExportRequest) -> BackendResul
     if s.listed(&req.source).is_some_and(|l| l.is_writing) {
         return Err(BackendError::StillWriting(req.source.display().to_string()));
     }
-    if s.ledger.get_by_path(&req.source).is_some_and(|r| r.deleted) {
+    if let Err(message) = validate_export_approval(req) {
+        return Err(BackendError::ExportRejected(message));
+    }
+    if s.ledger
+        .get(
+            &req.source,
+            req.approval.size,
+            req.approval.last_write_time.utc_ticks(),
+        )
+        .is_some_and(|r| r.deleted)
+    {
         return Err(BackendError::ExportRejected(
             "元の録画を削除済みです".to_string(),
         ));
-    }
-    if let Err(message) = validate_export_approval(req) {
-        return Err(BackendError::ExportRejected(message));
     }
     {
         let mut st = s.st.lock().unwrap();
@@ -137,6 +144,10 @@ pub(super) fn start_export(s: &Arc<Shared>, req: &ExportRequest) -> BackendResul
         }
         st.failed.remove(&req.source);
         st.skipped.remove(&req.source);
+        st.export_keys.insert(
+            req.source.clone(),
+            (req.approval.size, req.approval.last_write_time.utc_ticks()),
+        );
         st.exporting.insert(
             req.source.clone(),
             ExportState {
@@ -154,6 +165,7 @@ pub(super) fn start_export(s: &Arc<Shared>, req: &ExportRequest) -> BackendResul
     s.emit(BackendEvent::RecordingsChanged);
     let (s2, req) = (s.clone(), req.clone());
     let source = req.source.clone();
+    let key = (req.approval.size, req.approval.last_write_time.utc_ticks());
     match std::thread::Builder::new()
         .name("cliptrim-export".into())
         .spawn(move || {
@@ -161,7 +173,7 @@ pub(super) fn start_export(s: &Arc<Shared>, req: &ExportRequest) -> BackendResul
             finish_export(&s2, &req, outcome, job);
         }) {
         Ok(_) => Ok(job),
-        Err(e) => Err(export_spawn_failed(s, source, job, e)),
+        Err(e) => Err(export_spawn_failed(s, source, key, job, e)),
     }
 }
 
@@ -169,13 +181,14 @@ pub(super) fn start_export(s: &Arc<Shared>, req: &ExportRequest) -> BackendResul
 fn export_spawn_failed(
     s: &Arc<Shared>,
     source: PathBuf,
+    key: (i64, i64),
     job: JobId,
     error: std::io::Error,
 ) -> BackendError {
     let message = "保存を始められませんでした".to_string();
     {
         let mut st = s.st.lock().unwrap();
-        st.failed.insert(source.clone(), message.clone());
+        st.failed.insert(source.clone(), key);
         if let Some(export) = st.exporting.get_mut(&source) {
             export.running = false;
         }
@@ -239,7 +252,7 @@ fn run_export(
     let src = index.source().clone();
     let (size, mtime) = file_key(path);
     if size != src.size || mtime != src.last_write_utc_ticks {
-        return Err("録画が変わりました。開き直してください".to_string());
+        return Err(crate::backend::REASON_SOURCE_CHANGED.to_string());
     }
     set_stage("元の録画の指紋を計算しています");
     let sha256 =
@@ -320,7 +333,7 @@ fn run_export(
     if !status.is_usable() {
         let why = status
             .problem
-            .unwrap_or_else(|| "保存先の空きが足りません".to_string());
+            .unwrap_or_else(|| crate::backend::REASON_NO_SPACE.to_string());
         s.st.lock().unwrap().output_problem = Some(why.clone());
         s.emit(BackendEvent::SettingsChanged);
         return Err(why);
@@ -338,15 +351,16 @@ fn run_export(
             path: src_path.clone(),
         });
     };
-    let run = services.exporter().run(&plan, Some(&progress), cancel);
+    let run = services.run_export(&plan, Some(&progress), cancel);
     Ok((plan, run))
 }
 
 fn finish_export(s: &Arc<Shared>, req: &ExportRequest, outcome: ExportOutcomeResult, job: JobId) {
     let path = &req.source;
+    let key = (req.approval.size, req.approval.last_write_time.utc_ticks());
     let mut ledger_write_failed = false;
     let (succeeded, message) = match outcome {
-        Ok((plan, run)) if run.all_succeeded() => {
+        Ok((plan, run)) if run.completed_plan(&plan) => {
             let record = match remember(s, req, &plan, &run) {
                 Ok(record) => Some(record),
                 Err(error) => {
@@ -359,11 +373,13 @@ fn finish_export(s: &Arc<Shared>, req: &ExportRequest, outcome: ExportOutcomeRes
             if let Some(l) = s.learning.get() {
                 let recorder = l.recorder.clone();
                 let (plan, run) = (plan.clone(), run.clone());
-                std::thread::spawn(move || {
-                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        recorder.record_commit(&plan, &run)
-                    }));
-                });
+                let _ = std::thread::Builder::new()
+                    .name("record-commit".into())
+                    .spawn(move || {
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            recorder.record_commit(&plan, &run)
+                        }));
+                    });
             }
             let mut st = s.st.lock().unwrap();
             st.output_problem = None;
@@ -410,7 +426,7 @@ fn finish_export(s: &Arc<Shared>, req: &ExportRequest, outcome: ExportOutcomeRes
                     }
                 });
             let mut st = s.st.lock().unwrap();
-            st.failed.insert(path.clone(), message.clone());
+            st.failed.insert(path.clone(), key);
             if let Some(e) = st.exporting.get_mut(path) {
                 e.running = false;
                 e.result = Some(outcome_of(&run));
@@ -419,7 +435,7 @@ fn finish_export(s: &Arc<Shared>, req: &ExportRequest, outcome: ExportOutcomeRes
         }
         Err(message) => {
             let mut st = s.st.lock().unwrap();
-            st.failed.insert(path.clone(), message.clone());
+            st.failed.insert(path.clone(), key);
             if let Some(e) = st.exporting.get_mut(path) {
                 e.running = false;
             }
@@ -473,6 +489,23 @@ fn outcome_of(run: &ExportRunResult) -> ExportOutcome {
 }
 
 /// 保存の控え（計画ファイル・範囲・出力・盛り上がり）を書く。
+/// 控える計画は、実際に書き出した構成にする。音声の先行サンプルを保持できず単一入力へ
+/// 戻した範囲は `effective_clip` が実物で、元の計画のまま控えると再起動後の強検証が通らない。
+fn plan_as_exported(plan: &ExportPlan, run: &ExportRunResult) -> ExportPlan {
+    let mut exported = plan.clone();
+    for clip in &mut exported.clips {
+        if let Some(effective) = run
+            .clips
+            .iter()
+            .find(|r| r.range_id == clip.range_id)
+            .and_then(|r| r.effective_clip.as_ref())
+        {
+            *clip = effective.clone();
+        }
+    }
+    exported
+}
+
 fn remember(
     s: &Arc<Shared>,
     req: &ExportRequest,
@@ -480,7 +513,7 @@ fn remember(
     run: &ExportRunResult,
 ) -> Result<SavedRecord, String> {
     let plan_path = s.ledger.plan_path(&plan.plan_id);
-    if let Err(e) = plan_file::save(&plan_path.to_string_lossy(), plan) {
+    if let Err(e) = plan_file::save(&plan_path.to_string_lossy(), &plan_as_exported(plan, run)) {
         return Err(format!("保存計画を控えられませんでした: {e}"));
     }
     let tb = plan.movie_time_base;
@@ -577,7 +610,11 @@ fn plan_and_run(
 ) -> Option<(SavedRecord, ExportPlan, ExportRunResult)> {
     let record = s.ledger.get_by_path(path)?;
     let plan = plan_file::load(&record.plan_file).ok()?;
-    if plan.plan_id != record.plan_id {
+    if plan.plan_id != record.plan_id
+        || !same_path(Path::new(&plan.source.canonical_path), path)
+        || plan.source.size != record.size
+        || plan.source.last_write_utc_ticks != record.last_write_utc_ticks
+    {
         return None;
     }
     let in_memory =
@@ -629,7 +666,7 @@ pub(super) fn verification_of(s: &Arc<Shared>, path: &Path) -> VerificationState
     let receipts = if has_saved_clip {
         s.services
             .as_ref()
-            .map(|services| services.receipts().load_all())
+            .map(|services| services.load_receipts())
             .unwrap_or_default()
     } else {
         Vec::new()
@@ -650,7 +687,7 @@ fn receipts_ready(
         .iter()
         .filter_map(|c| Uuid::parse_str(&c.range_id).ok())
         .collect();
-    if wanted.is_empty() {
+    if wanted.is_empty() || wanted.len() != record.clips.len() {
         return VerificationState::None;
     }
     let strong = wanted.iter().all(|id| {
@@ -877,10 +914,8 @@ fn verify_one(s: &Arc<Shared>, path: &Path) {
             });
             if let Err(error) = updated {
                 eprintln!("保存履歴を書けませんでした: {error}");
-                s.emit(BackendEvent::Notice {
-                    message: "保存履歴を書けませんでした".to_string(),
-                });
-                return;
+                // 「確認中…」のまま残さない。次に片付けを開いたとき確かめ直せる。
+                return fail("保存履歴を書けませんでした".into());
             }
             let Some(generation) = generation else {
                 return;
@@ -929,20 +964,22 @@ pub(super) fn deletable(s: &Arc<Shared>) -> Vec<DeletableRecording> {
             continue;
         }
         let tb = TimeBase::new(r.time_base.0, r.time_base.1).unwrap_or(TimeBase::SECONDS);
-        let verification = match s
-            .st
-            .lock()
-            .unwrap()
-            .verify
-            .get(&l.path)
-            .map(|v| v.state.clone())
-        {
+        // ガードは match の腕に入る前に手放す。scrutinee の一時オブジェクトは腕の実行中も
+        // 生きる（edition 2024 でも）ため、このまま match すると verification_of_uncached
+        // の再取得で同じスレッドが止まる。
+        let cached =
+            s.st.lock()
+                .unwrap()
+                .verify
+                .get(&l.path)
+                .map(|v| v.state.clone());
+        let verification = match cached {
             Some(state) => state,
             None => {
                 let receipts = receipts.get_or_insert_with(|| {
                     s.services
                         .as_ref()
-                        .map(|services| services.receipts().load_all())
+                        .map(|services| services.load_receipts())
                         .unwrap_or_default()
                 });
                 verification_of_uncached(s, &l.path, receipts)
@@ -1027,6 +1064,135 @@ fn load_removal_target(
     Ok((record, plan, run))
 }
 
+const REASON_EXPORTING: &str = "この録画は保存しています";
+
+/// 保存の途中で元の録画を動かさない（書き出しの読み元が無くなる）。
+fn is_exporting(s: &Shared, path: &Path) -> bool {
+    s.st.lock()
+        .unwrap()
+        .exporting
+        .get(path)
+        .is_some_and(|e| e.running)
+}
+
+fn matches_trash_target(path: &Path, expected: (i64, i64)) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| {
+        meta.is_file()
+            && meta.len() as i64 == expected.0
+            && meta
+                .modified()
+                .is_ok_and(|time| Timestamp::from_system_time(time).utc_ticks() == expected.1)
+    })
+}
+
+/// 元の録画をごみ箱に移す（いらないと決めたときの軽い削除）。
+/// `delete_source` と違って強検証・照合・保存の記録は要らない。ごみ箱から戻せるので
+/// 開いた録画と一覧・実体が一致し、書き込み中でないことを確かめる。
+/// 保存履歴（台帳）は触らない: 一覧はフォルダーの実体を読むので消えた録画は自然に
+/// 下がり、ごみ箱から戻せば保存済みの状態ごと元どおり並ぶ。
+pub(super) fn trash_source(s: &Arc<Shared>, source: &SourceIdentity) -> BackendResult<JobId> {
+    let path = Path::new(&source.canonical_path);
+    let expected = (source.size, source.last_write_utc_ticks);
+    let reject = |m: &str| Err(BackendError::RemovalRejected(m.to_string()));
+    let listed =
+        s.st.lock()
+            .unwrap()
+            .listing
+            .iter()
+            .find(|l| l.path == path)
+            .cloned();
+    let Some(listed) = listed else {
+        return reject("一覧にない録画です");
+    };
+    if listed.is_writing {
+        return reject("録画を書き込み中です");
+    }
+    if is_exporting(s, path) {
+        return reject(REASON_EXPORTING);
+    }
+    if (listed.size, listed.last_write.utc_ticks()) != expected
+        || !matches_trash_target(path, expected)
+    {
+        return reject(REASON_SOURCE_CHANGED);
+    }
+    let size = listed.size.max(0);
+    let job = s.new_job(None);
+    let (s2, p) = (s.clone(), path.to_path_buf());
+    let source = source.clone();
+    std::thread::Builder::new()
+        .spawn(move || {
+            // 保存済み録画をごみ箱へ移す前に、学習の特徴量永続化が終わるのを待つ（fail-open）。
+            // 索引キャッシュはこの後に破棄することで再索引を避ける。
+            if let Some(l) = s2.learning.get()
+                && s2.ledger.get(&p, expected.0, expected.1).is_some()
+            {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    l.recorder.ensure_features_persisted(&source)
+                }));
+            }
+            s2.st.lock().unwrap().media.remove(&p);
+            let moved = super::recycle::move_recording(&source);
+            let trashed = moved.is_ok();
+            let message = moved
+                .map(|item| {
+                    let mut st = s2.st.lock().unwrap();
+                    // フォルダーの見張りを待たずに外す。待つ間に「これから」へ戻って見える。
+                    st.listing
+                        .retain(|l| l.path != p || (l.size, l.last_write.utc_ticks()) != expected);
+                    st.trashed.insert(p.clone(), item);
+                })
+                .err();
+            s2.set_job(
+                job,
+                if trashed {
+                    JobStatus::Completed
+                } else {
+                    JobStatus::Failed {
+                        message: message.clone().unwrap_or_default(),
+                    }
+                },
+            );
+            s2.emit(BackendEvent::SourceRemoved {
+                path: p.clone(),
+                removed: trashed,
+                freed_bytes: if trashed { size } else { 0 },
+                message,
+            });
+            s2.emit(BackendEvent::RecordingsChanged);
+        })
+        .map_err(|error| {
+            s.set_job(
+                job,
+                JobStatus::Failed {
+                    message: error.to_string(),
+                },
+            );
+            BackendError::Io(error)
+        })?;
+    Ok(job)
+}
+
+/// このアプリがごみ箱に移した録画を、元の場所と名前に戻す。
+pub(super) fn restore_trashed(s: &Arc<Shared>, path: &Path) -> BackendResult<()> {
+    let item = s.st.lock().unwrap().trashed.get(path).cloned();
+    let Some(item) = item else {
+        return Err(BackendError::NotFound(path.display().to_string()));
+    };
+    let (s2, p) = (s.clone(), path.to_path_buf());
+    std::thread::Builder::new()
+        .spawn(move || {
+            let message = item.restore().err();
+            if message.is_none() {
+                s2.st.lock().unwrap().trashed.remove(&p);
+                super::media::refresh_listing(&s2);
+            }
+            s2.emit(BackendEvent::SourceRestored { path: p, message });
+            s2.emit(BackendEvent::RecordingsChanged);
+        })
+        .map_err(BackendError::Io)?;
+    Ok(())
+}
+
 pub(super) fn delete_source(
     s: &Arc<Shared>,
     path: &Path,
@@ -1042,6 +1208,9 @@ pub(super) fn delete_source(
     };
     if record.deleted {
         return reject("削除済みです");
+    }
+    if is_exporting(s, path) {
+        return reject(REASON_EXPORTING);
     }
     if record.generation != confirmation.verification_generation {
         return reject("確かめた内容が変わりました");
@@ -1108,9 +1277,6 @@ fn remove_inner(
     before_removal: Option<&dyn Fn()>,
 ) -> Result<i64, String> {
     let services = s.services.as_ref().ok_or("保存の準備ができていません")?;
-    // 画面のプレーヤーが開いていると共有違反になる。画面は削除の前に閉じている。
-    // 自分のキャッシュ（索引）は実体を開いたままにしないので、ここで捨てるだけ。
-    s.st.lock().unwrap().media.remove(path);
     // プレーヤーが閉じるのは非同期なので、共有違反（in-use）のときだけ少し待つ。
     // 待ちは台帳の臨界区間の外に置き、待っている間も同じ録画の更新を止めない。
     let mut features_persisted = false;
@@ -1119,13 +1285,15 @@ fn remove_inner(
     let mut before_removal = before_removal;
     for attempt in 0..=10 {
         let (record, plan, _run) = load_removal_target(s, path, ticket)?;
-        // 学習の特徴量の書き込みが終わってから消す（fail-open。待てなくても止めない）。
+        // 学習の特徴量の書き込みが終わってから索引キャッシュを破棄して消す（fail-open）。
+        // 先に media.remove すると削除直前にフル再索引が走ってタイムアウトしやすくなる。
         if !features_persisted {
             if let Some(l) = s.learning.get() {
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     l.recorder.ensure_features_persisted(&plan.source)
                 }));
             }
+            s.st.lock().unwrap().media.remove(path);
             features_persisted = true;
         }
         fallback_freed = record.freed_bytes();
@@ -1189,8 +1357,8 @@ mod tests {
     impl TempRoot {
         fn new(tag: &str) -> Self {
             let root = std::env::temp_dir().join(format!(
-                "cliptrim-save-test-{tag}-{}",
-                Uuid::new_v4().simple()
+                "ct-s-{tag}-{}",
+                &Uuid::new_v4().simple().to_string()[..12]
             ));
             std::fs::create_dir_all(&root).unwrap();
             Self(root)
@@ -1346,6 +1514,48 @@ mod tests {
     }
 
     #[test]
+    fn hold_overrides_failure_only_for_the_same_recording() {
+        let root = TempRoot::new("hold-failed");
+        let backend = RealBackend::open(ClipTrimPaths::from_root(root.0.join("appdata")));
+        let path = root.0.join("replay.mp4");
+        {
+            let mut st = backend.s.st.lock().unwrap();
+            st.listing.push(crate::real::Listed {
+                path: path.clone(),
+                file_name: "replay.mp4".into(),
+                size: 42,
+                last_write: Timestamp::from_utc_ticks(123),
+                is_writing: false,
+            });
+            st.failed.insert(path.clone(), (42, 123));
+        }
+        let state = || crate::real::media::items(&backend.s)[0].state;
+        assert_eq!(state(), RecordingState::Failed);
+        backend.skip_recording(&path);
+        assert_eq!(state(), RecordingState::Skipped);
+        backend.unskip_recording(&path);
+        assert_eq!(state(), RecordingState::Failed);
+        backend.skip_recording(&path);
+        backend.s.st.lock().unwrap().listing[0].last_write = Timestamp::from_utc_ticks(124);
+        assert_eq!(state(), RecordingState::Unprocessed);
+        {
+            let mut st = backend.s.st.lock().unwrap();
+            st.export_keys.insert(path.clone(), (42, 123));
+            st.exporting.insert(
+                path.clone(),
+                ExportState {
+                    running: true,
+                    progress: ExportProgress::preparing(None),
+                    result: None,
+                },
+            );
+        }
+        assert_eq!(state(), RecordingState::Unprocessed);
+        backend.s.st.lock().unwrap().listing[0].last_write = Timestamp::from_utc_ticks(123);
+        assert_eq!(state(), RecordingState::Exporting);
+    }
+
+    #[test]
     fn export_spawn_failure_is_terminal() {
         let root = TempRoot::new("spawn-fail");
         let paths = ClipTrimPaths::from_root(root.0.join("appdata"));
@@ -1365,6 +1575,7 @@ mod tests {
         let error = export_spawn_failed(
             &backend.s,
             source.clone(),
+            file_key(&source),
             job,
             std::io::Error::new(std::io::ErrorKind::ResourceBusy, "spawn refused"),
         );
@@ -1372,7 +1583,7 @@ mod tests {
         {
             let st = backend.s.st.lock().unwrap();
             assert!(!st.exporting[&source].running, "保存中で残さない");
-            assert_eq!(st.failed[&source], "保存を始められませんでした");
+            assert_eq!(st.failed[&source], file_key(&source));
             assert!(matches!(st.jobs[&job.0].status, JobStatus::Failed { .. }));
         }
         let events = backend.drain_events();
@@ -1384,6 +1595,68 @@ mod tests {
                 ..
             } if path == &source
         )));
+    }
+
+    #[test]
+    fn removal_refuses_plan_redirected_to_another_path() {
+        let fixture = removal_fixture("redirect");
+        let s = &fixture.backend.s;
+        let record = s.ledger.get_by_path(&fixture.source).unwrap();
+        let mut plan = plan_file::load(&record.plan_file).unwrap();
+        plan.source.canonical_path.push_str(".other");
+        plan_file::save(&record.plan_file, &plan).unwrap();
+        assert!(load_removal_target(s, &fixture.source, &fixture.ticket).is_err());
+        assert!(fixture.source.is_file());
+    }
+
+    #[test]
+    fn source_is_not_moved_or_deleted_while_exporting() {
+        let fixture = removal_fixture("exporting");
+        let s = &fixture.backend.s;
+        fixture
+            .backend
+            .set_recordings_dir(fixture._root.0.clone())
+            .unwrap();
+        let record = s.ledger.get_by_path(&fixture.source).unwrap();
+        let source = plan_file::load(&record.plan_file).unwrap().source;
+        s.st.lock()
+            .unwrap()
+            .listing
+            .iter_mut()
+            .for_each(|l| l.is_writing = false);
+        s.st.lock().unwrap().exporting.insert(
+            fixture.source.clone(),
+            ExportState {
+                running: true,
+                progress: ExportProgress::preparing(None),
+                result: None,
+            },
+        );
+        let confirmation = RemovalConfirmation {
+            user_confirmed: true,
+            verification_generation: 1,
+        };
+        for result in [
+            trash_source(s, &source),
+            delete_source(s, &fixture.source, &confirmation),
+        ] {
+            assert!(
+                matches!(&result, Err(BackendError::RemovalRejected(m)) if m == REASON_EXPORTING),
+                "{result:?}"
+            );
+        }
+        assert!(fixture.source.is_file());
+    }
+
+    #[test]
+    fn stale_trash_target_is_rejected_even_if_listing_has_not_refreshed() {
+        let root = TempRoot::new("stale-trash");
+        let path = root.0.join("source.mp4");
+        std::fs::write(&path, b"first").unwrap();
+        let key = file_key(&path);
+        assert!(matches_trash_target(&path, key));
+        std::fs::write(&path, b"replacement").unwrap();
+        assert!(!matches_trash_target(&path, key));
     }
 
     #[test]
@@ -1531,5 +1804,60 @@ mod tests {
         );
         assert_eq!(std::fs::read(&ledger_file).unwrap(), before);
         assert_eq!(s.ledger.all().len(), 1, "メモリだけ新しい履歴にしない");
+    }
+
+    #[test]
+    fn restarted_verification_uses_the_clip_that_was_actually_exported() {
+        let fixture = removal_fixture("effective-clip");
+        let s = fixture.backend.s.clone();
+        let record = s.ledger.get_by_path(&fixture.source).unwrap();
+        let mut plan = plan_file::load(&record.plan_file).unwrap();
+        let audio = |priming_ordinal| cliptrim_core::AudioTrackSelection {
+            stream_index: 1,
+            first_ordinal: 733,
+            count: 1417,
+            priming_ordinal,
+            priming_pts: 748_080,
+            first_pts: 749_104,
+            last_end_pts: 2_200_112,
+            priming_is_presented: false,
+        };
+        plan.clips[0].audio = vec![audio(732)];
+        let mut effective = plan.clips[0].clone();
+        effective.audio = vec![audio(-1)];
+        let run = ExportRunResult {
+            plan_id: plan.plan_id.clone(),
+            clips: vec![ExportClipResult {
+                range_id: plan.clips[0].range_id,
+                output_path: record.clips[0].output_path.clone(),
+                succeeded: true,
+                size: record.clips[0].size,
+                verification: None,
+                error_code: None,
+                error_message: None,
+                audio_priming_mode: Some("fallback-single-input".into()),
+                effective_clip: Some(effective.clone()),
+            }],
+            cancelled: false,
+            completed_at: Timestamp::now(),
+        };
+        let request = ExportRequest {
+            source: fixture.source.clone(),
+            clips: Vec::new(),
+            output_dir: fixture._root.0.clone(),
+            approval: ExportApproval {
+                path: fixture.source.clone(),
+                size: 0,
+                last_write_time: Timestamp::from_utc_ticks(0),
+                ranges: Vec::new(),
+            },
+        };
+
+        remember(&s, &request, &plan, &run).unwrap();
+
+        // runs に無い = 再起動後。検証は控えた計画だけを頼りにする。
+        s.st.lock().unwrap().runs.clear();
+        let (_, restored, _) = plan_and_run(&s, &fixture.source).unwrap();
+        assert_eq!(restored.clips[0].audio, effective.audio);
     }
 }

@@ -112,7 +112,8 @@ impl HlAppView {
                         if let (Some(c), Some(k)) =
                             (this.model.selected_clip(), this.selected_speed_key)
                         {
-                            this.model.delete_speed_key(c, k);
+                            this.model
+                                .apply_edit(crate::model::Edit::DeleteSpeedKey(c, k));
                             this.selected_speed_key = None;
                             this.request_preview();
                         }
@@ -202,7 +203,8 @@ impl HlAppView {
                         if let (Some(c), Some(k)) =
                             (this.model.selected_clip(), this.selected_speed_key)
                         {
-                            this.model.set_speed_key_ease(c, k, ease);
+                            this.model
+                                .apply_edit(crate::model::Edit::SetSpeedKeyEase(c, k, ease));
                             this.request_preview();
                         }
                         cx.notify();

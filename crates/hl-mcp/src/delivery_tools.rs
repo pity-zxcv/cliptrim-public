@@ -113,7 +113,7 @@ fn render_mode_frame(spec: &ModeFrameSpec<'_>) -> Result<(PathBuf, PathBuf, Valu
         DeliveryMode::CropCenter => "crop-center",
         DeliveryMode::FitOverBlur => "fit-over-blur",
     };
-    let mut segment = segment_editlist(edit, start, end)?;
+    let (mut segment, segment_start_seconds) = segment_editlist(edit, start, end)?;
     segment.project.output.bitrate = segment.project.output.bitrate.min(2_000_000);
     let vertical = height >= width;
     segment.delivery = Some(Delivery {
@@ -148,6 +148,7 @@ fn render_mode_frame(spec: &ModeFrameSpec<'_>) -> Result<(PathBuf, PathBuf, Valu
         &RenderOptions {
             output_size_override: Some((width, height)),
             output_fps_override: Some(RationalRate::new((fps * 1000.0).round() as u32, 1000)),
+            output_time_offset_seconds: segment_start_seconds,
             ..RenderOptions::default()
         },
     )?;

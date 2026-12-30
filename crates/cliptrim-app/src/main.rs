@@ -4,7 +4,7 @@
 //! 使い方: cliptrim-app [--dir <リプレイのフォルダー>] [--fake]
 //!                      [--theme dark|light] [--scene review|ready|multi|tidy|empty]
 //!                      [--preview-at 0.45] [--pause-at 0.5] [--play-at 0.5] [--hover 0.8] [--pop learn|keys] [--no-mpv] [--open N]
-//!                      [--background] [--size 1440x900] [--pos X,Y] [--maximized]
+//!                      [--look clear|frost] [--background] [--size 1440x900] [--pos X,Y] [--maximized]
 //!                      [--bench out.json] [--exit-after-bench]
 //!
 //! - データ置き場は `%LOCALAPPDATA%\ClipTrim`（`CLIPTRIM_DATA_DIR` で差し替え）。C# 版の
@@ -34,6 +34,7 @@ struct Launch {
 fn parse_args() -> (Options, Launch) {
     let mut o = Options {
         size: (1440., 900.),
+        look_clear: true,
         ..Default::default()
     };
     let mut l = Launch::default();
@@ -73,6 +74,7 @@ fn parse_args() -> (Options, Launch) {
                     _ => None,
                 })
             }
+            "--look" => o.look_clear = args.next().as_deref() != Some("frost"),
             "--open" => o.open = args.next().and_then(|s| s.parse().ok()),
             "--background" => o.background = true,
             "--maximized" => o.maximized = true,

@@ -7,7 +7,7 @@ use std::fs::{self, OpenOptions};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use cliptrim_storage::dotnet_time::DateTimeOffset;
 use cliptrim_storage::inspector::StorageInspector;
@@ -759,11 +759,12 @@ fn write_never_blocks_caller_and_keeps_newest() {
     let writer = create_writer(&temp, "logs", 8);
     const COUNT: i32 = 5000;
 
-    let stopwatch = Instant::now();
-    for i in 0..COUNT {
-        writer.write(&format!("burst-{i:05}"));
-    }
-    assert!(stopwatch.elapsed() < LIMIT);
+    let ((), elapsed) = cliptrim_test_support::measure(|| {
+        for i in 0..COUNT {
+            writer.write(&format!("burst-{i:05}"));
+        }
+    });
+    assert!(elapsed < LIMIT);
     assert!(writer.pending_count() <= 8);
 
     assert!(writer.flush(LIMIT));

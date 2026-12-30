@@ -63,12 +63,38 @@ pub struct Perf {
     pub first_paint_ms_since_process: Option<f64>,
     render_started: Option<Instant>,
     last_paint_end: Option<Instant>,
-    pub recording: bool,
-    pub work_ms: Vec<f64>,
-    pub interval_ms: Vec<f64>,
+    recording: bool,
+    work_ms: Vec<f64>,
+    interval_ms: Vec<f64>,
+    first_video_ms: Option<f64>,
+    video_frames: u64,
 }
 
 impl Perf {
+    pub(super) fn on_video_frame(&mut self) {
+        self.first_video_ms
+            .get_or_insert_with(ms_since_process_start);
+        self.video_frames += 1;
+    }
+    pub(super) fn video_stats(&self) -> (Option<f64>, u64) {
+        (self.first_video_ms, self.video_frames)
+    }
+    pub(super) fn start_recording(&mut self) {
+        self.recording = true;
+    }
+    pub(super) fn stop_recording(&mut self) {
+        self.recording = false;
+    }
+    pub(super) fn collect_frame(&mut self, bench: &mut Bench, frame: u32) {
+        let (work, interval) = if frame <= BENCH_PHASE {
+            (&mut bench.drag_work, &mut bench.drag_interval)
+        } else {
+            (&mut bench.hover_work, &mut bench.hover_interval)
+        };
+        work.append(&mut self.work_ms);
+        interval.append(&mut self.interval_ms);
+    }
+
     pub fn new(main_ms_since_process: f64) -> Self {
         Self {
             main_ms_since_process,

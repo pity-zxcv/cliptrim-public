@@ -39,7 +39,6 @@ pub enum Cmd {
     SetPause(bool),
     /// 位置と番号（番号は送る側が 1 ずつ増やす）。
     Seek(f64, u64),
-    Speed(f64),
     Volume(u8),
     Mute(bool),
     Unload,
@@ -183,12 +182,6 @@ fn worker(controller: MpvPlaybackController, rx: Receiver<Cmd>, state: Arc<Mutex
                     // 失敗しても「済み」にする（古い位置を読まない間が終わらなくなるので）。
                     state.lock().unwrap().seek_done = id;
                     r
-                }
-                Cmd::Speed(v) => {
-                    if !state.lock().unwrap().loaded {
-                        continue;
-                    }
-                    controller.set_speed(v, cancel)
                 }
                 Cmd::Volume(v) => {
                     volume.0 = v;

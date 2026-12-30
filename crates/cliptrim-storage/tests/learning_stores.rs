@@ -507,6 +507,8 @@ fn model(id: &str, recall: f64) -> TrainedModel {
         nodes: Vec::new(),
         tree_roots: Vec::new(),
         tree_weights: Vec::new(),
+        calibration_a: 1.0,
+        calibration_b: 0.0,
         decoder: DecoderParameters::default(),
         metrics: EvaluationMetrics {
             clip_recall: recall,

@@ -25,11 +25,11 @@ use crate::{CommandLine, EXIT_ERROR, EXIT_SUCCESS, compute_sha256_with_progress,
 /// `learn train` が学習を試みる最低本数（`LearningTrainer.MINIMUM_EXAMPLES` と同じ）。
 const MINIMUM_EXAMPLES_FOR_TRAIN: usize = 3;
 
-/// C# `ModelStore.Prune()` の既定値。
-const GENERATION_KEEP: i32 = 3;
+/// `ModelStore.Prune()` の保持世代数（`LearningTrainer::PRUNE_KEEP` と統一）。
+const GENERATION_KEEP: i32 = 10;
 
 pub fn run(line: &CommandLine) -> Result<u8, String> {
-    let subcommand = line.positionals.first().map(String::as_str);
+    let subcommand = line.argument(0);
     match subcommand {
         Some("status") => status(line),
         Some("import") => import(line),
@@ -100,7 +100,7 @@ fn status(line: &CommandLine) -> Result<u8, String> {
     let features = FeatureStore::new(paths.clone()).map_err(|e| e.to_string())?;
 
     let all = examples.load_all();
-    let trainable: Vec<&LearningExample> = all.iter().filter(|e| e.is_trainable()).collect();
+    let trainable: Vec<&LearningExample> = all.iter().filter(|e| e.is_training_input()).collect();
     let with_features = trainable
         .iter()
         .filter(|e| features.exists(&e.source_sha256))
@@ -255,6 +255,7 @@ fn import(line: &CommandLine) -> Result<u8, String> {
     let mut imported = 0i64;
     let mut skipped_no_source = 0i64;
     let mut skipped_no_ranges = 0i64;
+    let mut skipped_multi_range = 0i64;
     let mut failed = 0i64;
 
     for state in &states {
@@ -287,6 +288,17 @@ fn import(line: &CommandLine) -> Result<u8, String> {
 
         if ranges.is_empty() {
             skipped_no_ranges += 1;
+            continue;
+        }
+
+        // 検証済みの範囲が結合前から複数ある録画は製品ルール上の学習対象外
+        // （アプリと同じく複数範囲は学習に使わない。監査 2026-12-18 #2）。
+        if ranges.len() > 1 {
+            eprintln!(
+                "[取り込み] 飛ばします: 検証済みの範囲が {} 件あります（複数範囲は学習対象外）",
+                ranges.len()
+            );
+            skipped_multi_range += 1;
             continue;
         }
 
@@ -325,10 +337,10 @@ fn import(line: &CommandLine) -> Result<u8, String> {
                             directory: dir.clone(),
                             profile_key: profile_key.clone(),
                             feature_schema_version:
-                                cliptrim_core::learning::BaseSignals::SCHEMA_VERSION,
+                                cliptrim_core::learning::BaseSignals::FEATURE_SCHEMA_VERSION,
                             kept_ranges: merged_for_update.clone(),
                             commits: Vec::new(),
-                            excluded_from_training: false,
+                            excluded_from_training: merged_for_update.len() >= 2,
                             first_recorded_at: now,
                             updated_at: now,
                         }),
@@ -338,7 +350,11 @@ fn import(line: &CommandLine) -> Result<u8, String> {
                                 union = LearningExample::merge(&union, *range);
                             }
                             let mut updated = current.clone();
+                            let became_multiple = union.len() >= 2;
                             updated.kept_ranges = union;
+                            if became_multiple {
+                                updated.excluded_from_training = true;
+                            }
                             updated.updated_at = now;
                             Some(updated)
                         }
@@ -389,11 +405,15 @@ fn import(line: &CommandLine) -> Result<u8, String> {
         "skippedNoRanges".to_string(),
         Value::from(skipped_no_ranges),
     );
+    object.insert(
+        "skippedMultiRange".to_string(),
+        Value::from(skipped_multi_range),
+    );
     object.insert("failed".to_string(), Value::from(failed));
     object.insert("examples".to_string(), Value::from(example_count as i64));
     write_json(object);
     eprintln!(
-        "取り込み: {imported} 本 / 元動画なし {skipped_no_source} 本 / 検証済み区間なし {skipped_no_ranges} 本 / 失敗 {failed} 本"
+        "取り込み: {imported} 本 / 元動画なし {skipped_no_source} 本 / 検証済み区間なし {skipped_no_ranges} 本 / 複数範囲 {skipped_multi_range} 本 / 失敗 {failed} 本"
     );
     eprintln!("  学習例: {example_count} 本");
     Ok(if failed > 0 && imported == 0 {
@@ -422,7 +442,7 @@ fn load_paired(
     models: &ModelStore,
 ) -> PairedInput {
     let all = examples.load_all();
-    let trainable: Vec<&LearningExample> = all.iter().filter(|e| e.is_trainable()).collect();
+    let trainable: Vec<&LearningExample> = all.iter().filter(|e| e.is_training_input()).collect();
 
     let mut paired = Vec::new();
     let mut signals = Vec::new();
@@ -671,6 +691,31 @@ fn eval(line: &CommandLine) -> Result<u8, String> {
     object.insert("baseline".to_string(), baseline_json(&result));
     object.insert("fixedBaselines".to_string(), fixed_baselines);
     object.insert("candidates".to_string(), candidates_json(&result));
+
+    // --nested: 未使用の録画でモデル選択後の成績を測る二重交差検証（監査 learn#5）。
+    // 重い（外側の折ごとに本学習が走る）ので指定時だけ実行する。
+    let nested = if line.flag("nested") {
+        let result = learning::trainer::nested_evaluate(&training, None);
+        let mut nested_object = Map::new();
+        nested_object.insert("metrics".to_string(), metrics_json(&result.metrics));
+        nested_object.insert(
+            "outerGroups".to_string(),
+            Value::from(result.outer_groups as i64),
+        );
+        nested_object.insert(
+            "trainedRecordings".to_string(),
+            Value::from(result.trained_recordings as i64),
+        );
+        nested_object.insert(
+            "fallbackRecordings".to_string(),
+            Value::from(result.fallback_recordings as i64),
+        );
+        let nested = Value::Object(nested_object);
+        object.insert("nestedEvaluation".to_string(), nested.clone());
+        Some((nested, result))
+    } else {
+        None
+    };
     write_json(object);
 
     eprintln!("学習の指標（録画単位の交差検証 {} 本）", input.paired.len());
@@ -690,6 +735,19 @@ fn eval(line: &CommandLine) -> Result<u8, String> {
         );
     }
     eprintln!("  {}", result.reason);
+    if let Some((_, nested_result)) = &nested {
+        eprintln!(
+            "  選択後の正直な成績（二重検証 {} 群）: {}",
+            nested_result.outer_groups,
+            metrics_line(&nested_result.metrics)
+        );
+        if nested_result.fallback_recordings > 0 {
+            eprintln!(
+                "    うち代替動作（末尾 30 秒固定）で採点: {} 本",
+                nested_result.fallback_recordings
+            );
+        }
+    }
     if let Some(current) = &input.current_model {
         eprintln!(
             "  現行モデルの再現率: {:.1}% / 新モデル: {:.1}%",
@@ -1060,7 +1118,7 @@ fn metrics_report(line: &CommandLine) -> Result<u8, String> {
 // ============================== suggest ==============================
 
 fn suggest(line: &CommandLine) -> Result<u8, String> {
-    let source_path = line.positionals.get(1).cloned();
+    let source_path = line.argument(1).map(str::to_owned);
     let Some(source_path) = source_path.filter(|p| !p.trim().is_empty()) else {
         return Err("learn suggest には元動画のパスを指定してください。".to_string());
     };
@@ -1086,18 +1144,28 @@ fn suggest(line: &CommandLine) -> Result<u8, String> {
     let model = model_id
         .as_deref()
         .and_then(|id| models.try_load(id))
-        .map(|m| cliptrim_learn::convert::to_core_model(&m));
+        .map(|m| cliptrim_learn::convert::to_core_model(&m))
+        .filter(|m| m.is_valid());
     let model_missing_reason = match &model_id {
         None => "まだモデルがありません".to_string(),
         Some(id) => format!("モデルを読み込めませんでした（{id}）"),
     };
 
-    // 層 A（位置の癖）はモデルに保存されていないので学習例から組み立てる。
+    // 層 A（位置の癖）はアプリ側と同じく採用モデルの世代（source_sha256）に固定して組み立てる。
+    let generation: Option<std::collections::HashSet<&str>> = model
+        .as_ref()
+        .filter(|m| !m.source_sha256.is_empty())
+        .map(|m| m.source_sha256.iter().map(String::as_str).collect());
     let mut prior = PositionPrior::empty();
     let mut prior_examples = Vec::new();
     let mut prior_signals = Vec::new();
     for example in examples.load_all() {
-        if !example.is_trainable() {
+        if !example.is_training_input() {
+            continue;
+        }
+        if let Some(gen_set) = &generation
+            && !gen_set.contains(example.source_sha256.as_str())
+        {
             continue;
         }
         let Some(stored) = features.try_load(&example.source_sha256) else {
@@ -1127,7 +1195,9 @@ fn suggest(line: &CommandLine) -> Result<u8, String> {
             prior.with_preferred_anchor(model.anchor)
         };
         let probabilities = model.score(&recording_features, &used_prior, seconds_per_tick);
-        for range in decoder::decode_ranges(&recording_features, &probabilities, &model.decoder) {
+        let decoded = decoder::decode_ranges(&recording_features, &probabilities, &model.decoder);
+        // 画面・CV と同じ 1 件選択にそろえる（監査 learn#1）。
+        if let Some(range) = decoder::select_primary(&decoded) {
             let start_seconds = range.start_pts as f64 * seconds_per_tick;
             let end_seconds = range.end_pts_exclusive as f64 * seconds_per_tick;
             let mut object = Map::new();

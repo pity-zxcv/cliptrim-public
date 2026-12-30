@@ -1,5 +1,84 @@
 use super::*;
 
+/// 遷移は「after_clip_id のクリップとその次のクリップの接続」を表す。
+/// 編集前に各遷移の接続先（次クリップの id）を記録し、編集後も同じ接続が
+/// 残っているものだけを残す（監査 hl#15）。
+fn capture_transition_targets(
+    clips: &[Clip],
+    transitions: &[TransitionEdge],
+) -> Vec<(String, Option<String>)> {
+    transitions
+        .iter()
+        .map(|transition| {
+            let next = clips
+                .iter()
+                .position(|clip| clip.id == transition.after_clip_id)
+                .and_then(|index| clips.get(index + 1))
+                .map(|clip| clip.id.clone());
+            (transition.after_clip_id.clone(), next)
+        })
+        .collect()
+}
+
+fn prune_broken_transitions(
+    clips: &[Clip],
+    transitions: &mut Vec<TransitionEdge>,
+    before: &[(String, Option<String>)],
+) {
+    let mut index = 0usize;
+    transitions.retain(|transition| {
+        let expected = before.get(index).map(|(_, next)| next.clone());
+        index += 1;
+        let Some(expected_next) = expected.flatten() else {
+            return false;
+        };
+        let current_next = clips
+            .iter()
+            .position(|clip| clip.id == transition.after_clip_id)
+            .and_then(|pos| clips.get(pos + 1))
+            .map(|clip| clip.id.clone());
+        current_next.as_deref() == Some(expected_next.as_str())
+    })
+}
+
+/// 先頭トリムの変形指定（速度カーブと演出を正確に保つための状態。監査 hl#14）。
+enum TrimStart {
+    /// 出力時間で cut_output 秒だけ先頭を落とす。
+    Shorten { cut_output: f64 },
+    /// 出力時間で prepend 秒だけ先頭に足す。
+    Extend { prepend: f64 },
+}
+
+/// 先頭 cut 秒を落としたあとの演出。落ちた区間の演出は消し、
+/// 残りは cut だけ前へずらす。
+fn trim_effects_head(effects: &[Effect], cut: f64) -> Vec<Effect> {
+    let mut out = Vec::new();
+    for effect in effects {
+        let at = effect_time(effect);
+        if at < cut - 1e-7 {
+            continue;
+        }
+        let mut shifted = effect.clone();
+        let Effect::Impact { at, .. } = &mut shifted;
+        *at = rational((at.seconds() - cut).max(0.0));
+        out.push(shifted);
+    }
+    out
+}
+
+/// 先頭に d 秒足したあとの演出。すべて d だけ後ろへずらす。
+fn shift_effects(effects: &[Effect], d: f64) -> Vec<Effect> {
+    effects
+        .iter()
+        .map(|effect| {
+            let mut shifted = effect.clone();
+            let Effect::Impact { at, .. } = &mut shifted;
+            *at = rational(at.seconds() + d);
+            shifted
+        })
+        .collect()
+}
+
 impl EditorModel {
     /// 素材を足す。同じパスは二重に足さず、既存の index を返す。
     pub fn add_source(&mut self, meta: SourceMeta) -> usize {
@@ -96,7 +175,11 @@ impl EditorModel {
         if index >= self.video_clips().len() {
             return false;
         }
+        let before = capture_transition_targets(self.video_clips(), &self.edit.transitions);
         self.video_clips_mut().remove(index);
+        let mut transitions = std::mem::take(&mut self.edit.transitions);
+        prune_broken_transitions(self.video_clips(), &mut transitions, &before);
+        self.edit.transitions = transitions;
         self.mark_dirty();
         self.after_edit_restore();
         true
@@ -116,8 +199,12 @@ impl EditorModel {
         if from >= len || to >= len || from == to {
             return false;
         }
+        let before = capture_transition_targets(self.video_clips(), &self.edit.transitions);
         let clip = self.video_clips_mut().remove(from);
         self.video_clips_mut().insert(to, clip);
+        let mut transitions = std::mem::take(&mut self.edit.transitions);
+        prune_broken_transitions(self.video_clips(), &mut transitions, &before);
+        self.edit.transitions = transitions;
         self.selected_clip = Some(to);
         self.mark_dirty();
         self.after_edit_restore();
@@ -159,6 +246,8 @@ impl EditorModel {
         let source_start = clip.source_range.start.seconds();
         let source_end = clip.source_range.end_seconds();
         let source_limit = source.duration.seconds();
+        #[allow(unused_assignments)]
+        let mut trim_state: Option<TrimStart> = None;
         let (new_start, new_duration) = match edge {
             ClipEdge::End => {
                 let new_output = (output_duration + delta_output).max(MIN_CLIP_OUTPUT_SECONDS);
@@ -169,18 +258,69 @@ impl EditorModel {
             ClipEdge::Start => {
                 let new_output = (output_duration - delta_output).max(MIN_CLIP_OUTPUT_SECONDS);
                 let actual_delta = output_duration - new_output;
-                // 先頭付近では現在の先頭速度でソース時間へ換算する。timeMap を厳密に
-                // ずらす表現はスキーマ上不可なので、近似であることを結果文書へ書く。
-                let speed0 = clip.time_map.speed_at(0.0);
-                let wanted_start = source_start + actual_delta * speed0;
-                let start = wanted_start.clamp(0.0, source_end - 0.01);
-                (start, source_end - start)
+                if actual_delta > 0.0 {
+                    // 短縮: 速度カーブの積分で正確な消費量を求める（監査 hl#14。
+                    // 先頭速度だけの近似だと、加速区間で消費量を過小に取り、
+                    // カーブと演出の位置もずれていた）。
+                    let max_consumable = (source_end - 0.01 - source_start).max(0.0);
+                    let mut cut_output = actual_delta;
+                    let mut consumed = clip.time_map.map_output_time(cut_output);
+                    if consumed > max_consumable {
+                        consumed = max_consumable;
+                        cut_output = clip.time_map.invert(consumed);
+                    }
+                    let start = source_start + consumed;
+                    trim_state = Some(TrimStart::Shorten { cut_output });
+                    (start, source_end - start)
+                } else {
+                    // 延長: 保存されているカーブの履歴へ戻し、足りない分は
+                    // 先頭速度の等速で補う。往復で元に戻る。
+                    let d = -actual_delta;
+                    trim_state = Some(TrimStart::Extend { prepend: d });
+                    // 先頭方向の延長は素材の先頭までしかできない。消費量は
+                    // 変換後のカーブで求める（下の適用部）。
+                    (source_start, source_end - source_start)
+                }
             }
         };
         if new_duration < 0.01 {
             return false;
         }
         let clip = &mut self.video_clips_mut()[index];
+        if let Some(state) = trim_state {
+            match state {
+                TrimStart::Shorten { cut_output } => {
+                    // output_offset を進めて窓をずらす。キーは残すので
+                    // 延長で元のカーブへ正確に戻れる。
+                    clip.time_map.output_offset =
+                        rational(clip.time_map.output_offset.seconds() + cut_output);
+                    clip.effects = trim_effects_head(&clip.effects, cut_output);
+                }
+                TrimStart::Extend { prepend } => {
+                    let offset = clip.time_map.output_offset.seconds();
+                    let rollback = prepend.min(offset);
+                    if rollback > 0.0 {
+                        clip.time_map.output_offset = rational(offset - rollback);
+                    }
+                    let beyond = prepend - rollback;
+                    if beyond > 0.0
+                        && let Some(map) = clip.time_map.prepend_fill(beyond)
+                    {
+                        clip.time_map = map;
+                    }
+                    // 延ばした分の消費量は変換後のカーブの積分で求め、
+                    // 素材の先頭までで止める。
+                    let consumed = clip.time_map.map_output_time(prepend);
+                    let start = (new_start - consumed).max(0.0);
+                    clip.source_range.start = rational(start);
+                    clip.source_range.duration = rational(source_end - start);
+                    clip.effects = shift_effects(&clip.effects, prepend);
+                    self.mark_dirty();
+                    self.after_edit_restore();
+                    return true;
+                }
+            }
+        }
         clip.source_range.start = rational(new_start);
         clip.source_range.duration = rational(new_duration);
         self.mark_dirty();
@@ -212,6 +352,7 @@ impl EditorModel {
         }
         let (first_map, second_map) = clip.time_map.split_at(local_output)?;
         let second_id = format!("clip-{}", self.next_clip);
+        let first_next_id = second_id.clone();
         self.next_clip += 1;
         let mut second = clip.clone();
         let (first_effects, second_effects) = split_effects(&clip.effects, local_output);
@@ -220,11 +361,20 @@ impl EditorModel {
         second.source_range.duration = rational(source_duration - consumed);
         second.time_map = second_map;
         second.effects = second_effects;
+        let original_id = clip.id.clone();
+        let moved_id = first_next_id.clone();
         let first = &mut self.video_clips_mut()[index];
         first.source_range.duration = rational(consumed);
         first.time_map = first_map;
         first.effects = first_effects;
         self.video_clips_mut().insert(index + 1, second);
+        // 出口の遷移は後半へ移す（接続は後半と次クリップの間に残る。監査 hl#15）。
+        // 入口側（前クリップ→前半）の接続は変わらないのでそのまま残る。
+        for transition in &mut self.edit.transitions {
+            if transition.after_clip_id == original_id {
+                transition.after_clip_id = moved_id.clone();
+            }
+        }
         self.selected_clip = Some(index + 1);
         self.mark_dirty();
         self.after_edit_restore();

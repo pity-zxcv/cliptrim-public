@@ -197,6 +197,7 @@ fn run(inner: Arc<Inner>) {
             Err(error) => {
                 state.members.remove(&path);
                 eprintln!("ハイライト事前解析を省きました: {error}");
+                inner.wake.notify_all();
             }
         }
     }
@@ -250,9 +251,7 @@ mod tests {
             true,
             Box::new(move |_, cancel| {
                 started_tx.send(()).unwrap();
-                while !cancel.is_cancelled() {
-                    std::thread::sleep(Duration::from_millis(2));
-                }
+                assert!(cancel.wait(Duration::from_secs(3)));
                 finish_tx.send(()).unwrap();
                 Err("cancelled".into())
             }),
@@ -273,11 +272,12 @@ mod tests {
         for index in 0..8 {
             runner.enqueue([PathBuf::from(format!("warm-{index}.mp4"))]);
         }
-        let started = std::time::Instant::now();
-        for index in 0..1_000 {
-            runner.enqueue([PathBuf::from(format!("clip-{index}.mp4"))]);
-        }
-        let total_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let ((), elapsed) = cliptrim_test_support::measure(|| {
+            for index in 0..1_000 {
+                runner.enqueue([PathBuf::from(format!("clip-{index}.mp4"))]);
+            }
+        });
+        let total_ms = elapsed.as_secs_f64() * 1000.0;
         let artifact = std::env::var_os("LOCALAPPDATA")
             .map(PathBuf::from)
             .unwrap_or_else(std::env::temp_dir)
@@ -316,13 +316,14 @@ mod tests {
             }),
         );
         runner.enqueue([PathBuf::from("bad.mp4")]);
-        for _ in 0..100 {
-            if count.load(std::sync::atomic::Ordering::SeqCst) > 0 {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        std::thread::sleep(Duration::from_millis(30));
+        let state = runner.inner.state.lock().unwrap();
+        let (state, _) = runner
+            .inner
+            .wake
+            .wait_timeout_while(state, Duration::from_secs(3), |s| !s.members.is_empty())
+            .unwrap();
+        assert!(state.members.is_empty());
+        drop(state);
         assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
         runner.enqueue([PathBuf::from("later.mp4")]);
         runner.set_enabled(false);

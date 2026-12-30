@@ -278,8 +278,11 @@ impl HlAppView {
                         .and_then(|c| c.effects.get(effect_index))
                     {
                         let hl_editlist::Effect::Impact { at, .. } = effect;
-                        this.model
-                            .move_impact(clip_index, effect_index, at.seconds() + delta);
+                        this.model.apply_edit(crate::model::Edit::MoveImpact(
+                            clip_index,
+                            effect_index,
+                            at.seconds() + delta,
+                        ));
                         this.request_preview();
                     }
                 },
@@ -303,11 +306,12 @@ impl HlAppView {
                         true,
                         cx,
                         move |this, _, cx| {
-                            this.model.set_impact_punch_kind(
-                                clip_index,
-                                effect_index,
-                                PunchKind::Impact,
-                            );
+                            this.model
+                                .apply_edit(crate::model::Edit::SetImpactPunchKind(
+                                    clip_index,
+                                    effect_index,
+                                    PunchKind::Impact,
+                                ));
                             this.request_preview();
                             cx.notify();
                         },
@@ -319,11 +323,12 @@ impl HlAppView {
                         true,
                         cx,
                         move |this, _, cx| {
-                            this.model.set_impact_punch_kind(
-                                clip_index,
-                                effect_index,
-                                PunchKind::CinematicPush,
-                            );
+                            this.model
+                                .apply_edit(crate::model::Edit::SetImpactPunchKind(
+                                    clip_index,
+                                    effect_index,
+                                    PunchKind::CinematicPush,
+                                ));
                             this.request_preview();
                             cx.notify();
                         },
@@ -338,14 +343,14 @@ impl HlAppView {
                 cx,
                 move |this, delta| {
                     let v = values;
-                    this.model.set_impact_values(
+                    this.model.apply_edit(crate::model::Edit::SetImpactValues(
                         clip_index,
                         effect_index,
                         v.0 + delta,
                         v.1,
                         v.2,
                         v.3,
-                    );
+                    ));
                     this.request_preview();
                 },
             ))
@@ -358,14 +363,14 @@ impl HlAppView {
                 cx,
                 move |this, delta| {
                     let v = values;
-                    this.model.set_impact_values(
+                    this.model.apply_edit(crate::model::Edit::SetImpactValues(
                         clip_index,
                         effect_index,
                         v.0,
                         v.1 + delta,
                         v.2,
                         v.3,
-                    );
+                    ));
                     this.request_preview();
                 },
             ))
@@ -378,14 +383,14 @@ impl HlAppView {
                 cx,
                 move |this, delta| {
                     let v = values;
-                    this.model.set_impact_values(
+                    this.model.apply_edit(crate::model::Edit::SetImpactValues(
                         clip_index,
                         effect_index,
                         v.0,
                         v.1,
                         v.2 + delta,
                         v.3,
-                    );
+                    ));
                     this.request_preview();
                 },
             ))
@@ -398,14 +403,14 @@ impl HlAppView {
                 cx,
                 move |this, delta| {
                     let v = values;
-                    this.model.set_impact_values(
+                    this.model.apply_edit(crate::model::Edit::SetImpactValues(
                         clip_index,
                         effect_index,
                         v.0,
                         v.1,
                         v.2,
                         v.3 + delta,
-                    );
+                    ));
                     this.request_preview();
                 },
             ))
@@ -416,7 +421,8 @@ impl HlAppView {
                 true,
                 cx,
                 move |this, _, cx| {
-                    this.model.delete_impact(clip_index, effect_index);
+                    this.model
+                        .apply_edit(crate::model::Edit::DeleteImpact(clip_index, effect_index));
                     this.selected_impact = None;
                     this.request_preview();
                     cx.notify();

@@ -222,6 +222,18 @@ fn keyframe_ordinals(track: &Mp4SampleTrack, count: usize) -> Vec<usize> {
     keys
 }
 
+/// 全コアを使う照合で、ゲームや再生の邪魔をしない。
+fn lower_priority() {
+    #[cfg(windows)]
+    // SAFETY: 自分のスレッドの擬似ハンドルに優先度を設定するだけ。
+    unsafe {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+        };
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+}
+
 /// 復号に使うスレッド数。検証の全復号は wall-clock を縮めたいので
 /// 4 固定（rust_h265 のベンチで 2.5〜3.8 倍の帯。出力はスレッド数に依らない）。
 fn decode_threads() -> usize {
@@ -288,6 +300,7 @@ pub fn decode_video_samples_parallel(
     std::thread::scope(|scope| {
         for _ in 0..workers {
             scope.spawn(|| {
+                lower_priority();
                 loop {
                     if cancel.is_cancelled() {
                         cancelled.store(true, std::sync::atomic::Ordering::Relaxed);

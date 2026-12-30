@@ -10,9 +10,90 @@
 //! - シーク完了の正確な追跡（alhazen は seek がクロックを即時に進める。mpv の seek_done
 //!   に相当する厳密な「映像が追いついた」は PlayerEvent か current_frame の pts で見る）
 
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
 
 use alhazen_core::{Player as AzPlayer, PlayerConfig, Source, VideoFrame};
+
+/// ローダーワーカーへの仕事。開く・捨てるは全部この直列スレッドで行い、
+/// UI スレッドでは待たない（alhazen 自身の文档も open は UI スレッド外でと
+/// 案内している。終了待ちは最大 500ms、プローブはファイルを開いて読む）。
+enum LoaderMsg {
+    /// 開く仕事。大きいので Box（clippy::large_enum_variant）。
+    Open(Box<OpenJob>),
+    /// プレイヤーを捨てるだけ（unload）。
+    Retire(Option<Box<AzPlayer>>),
+}
+
+/// open に必要な一式。
+struct OpenJob {
+    path: PathBuf,
+    generation: u64,
+    config: PlayerConfig,
+    volume: (u8, bool),
+    /// 前のプレイヤー。ここで捨てるので終了待ちが UI に乗らない。
+    retire: Option<AzPlayer>,
+}
+
+/// ローダーから UI への開けた報告。
+enum OpenedMsg {
+    Opened {
+        generation: u64,
+        player: Box<AzPlayer>,
+    },
+    Failed {
+        generation: u64,
+        message: String,
+    },
+}
+
+/// 開く・捨てるを引き受ける直列ワーカー。終了待ち・プローブはここに乗る。
+/// 開き終わった時点で世代が古ければ、そのままこのスレッドで捨てる
+///（UI には送らないので、UI スレッドで Drop が走ることはない）。
+fn run_loader(rx: Receiver<LoaderMsg>, done: Sender<OpenedMsg>, current_gen: Arc<AtomicU64>) {
+    while let Ok(msg) = rx.recv() {
+        match msg {
+            LoaderMsg::Retire(p) => drop(p),
+            LoaderMsg::Open(job) => {
+                let OpenJob {
+                    path,
+                    generation,
+                    config,
+                    volume,
+                    retire,
+                } = *job;
+                drop(retire);
+                let opened = Source::parse(&path.to_string_lossy())
+                    .ok()
+                    .and_then(|src| AzPlayer::open(src, config).ok());
+                match opened {
+                    Some(p) => {
+                        p.set_volume(volume.0 as f32 / 100.0);
+                        p.set_muted(volume.1);
+                        if generation == current_gen.load(Ordering::SeqCst) {
+                            let _ = done.send(OpenedMsg::Opened {
+                                generation,
+                                player: Box::new(p),
+                            });
+                        }
+                        // 世代が古いものはここで落ちる（Drop はこのスレッド）。
+                    }
+                    None => {
+                        if generation == current_gen.load(Ordering::SeqCst) {
+                            let _ = done.send(OpenedMsg::Failed {
+                                generation,
+                                message: "再生を始められません".into(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct PendingSeek {
@@ -50,8 +131,19 @@ fn position_from_frame(
 /// 開き直しは無く、プレイヤーごと作り直すのが正しい使い方）。
 pub struct Alhazen {
     player: Option<AzPlayer>,
+    /// 開く要求の世代。開き直し・unload のたびに進み、古い完了を捨てる鍵になる。
+    generation: u64,
+    current_gen: Arc<AtomicU64>,
+    loader: Sender<LoaderMsg>,
+    done_rx: Receiver<OpenedMsg>,
+    /// いま開こうとしている最中（player はまだ無い）。
+    opening: bool,
+    /// 開き終わるまでに届いたシーク・再生状態（開き終わりで反映する）。
+    queued_seek: Option<f64>,
+    queued_play: Option<bool>,
+    /// 開けなかった理由（probe は通ったがデコードできない場合など）。
+    open_failed: Option<String>,
     volume: (u8, bool),
-    speed: f64,
     /// まだ映像が追いついていないシーク。mpv の seek_done 相当:
     /// current_frame の pts が目標へ届くまで time() は None にして、確認再生の
     /// 判定がシーク前の古い位置で誤動作しないようにする。
@@ -69,10 +161,25 @@ pub struct Frame {
 
 impl Default for Alhazen {
     fn default() -> Self {
+        let (tx, rx) = channel::<LoaderMsg>();
+        let (done_tx, done_rx) = channel::<OpenedMsg>();
+        let current_gen = Arc::new(AtomicU64::new(0));
+        let worker_gen = Arc::clone(&current_gen);
+        std::thread::Builder::new()
+            .name("alhazen-loader".into())
+            .spawn(move || run_loader(rx, done_tx, worker_gen))
+            .expect("alhazen loader thread");
         Self {
             player: None,
+            generation: 0,
+            current_gen,
+            loader: tx,
+            done_rx,
+            opening: false,
+            queued_seek: None,
+            queued_play: None,
+            open_failed: None,
             volume: (40, false),
-            speed: 1.0,
             pending_seek: None,
             // 既定は画面の映像領域より少し広い程度に抑え、実際の物理サイズは
             // レイアウト後に set_max_output_size で合わせる。
@@ -95,27 +202,81 @@ impl Alhazen {
         }
     }
 
-    fn apply_state(&self, p: &AzPlayer) {
-        p.set_volume(self.volume.0 as f32 / 100.0);
-        p.set_muted(self.volume.1);
-        p.set_speed(self.speed);
-    }
-
+    /// 開く。実際のプローブ・デコーダ起動・前のプレイヤーの終了待ちは
+    /// ローダーワーカーで行うので、この呼び出し自体は待たない。
+    /// 開き終わるまで player は無く、届いたシーク・再生状態は開き終わりで反映する。
     pub fn load(&mut self, path: &std::path::Path) {
-        self.player = None; // 前のを閉じる（スレッドは Drop で終わる）
+        self.generation += 1;
+        let generation = self.generation;
+        self.current_gen.store(generation, Ordering::SeqCst);
+        self.opening = true;
+        self.open_failed = None;
         self.pending_seek = None;
-        let src = match Source::parse(&path.to_string_lossy()) {
-            Ok(s) => s,
-            Err(_) => return,
-        };
-        if let Ok(p) = AzPlayer::open(src, self.config()) {
-            self.apply_state(&p);
-            self.player = Some(p);
-        }
+        self.queued_seek = None;
+        self.queued_play = None;
+        let retire = self.player.take();
+        let _ = self.loader.send(LoaderMsg::Open(Box::new(OpenJob {
+            path: path.to_path_buf(),
+            generation,
+            config: self.config(),
+            volume: self.volume,
+            retire,
+        })));
     }
 
     pub fn unload(&mut self) {
-        self.player = None;
+        // 世代を進めて、飛んでいる open の完了を無効にする。
+        self.generation += 1;
+        self.current_gen.store(self.generation, Ordering::SeqCst);
+        self.opening = false;
+        self.pending_seek = None;
+        self.queued_seek = None;
+        self.queued_play = None;
+        let retire = self.player.take();
+        if retire.is_some() {
+            let _ = self.loader.send(LoaderMsg::Retire(retire.map(Box::new)));
+        }
+    }
+
+    /// ローダーからの完了を受け取る。描画・計測の読み口で必ず先に呼ぶ。
+    fn pump(&mut self) {
+        while let Ok(msg) = self.done_rx.try_recv() {
+            match msg {
+                OpenedMsg::Opened { generation, player } => {
+                    // 世代の確認はワーカー側で済んでいるが、unload と行き違った
+                    // ものはここでも弾く（弾いたものの Drop は UI で即座に終わる
+                    // わけではない点に注意: まれな行き違い時だけ待ちうる）。
+                    if generation == self.generation {
+                        player.set_max_output_size(Some(self.max_output_size));
+                        self.player = Some(*player);
+                        self.opening = false;
+                        if let Some(t) = self.queued_seek.take() {
+                            self.seek(t);
+                        }
+                        if let Some(on) = self.queued_play.take() {
+                            self.play(on);
+                        }
+                    } else {
+                        // 行き違いはローダーに返して捨てさせる（UI で待たない）。
+                        let _ = self.loader.send(LoaderMsg::Retire(Some(Box::new(*player))));
+                    }
+                }
+                OpenedMsg::Failed {
+                    generation,
+                    message,
+                } => {
+                    if generation == self.generation {
+                        self.opening = false;
+                        self.open_failed = Some(message);
+                    }
+                }
+            }
+        }
+    }
+
+    /// 開けなかった（probe は通ったが再生を始められなかった）か。
+    pub fn open_failed(&self) -> bool {
+        self.open_failed.is_some()
     }
 
     /// 画面に実際に並べる物理画素の上限。拡大縮小のたびに読み込み直さず、
@@ -141,31 +302,35 @@ impl Alhazen {
         self.player.is_some()
     }
 
-    pub fn play(&self, on: bool) {
+    pub fn play(&mut self, on: bool) {
+        self.pump();
         if let Some(p) = &self.player {
             if on {
                 p.play();
             } else {
                 p.pause();
             }
+        } else if self.opening {
+            self.queued_play = Some(on);
         }
     }
 
     pub fn seek(&mut self, t: f64) {
-        if let Some(p) = &self.player {
+        self.pump();
+        if self.player.is_none() && self.opening {
+            // 開き終わってからのシークにする（開く前の位置 0 で確認が進まないように）。
+            self.queued_seek = Some(t);
+            return;
+        }
+        if self.player.is_some() {
             let t = t.max(0.0);
             let before = self.frame().map(|f| f.pts);
-            p.seek(Duration::from_secs_f64(t));
+            if let Some(p) = &self.player {
+                p.seek(Duration::from_secs_f64(t));
+            }
             // まだ一度もフレームが無いときは、最初に来たフレーム自体が新しい映像なので
             // 待つ必要はない。フレームがあるときだけ、その古い PTS を待ち除く。
             self.pending_seek = before.map(|before| PendingSeek { target: t, before });
-        }
-    }
-
-    pub fn set_speed(&mut self, v: f64) {
-        self.speed = v;
-        if let Some(p) = &self.player {
-            p.set_speed(v);
         }
     }
 
@@ -178,7 +343,14 @@ impl Alhazen {
     }
 
     /// 再生中か（描画の request_animation_frame を回すかの判断に使う）。
-    pub fn playing(&self) -> bool {
+    pub fn playing(&mut self) -> bool {
+        self.pump();
+        // 開いている最中も再生中扱いにする: 描画の request_animation_frame が
+        // 止まると pump の読み口自体が回らなくなり、開き終わりの取り込みが
+        // 遅れうるため（開く時間はせいぜい数十〜数百 ms。無駄な描画はわずか）。
+        if self.opening {
+            return true;
+        }
         self.player
             .as_ref()
             .is_some_and(|p| matches!(p.state(), alhazen_core::PlayerState::Playing))
@@ -187,6 +359,7 @@ impl Alhazen {
     /// 再生位置（秒）。確認に使うのは実際に復号された映像の PTS だけにし、
     /// シークが未完（映像が目標に追いついていない）の間は None。
     pub fn time(&mut self) -> Option<f64> {
+        self.pump();
         let frame = self.frame()?;
         let waiting = self.pending_seek.is_some();
         let (pending, position) = position_from_frame(self.pending_seek, frame.pts);
@@ -202,7 +375,8 @@ impl Alhazen {
     }
 
     /// 最新の復号済みフレーム（画面の描画用）。まだ無ければ None。
-    pub fn frame(&self) -> Option<Frame> {
+    pub fn frame(&mut self) -> Option<Frame> {
+        self.pump();
         match self.player.as_ref()?.current_frame()? {
             VideoFrame::Bgra {
                 width,
@@ -217,6 +391,16 @@ impl Alhazen {
             }),
             // frame_formats は既定（Bgra のみ）なので来ない。
             _ => None,
+        }
+    }
+}
+
+impl Drop for Alhazen {
+    fn drop(&mut self) {
+        // 終了待ち（最大 500ms）を UI スレッドで払わない。
+        let retire = self.player.take();
+        if retire.is_some() {
+            let _ = self.loader.send(LoaderMsg::Retire(retire.map(Box::new)));
         }
     }
 }

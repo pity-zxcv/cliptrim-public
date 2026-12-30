@@ -439,10 +439,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!(
             "hl-render-mp4color-test-{}-{}.mp4",
             std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
+            uuid::Uuid::new_v4().simple()
         ));
         std::fs::write(&path, bytes).unwrap();
         path

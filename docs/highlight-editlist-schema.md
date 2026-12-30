@@ -110,6 +110,12 @@ blur_frames が偶数なら +1
 
 判定は `hl_editlist::evaluate_smart_render` が行う。入力は probe 済みの `SmartRenderSourceInfo` で、結果は `SmartRenderEvaluation` として serde JSON にできる。クリップごとの判定には `hasBFrames`、`bridgePossible`、`bridgeReencodeSeconds`、オープン GOP/並べ替えで広がった `bridgeExpansionFrames` / `bridgeExpansionSeconds` が入る。renderer の report JSONにも同じ判定結果が入る。GUI/MCP はこの関数で「どのクリップがなぜコピーできないか」を表示できる。
 
+## transitions
+
+`transitions[]` は動画トラックの隣接クリップ間の重なりを表す。`afterClipId` のクリップ末尾へ向かって次のクリップが `duration` だけ食い込み、重なり区間で 2 つのクリップが重み付きで混合される。`kind` は `crossfade` / `impact`。`impact` では重みの位相（0 から 1）に応じてパンチ・シェイク・フラッシュなどの包絡が掛かる。`duration` は両隣のクリップの出力長に収まる必要がある。
+
+`segmentProgress` は区間プロキシ（部分レンダリング）だけが付ける生成物向けの任意項目で、人が書くことはない。区間の端で重なりが切り詰められたとき、区間の幾何で求めた重み w に `weightScale * w + weightOffset` を適用すると元のタイムラインの位相を再現できる。シェイクの時間基準は切り詰められた `duration` ではなく `originalDurationSeconds` を使う。これにより、クロスフェードの途中から始まるプロキシでも全体出力の同時刻と画像が一致する。
+
 ## 予約済みだが未実装の機能
 
 スキーマには置くが、使うと場所付きの validation error になるもの:

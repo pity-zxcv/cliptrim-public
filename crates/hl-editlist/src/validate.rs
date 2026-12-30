@@ -44,7 +44,27 @@ impl ValidationReport {
     }
 }
 
+/// 検証の用途。編集中はクリップ 0 本の動画トラックを許し、
+/// 書き出し用は従来どおり拒否する（監査 hl#1。素材や BGM だけで
+/// 保存した編集を再び開けるようにするため）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ValidationMode {
+    Editing,
+    Export,
+}
+
+/// 書き出し用（厳密）の検証。クリップ 0 本の動画トラックはエラー。
 pub fn validate_editlist(edit: &EditList) -> ValidationReport {
+    validate_editlist_with_mode(edit, ValidationMode::Export)
+}
+
+/// 編集中の検証。正しい動画トラックが 1 本あればクリップ 0 本を許す。
+/// 保存前と読込時にはこちらを使う。
+pub fn validate_editlist_for_editing(edit: &EditList) -> ValidationReport {
+    validate_editlist_with_mode(edit, ValidationMode::Editing)
+}
+
+pub fn validate_editlist_with_mode(edit: &EditList, mode: ValidationMode) -> ValidationReport {
     let mut report = ValidationReport::default();
     if edit.schema_version != SCHEMA_VERSION {
         report.error(
@@ -62,7 +82,7 @@ pub fn validate_editlist(edit: &EditList) -> ValidationReport {
     validate_markers(edit, &mut report);
     validate_audio_tracks(edit, &mut report);
     validate_sfx_events(edit, &mut report);
-    validate_tracks(edit, &mut report);
+    validate_tracks(edit, mode, &mut report);
     validate_transitions(edit, &mut report);
     report
 }
@@ -329,7 +349,7 @@ fn validate_sources(edit: &EditList, report: &mut ValidationReport) {
     }
 }
 
-fn validate_tracks(edit: &EditList, report: &mut ValidationReport) {
+fn validate_tracks(edit: &EditList, mode: ValidationMode, report: &mut ValidationReport) {
     if edit.tracks.is_empty() {
         report.error("tracks", "EditList must contain one video track");
         return;
@@ -348,7 +368,7 @@ fn validate_tracks(edit: &EditList, report: &mut ValidationReport) {
                 "Phase 1 supports video tracks only",
             );
         }
-        if track.clips.is_empty() {
+        if track.clips.is_empty() && mode == ValidationMode::Export {
             report.error(
                 format!("{track_path}.clips"),
                 "a video track must contain at least one clip",
@@ -730,6 +750,27 @@ fn validate_transitions(edit: &EditList, report: &mut ValidationReport) {
                 "transition intensity must be finite and in the range 0.0..=1.0",
             );
         }
+        if let Some(progress) = transition.segment_progress {
+            for (field, value) in [
+                ("weightScale", progress.weight_scale),
+                ("weightOffset", progress.weight_offset),
+            ] {
+                if !value.is_finite() || value.abs() > 16.0 {
+                    report.error(
+                        format!("{path}.segmentProgress.{field}"),
+                        "segment progress weights must be finite and within 16.0",
+                    );
+                }
+            }
+            if !progress.original_duration_seconds.is_finite()
+                || progress.original_duration_seconds <= 0.0
+            {
+                report.error(
+                    format!("{path}.segmentProgress.originalDurationSeconds"),
+                    "segment progress original duration must be positive",
+                );
+            }
+        }
         if transition.kind == TransitionKind::Crossfade
             && (transition.punch > 0.0
                 || transition.shake > 0.0
@@ -773,6 +814,31 @@ fn validate_transitions(edit: &EditList, report: &mut ValidationReport) {
             report.error(
                 format!("tracks[0].clips[{clip_index}].id"),
                 "incoming plus outgoing transition durations must fit inside the middle clip",
+            );
+        }
+    }
+
+    // Frame-rounded overlaps can consume more than the fractional seconds
+    // suggest (each transition rounds to whole frames with a one-frame
+    // minimum). The renderer works on that frame grid, so the two-layer
+    // compositing guarantee has to hold there too (監査 hl#16).
+    let layout = crate::timeline_frame_layout(edit);
+    for (clip_index, frames) in layout.clip_frames.iter().copied().enumerate() {
+        let incoming_frames = if clip_index > 0 {
+            layout
+                .overlap_frames
+                .get(clip_index - 1)
+                .copied()
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let outgoing_frames = layout.overlap_frames.get(clip_index).copied().unwrap_or(0);
+        if incoming_frames > 0 && outgoing_frames > 0 && incoming_frames + outgoing_frames >= frames
+        {
+            report.error(
+                format!("tracks[0].clips[{clip_index}].id"),
+                "frame-rounded incoming plus outgoing transitions consume the whole middle clip",
             );
         }
     }
@@ -911,6 +977,7 @@ mod tests {
             intensity: 0.8,
             radial_blur: 0.5,
             chromatic_aberration: 0.4,
+            segment_progress: None,
         });
         edit.sfx_events.push(SfxEvent {
             id: "drop".into(),

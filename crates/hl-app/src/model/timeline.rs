@@ -5,6 +5,16 @@ impl EditorModel {
         &self.edit.tracks[0].clips
     }
 
+    /// 遷移の一覧（接続の検査用。監査 hl#15）。
+    pub fn editlist_transitions(&self) -> &[hl_editlist::TransitionEdge] {
+        &self.edit.transitions
+    }
+
+    /// 遷移の可変参照（テスト・下書き適用用）。
+    pub fn editlist_transitions_mut(&mut self) -> &mut Vec<hl_editlist::TransitionEdge> {
+        &mut self.edit.transitions
+    }
+
     pub(super) fn video_clips_mut(&mut self) -> &mut Vec<Clip> {
         &mut self.edit.tracks[0].clips
     }

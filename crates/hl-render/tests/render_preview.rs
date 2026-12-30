@@ -22,10 +22,7 @@ fn test_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "hl-render-{name}-{}-{}",
         std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
+        uuid::Uuid::new_v4().simple()
     ));
     std::fs::create_dir_all(&dir).unwrap();
     dir
@@ -340,6 +337,103 @@ fn playback_preview_composites_transition_overlap_like_still_preview() {
         assert!(
             (playback_means[channel] - reference_means[channel]).abs() < tolerance,
             "channel {channel} should match still compositing: playback {playback_means:?}, reference {reference_means:?}"
+        );
+    }
+}
+
+/// 監査 hl#13: 保持したレンダラーでのコマ送り（±1 フレーム）と遠距離シークが、
+/// 毎回新規に作ったレンダラーの冷態合成と画素一致することを照合する。
+/// 色・LUT・遷移を含むフレームを対象にする。
+#[test]
+fn render_frame_at_reuse_matches_cold_renders() {
+    if ci_skip::should_skip_gpu() {
+        return;
+    }
+    let _guard = gpu_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let dir = test_dir("still-seek-reuse");
+    let input = dir.join("probe240.mp4");
+    write_transform_probe_video(&input, 320, 192, 240, 240).unwrap();
+    solid_lut(&dir.join("red.cube"), [1.0, 0.0, 0.0]);
+    solid_lut(&dir.join("green.cube"), [0.0, 1.0, 0.0]);
+
+    let mut first = clip(Vec::new());
+    first.id = "clip-a".into();
+    first.lut = Some(Lut {
+        path: "red.cube".into(),
+        intensity: 1.0,
+    });
+    let mut second = clip(Vec::new());
+    second.id = "clip-b".into();
+    second.source_range = TimeRange {
+        start: RationalTime::new(1, 4),
+        duration: RationalTime::new(1, 2),
+    };
+    second.lut = Some(Lut {
+        path: "green.cube".into(),
+        intensity: 1.0,
+    });
+    let mut edit = editlist(&input, first);
+    edit.tracks[0].clips.push(second);
+    edit.transitions
+        .push(TransitionEdge::crossfade("clip-a", RationalTime::new(1, 5)));
+
+    // クリップは 30 フレームずつ・12 フレーム重なりで計 48 フレーム。
+    // 遷移途中（24-26）・遷移後（45-46）・先頭付近（2, 7）を、前進 +1、
+    // 閾値内の前進、後退 -1、遠距離の往復でたどる。
+    let sequence = [24usize, 25, 26, 46, 45, 2, 7, 26];
+
+    let cold_render = |frame: usize| -> Vec<u8> {
+        let mut renderer =
+            TimelinePreviewRenderer::new(&edit, &dir, PlaybackPreviewQuality::full()).unwrap();
+        renderer.seek_output_frame(frame);
+        renderer
+            .render_next()
+            .unwrap()
+            .expect("cold frame")
+            .frame
+            .bgra
+    };
+
+    let mut warm =
+        TimelinePreviewRenderer::new(&edit, &dir, PlaybackPreviewQuality::full()).unwrap();
+    let mut warm_frames = Vec::new();
+    let ((), warm_elapsed) = cliptrim_test_support::measure(|| {
+        for &frame in &sequence {
+            let rendered = warm
+                .render_frame_at(frame)
+                .unwrap()
+                .expect("warm frame")
+                .frame;
+            assert_eq!(rendered.width, 1920);
+            warm_frames.push(rendered.bgra);
+        }
+    });
+
+    let (cold_frames, cold_elapsed) = cliptrim_test_support::measure(|| {
+        sequence
+            .iter()
+            .map(|&frame| cold_render(frame))
+            .collect::<Vec<_>>()
+    });
+    println!(
+        "still seek reuse: warm {warm_elapsed:?} vs cold {cold_elapsed:?} for {} frames",
+        sequence.len()
+    );
+
+    for (index, (&frame, (warm, cold))) in sequence
+        .iter()
+        .zip(warm_frames.iter().zip(cold_frames.iter()))
+        .enumerate()
+    {
+        assert_eq!(
+            warm.len(),
+            cold.len(),
+            "frame {frame} size mismatch (step {index})"
+        );
+        let differing = warm.iter().zip(cold.iter()).filter(|(a, b)| a != b).count();
+        assert_eq!(
+            differing, 0,
+            "frame {frame} (step {index}) should be pixel-identical between retained and cold renders"
         );
     }
 }

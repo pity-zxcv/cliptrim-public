@@ -101,7 +101,8 @@ impl HlAppView {
                             move |this, _, cx| {
                                 this.marker_kind = k;
                                 if !this.model.selected_marker_indices().is_empty() {
-                                    this.model.set_selected_marker_kind(k);
+                                    this.model
+                                        .apply_edit(crate::model::Edit::SetSelectedMarkerKind(k));
                                 }
                                 cx.notify();
                             },
@@ -119,7 +120,8 @@ impl HlAppView {
                 has_selection,
                 cx,
                 move |this, frames| {
-                    this.model.move_selected_markers_frames(frames as i32);
+                    this.model
+                        .apply_edit(crate::model::Edit::MoveSelectedMarkersFrames(frames as i32));
                 },
             ))
             .child(
@@ -132,7 +134,8 @@ impl HlAppView {
                         has_selection,
                         cx,
                         |this, _, cx| {
-                            this.model.delete_selected_markers();
+                            this.model
+                                .apply_edit(crate::model::Edit::DeleteSelectedMarkers);
                             cx.notify();
                         },
                     ))

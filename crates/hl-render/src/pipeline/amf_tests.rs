@@ -288,10 +288,7 @@ fn harness(behavior: MockBehavior, writer_fails: bool, queue_depth: usize) -> Ha
     let dir = std::env::temp_dir().join(format!(
         "hl-render-amf-injection-{}-{}",
         std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
+        uuid::Uuid::new_v4().simple()
     ));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("out.mp4");
@@ -340,21 +337,19 @@ fn write_mock_frame(core: &mut MockCore, counts: &Arc<LiveCounts>) -> Result<()>
 }
 
 fn wait_for_output_error(core: &MockCore) -> String {
-    for _ in 0..1_000 {
+    for () in cliptrim_test_support::attempts(Duration::from_secs(1)) {
         if let Some(error) = core.shared.lock().output_error.clone() {
             return error;
         }
-        std::thread::sleep(Duration::from_millis(1));
     }
     panic!("timed out waiting for the injected output error");
 }
 
 fn wait_for_in_flight(core: &MockCore, expected: usize) {
-    for _ in 0..1_000 {
+    for () in cliptrim_test_support::attempts(Duration::from_secs(1)) {
         if core.in_flight() == expected {
             return;
         }
-        std::thread::sleep(Duration::from_millis(1));
     }
     panic!(
         "timed out waiting for in-flight count {expected}, got {}",
@@ -430,11 +425,10 @@ fn completed_input_texture_is_returned_for_recycling() {
     write_mock_frame(&mut core, &counts).unwrap();
     wait_for_in_flight(&core, 0);
 
-    for _ in 0..1_000 {
+    for () in cliptrim_test_support::attempts(Duration::from_secs(1)) {
         if !core.shared.lock().recycled_inputs.is_empty() {
             break;
         }
-        std::thread::sleep(Duration::from_millis(1));
     }
     assert_eq!(core.shared.lock().recycled_inputs.len(), 1);
     assert_eq!(core.take_recycled_textures().len(), 1);

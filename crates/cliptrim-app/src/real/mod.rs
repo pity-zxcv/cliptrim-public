@@ -26,6 +26,7 @@ mod attention;
 mod ledger;
 mod media;
 mod preanalysis;
+mod recycle;
 mod save;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -99,6 +100,10 @@ pub(crate) struct MediaEntry {
     pub index_running: bool,
     pub strip: Vec<TimelineThumbnail>,
     pub strip_running: bool,
+    /// 帯の作成が終わった（空で終わったときも立つ・取り直さない）。
+    pub strip_done: bool,
+    /// 帯の作成に失敗した（索引が無いなど）。可視のたびに再試行しない。
+    pub strip_failed: bool,
     /// 吹き出しのサムネイル（安全境界の映像 tick → 画像）。
     pub hover: BTreeMap<i64, ThumbnailImage>,
     /// 近傍の吹き出しを裏で作っているときの中心（安全境界の映像 tick）。
@@ -108,6 +113,10 @@ pub(crate) struct MediaEntry {
     pub hover_running: bool,
     pub row_thumb: Option<ThumbnailImage>,
     pub row_thumb_tried: bool,
+    /// 退避済みの行の絵を取り直している最中。
+    pub row_thumb_running: bool,
+    /// 退避済みの再取得を最後に試した時刻（失敗しても可視のたびに走らないように）。
+    pub row_thumb_refetched_at: Option<std::time::Instant>,
     pub wave: Option<WaveformData>,
     pub wave_running: bool,
     pub suggestion: Option<SuggestionView>,
@@ -136,11 +145,17 @@ pub(crate) struct State {
     pub listing: Vec<Listed>,
     /// 一覧を読んだときのフォルダーの軽い指紋。
     pub listing_sig: u64,
+    /// 直近の一覧の読み取りに失敗した（監査 ux#7。本当に空なときと区別する）。
+    pub listing_error: bool,
     pub media: HashMap<PathBuf, MediaEntry>,
     pub current: Option<PathBuf>,
-    pub skipped: HashSet<PathBuf>,
-    pub failed: HashMap<PathBuf, String>,
+    pub skipped: HashMap<PathBuf, (i64, i64)>,
+    /// この起動の間にごみ箱へ移した録画（元に戻すため）。
+    pub trashed: HashMap<PathBuf, recycle::Trashed>,
+    pub failed: HashMap<PathBuf, (i64, i64)>,
     pub exporting: HashMap<PathBuf, ExportState>,
+    /// 保存中に同名の別録画が見つかっても、一覧で保存中と表示しない。
+    pub export_keys: HashMap<PathBuf, (i64, i64)>,
     pub verify: HashMap<PathBuf, VerifyEntry>,
     pub jobs: HashMap<u64, JobEntry>,
     /// 直前の保存で分かった保存先の問題（空き不足など）。保存先を変えるか保存できたら消す。
@@ -148,7 +163,7 @@ pub(crate) struct State {
     /// 保存した直後の実行結果（強検証・削除に使う。再起動後は控えから組み立てる）。
     pub runs: HashMap<PathBuf, cliptrim_core::ExportRunResult>,
     /// 提案の先回りを済ませた・試みた録画。
-    pub prefetched: HashSet<PathBuf>,
+    pub prefetched: HashSet<(PathBuf, i64, i64)>,
     /// 画像キャッシュを最後に使った順（古い → 新しい）。現行と直近以外はバイト上限で退避する。
     pub image_recent: VecDeque<PathBuf>,
     /// パケット索引を最後に使った順（古い → 新しい）。現行と直近以外は推定バイト上限で退避する。
@@ -183,6 +198,17 @@ impl AutomationLevelSettingsSource for SharedLevels {
     }
 }
 
+/// 学習情報の集計キャッシュの状態。
+#[derive(Default)]
+pub(crate) struct LearningInfoState {
+    /// 直近の集計。古くても返す（画面が空にならないように）。
+    pub snapshot: Option<crate::backend::LearningInfo>,
+    /// 集計を裏で走らせている。
+    pub computing: bool,
+    /// 集計後に学習データが変わった（再集計が要る）。
+    pub dirty: bool,
+}
+
 pub(crate) struct Shared {
     pub paths: ClipTrimPaths,
     pub settings: Arc<AppSettingsStore>,
@@ -190,6 +216,9 @@ pub(crate) struct Shared {
     pub services: Option<ExportServices>,
     pub thumbs: FfmpegThumbnailService,
     pub learning: std::sync::OnceLock<Learning>,
+    /// 学習情報（画面表示・提案の典型秒数）の集計キャッシュ。
+    /// 全件読みは裏スレッドで世代ごとに 1 回だけ行い、UI スレッドでは待たない。
+    pub learning_info: Mutex<LearningInfoState>,
     pub ledger: Ledger,
     /// 索引の実装作り。試験では待たせて回数と世代を見る。
     pub index_builder: media::IndexBuilder,
@@ -373,6 +402,7 @@ impl RealBackend {
         let ledger = Ledger::open(&paths);
         let shared = Arc::new(Shared {
             learning: std::sync::OnceLock::new(),
+            learning_info: Mutex::new(LearningInfoState::default()),
             paths: paths.clone(),
             settings: settings.clone(),
             locator,
@@ -406,7 +436,21 @@ impl RealBackend {
             let weak = Arc::downgrade(&shared);
             l.service.on_status_changed(Box::new(move |_| {
                 if let Some(s) = weak.upgrade() {
+                    s.learning_info
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .dirty = true;
+                    {
+                        let mut st = s.st.lock().unwrap_or_else(|e| e.into_inner());
+                        st.prefetched.clear();
+                        for entry in st.media.values_mut() {
+                            entry.suggestion = None;
+                            entry.sug_done = false;
+                        }
+                    }
+                    s.wake_worker();
                     s.emit(BackendEvent::LearningChanged);
+                    s.emit(BackendEvent::RecordingsChanged);
                 }
             }));
             let weak = Arc::downgrade(&shared);
@@ -417,6 +461,21 @@ impl RealBackend {
                 std::thread::spawn(move || {
                     trainer.train_once(&|| false);
                     if let Some(s) = weak.upgrade() {
+                        s.learning_info.lock().unwrap().dirty = true;
+                        s.emit(BackendEvent::LearningChanged);
+                    }
+                });
+            }));
+            // 学習例の除外・復帰でも再学習を予約する（監査 learn#7）。
+            let weak = Arc::downgrade(&shared);
+            let trainer = l.trainer.clone();
+            l.service.on_retrain_requested(Box::new(move || {
+                let trainer = trainer.clone();
+                let weak = weak.clone();
+                std::thread::spawn(move || {
+                    trainer.train_once(&|| false);
+                    if let Some(s) = weak.upgrade() {
+                        s.learning_info.lock().unwrap().dirty = true;
                         s.emit(BackendEvent::LearningChanged);
                     }
                 });
@@ -440,11 +499,13 @@ impl RealBackend {
         RealBackendInfo {
             data_dir: self.s.paths.base_directory().clone(),
             learning: self.s.learning.get().is_some(),
+            // 起動ログに要るのはパスだけ。バージョン確認（外部プロセス）は
+            // 初回描画の前に待たない（必要な経路が個別に解決する）。
             ffmpeg: self
                 .s
                 .locator
-                .try_resolve(cliptrim_media::MediaToolKind::Ffmpeg, CancelToken::none())
-                .map(|t| t.executable_path),
+                .find_executable(cliptrim_media::MediaToolKind::Ffmpeg)
+                .map(|p| p.to_string_lossy().into_owned()),
         }
     }
 
@@ -533,6 +594,64 @@ pub(crate) fn thumbnail_image_of(r: &cliptrim_core::ThumbnailResult) -> Option<T
     })
 }
 
+/// 学習が無効・未取得のときの空。
+fn empty_learning_info() -> LearningInfo {
+    LearningInfo {
+        enabled: false,
+        status: cliptrim_core::LearningStatus {
+            level: cliptrim_core::AutomationLevel::Collecting,
+            example_count: 0,
+            required_example_count: 0,
+            model_id: None,
+            last_evaluated_at_utc_ticks: None,
+            summary: String::new(),
+        },
+        keep_length_histogram: Vec::new(),
+        accepted_ratio: None,
+        typical_keep_seconds: None,
+        histogram_bounds_seconds: None,
+        effectiveness: None,
+    }
+}
+
+/// 学習情報の集計（裏スレッド用。全件の JSON 読み込みはここにだけ乗る）。
+fn compute_learning_info(l: &Learning) -> LearningInfo {
+    let examples = l.examples.load_all();
+    let s = cliptrim_learn::status::learning_summary(&l.service, &examples);
+    let effectiveness = l
+        .recorder
+        .effectiveness(cliptrim_learn::metrics::EFFECTIVENESS_WINDOW);
+    LearningInfo {
+        enabled: true,
+        status: s.status,
+        keep_length_histogram: s.keep_length_histogram,
+        accepted_ratio: s.accepted_ratio,
+        typical_keep_seconds: s.typical_keep_seconds,
+        histogram_bounds_seconds: s.histogram_bounds_seconds,
+        effectiveness,
+    }
+}
+
+/// 集計してキャッシュに入れる。集計中に学習データが変わっていたらもう一周する。
+/// 終わったら LearningChanged を出して画面に取り込ませる。
+fn learning_info_compute_loop(s: &Arc<Shared>) {
+    loop {
+        let info = s.learning.get().map(compute_learning_info);
+        let mut st = s.learning_info.lock().unwrap();
+        if let Some(info) = info {
+            st.snapshot = Some(info);
+        }
+        let dirtied = st.dirty;
+        st.dirty = false;
+        if !dirtied {
+            st.computing = false;
+            break;
+        }
+        drop(st);
+    }
+    s.emit(BackendEvent::LearningChanged);
+}
+
 impl Backend for RealBackend {
     fn recordings_dir(&self) -> Option<PathBuf> {
         self.s.st.lock().unwrap().dir.clone()
@@ -573,6 +692,10 @@ impl Backend for RealBackend {
         Ok(media::items(&self.s))
     }
 
+    fn listing_failed(&self) -> bool {
+        self.s.st.lock().unwrap().listing_error
+    }
+
     fn open_recording(&self, path: &Path) -> BackendResult<RecordingSummary> {
         media::open(&self.s, path)
     }
@@ -587,6 +710,10 @@ impl Backend for RealBackend {
 
     fn start_thumbnails(&self, path: &Path) -> JobId {
         media::start_thumbnails(&self.s, path)
+    }
+
+    fn request_row_thumb(&self, path: &Path) {
+        media::request_row_thumb(&self.s, path);
     }
 
     fn thumbnails(&self, path: &Path) -> Vec<TimelineThumbnail> {
@@ -628,7 +755,18 @@ impl Backend for RealBackend {
     }
 
     fn skip_recording(&self, path: &Path) {
-        self.s.st.lock().unwrap().skipped.insert(path.to_path_buf());
+        let Some(l) = self.s.listed(path) else { return };
+        self.s
+            .st
+            .lock()
+            .unwrap()
+            .skipped
+            .insert(l.path, (l.size, l.last_write.utc_ticks()));
+        self.s.emit(BackendEvent::RecordingsChanged);
+    }
+
+    fn unskip_recording(&self, path: &Path) {
+        self.s.st.lock().unwrap().skipped.remove(path);
         self.s.emit(BackendEvent::RecordingsChanged);
     }
 
@@ -668,6 +806,14 @@ impl Backend for RealBackend {
         save::delete_source(&self.s, path, confirmation)
     }
 
+    fn trash_source(&self, source: &SourceIdentity) -> BackendResult<JobId> {
+        save::trash_source(&self.s, source)
+    }
+
+    fn restore_trashed(&self, path: &Path) -> BackendResult<()> {
+        save::restore_trashed(&self.s, path)
+    }
+
     fn dismiss_attention(&self, path: &Path, at: MediaTime) {
         match self.s.ledger.update(path, |r| {
             let tb = TimeBase::new(r.time_base.0, r.time_base.1).unwrap_or(TimeBase::SECONDS);
@@ -689,38 +835,34 @@ impl Backend for RealBackend {
     }
 
     fn learning(&self) -> LearningInfo {
-        let Some(l) = self.s.learning.get() else {
-            return LearningInfo {
-                enabled: false,
-                status: cliptrim_core::LearningStatus {
-                    level: cliptrim_core::AutomationLevel::Collecting,
-                    example_count: 0,
-                    required_example_count: 0,
-                    model_id: None,
-                    last_evaluated_at_utc_ticks: None,
-                    summary: String::new(),
-                },
-                keep_length_histogram: Vec::new(),
-                accepted_ratio: None,
-                typical_keep_seconds: None,
-                histogram_bounds_seconds: None,
-                effectiveness: None,
-            };
-        };
-        let examples = l.examples.load_all();
-        let s = cliptrim_learn::status::learning_summary(&l.service, &examples);
-        let effectiveness = l
-            .recorder
-            .effectiveness(cliptrim_learn::metrics::EFFECTIVENESS_WINDOW);
-        LearningInfo {
-            enabled: true,
-            status: s.status,
-            keep_length_histogram: s.keep_length_histogram,
-            accepted_ratio: s.accepted_ratio,
-            typical_keep_seconds: s.typical_keep_seconds,
-            histogram_bounds_seconds: s.histogram_bounds_seconds,
-            effectiveness,
+        if self.s.learning.get().is_none() {
+            return empty_learning_info();
         }
+        // 新しい集計があればそれを返す。古い・無いときは裏で集計を始め、
+        // 直近（無ければ未取得の空）を返す。全件読みを UI スレッドで待たない。
+        let mut st = self.s.learning_info.lock().unwrap();
+        if !st.dirty
+            && let Some(snap) = &st.snapshot
+        {
+            return snap.clone();
+        }
+        if !st.computing {
+            st.computing = true;
+            let s2 = self.s.clone();
+            if std::thread::Builder::new()
+                .name("learning-info".into())
+                .spawn(move || learning_info_compute_loop(&s2))
+                .is_err()
+            {
+                st.computing = false;
+            }
+        }
+        // 集計がまだ無いだけのときも enabled は true（開放済みかは集計に寄らない）。
+        // 空の集計値は裏の集計が終わり次第 LearningChanged で追いつく。
+        st.snapshot.clone().unwrap_or_else(|| LearningInfo {
+            enabled: true,
+            ..empty_learning_info()
+        })
     }
 
     fn settings(&self) -> AppSettings {

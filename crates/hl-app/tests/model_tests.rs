@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use hl_app::kill_review::{KillReviewStatus, KillReviewStore, contiguous_cluster};
 use hl_app::model::{ClipEdge, DragUndoRecorder, EditorModel, LutTarget, SourceMeta};
-use hl_editlist::{Ease, validate_editlist};
+use hl_editlist::{Ease, validate_editlist, validate_editlist_for_editing};
 
 fn meta() -> SourceMeta {
     SourceMeta {
@@ -63,6 +63,179 @@ fn trim_start_moves_source_start_and_preserves_end() {
     let clip = &model.video_clips()[0];
     assert!((clip.source_range.start.seconds() - 5.0).abs() < 0.02);
     assert!((clip.source_range.end_seconds() - end).abs() < 0.02);
+    assert_valid(&model);
+}
+
+#[test]
+fn trim_start_with_speed_ramp_consumes_integrated_source() {
+    // 監査 hl#14 の例: 1x → 3x のリニアランプ 1 秒。先頭 1 出力秒のトリムは
+    // 2.0 ソース秒を消費する（旧実装の先頭速度近似では 1.0 にしかならず、
+    // カーブと演出が半分ずれていた）。
+    let mut model = model_with_clip();
+    model.add_speed_key(0, 1.0, 3.0).expect("ramp end");
+    assert!(model.trim_clip_output_edge(0, ClipEdge::Start, 1.0));
+    let clip = &model.video_clips()[0];
+    assert!(
+        (clip.source_range.start.seconds() - 6.0).abs() < 0.02,
+        "start={}",
+        clip.source_range.start.seconds()
+    );
+    // カーブ本体は残り、窓だけ進む（output_offset が出力 1 秒分）。
+    assert!(
+        (clip.time_map.output_offset.seconds() - 1.0).abs() < 1e-6,
+        "offset={}",
+        clip.time_map.output_offset.seconds()
+    );
+    assert_valid(&model);
+}
+
+#[test]
+fn trim_start_then_extend_restores_curve_and_positions() {
+    // 短縮してから同量を延長すると、保存された履歴へ正確に戻る。
+    let mut model = model_with_clip();
+    model.add_speed_key(0, 1.0, 3.0).expect("ramp end");
+    let original = model.video_clips()[0].clone();
+    assert!(model.trim_clip_output_edge(0, ClipEdge::Start, 1.0));
+    assert!(model.trim_clip_output_edge(0, ClipEdge::Start, -1.0));
+    let clip = &model.video_clips()[0];
+    assert!(
+        (clip.source_range.start.seconds() - original.source_range.start.seconds()).abs() < 0.02,
+        "start {} != {}",
+        clip.source_range.start.seconds(),
+        original.source_range.start.seconds()
+    );
+    assert!(
+        (clip.source_range.duration.seconds() - original.source_range.duration.seconds()).abs()
+            < 0.02
+    );
+    assert!(clip.time_map.output_offset.seconds() < 1e-6);
+    // カーブの速さ分布が全域で一致する（往復で履歴が保たれた）。
+    for i in 0..20 {
+        let t = i as f64 * 0.08;
+        assert!(
+            (clip.time_map.speed_at(t) - original.time_map.speed_at(t)).abs() < 1e-6,
+            "t={t}: {} != {}",
+            clip.time_map.speed_at(t),
+            original.time_map.speed_at(t)
+        );
+    }
+    assert_valid(&model);
+}
+
+#[test]
+fn trim_start_drops_and_shifts_effects() {
+    let mut model = model_with_clip();
+    model.add_impact(0, 0.5).expect("effect in cut region");
+    model.add_impact(0, 2.0).expect("effect after cut");
+    assert!(model.trim_clip_output_edge(0, ClipEdge::Start, 1.0));
+    let effects = &model.video_clips()[0].effects;
+    assert_eq!(effects.len(), 1, "先頭 1 秒の演出は落ちる");
+    let hl_editlist::Effect::Impact { at, .. } = effects[0];
+    assert!((at.seconds() - 1.0).abs() < 1e-6, "at={}", at.seconds());
+    assert_valid(&model);
+}
+
+#[test]
+fn extend_start_beyond_history_fills_at_head_speed() {
+    // 履歴の無い新規クリップを延長すると、先頭速度の等速で補う。
+    // 素材先頭のクランプ内で start が正確に戻り、検証にも通る。
+    let mut model = model_with_clip();
+    model.add_speed_key(0, 1.0, 3.0).expect("ramp end");
+    assert!(model.trim_clip_output_edge(0, ClipEdge::Start, -1.0));
+    let clip = &model.video_clips()[0];
+    // 履歴の無い領域は先頭速度（1x）の等速で補うので、1 出力秒の延長は
+    // 1 ソース秒を消費する。接続点では速度が連続する。
+    assert!(
+        (clip.source_range.start.seconds() - 3.0).abs() < 0.02,
+        "start={}",
+        clip.source_range.start.seconds()
+    );
+    assert!(clip.time_map.output_offset.seconds() < 1e-6);
+    assert_valid(&model);
+}
+
+fn three_clip_model() -> EditorModel {
+    let mut model = EditorModel::new();
+    let source = model.add_source(meta());
+    model
+        .add_clip_from_source(source, 2.0, Some(3.0))
+        .expect("clip a");
+    model
+        .add_clip_from_source(source, 6.0, Some(3.0))
+        .expect("clip b");
+    model
+        .add_clip_from_source(source, 10.0, Some(3.0))
+        .expect("clip c");
+    model
+}
+
+fn add_transition(model: &mut EditorModel, after_index: usize) {
+    let id = model.video_clips()[after_index].id.clone();
+    model
+        .editlist_transitions_mut()
+        .push(hl_editlist::TransitionEdge::crossfade(
+            id,
+            hl_app::model::rational(0.4),
+        ));
+}
+
+#[test]
+fn delete_clip_disconnects_transitions_touching_it() {
+    // 監査 hl#15: A-B-C で B を消すと、A→B と B→C の両方の接続が消える。
+    let mut model = three_clip_model();
+    add_transition(&mut model, 0); // A → B
+    add_transition(&mut model, 1); // B → C
+    assert!(model.delete_clip(1));
+    assert!(
+        model.editlist_transitions().is_empty(),
+        "両方解除される: {:?}",
+        model.editlist_transitions()
+    );
+    assert_valid(&model);
+}
+
+#[test]
+fn delete_clip_keeps_unrelated_transitions() {
+    // A-B-C-D で C を消しても、接続が変わらない遷移は残らない
+    // （A→B の接続自体は残る）。
+    let mut model = three_clip_model();
+    let source = 0usize;
+    let _ = source;
+    model
+        .add_clip_from_source(0, 14.0, Some(3.0))
+        .expect("clip d");
+    add_transition(&mut model, 0); // A → B（無関係）
+    assert!(model.delete_clip(2)); // C を消す
+    assert_eq!(model.editlist_transitions().len(), 1, "A→B の接続は残る");
+    assert_valid(&model);
+}
+
+#[test]
+fn split_clip_moves_exit_transition_to_second_half() {
+    let mut model = three_clip_model();
+    add_transition(&mut model, 0); // A → B
+    let second = model.split_clip_at(1.5).expect("split");
+    assert_eq!(second, 1);
+    let transitions = model.editlist_transitions();
+    assert_eq!(transitions.len(), 1);
+    let second_id = model.video_clips()[1].id.clone();
+    assert_eq!(
+        transitions[0].after_clip_id, second_id,
+        "出口の遷移は後半へ移る"
+    );
+    assert_valid(&model);
+}
+
+#[test]
+fn reorder_clip_disconnects_broken_transitions() {
+    // A-B-C で A を末尾へ動かすと A→B の接続は消える。
+    let mut model = three_clip_model();
+    add_transition(&mut model, 0); // A → B
+    assert!(model.reorder_clip(0, 2));
+    assert!(
+        model.editlist_transitions().is_empty(),
+        "並べ替えで切れた接続は解除される"
+    );
     assert_valid(&model);
 }
 
@@ -200,6 +373,34 @@ fn save_is_json_round_trip_and_cleans_dirty_flag() {
     let opened = EditorModel::open(&path).expect("open");
     assert_eq!(opened.video_clips().len(), 1);
     assert_eq!(opened.source_count(), 1);
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_dir(&dir);
+}
+
+#[test]
+fn materials_only_edit_saves_and_reopens() {
+    // 監査 hl#1: 素材（と BGM）だけで保存した編集を再び開ける。
+    // 編集中の検証ではクリップ 0 本の動画トラックを許し、書き出し用は拒否する。
+    let mut model = model_with_clip();
+    let dir = std::env::temp_dir().join(format!("hl-app-test-empty-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("editlist.json");
+    // クリップを消して素材だけの状態にする。
+    assert!(model.delete_clip(0));
+    assert_eq!(model.video_clips().len(), 0);
+    model.save_to(&path).expect("save");
+    let opened = EditorModel::open(&path).expect("素材だけの編集を再び開ける");
+    assert_eq!(opened.video_clips().len(), 0);
+    assert_eq!(opened.source_count(), 1);
+    // 検証モード: 編集中は許し、書き出し用は拒否する。
+    let edit = opened.editlist();
+    assert!(validate_editlist_for_editing(&edit).errors.is_empty());
+    assert!(
+        hl_editlist::validate_editlist(&edit)
+            .errors
+            .iter()
+            .any(|issue| issue.path == "tracks[0].clips")
+    );
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_dir(&dir);
 }
@@ -482,10 +683,7 @@ fn save_as_rebases_relative_media_paths_to_the_new_folder() {
     let unique = format!(
         "hl-app-save-as-{}-{}",
         std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
+        uuid::Uuid::new_v4().simple()
     );
     let root = std::env::temp_dir().join(unique);
     let old_dir = root.join("old/project");
@@ -650,10 +848,7 @@ fn test_root(name: &str) -> PathBuf {
     let root = std::env::temp_dir().join(format!(
         "hl-app-{name}-{}-{}",
         std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
+        uuid::Uuid::new_v4().simple()
     ));
     std::fs::create_dir_all(&root).unwrap();
     root

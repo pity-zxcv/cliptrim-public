@@ -89,6 +89,11 @@ pub struct RenderOptions {
     pub output_size_override: Option<(u32, u32)>,
     /// Internal proxy-render fps override applied after validation.
     pub output_fps_override: Option<RationalRate>,
+    /// 区間プロキシの元タイムライン上の開始秒（監査 hl#21）。音声床の
+    /// フェード・ダッキングは絶対時刻で評価されるため、セグメント側は
+    /// 時刻をずらさず、描画でこの分だけ戻す。全体出力では 0。
+    #[serde(default)]
+    pub output_time_offset_seconds: f64,
     /// Split supported constant-speed timelines into independent encode jobs,
     /// alternating hardware and software H.264 encoders, then packet-concatenate them.
     pub parallel_encode: bool,
@@ -146,6 +151,7 @@ impl Default for RenderOptions {
             png_every: 30,
             output_size_override: None,
             output_fps_override: None,
+            output_time_offset_seconds: 0.0,
             parallel_encode: false,
             parallel_segments: 2,
             parallel_tap_source_ranges: HashMap::new(),

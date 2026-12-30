@@ -16,7 +16,14 @@ use super::decoder::DecodedRange;
 use super::examples::{LearningExample, LearningRange};
 use super::grid::SegmentGrid;
 use super::models::shape::quantile;
-use super::trainer::PreparedRecording;
+use super::{base_signals::BaseSignals, datetime::DateTimeOffset};
+/// 学習に使う 1 録画分。除外済み・学習不能は落としてある（`prepare` が作る）。
+#[derive(Debug, Clone)]
+pub struct PreparedRecording {
+    pub example: LearningExample,
+    pub signals: BaseSignals,
+    pub time: DateTimeOffset,
+}
 
 /// 対応付けのしきい値（計画書 §5.6）。
 pub const MATCH_IOU: f64 = 0.5;
@@ -345,8 +352,9 @@ pub fn copy_end_offsets(
     let target_end = target_grid.end_pts_exclusive(target_grid.count() - 1);
 
     for range in &source.example.kept_ranges {
-        let start_offset_from_end = ((source_end - range.end_pts) as f64) * source_seconds;
-        let end_offset_from_end = ((source_end - range.start_pts) as f64) * source_seconds;
+        // 開始端は末尾から遠く（大きいオフセット）、終了端は末尾に近い（小さいオフセット）。
+        let start_offset_from_end = ((source_end - range.start_pts) as f64) * source_seconds;
+        let end_offset_from_end = ((source_end - range.end_pts) as f64) * source_seconds;
 
         let start_seconds = (target_end as f64 * target_seconds) - start_offset_from_end;
         let end_seconds = (target_end as f64 * target_seconds) - end_offset_from_end;
@@ -446,6 +454,12 @@ pub fn union_ticks(ranges: &[(i64, i64)]) -> i64 {
 
 /// 正解の秒数のうち予測に含まれた長さ（tick）。
 pub fn covered_ticks(actual: &[LearningRange], predicted: &[DecodedRange]) -> i64 {
+    let actual_union = union_ranges(
+        &actual
+            .iter()
+            .map(|range| (range.start_pts, range.end_pts))
+            .collect::<Vec<_>>(),
+    );
     let union: Vec<(i64, i64)> = predicted
         .iter()
         .map(|range| (range.start_pts, range.end_pts_exclusive))
@@ -453,9 +467,7 @@ pub fn covered_ticks(actual: &[LearningRange], predicted: &[DecodedRange]) -> i6
     let merged = union_ranges(&union);
 
     let mut covered = 0i64;
-    for range in actual {
-        let from = range.start_pts;
-        let to = range.end_pts;
+    for &(from, to) in &actual_union {
         for &(start, end) in &merged {
             if end <= from {
                 continue;
@@ -475,17 +487,25 @@ pub fn unchanged_rate(actual: &[LearningRange], predicted: &[DecodedRange]) -> f
     if actual.len() != predicted.len() {
         return 0.0;
     }
-    for i in 0..actual.len() {
+    let mut actual_sorted: Vec<LearningRange> = actual.to_vec();
+    actual_sorted.sort_by_key(|r| (r.start_pts, r.end_pts));
+    let mut predicted_sorted: Vec<DecodedRange> = predicted.to_vec();
+    predicted_sorted.sort_by_key(|r| (r.start_pts, r.end_pts_exclusive));
+
+    for i in 0..actual_sorted.len() {
         let iou = LearningRange::iou(
-            &actual[i],
-            &LearningRange::new(predicted[i].start_pts, predicted[i].end_pts_exclusive),
+            &actual_sorted[i],
+            &LearningRange::new(
+                predicted_sorted[i].start_pts,
+                predicted_sorted[i].end_pts_exclusive,
+            ),
         );
         if iou < 0.98 {
             return 0.0;
         }
     }
 
-    if !actual.is_empty() { 1.0 } else { 0.0 }
+    if !actual_sorted.is_empty() { 1.0 } else { 0.0 }
 }
 
 /// 録画単位の fold を作る。同一 SHA-256 の重複は必ず同じ fold に入れる。

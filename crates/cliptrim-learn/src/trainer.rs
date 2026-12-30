@@ -10,9 +10,9 @@
 
 use std::fmt::Write as _;
 use std::panic::AssertUnwindSafe;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use cliptrim_core::learning::trainer::{TrainingInput, train};
 use cliptrim_core::learning::{BaseSignals, DateTimeOffset};
@@ -37,20 +37,21 @@ pub const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// 学習を 1 回実行する係。`train_once` は呼んだスレッドで走る（同期）。
 /// バックグラウンド化は呼び出し側が `std::thread::spawn` で行う。
+struct RunState {
+    running: bool,
+    retrain_requested: bool,
+}
+
 pub struct LearningTrainer {
     examples: Arc<LearningExampleStore>,
     features: Arc<FeatureStore>,
     models: Arc<ModelStore>,
     /// 採用したときに提案サービスのモデルキャッシュを捨てさせる通知（循環参照を避けるため関数）。
     invalidate_model: Option<Arc<dyn Fn() + Send + Sync>>,
-    /// 同時に走る学習は 1 本まで（C# `_gate` 相当）。
-    gate: Mutex<()>,
-    /// 実行中の再学習要求（1 件だけ保持。`retrain_requested` 相当）。
-    retrain_requested: AtomicUsize,
-    running: AtomicBool,
+    /// 実行状態と再学習要求を単一ロックで保護する（取りこぼしレースと終了時ハングを防ぐ）。
+    state: Mutex<RunState>,
     shutdown: AtomicBool,
-    /// 実行中の学習 1 本の終了を待つ条件変数（Dispose の `Wait(ShutdownTimeout)` 相当）。
-    done_pair: Mutex<()>,
+    /// 実行中の学習の終了を待つ条件変数（Dispose の `Wait(ShutdownTimeout)` 相当）。
     done: Condvar,
     log: Mutex<Option<LogFn>>,
     /// Dispose の待ち上限（既定 2 秒）。起動前に設定すること。
@@ -69,11 +70,11 @@ impl LearningTrainer {
             features,
             models,
             invalidate_model,
-            gate: Mutex::new(()),
-            retrain_requested: AtomicUsize::new(0),
-            running: AtomicBool::new(false),
+            state: Mutex::new(RunState {
+                running: false,
+                retrain_requested: false,
+            }),
             shutdown: AtomicBool::new(false),
-            done_pair: Mutex::new(()),
             done: Condvar::new(),
             log: Mutex::new(None),
             shutdown_timeout: DEFAULT_SHUTDOWN_TIMEOUT,
@@ -82,12 +83,12 @@ impl LearningTrainer {
 
     /// ログの出力先。
     pub fn set_log(&self, log: LogFn) {
-        *self.log.lock().unwrap() = Some(log);
+        *self.log.lock().unwrap_or_else(|e| e.into_inner()) = Some(log);
     }
 
     /// 学習を実行中か。
     pub fn is_running(&self) -> bool {
-        self.running.load(Ordering::Acquire)
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).running
     }
 
     /// 学習を 1 回実行する。既に走っていれば、その学習が終わったあと最新データで
@@ -99,27 +100,39 @@ impl LearningTrainer {
             return false;
         }
 
-        let guard: MutexGuard<'_, ()> = match self.gate.try_lock() {
-            Ok(guard) => guard,
-            Err(_) => {
+        {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.running {
                 // 実行中なら最新データでの再学習を 1 件だけ予約する（取りこぼさない）。
-                self.retrain_requested.store(1, Ordering::Release);
+                state.retrain_requested = true;
                 return false;
             }
-        };
+            state.running = true;
+            state.retrain_requested = false;
+        }
 
         // 内部の shutdown 指示と呼び出し側の中断の両方で止まる（linked token 相当）。
         let is_cancelled = move || self.shutdown.load(Ordering::Acquire) || is_cancelled();
 
         let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            self.running.store(true, Ordering::Release);
             let mut signature = match self.train_core(&is_cancelled) {
                 Ok(signature) => signature,
                 Err(outcome) => return outcome,
             };
 
-            // 実行中に届いた再学習要求を処理する。入力が変わっていなければ結果も同じなので走らせない。
-            while self.retrain_requested.swap(0, Ordering::Acquire) != 0 {
+            // 実行中に届いた再学習要求を処理する。チェックと running=false の遷移は
+            // 同一ロック内で行うため取りこぼさない。
+            loop {
+                {
+                    let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if !state.retrain_requested {
+                        state.running = false;
+                        self.done.notify_all();
+                        return true;
+                    }
+                    state.retrain_requested = false;
+                }
+
                 if is_cancelled() {
                     return false;
                 }
@@ -135,14 +148,17 @@ impl LearningTrainer {
                     Err(outcome) => return outcome,
                 }
             }
-            true
         }));
 
-        self.running.store(false, Ordering::Release);
-        drop(guard);
-        let done_guard = self.done_pair.lock().unwrap();
-        drop(done_guard);
-        self.done.notify_all();
+        // 早期リターンやパニック時にも必ず running=false にして待機者を起こす。
+        {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.running {
+                state.running = false;
+                state.retrain_requested = false;
+                self.done.notify_all();
+            }
+        }
 
         match result {
             Ok(value) => value,
@@ -154,30 +170,42 @@ impl LearningTrainer {
     }
 
     /// 実行中の学習へ中断を伝え、畳めるのを `shutdown_timeout` だけ待つ（C# `Dispose` 相当）。
-    /// Rust にはスレッド中断が無いため、学習は次のチェック点で止まる。
+    /// 実行中でなければ即座に戻る（待機中にタイムアウトまでブロックしない）。
     pub fn shutdown_now(&self) {
         self.shutdown.store(true, Ordering::Release);
-        let guard = self.done_pair.lock().unwrap();
-        let _ = self
-            .done
-            .wait_timeout(guard, self.shutdown_timeout)
-            .unwrap();
+        let deadline = Instant::now() + self.shutdown_timeout;
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while state.running {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            let (next, timeout) = self
+                .done
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            state = next;
+            if timeout.timed_out() {
+                break;
+            }
+        }
     }
 
     /// 中断フラグを立てずに実行中の完了だけ待つ（テスト用）。
     pub fn wait_for_idle(&self, timeout: Duration) -> bool {
-        if !self.is_running() {
-            return true;
-        }
-        let mut guard = self.done_pair.lock().unwrap();
-        let deadline = std::time::Instant::now() + timeout;
-        while self.is_running() {
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-            if remaining.is_zero() {
+        let deadline = Instant::now() + timeout;
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while state.running {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            let (next, result) = self
+                .done
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            state = next;
+            if result.timed_out() && state.running {
                 return false;
             }
-            let (g, _) = self.done.wait_timeout(guard, remaining).unwrap();
-            guard = g;
         }
         true
     }

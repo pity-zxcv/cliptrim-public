@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::ThreadId;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use cliptrim_core::index::PacketIndex;
 use cliptrim_core::packets::{PacketEntry, PacketFlags, PacketTrack};
@@ -298,12 +298,17 @@ fn 時間切れはnullではなくキャンセルとして伝える() {
     let service = fixture.service(cache.clone());
     let index = index("Replay.mp4", 1000);
 
-    // 100ms でキャンセルになるフラグ。
-    let started = Instant::now();
+    // 抽出が始まった後に期限切れを通知する。
+    let expired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let signal = expired.clone();
     let pending = service.suggest(
         &index,
-        Arc::new(move || started.elapsed() > Duration::from_millis(100)),
+        Arc::new(move || signal.load(std::sync::atomic::Ordering::Acquire)),
     );
+    assert!(
+        cliptrim_test_support::attempts(LIMIT).any(|()| cache.try_get(index.source()).is_some())
+    );
+    expired.store(true, std::sync::atomic::Ordering::Release);
     match pending.wait_timeout(LIMIT) {
         cliptrim_learn::shared_task::WaitOutcome::Done(Ok(SuggestionOutcome::Cancelled)) => {}
         other => panic!("expected cancelled: {other:?}"),
@@ -441,10 +446,7 @@ fn 失敗した抽出はキャッシュに残らず次の要求でやり直す()
 
     assert!(cache.get_or_start(&index).wait().is_err());
     // 失敗の除去は継続で行うので、少し待つ。
-    let deadline = Instant::now() + LIMIT;
-    while cache.count() > 0 && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    assert!(cliptrim_test_support::attempts(LIMIT).any(|()| cache.count() == 0));
 
     let result = cache.get_or_start(&index).wait_timeout(LIMIT);
     match result {

@@ -438,7 +438,7 @@ fn build_plan(line: &CommandLine) -> Result<ExportPlan, String> {
     };
     let index = cliptrim_core::PacketIndex::new(
         identity,
-        build.index.tracks().to_vec(),
+        build.index.iter_tracks().cloned().collect(),
         build.index.safe_boundary_pts().to_vec(),
         build.index.movie_time_base(),
     )
@@ -599,14 +599,14 @@ fn full_path(path: &str) -> String {
 
 /// C# `VerifyCommand.RunAsync`。
 pub fn verify_command(line: &CommandLine) -> Result<u8, String> {
-    if line.positionals.len() != 1 {
+    if !line.has_single_argument() {
         return Err("verify には plan.json または出力フォルダーが必要です。".to_string());
     }
 
     let level = parse_verification_level(line.value("verify"))?;
     let verifier = OutputVerifier::new(MediaToolLocator::create_default());
     let cancel = CancelToken::new();
-    let target = &line.positionals[0];
+    let target = line.argument(0).expect("checked argument count");
     let mut clips: Vec<Value> = Vec::new();
     let mut passed = true;
     let mut base_output_directory = line.value("out").map(full_path);

@@ -863,6 +863,8 @@ pub struct Backdrop {
     pub lens: [f32; 4],
     /// Live Liquid Glass: (0 legacy / 1 Regular / 2 Clear, interaction energy,
     /// light theme (0 dark, 1 light), device pixels per material pixel).
+    /// CLIPTRIM: with legacy (0), the second and third components are the
+    /// luminance floor (0 = off) and the chroma gain of transmissive glass.
     pub glass: [f32; 4],
 }
 

@@ -1,18 +1,43 @@
 //! 提案を確かめる画面: 映像 / 判定行 / タイムライン / 操作行。
 
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::frame::{h_flex, v_flex};
-use cliptrim_core::{MediaTime, TimeBase};
+use cliptrim_core::MediaTime;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::paint::{self, Icon};
 use super::perf::BENCH_PHASE;
 use super::{AppView, Btn, BtnSize, glass};
-use crate::model::{Chip, Drag, Headline, Preset, Range, fmt_time, tl};
+use crate::model::{Chip, Drag, Headline, Preset, Range, RecStatus, fmt_time, tl};
 use crate::player::{PhysRect, Placement};
 use crate::theme;
+
+/// 操作行の並び方（監査 ux#16）。見えている幅から決める。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ActionsLayout {
+    /// 再生系・進捗/状態・ボタンを 1 行に並べられる。
+    Full,
+    /// 進捗と状態を操作行の上に分け、音量は 64px に縮める。
+    Narrow,
+    /// さらに再生系とボタンも上下に分ける。
+    Tiny,
+}
+
+/// 幅の見積もり: Full は再生系（約 360）+ 状態（約 220）+ ボタン（約 250）で 820、
+/// Narrow は状態を外した再生系 + ボタンで 600 を下回るとボタン行を分ける。
+pub(crate) fn actions_layout(avail_w: f32) -> ActionsLayout {
+    if avail_w < 600.0 {
+        ActionsLayout::Tiny
+    } else if avail_w < 820.0 {
+        ActionsLayout::Narrow
+    } else {
+        ActionsLayout::Full
+    }
+}
 
 /// 映像の余白（`.video-wrap { padding: 24px 32px 16px }`）。
 const VIDEO_PAD: (f32, f32, f32) = (24.0, 32.0, 16.0);
@@ -168,7 +193,7 @@ impl AppView {
 
         let mut presets = h_flex().gap(px(4.)).flex_shrink_0();
         let has_sug = self.m.rec().is_some_and(|r| r.sug.is_some());
-        if !saved && self.m.ready && self.m.blocked.is_none() {
+        if !saved && self.m.can_trim() {
             if multi {
                 presets = presets
                     .child(self.preset_button(
@@ -250,7 +275,7 @@ impl AppView {
     fn tl_paint_data(&mut self) -> Option<TlPaint> {
         let r = self.m.rec()?.clone();
         let mut thumbs = Vec::new();
-        if let Some(list) = self.ctl.assets.thumbs.get(&r.path) {
+        if let Some(list) = self.ctl.strip(&r.path) {
             for t in list {
                 if let Some(img) = self.images.get(&t.image) {
                     thumbs.push((t.at.seconds(), img));
@@ -262,11 +287,11 @@ impl AppView {
             dur: r.dur,
             ranges: if ready { r.ranges.clone() } else { Vec::new() },
             sel: r.sel,
-            editable: r.status.is_todo() && ready,
+            editable: r.status.is_todo() && ready && self.m.can_trim(),
             ready,
             t: self.m.t,
             thumbs,
-            peaks: self.ctl.assets.waves.get(&r.path).map(|w| w.peaks.clone()),
+            peaks: self.ctl.waveform(&r.path).map(|w| w.peaks.clone()),
             body_dragging: matches!(self.m.drag, Some(Drag::Body { moved: true, .. })),
         })
     }
@@ -374,38 +399,7 @@ impl AppView {
                     window.set_cursor_style(*style, hb);
                 }
                 paint_timeline(window, b, &data, &p);
-                // ドラッグはウィンドウ全体で追う。
-                let ent = ent_paint.clone();
-                let cell = tl_paint.clone();
-                window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
-                    if phase != DispatchPhase::Bubble
-                        || ev.pressed_button != Some(MouseButton::Left)
-                    {
-                        return;
-                    }
-                    ent.update(cx, |this, cx| {
-                        if this.m.drag.is_some() {
-                            let b = cell.get();
-                            this.m.pointer_move(
-                                f32::from(ev.position.x - b.origin.x),
-                                f32::from(b.size.width),
-                            );
-                            this.after(cx);
-                        }
-                    });
-                });
-                let ent = ent_paint.clone();
-                window.on_mouse_event(move |ev: &MouseUpEvent, phase, _, cx| {
-                    if phase != DispatchPhase::Bubble || ev.button != MouseButton::Left {
-                        return;
-                    }
-                    ent.update(cx, |this, cx| {
-                        if this.m.drag.is_some() {
-                            this.m.pointer_up();
-                            this.after(cx);
-                        }
-                    });
-                });
+                Self::track_drag(window, &ent_paint, &tl_paint);
             },
         )
         .absolute()
@@ -417,11 +411,16 @@ impl AppView {
             .h(px(tl::HEIGHT))
             .mx(px(tl::MARGIN_X))
             .flex_shrink_0()
+            // タイムラインにフォーカスがある間は輪を出す（監査 ux#13）。
+            .when(self.kbd_focus == Some("tl"), |d| {
+                d.border_2().border_color(p.label).rounded(theme::R4)
+            })
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, ev: &MouseDownEvent, window, cx| {
                     let b = this.tl_bounds.get();
                     this.focus.focus(window, cx);
+                    this.kbd_focus = Some("tl");
                     this.m.pointer_down(
                         f32::from(ev.position.x - b.origin.x),
                         f32::from(ev.position.y - b.origin.y),
@@ -455,15 +454,9 @@ impl AppView {
         let p = self.pal;
         let (hx, ht) = self.m.hover?;
         let r = self.m.rec()?.clone();
-        let tb = self
-            .ctl
-            .assets
-            .summary
-            .as_ref()
-            .map(|s| s.duration.time_base())
-            .unwrap_or_else(|| TimeBase::new(1, 15360).expect("time_base"));
-        let backend = &self.ctl.backend;
-        let strip = self.ctl.assets.thumbs.get(&r.path);
+        let tb = self.ctl.video_time_base();
+        let backend = &self.ctl;
+        let strip = self.ctl.strip(&r.path);
         let generation = self.ctl.assets.thumbs_gen;
         let thumb = self
             .hover_thumbs
@@ -486,6 +479,9 @@ impl AppView {
         let left = hx.clamp(half, (width - half).max(half)) - half;
         let seed = r.seed;
         let elevated = p.elevated;
+        let video_bg = p.video_bg;
+        // 合成の場面はデモ専用。実録画では実画像が届くまで空にする（ない場面を見せない）。
+        let demo = self.player.is_demo();
         let cell = self.tip_bounds.clone();
         let mut el = v_flex()
             .absolute()
@@ -502,9 +498,12 @@ impl AppView {
                     |_, _, _| {},
                     move |b, _, window, _| match &img {
                         Some(img) => paint::paint_image(window, b, 4.0, img),
-                        None => {
+                        None if demo => {
                             paint::paint_frame(window, b, ht, seed);
                             paint::paint_corner_masks(window, b, 4.0, elevated);
+                        }
+                        None => {
+                            window.paint_quad(fill(b, video_bg).corner_radii(theme::R4));
                         }
                     },
                 )
@@ -541,15 +540,24 @@ impl AppView {
         Some(el.into_any_element())
     }
 
-    fn render_actions(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn render_actions(
+        &mut self,
+        layout: ActionsLayout,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let p = self.pal;
         let Some(r) = self.m.rec().cloned() else {
             return div().into_any_element();
         };
         let saved = r.status.is_saved();
         let k = self.fx.k("play");
+        let playing = self.m.playing || self.m.reviewing();
         let play = div()
             .id("play")
+            .test_support()
+            .role(Role::Button)
+            .aria_label(if playing { "停止" } else { "再生" })
+            .aria_keyshortcuts("Space")
             .w(px(40.))
             .h(px(40.))
             .rounded(px(20.))
@@ -560,11 +568,7 @@ impl AppView {
             .bg(theme::mix(p.fill_2, p.fill_3, k))
             .cursor_pointer()
             .child(paint::icon(
-                if self.m.playing || self.m.preview.is_some() {
-                    Icon::Pause
-                } else {
-                    Icon::Play
-                },
+                if playing { Icon::Pause } else { Icon::Play },
                 16.0,
                 p.label,
             ))
@@ -589,7 +593,7 @@ impl AppView {
                     .text_color(p.label_3)
                     .child(format!("/ {}", fmt_time(r.dur, false))),
             );
-        let vol = self.render_volume(cx);
+        let vol = self.render_volume(matches!(layout, ActionsLayout::Full), cx);
         let steps = self.m.steps();
         let status = h_flex()
             .gap(px(8.))
@@ -615,21 +619,25 @@ impl AppView {
             })
             .child(self.m.status_text());
         let go = if saved {
+            // 書き出し中はまだ失敗し得る。再保存は成功してからだけ出す。
+            let exporting = r.status == RecStatus::Exporting;
             h_flex()
                 .gap(px(8.))
-                .child(self.button(
-                    "reopen",
-                    Btn::Plain,
-                    BtnSize::Md,
-                    "もう一度保存し直す",
-                    None,
-                    true,
-                    cx,
-                    |this, _, cx| {
-                        this.m.reopen();
-                        this.after(cx);
-                    },
-                ))
+                .when(!exporting, |d| {
+                    d.child(self.button(
+                        "reopen",
+                        Btn::Plain,
+                        BtnSize::Md,
+                        "もう一度保存し直す",
+                        None,
+                        true,
+                        cx,
+                        |this, _, cx| {
+                            this.m.reopen();
+                            this.after(cx);
+                        },
+                    ))
+                })
                 .child(self.button(
                     "next",
                     Btn::Primary,
@@ -645,8 +653,29 @@ impl AppView {
                 ))
         } else {
             let can = self.m.can_save();
+            // 「削除」は 2 段階: 1 度目で「ごみ箱に移す」の危険表示に変わり、
+            // 期限のうちにもう一度押すと実行される（いらない録画の軽い削除。片付けとは別）。
+            let armed = self.m.trash_is_armed();
             h_flex()
                 .gap(px(8.))
+                .child(self.button(
+                    "trash",
+                    if armed { Btn::Danger } else { Btn::Plain },
+                    BtnSize::Md,
+                    if armed {
+                        "ごみ箱に移す"
+                    } else {
+                        "削除"
+                    },
+                    None,
+                    // 開けなかった録画は中身を確かめられないので移せない。
+                    !self.m.is_open_failed(),
+                    cx,
+                    |this, _, cx| {
+                        this.m.trash_press();
+                        this.after(cx);
+                    },
+                ))
                 .child(self.button(
                     "skip",
                     Btn::Plain,
@@ -674,24 +703,43 @@ impl AppView {
                     },
                 ))
         };
-        h_flex()
-            .mt(px(16.))
+        let playback = h_flex()
+            .gap(px(12.))
             .items_center()
-            .child(
-                h_flex()
-                    .flex_1()
-                    .gap(px(12.))
-                    .items_center()
-                    .child(play)
-                    .child(tc)
-                    .child(vol),
-            )
-            .child(status)
-            .child(h_flex().flex_1().justify_end().child(go))
-            .into_any_element()
+            .child(play)
+            .child(tc)
+            .child(vol);
+        match layout {
+            ActionsLayout::Full => h_flex()
+                .mt(px(16.))
+                .items_center()
+                .child(playback.flex_1())
+                .child(status)
+                .child(h_flex().flex_1().justify_end().child(go))
+                .into_any_element(),
+            // 狭い幅: 進捗と状態を操作行の上に分ける（監査 ux#16）。
+            // ボタンの順番はどの幅でも変えない（削除の 2 段階で位置を覚え直させない）。
+            ActionsLayout::Narrow => v_flex()
+                .mt(px(16.))
+                .child(h_flex().justify_center().child(status))
+                .child(
+                    h_flex()
+                        .mt(px(8.))
+                        .items_center()
+                        .child(playback.flex_1())
+                        .child(h_flex().justify_end().child(go)),
+                )
+                .into_any_element(),
+            ActionsLayout::Tiny => v_flex()
+                .mt(px(16.))
+                .child(h_flex().justify_center().child(status))
+                .child(h_flex().mt(px(8.)).child(playback))
+                .child(h_flex().mt(px(8.)).justify_end().child(go))
+                .into_any_element(),
+        }
     }
 
-    fn render_volume(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn render_volume(&mut self, full: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let p = self.pal;
         let (vol, muted) = (self.m.vol, self.m.muted);
         let icon = if muted || vol == 0 {
@@ -715,9 +763,21 @@ impl AppView {
             .ml(px(8.))
             .gap(px(4.))
             .items_center()
+            // ホイールは音量欄のどこでも効く（監査 ux#17）。内側には置かない（二重処理防止）。
+            .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
+                let dy = f32::from(ev.delta.pixel_delta(px(16.)).y);
+                if dy != 0.0 {
+                    this.m.nudge_volume(if dy > 0.0 { 5.0 } else { -5.0 });
+                    this.after(cx);
+                }
+            }))
             .child(
                 div()
                     .id("vol-btn")
+                    .test_support()
+                    .role(Role::Button)
+                    .aria_label(if muted { "音を出す" } else { "消音" })
+                    .aria_keyshortcuts("M")
                     .w(px(32.))
                     .h(px(32.))
                     .rounded(theme::R8)
@@ -739,8 +799,52 @@ impl AppView {
             .child(
                 div()
                     .id("vol")
-                    .w(px(96.))
-                    .h(px(20.))
+                    .test_support()
+                    // 読み上げ: 名前は「プレビューの音量」、値は効いている音量
+                    // （消音中は 0）。1 段はホイールと同じ 5%（ui-spec §4）。
+                    .role(Role::Slider)
+                    .aria_label("プレビューの音量")
+                    .aria_numeric_value(if muted { 0.0 } else { vol as f64 })
+                    .aria_min_numeric_value(0.0)
+                    .aria_max_numeric_value(100.0)
+                    .aria_numeric_value_step(5.0)
+                    .aria_orientation(Orientation::Horizontal)
+                    .on_a11y_action(gpui_kit::accesskit::Action::SetValue, {
+                        let ent = cx.entity();
+                        move |data, _, cx| {
+                            let v = data.and_then(|d| match d {
+                                gpui_kit::accesskit::ActionData::NumericValue(v) => Some(*v),
+                                gpui_kit::accesskit::ActionData::Value(v) => v.parse::<f64>().ok(),
+                                _ => None,
+                            });
+                            if let Some(v) = v {
+                                ent.update(cx, |this, cx| {
+                                    this.m.set_volume(v.clamp(0.0, 100.0), false);
+                                    this.after(cx);
+                                });
+                            }
+                        }
+                    })
+                    .on_a11y_action(gpui_kit::accesskit::Action::Increment, {
+                        let ent = cx.entity();
+                        move |_, _, cx| {
+                            ent.update(cx, |this, cx| {
+                                this.m.nudge_volume(5.0);
+                                this.after(cx);
+                            });
+                        }
+                    })
+                    .on_a11y_action(gpui_kit::accesskit::Action::Decrement, {
+                        let ent = cx.entity();
+                        move |_, _, cx| {
+                            ent.update(cx, |this, cx| {
+                                this.m.nudge_volume(-5.0);
+                                this.after(cx);
+                            });
+                        }
+                    })
+                    .w(px(if full { 96. } else { 64. }))
+                    .h(px(32.))
                     .cursor_pointer()
                     .on_mouse_down(
                         MouseButton::Left,
@@ -751,19 +855,12 @@ impl AppView {
                             this.after(cx);
                         }),
                     )
-                    .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
-                        let dy = f32::from(ev.delta.pixel_delta(px(16.)).y);
-                        if dy != 0.0 {
-                            this.m.nudge_volume(if dy > 0.0 { 5.0 } else { -5.0 });
-                            this.after(cx);
-                        }
-                    }))
                     .child(
                         canvas(
                             move |b, _, _| cell.set(b),
                             move |b, _, window, _| {
                                 let w = f32::from(b.size.width);
-                                let y = b.origin.y + px(8.);
+                                let y = b.origin.y + (b.size.height - px(4.)) / 2.0;
                                 let x = w * vol as f32 / 100.0;
                                 window.paint_quad(
                                     fill(
@@ -780,7 +877,10 @@ impl AppView {
                                     .corner_radii(theme::R2),
                                 );
                                 let knob = Bounds::new(
-                                    point(b.origin.x + px(x - 6.0), b.origin.y + px(4.)),
+                                    point(
+                                        b.origin.x + px(x - 6.0),
+                                        b.origin.y + (b.size.height - px(12.)) / 2.0,
+                                    ),
                                     size(px(12.), px(12.)),
                                 );
                                 window.paint_quad(
@@ -823,16 +923,50 @@ impl AppView {
             )
     }
 
-    pub(crate) fn render_review(
+    /// 帯の上で始めたドラッグをウィンドウ全体で追う（描画のたびに登録する）。
+    pub(super) fn track_drag(
+        window: &mut Window,
+        view: &Entity<Self>,
+        strip: &Rc<Cell<Bounds<Pixels>>>,
+    ) {
+        let (ent, cell) = (view.clone(), strip.clone());
+        window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
+            if phase != DispatchPhase::Bubble || ev.pressed_button != Some(MouseButton::Left) {
+                return;
+            }
+            ent.update(cx, |this, cx| {
+                if this.m.dragging() {
+                    let b = cell.get();
+                    this.m.pointer_move(
+                        f32::from(ev.position.x - b.origin.x),
+                        f32::from(b.size.width),
+                    );
+                    this.after(cx);
+                }
+            });
+        });
+        let ent = view.clone();
+        window.on_mouse_event(move |ev: &MouseUpEvent, phase, _, cx| {
+            if phase != DispatchPhase::Bubble || ev.button != MouseButton::Left {
+                return;
+            }
+            ent.update(cx, |this, cx| {
+                if this.m.dragging() {
+                    this.m.pointer_up();
+                    this.after(cx);
+                }
+            });
+        });
+    }
+
+    /// 映像。面いっぱいに 16:9 で収め、角を `radius` で丸める。
+    pub(crate) fn video_layer(
         &mut self,
+        radius: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let p = self.pal;
-        if self.m.rec().is_none() {
-            self.player.place(None);
-            return div().into_any_element();
-        }
         let scale = window.scale_factor();
         let cutouts = self.overlay_cutouts(scale);
         let entity = cx.entity();
@@ -841,9 +975,16 @@ impl AppView {
         let active = self.player.is_active();
         // 合成映像の角は、下に見えている ambient 背景と同じ色で覆う。
         // ここで get しても同じキーならキャッシュ済みを返すだけで、root の背景と共有される。
-        let real = self.player.frame().map(|f| (f.width, f.height, f.bgra));
-        let ambient = self.ambient.get(t, seed, real, &p, self.glass);
-        let video = canvas(
+        let real = self
+            .player
+            .frame()
+            .map(|f| (f.width, f.height, f.bgra, f.pts));
+        let ambient = if self.look.is_some() {
+            None
+        } else {
+            self.ambient.get(t, seed, real, &p, self.glass)
+        };
+        canvas(
             move |b, _, cx| {
                 // 16:9 で収める（`.video { aspect-ratio: 16/9; height: 100%; max-width: 100% }`）。
                 let (bw, bh) = (f32::from(b.size.width), f32::from(b.size.height));
@@ -868,7 +1009,7 @@ impl AppView {
                     }
                     this.player.place(Some(Placement {
                         rect: phys,
-                        radius: (16.0 * scale).round() as i32,
+                        radius: (radius * scale).round() as i32,
                         cutouts: cutouts.clone(),
                     }));
                 });
@@ -892,6 +1033,7 @@ impl AppView {
                             Arc::new(gpui_kit::RenderImage::new(vec![image::Frame::new(buf)]));
                         let retired = this.video_img.replace(img.clone());
                         this.video_img_pts = Some(f.pts);
+                        this.perf.borrow_mut().on_video_frame();
                         Some((img, retired))
                     });
                     if let Some((img, retired)) = prep {
@@ -899,31 +1041,62 @@ impl AppView {
                         if let Some(old) = retired {
                             let _ = window.drop_image(old);
                         }
-                        paint::paint_image(window, rect, 16.0, &img);
+                        paint::paint_image(window, rect, radius, &img);
                     } else {
-                        window.paint_quad(fill(rect, p.video_bg).corner_radii(theme::R16));
+                        window.paint_quad(fill(rect, p.video_bg).corner_radii(px(radius)));
                     }
                     // 再生中は vsync で描き直す（フレームの更新を拾い続ける）。
-                    if entity2.read(cx).player.alhazen_playing() {
+                    if entity2.update(cx, |this, _| this.player.alhazen_playing()) {
                         window.request_animation_frame();
                     }
                 } else if active {
-                    window.paint_quad(fill(rect, p.video_bg).corner_radii(theme::R16));
-                } else {
+                    window.paint_quad(fill(rect, p.video_bg).corner_radii(px(radius)));
+                } else if entity2.read(cx).player.is_demo() {
+                    // 合成の場面はデモ・試験専用。実録画で描くと、録画に無い場面が
+                    // 残す位置の手掛かりに見えてしまう。
                     paint::paint_frame(window, rect, t, seed);
                     if let Some(img) = &ambient {
-                        paint::paint_corner_masks_ambient(window, rect, 16.0, img);
+                        paint::paint_corner_masks_ambient(window, rect, radius, img);
                     } else {
-                        paint::paint_corner_masks(window, rect, 16.0, p.bg);
+                        paint::paint_corner_masks(window, rect, radius, p.bg);
                     }
+                } else {
+                    // 実録画なのに映像が無い（開けなかった・読み込み中）: 空のままにする。
+                    window.paint_quad(fill(rect, p.video_bg).corner_radii(px(radius)));
                 }
             },
         )
-        .size_full();
+        .size_full()
+    }
+
+    pub(crate) fn render_review(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let p = self.pal;
+        if self.m.rec().is_none() {
+            self.player.place(None);
+            // 開ける録画が無い理由を中央に出す（監査 ux#7）。
+            if let Some(msg) = self.m.empty_message() {
+                return div()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(div().text_size(theme::T13).text_color(p.label_3).child(msg))
+                    .into_any_element();
+            }
+            return div().into_any_element();
+        }
+        let video = self.video_layer(16.0, window, cx);
 
         let verdict = self.render_verdict(cx).into_any_element();
         let timeline = self.render_timeline(cx);
-        let actions = self.render_actions(cx);
+        // 操作行が使える幅 = 窓 − 左右の余白 24 − 一覧 288 − 間隔 12 − 面の内余白 40（監査 ux#16）。
+        let avail_w =
+            f32::from(window.viewport_size().width) - 24.0 - crate::ui::SIDEBAR_W - 12.0 - 40.0;
+        let actions = self.render_actions(actions_layout(avail_w), cx);
         v_flex()
             .size_full()
             .child(
@@ -967,8 +1140,7 @@ impl AppView {
         let w = f32::from(b.size.width);
         let ready = w > 0.0
             && self.m.rec().is_some_and(|r| {
-                self.ctl.assets.thumbs.contains_key(&r.path)
-                    && self.ctl.assets.waves.contains_key(&r.path)
+                self.ctl.strip(&r.path).is_some() && self.ctl.waveform(&r.path).is_some()
             });
         let Some(bench) = self.bench.as_mut() else {
             return;
@@ -982,18 +1154,10 @@ impl AppView {
         {
             let mut perf = self.perf.borrow_mut();
             if f == 0 {
-                perf.recording = true;
+                perf.start_recording();
             } else {
                 // 直前のフレームの計測を、そのフェーズへ振り分ける。
-                let work = std::mem::take(&mut perf.work_ms);
-                let iv = std::mem::take(&mut perf.interval_ms);
-                if f <= BENCH_PHASE {
-                    bench.drag_work.extend(work);
-                    bench.drag_interval.extend(iv);
-                } else {
-                    bench.hover_work.extend(work);
-                    bench.hover_interval.extend(iv);
-                }
+                perf.collect_frame(bench, f);
             }
         }
         let r = self.m.rec().and_then(|r| r.selected());
@@ -1036,6 +1200,7 @@ impl AppView {
             .chain(&bench.hover_interval)
             .copied()
             .collect();
+        let (first_video_ms, video_frames) = perf.video_stats();
         let report = serde_json::json!({
             "scale_factor": window.scale_factor(),
             "viewport": [f32::from(window.viewport_size().width), f32::from(window.viewport_size().height)],
@@ -1044,11 +1209,17 @@ impl AppView {
             "all": { "work_ms": super::perf::stats(&all_work), "interval_ms": super::perf::stats(&all_iv) },
             "main_ms_since_process": perf.main_ms_since_process,
             "first_paint_ms_since_process": perf.first_paint_ms_since_process,
-            // 最初の映像（mpv が最初の位置を報告した時刻）。プロセス生成からの ms。
-            "first_video_frame_ms_since_process": self.player.first_frame_at().map(|t| {
+            "player": if self.player.is_demo() { "demo" } else if self.player.use_alhazen() { "alhazen" } else { "mpv" },
+            "player_active": self.player.is_active(),
+            "selected_seconds": self.m.rec().and_then(|r| r.selected()).map(|r| [r.s, r.e]),
+            "manual": self.m.manual,
+            "reviewing": self.m.reviewing(),
+            "can_save": self.m.can_save(),
+            "alhazen_frames": video_frames,
+            "first_video_frame_ms_since_process": first_video_ms.or_else(|| self.player.first_frame_at().map(|t| {
                 super::perf::ms_since_process_start() - t.elapsed().as_secs_f64() * 1000.0
-            }),
-            "mpv_active": self.player.is_active(),
+            })),
+            "mpv_active": !self.player.use_alhazen() && self.player.is_active(),
             "video_host_moves": self.player.host_moves(),
         });
         let _ = std::fs::write(
@@ -1056,7 +1227,7 @@ impl AppView {
             serde_json::to_string_pretty(&report).unwrap_or_default(),
         );
         drop(perf);
-        self.perf.borrow_mut().recording = false;
+        self.perf.borrow_mut().stop_recording();
         if bench.exit_after {
             std::process::exit(0);
         }
@@ -1251,4 +1422,27 @@ fn paint_timeline(window: &mut Window, b: Bounds<Pixels>, d: &TlPaint, p: &theme
         )
         .corner_radii(px(6.)),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ActionsLayout, actions_layout};
+
+    // 監査 ux#16: 最小幅 960 では進捗と状態が操作行から独立する。
+    #[test]
+    fn minimum_window_width_separates_status_row() {
+        // 960 − 余白 24 − 一覧 288 − 間隔 12 − 面の内余白 40 = 596
+        let avail = 960.0 - 24.0 - crate::ui::SIDEBAR_W - 12.0 - 40.0;
+        assert!((avail - 596.0).abs() < 0.01);
+        assert_eq!(actions_layout(avail), ActionsLayout::Tiny);
+    }
+
+    #[test]
+    fn layout_tiers_widen_back_to_single_row() {
+        assert_eq!(actions_layout(599.9), ActionsLayout::Tiny);
+        assert_eq!(actions_layout(600.0), ActionsLayout::Narrow);
+        assert_eq!(actions_layout(819.9), ActionsLayout::Narrow);
+        assert_eq!(actions_layout(820.0), ActionsLayout::Full);
+        assert_eq!(actions_layout(1200.0), ActionsLayout::Full);
+    }
 }

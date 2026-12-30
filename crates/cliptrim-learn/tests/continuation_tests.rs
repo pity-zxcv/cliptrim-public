@@ -331,13 +331,35 @@ fn この録画を除外すると以降の学習に使われない() {
     assert!(after_include.source_sha256.contains(&excluded));
 }
 
+/// 試験用モデルを構造的に有効な BoostedTrees 種へ変える。
+/// 層 B-2 は 20 本未満では交差検証に出ないので、12 本のデータでは同分割の
+/// 評価が無く、採用判定は保存された成績へのフォールバックになる（監査 learn#6）。
+fn into_trees(mut model: TrainedModel) -> TrainedModel {
+    model.kind = TrainedModelKind::BoostedTrees;
+    // 層 B の有効性検査は mean/scale が column_count 以上を要求する。
+    let width = model.column_count.max(0) as usize;
+    model.mean = vec![0.0; width];
+    model.scale = vec![1.0; width];
+    model.nodes = vec![cliptrim_storage::model::TreeSplit {
+        feature: -1,
+        threshold: 0.0,
+        left: -1,
+        right: -1,
+        value: 0.0,
+    }];
+    model.tree_roots = vec![0];
+    model.tree_weights = vec![0.0];
+    model
+}
+
 #[test]
 fn 現行モデルより悪いチャレンジャーは採用されない() {
     let fixture = Fixture::new();
     fixture.seed_examples(12);
 
     // 現行モデルを「とても良い」ことにする（実データの 0.49 とは関係なく、判定だけを見る）。
-    let champion = model("model-champion", 0.99);
+    // BoostedTrees 種にして同分割評価を外し、フォールバック経路で据え置きを起こす。
+    let champion = into_trees(model("model-champion", 0.99));
     fixture.models.save(&champion).expect("save");
     fixture
         .models
@@ -361,7 +383,7 @@ fn 現行モデルより悪いチャレンジャーは採用されない() {
     assert_eq!(1, fixture.models.generations().len());
 
     // 現行が「学習できていない」状態なら、チャレンジャーを使う（鎖へ積む）。
-    let weak = model("model-weak", 0.0);
+    let weak = into_trees(model("model-weak", 0.0));
     fixture.models.save(&weak).expect("save");
     fixture.models.append_generation("model-weak").expect("gen");
     let retrained = LearningTrainer::new(
@@ -381,6 +403,29 @@ fn 現行モデルより悪いチャレンジャーは採用されない() {
     assert_eq!(3, fixture.models.generations().len());
     assert_eq!(adopted, *fixture.models.generations().last().unwrap());
     assert!(fixture.models.try_load(&adopted).is_some());
+}
+
+#[test]
+fn 除外と復帰で再学習が予約される() {
+    // 監査 learn#7: 除外時は影響を受ける世代を利用対象から外して再学習を予約する。
+    let fixture = Fixture::new();
+    fixture.seed_examples(12);
+    let service = fixture.service();
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    service.on_retrain_requested(Box::new(move || {
+        tx.send(()).unwrap();
+    }));
+    let target = hex_sha(3);
+    assert!(service.exclude_from_training(&target));
+    rx.recv_timeout(std::time::Duration::from_secs(3)).unwrap();
+    assert!(!service.exclude_from_training(&target));
+    assert!(
+        rx.recv_timeout(std::time::Duration::from_millis(50))
+            .is_err()
+    );
+    assert!(service.include_in_training(&target));
+    rx.recv_timeout(std::time::Duration::from_secs(3)).unwrap();
 }
 
 #[test]
@@ -638,7 +683,6 @@ fn 再学習要求は特徴量の保存後に届く() {
     export.run(&plan, &|_: &ExportProgress| {}).expect("export");
 
     // 通知がまだ来ないことを確認してから抽出を終わらせる（完了待ちは notify 側）。
-    std::thread::sleep(std::time::Duration::from_millis(50));
     assert!(!*notified.0.lock().unwrap(), "抽出中に再学習へ進まない");
     {
         let (lock, cvar) = &*release;
@@ -646,17 +690,14 @@ fn 再学習要求は特徴量の保存後に届く() {
         cvar.notify_all();
     }
     let (lock, cvar) = &*notified;
-    let mut seen = lock.lock().unwrap();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while !*seen {
-        let (next, timeout) = cvar
-            .wait_timeout(seen, deadline - std::time::Instant::now())
-            .unwrap();
-        seen = next;
-        if timeout.timed_out() {
-            panic!("再学習要求が来ない");
-        }
-    }
+    let (seen, _) = cvar
+        .wait_timeout_while(
+            lock.lock().unwrap(),
+            std::time::Duration::from_secs(5),
+            |flag| !*flag,
+        )
+        .unwrap();
+    assert!(*seen, "再学習要求が来ない");
 }
 
 fn minimal_index(source: &SourceIdentity) -> PacketIndex {
@@ -740,6 +781,8 @@ fn model(id: &str, recall: f64) -> TrainedModel {
         nodes: Vec::new(),
         tree_roots: Vec::new(),
         tree_weights: Vec::new(),
+        calibration_a: 1.0,
+        calibration_b: 0.0,
         decoder: DecoderParameters::default(),
         metrics,
         baseline_metrics: EvaluationMetrics::empty(),
@@ -841,6 +884,8 @@ fn commit(result: LearningOutcomeResult, shift: i32, manual_added: i32) -> Learn
         }),
         outcomes: vec![outcome],
         manual_added,
+        ranges: vec![LearningRange::new(144_000, 320_000)],
+        is_resave: false,
     }
 }
 

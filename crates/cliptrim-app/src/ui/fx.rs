@@ -6,6 +6,17 @@ use std::path::{Path, PathBuf};
 use crate::backend::ThumbnailImage;
 use crate::theme;
 
+/// 番号の付いた部品の id（`rec-3` など）。ホバーの記録に `&'static str` が要るので、
+/// 1 度だけ作って使い回す（録画の本数ぶんしか増えない）。
+pub fn id_at(kind: &'static str, i: usize) -> &'static str {
+    use std::sync::{Mutex, OnceLock};
+    type Ids = HashMap<(&'static str, usize), &'static str>;
+    static IDS: OnceLock<Mutex<Ids>> = OnceLock::new();
+    let mut ids = IDS.get_or_init(Mutex::default).lock().unwrap();
+    ids.entry((kind, i))
+        .or_insert_with(|| Box::leak(format!("{kind}-{i}").into_boxed_str()))
+}
+
 /// 部品ごとの「ホバーしている / 外れた」と、その時刻。
 #[derive(Default)]
 pub struct HoverFx {

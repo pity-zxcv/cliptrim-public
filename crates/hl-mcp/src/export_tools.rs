@@ -623,12 +623,33 @@ pub(crate) async fn start_render_export(
                 let job = job.clone();
                 let base_dir = base_dir.clone();
                 handles.push(tokio::spawn(async move {
+                    // タスク自体の異常終了（panic など）でも項目を failed に
+                    // 更新できるよう、外側にジョブと番号を残す（監査 hl#25）。
+                    let job_outer = job.clone();
+                    let index_outer = index;
                     let blocking = tokio::task::spawn_blocking(move || {
                         render_one_variant(job, index, variant, base_dir)
                     })
                     .await;
                     if let Err(join_error) = blocking {
                         tracing_error(&format!("render worker join failed: {join_error}"));
+                        update_item(&job_outer, index_outer, |item| {
+                            // すでに終了状態なら上書きしない（異常後に結果だけ
+                            // 届いた経路を残す）。
+                            if matches!(
+                                item.status.as_str(),
+                                "completed" | "failed" | "cancelled"
+                            ) {
+                                return;
+                            }
+                            item.status = "failed".into();
+                            item.stage = "failed".into();
+                            item.error = Some(export_error(
+                                &format!("render worker terminated abnormally: {join_error}"),
+                                "Retry the export; if the abnormal termination repeats, inspect the render worker panic details",
+                                true,
+                            ));
+                        });
                     }
                 }));
             }

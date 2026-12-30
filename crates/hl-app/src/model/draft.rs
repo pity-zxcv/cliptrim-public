@@ -4,7 +4,7 @@ impl EditorModel {
     /// 自動下書きの採用。EditList 全体を 1 回だけ履歴へ積んで差し替えるので、
     /// 採用後の Undo 1 回で採用前の編集へ戻る。
     pub fn adopt_auto_draft(&mut self, draft: EditList) -> Result<()> {
-        let report = validate_editlist(&draft);
+        let report = validate_editlist_for_editing(&draft);
         if !report.errors.is_empty() {
             let details = report
                 .errors

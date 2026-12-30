@@ -25,13 +25,12 @@ use super::trained_model::{
 impl TrainedModel {
     /// 保存 JSON（`model-*.json`）の文字列へ変換する。
     pub fn to_json_string(&self) -> serde_json::Result<String> {
-        serde_json::to_string_pretty(&ModelFileDto::from_model(self))
+        encode(self)
     }
 
     /// 保存 JSON から読む。スキーマ不一致・読めないときは None（fail-open）。
     pub fn from_json_str(text: &str) -> Option<Self> {
-        let file: ModelFileDto = serde_json::from_str(text).ok()?;
-        file.to_model()
+        decode(text)
     }
 }
 
@@ -131,6 +130,18 @@ struct ModelFileDto {
         deserialize_with = "deserialize_double_strings"
     )]
     tree_weights: Vec<f64>,
+    #[serde(
+        default = "default_calibration_a",
+        serialize_with = "serialize_double_string",
+        deserialize_with = "deserialize_double_string"
+    )]
+    calibration_a: f64,
+    #[serde(
+        default,
+        serialize_with = "serialize_double_string",
+        deserialize_with = "deserialize_double_string"
+    )]
+    calibration_b: f64,
     decoder: Option<DecoderParameters>,
     metrics: Option<MetricsFileDto>,
     baseline_metrics: Option<MetricsFileDto>,
@@ -157,6 +168,8 @@ impl Default for ModelFileDto {
             nodes: Vec::new(),
             tree_roots: Vec::new(),
             tree_weights: Vec::new(),
+            calibration_a: 1.0,
+            calibration_b: 0.0,
             decoder: None,
             metrics: None,
             baseline_metrics: None,
@@ -185,6 +198,8 @@ impl ModelFileDto {
             nodes: model.nodes.clone(),
             tree_roots: model.tree_roots.clone(),
             tree_weights: model.tree_weights.clone(),
+            calibration_a: model.calibration_a,
+            calibration_b: model.calibration_b,
             decoder: Some(model.decoder),
             metrics: Some(MetricsFileDto::from_metrics(&model.metrics)),
             baseline_metrics: Some(MetricsFileDto::from_metrics(&model.baseline_metrics)),
@@ -217,6 +232,8 @@ impl ModelFileDto {
             nodes: self.nodes.clone(),
             tree_roots: self.tree_roots.clone(),
             tree_weights: self.tree_weights.clone(),
+            calibration_a: self.calibration_a,
+            calibration_b: self.calibration_b,
             decoder: self.decoder.unwrap_or_default(),
             metrics: self
                 .metrics
@@ -279,4 +296,15 @@ impl MetricsFileDto {
             f2: self.f2,
         }
     }
+}
+fn default_calibration_a() -> f64 {
+    1.0
+}
+
+fn encode(model: &TrainedModel) -> serde_json::Result<String> {
+    serde_json::to_string_pretty(&ModelFileDto::from_model(model))
+}
+fn decode(text: &str) -> Option<TrainedModel> {
+    let file: ModelFileDto = serde_json::from_str(text).ok()?;
+    file.to_model()
 }

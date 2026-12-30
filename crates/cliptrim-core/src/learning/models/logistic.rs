@@ -88,13 +88,32 @@ impl LogisticModel {
 
     /// 1 行分の確率。
     pub fn probability(&self, row: &[f64]) -> f64 {
+        if self.weights.is_empty() {
+            return 0.5;
+        }
         let mut logit = self.weights[self.weights.len() - 1];
-        let dimension = self.column_count.min(row.len()).min(self.weights.len() - 1);
+        let dimension = self
+            .column_count
+            .min(row.len())
+            .min(self.weights.len() - 1)
+            .min(self.mean.len())
+            .min(self.scale.len());
         for i in 0..dimension {
-            logit += self.weights[i] * ((row[i] - self.mean[i]) / self.scale[i]);
+            let scale = self.scale[i];
+            if !(scale.is_finite() && scale > 0.0) {
+                continue;
+            }
+            let contribution = self.weights[i] * ((row[i] - self.mean[i]) / scale);
+            if contribution.is_finite() {
+                logit += contribution;
+            }
         }
 
-        sigmoid(logit)
+        if logit.is_finite() {
+            sigmoid(logit)
+        } else {
+            0.5
+        }
     }
 
     /// 学習する。学習例が `MINIMUM_EXAMPLES` 本未満、または片方のクラスしか無ければ None。
@@ -399,9 +418,8 @@ fn penalized_log_likelihood(
             logit += parameters[i] * values[i];
         }
 
-        // log σ(z) = −log(1 + e^{−z}) を安定に計算する。
-        let log_likelihood = -log1_plus_exp(-logit);
-        result += weight * (targets[row] * logit - log_likelihood);
+        // 対数尤度: y * log σ(z) + (1 - y) * log(1 - σ(z)) = y * z - log(1 + e^z)。
+        result += weight * (targets[row] * logit - log1_plus_exp(logit));
     }
 
     for i in 0..dimension {

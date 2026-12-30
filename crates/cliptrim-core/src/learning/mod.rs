@@ -52,7 +52,7 @@ pub use base_signals::{
 pub use datetime::DateTimeOffset;
 pub use decoder::{
     DecodedRange, DecoderParameters, confidence, decode, decode_ranges, decoder_parameter_grid,
-    minimum_segments, post_process,
+    minimum_segments, post_process, select_primary,
 };
 pub use evaluation::{
     EvaluationAccumulator, EvaluationMetrics, MATCH_IOU, RecordingComparison, compare,

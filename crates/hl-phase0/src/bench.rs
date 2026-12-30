@@ -12,7 +12,7 @@ use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 
 use crate::blend::{Blender, PreparedFrame};
 use crate::decoder::{DecodedFrame, Decoder};
-use crate::encoder::{Nv12Converter, Nv12Encoder};
+use crate::encoder::Nv12Encoder;
 use crate::gpu::Gpu;
 use crate::input::VideoInput;
 use crate::metrics::{GpuSampler, GpuStats, logical_cpus, process_time_100ns};
@@ -567,12 +567,7 @@ fn run_blend(
     }
     let mut blender = Blender::new(gpu, input.width, input.height)?;
     let mut encoder_state = if let Some((codec, w, h, path, artifact_dir, mode)) = encode {
-        let converter = Nv12Converter::new(
-            gpu,
-            &blender.float_texture,
-            (input.width, input.height),
-            (w, h),
-        )?;
+        let converter = blender.converter(gpu, (input.width, input.height), (w, h))?;
         let bitrate = if codec == "hevc" {
             24_000_000
         } else {

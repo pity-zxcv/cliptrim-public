@@ -186,6 +186,56 @@ fn strong_receipts_delete_source_only_after_identity_matches() {
     );
 }
 
+#[test]
+fn corrupt_source_fingerprint_never_bypasses_the_content_check() {
+    for bad in [String::new(), "short".to_owned(), "0".repeat(64)] {
+        let workspace = TestWorkspace::new();
+        let plan = create_synthetic_plan(&workspace, "fingerprint");
+        let mut receipt = strong_receipt(&plan, &plan.clips[0]);
+        receipt.source_sha256 = bad;
+        receipts(&workspace).save(&receipt).unwrap();
+        let outcome = create_service(&workspace).remove_source(
+            &cliptrim_pipeline::to_domain_plan(&plan),
+            &cliptrim_pipeline::to_domain_run(&result(&plan)),
+            true,
+            true,
+            None,
+        );
+        assert!(!outcome.removed);
+        assert!(Path::new(&plan.source.canonical_path).is_file());
+    }
+}
+
+#[test]
+fn unrelated_or_cancelled_successful_run_cannot_authorize_deletion() {
+    let workspace = TestWorkspace::new();
+    let plan = create_synthetic_plan(&workspace, "unrelated");
+    receipts(&workspace)
+        .save(&strong_receipt(&plan, &plan.clips[0]))
+        .unwrap();
+    let service = create_service(&workspace);
+    let run = cliptrim_pipeline::to_domain_run(&result(&plan));
+    let mut wrong_plan = run.clone();
+    wrong_plan.plan_id.push('x');
+    let mut wrong_range = run.clone();
+    wrong_range.clips[0].range_id = Default::default();
+    let mut wrong_path = run.clone();
+    wrong_path.clips[0].output_path.push('x');
+    let mut cancelled = run;
+    cancelled.cancelled = true;
+    for invalid in [wrong_plan, wrong_range, wrong_path, cancelled] {
+        let outcome = service.remove_source(
+            &cliptrim_pipeline::to_domain_plan(&plan),
+            &invalid,
+            true,
+            true,
+            None,
+        );
+        assert!(!outcome.removed);
+        assert!(Path::new(&plan.source.canonical_path).is_file());
+    }
+}
+
 /// 記録の出力内容が実体と食い違う（保存後に改変された）なら削除しない。
 /// receipt を読み直しても照合が弱まらないことの確認。
 #[test]

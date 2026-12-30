@@ -18,6 +18,7 @@ hl-editlist = { workspace = true }
 hl-render = { workspace = true }
 hl-analysis = { workspace = true }
 cliptrim-media = { workspace = true }
+cliptrim-storage = { workspace = true }
 gpui-kit = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

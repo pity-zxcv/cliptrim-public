@@ -23,3 +23,33 @@ pub use probe::NativeProbe;
 pub fn fail_closed(reason: impl Into<String>) -> crate::error::MediaError {
     crate::error::MediaError::input(format!("ネイティブ解析では扱えません（{}）", reason.into()))
 }
+
+impl crate::traits::MediaProbe for crate::native::probe::NativeProbe {
+    fn probe(&self, path: &str) -> crate::error::MediaResult<cliptrim_core::ProbeResult> {
+        Ok(self.probe_document(path)?.result)
+    }
+
+    fn probe_document(&self, path: &str) -> crate::error::MediaResult<crate::probe::ProbeOutcome> {
+        self.probe_document(path)
+    }
+}
+
+impl crate::traits::PacketIndexer for crate::native::indexer::NativePacketIndexer {
+    fn build(
+        &self,
+        path: &str,
+        progress: Option<&(dyn Fn(cliptrim_core::IndexProgress) + Sync)>,
+    ) -> crate::error::MediaResult<cliptrim_core::PacketIndex> {
+        self.build(path, progress)
+    }
+
+    fn build_detailed(
+        &self,
+        path: &str,
+        progress: Option<&(dyn Fn(cliptrim_core::IndexProgress) + Sync)>,
+    ) -> crate::error::MediaResult<crate::index::PacketIndexBuildResult> {
+        self.build_detailed(path, progress)
+    }
+}
+
+impl crate::traits::ValidatedPacketIndexer for crate::native::indexer::NativePacketIndexer {}

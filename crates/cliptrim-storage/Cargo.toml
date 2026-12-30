@@ -10,7 +10,6 @@ cliptrim-core = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
-anyhow = { workspace = true }
 uuid = { workspace = true }
 sha2 = "0.10"
 windows-sys = { version = "0.59", features = [
@@ -24,4 +23,5 @@ windows-sys = { version = "0.59", features = [
 ] }
 
 [dev-dependencies]
+cliptrim-test-support.workspace = true
 tempfile = "3"

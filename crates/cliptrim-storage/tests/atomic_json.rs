@@ -2,9 +2,7 @@
 
 mod common;
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use cliptrim_storage::atomic_json;
 use common::TempRoot;
@@ -107,12 +105,13 @@ fn concurrent_reads_and_writes_do_not_fail() {
     atomic_json::write(&path, &payload("0", 0)).unwrap();
 
     let errors: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-    let stop = Arc::new(AtomicBool::new(false));
+    let start = Arc::new(std::sync::Barrier::new(2));
 
     let reader = {
-        let (errors, stop, path) = (errors.clone(), stop.clone(), path.clone());
+        let (errors, start, path) = (errors.clone(), start.clone(), path.clone());
         std::thread::spawn(move || {
-            while !stop.load(Ordering::Relaxed) {
+            start.wait();
+            for _ in 0..1000 {
                 if let Err(e) = atomic_json::read::<Payload>(&path) {
                     errors.lock().unwrap().push(e.to_string());
                 }
@@ -120,20 +119,17 @@ fn concurrent_reads_and_writes_do_not_fail() {
         })
     };
     let writer = {
-        let (errors, stop, path) = (errors.clone(), stop.clone(), path.clone());
+        let (errors, start, path) = (errors.clone(), start.clone(), path.clone());
         std::thread::spawn(move || {
-            let mut counter = 0;
-            while !stop.load(Ordering::Relaxed) {
+            start.wait();
+            for counter in 0..1000 {
                 if let Err(e) = atomic_json::write(&path, &payload(&counter.to_string(), counter)) {
                     errors.lock().unwrap().push(e.to_string());
                 }
-                counter += 1;
             }
         })
     };
 
-    std::thread::sleep(Duration::from_secs(2));
-    stop.store(true, Ordering::Relaxed);
     reader.join().unwrap();
     writer.join().unwrap();
 

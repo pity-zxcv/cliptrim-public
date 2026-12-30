@@ -10,12 +10,14 @@ description = "ClipTrim media: MP4 読み取り・索引・適格性・mpv IPC�
 default = ["tools-cli"]
 tools-cli = []
 
+[dev-dependencies]
+cliptrim-test-support.workspace = true
+
 [dependencies]
 cliptrim-core = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
-anyhow = { workspace = true }
 shiguredo_mp4 = { workspace = true }
 sha2 = { workspace = true }
 symphonia = { workspace = true, default-features = false, features = ["aac", "isomp4"] }

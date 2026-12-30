@@ -172,7 +172,7 @@ fn 木ごとの根は別々のノードを指す() {
 
 #[test]
 fn 学習の候補としてもブースティング木が再現率を出す() {
-    let samples = synthetic::create(24, 777, 90.0, false);
+    let samples = synthetic::create_end_trimmed(24, 777, 90.0, false);
     let input = TrainingInput::from(
         samples.iter().map(|s| s.example.clone()).collect(),
         samples.iter().map(|s| s.signals.clone()).collect(),

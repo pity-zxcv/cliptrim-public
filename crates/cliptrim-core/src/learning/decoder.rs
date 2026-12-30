@@ -151,18 +151,13 @@ pub fn decode(
     }
 
     // 最良の終状態から戻る。
+    // keep_threshold は Viterbi 後のハードカットにすると遷移罰則や keep_weight による
+    // 滑らかな連結・取り過ぎ設定と衝突するため、post_process のラン平均確率フィルタで適用する。
     let mut best = if cost[1] < cost[0] { 1usize } else { 0usize };
     let mut decoded = vec![false; count];
     for segment in (0..count).rev() {
         decoded[segment] = best == 1;
         best = back[segment][best] as usize;
-    }
-
-    // しきい値未満は残さない（Viterbi の結果でも、確率が低いところは切る）。
-    for segment in 0..count {
-        if probabilities[segment] < parameters.keep_threshold {
-            decoded[segment] = false;
-        }
     }
 
     mask[..count].copy_from_slice(&decoded);
@@ -225,19 +220,7 @@ pub fn post_process(
         return runs;
     }
 
-    // 1. 最短長未満を捨てる（セグメント数へ換算。1 セグメントは必ず残す）。
-    if parameters.minimum_length_seconds > 0.0 {
-        let minimum_segments = minimum_segments(
-            grid,
-            parameters.minimum_length_seconds,
-            Some(tick_to_seconds),
-        );
-        if minimum_segments > 1 {
-            runs.retain(|run| (run.1 - run.0 + 1) >= minimum_segments);
-        }
-    }
-
-    // 2. 小さい隙間を結合する。
+    // 1. 小さい隙間を先に結合する（分断された実クリップが最短長フィルタで消えるのを防ぐ）。
     if parameters.merge_gap_seconds > 0.0 && runs.len() > 1 {
         let per_segment = seconds_per_segment(grid, tick_to_seconds);
         let mut merged: Vec<(usize, usize)> = vec![runs[0]];
@@ -256,7 +239,32 @@ pub fn post_process(
         runs = merged;
     }
 
-    // 3. 本数の上限（信頼度の高い順に残す。同点は開始が早い方＝決定的）。
+    // 2. 最短長未満を捨てる（セグメント数へ換算。1 セグメントは必ず残す）。
+    if parameters.minimum_length_seconds > 0.0 {
+        let minimum_segments = minimum_segments(
+            grid,
+            parameters.minimum_length_seconds,
+            Some(tick_to_seconds),
+        );
+        if minimum_segments > 1 {
+            runs.retain(|run| (run.1 - run.0 + 1) >= minimum_segments);
+        }
+    }
+
+    // 3. ラン全体の平均確率が keep_threshold 未満の偽陽性を落とす。
+    if parameters.keep_threshold > 0.0 && !probabilities.is_empty() {
+        runs.retain(|&(start, end)| {
+            let last = end.min(probabilities.len() - 1);
+            if last < start {
+                return false;
+            }
+            let sum: f64 = probabilities[start..=last].iter().sum();
+            let mean = sum / (last - start + 1) as f64;
+            mean >= parameters.keep_threshold
+        });
+    }
+
+    // 4. 本数の上限（信頼度の高い順に残す。同点は開始が早い方＝決定的）。
     if parameters.maximum_clip_count > 0 && runs.len() > parameters.maximum_clip_count as usize {
         let mut scored: Vec<((usize, usize), f64)> = runs
             .iter()
@@ -279,6 +287,19 @@ pub fn post_process(
     runs
 }
 
+/// 復号候補の中から画面に出す 1 件を選ぶ。信頼度が最大のもの、
+/// 同点は末尾寄り（終了が遅い方）。画面・交差検証・採用判定・CLI はすべて
+/// この選択結果にそろえる（監査 learn#1。全候補で評価すると、見せない候補が
+/// 当たっていても合格になるため、精度を過大評価してしまう）。
+pub fn select_primary(ranges: &[DecodedRange]) -> Option<DecodedRange> {
+    ranges.iter().copied().max_by(|a, b| {
+        a.confidence
+            .partial_cmp(&b.confidence)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.end_pts_exclusive.cmp(&b.end_pts_exclusive))
+    })
+}
+
 /// 範囲の信頼度 = 範囲内の平均確率 × 両端の確率の落差。
 pub fn confidence(probabilities: &[f64], start_segment: usize, end_segment: usize) -> f64 {
     if end_segment < start_segment {
@@ -299,13 +320,23 @@ pub fn confidence(probabilities: &[f64], start_segment: usize, end_segment: usiz
     }
     let mean = sum / (last - start_segment + 1) as f64;
 
-    // 両端の落差: 開始の手前と、範囲内の平均との差（境界がはっきりしているほど高い）。
-    let before = if start_segment > 0 {
-        probabilities[start_segment - 1]
+    // 両端の落差: 開始の手前・終了の直後と、範囲内の平均との差（境界がはっきりしているほど高い）。
+    // 録画端に接する側は外側の確率が無いため、存在する側だけで平均を取る（先頭バイアスを避ける）。
+    let mut drop_sum = 0.0;
+    let mut drop_count = 0usize;
+    if start_segment > 0 {
+        drop_sum += (mean - probabilities[start_segment - 1]).max(0.0);
+        drop_count += 1;
+    }
+    if last + 1 < probabilities.len() {
+        drop_sum += (mean - probabilities[last + 1]).max(0.0);
+        drop_count += 1;
+    }
+    let drop = if drop_count > 0 {
+        drop_sum / drop_count as f64
     } else {
         0.0
     };
-    let drop = (mean - before).max(0.0);
 
     (mean * (0.5 + drop)).clamp(0.0, 1.0)
 }
@@ -351,10 +382,9 @@ fn seconds_per_segment(grid: &SegmentGrid, seconds_per_tick: f64) -> f64 {
     robust_scale::median(&lengths) * seconds_per_tick
 }
 
-/// 秒/tick が分からないときの既定（1 tick = 1 秒として扱う → 長さは tick のまま）。
+/// 秒/tick が分からないときの既定（1 tick = 1 秒として扱う）。
 fn default_seconds_per_tick(grid: &SegmentGrid) -> f64 {
-    let span = grid.span_ticks();
-    if span > 0 { 1.0 / span as f64 } else { 0.0 }
+    if grid.span_ticks() > 0 { 1.0 } else { 0.0 }
 }
 
 /// 特徴量から秒/tick を求める（録画全体の tick と秒から）。

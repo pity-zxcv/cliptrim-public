@@ -13,4 +13,5 @@ sha2 = "0.10"
 uuid = { workspace = true }
 
 [dev-dependencies]
+cliptrim-test-support.workspace = true
 tempfile = "3"

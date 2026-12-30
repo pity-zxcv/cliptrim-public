@@ -24,19 +24,14 @@
 
 pub mod analysis;
 pub mod cache;
-pub mod cancel;
-pub mod datetime;
-pub mod error;
 pub mod export;
 pub mod imaging;
 pub mod index;
+mod inspection;
 pub mod library;
 pub mod native;
 pub mod probe;
-pub mod process;
-pub mod tools;
 pub mod traits;
-pub mod win32;
 
 #[cfg(feature = "tools-cli")]
 pub mod playback;
@@ -47,3 +42,7 @@ pub use cancel::CancelToken;
 pub use error::{MediaError, MediaResult};
 pub use tools::{MediaTool, MediaToolKind, MediaToolLocator, MediaToolSource};
 pub use traits::{MediaProbe, PacketIndexer, RecordingFolder, ValidatedPacketIndexer};
+
+pub mod error;
+mod runtime;
+pub use runtime::{cancel, datetime, process, tools, win32};

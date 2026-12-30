@@ -1,9 +1,9 @@
 //! 入力 probe（C# `ClipTrim.Media.Probe`）。
 
-pub mod document;
-pub mod eligibility;
+pub use crate::inspection::document;
+pub use crate::inspection::eligibility;
 pub mod ffprobe;
-pub mod fingerprint;
+pub use crate::runtime::fingerprint;
 
 pub use document::{
     FfprobeDocument, FfprobeFormatInfo, FfprobeStreamInfo, parse_rational, parse_time_base,
@@ -11,26 +11,26 @@ pub use document::{
 };
 pub use ffprobe::FfprobeProbe;
 
+pub use crate::inspection::{ProbeOutcome, new_probe_outcome};
 use cliptrim_core::ProbeResult;
 
-/// ffprobe の生データと、アプリが使う `ProbeResult` の組（C# `ProbeOutcome`）。
-/// `raw_json` は ffprobe が返した JSON 文書そのもの（ディスクキャッシュ用）。
-/// ネイティブ経路など手元で組み立てた文書では空。
-#[derive(Debug, Clone)]
-pub struct ProbeOutcome {
-    pub result: ProbeResult,
-    pub document: FfprobeDocument,
-    pub raw_json: String,
+use crate::error::MediaResult;
+
+/// 入力の基本解析（C# `IMediaProbe`）。
+pub trait MediaProbe {
+    /// 解析結果を返す。
+    fn probe(&self, path: &str) -> MediaResult<ProbeResult>;
+
+    /// 生の文書（ffprobe 相当の構造）も返す。索引構築・適格性の詳細に使う。
+    fn probe_document(&self, path: &str) -> MediaResult<ProbeOutcome>;
 }
 
-pub fn new_probe_outcome(
-    result: ProbeResult,
-    document: FfprobeDocument,
-    raw_json: String,
-) -> ProbeOutcome {
-    ProbeOutcome {
-        result,
-        document,
-        raw_json,
+impl MediaProbe for FfprobeProbe {
+    fn probe(&self, path: &str) -> MediaResult<ProbeResult> {
+        Ok(self.probe_document(path)?.result)
+    }
+
+    fn probe_document(&self, path: &str) -> MediaResult<ProbeOutcome> {
+        self.probe_document(path)
     }
 }

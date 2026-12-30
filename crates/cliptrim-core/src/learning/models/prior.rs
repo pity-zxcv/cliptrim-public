@@ -79,6 +79,17 @@ pub struct PositionPrior {
 }
 
 impl PositionPrior {
+    pub(crate) fn decoder_limits(&self) -> (f64, i32) {
+        self.shape.decoder_limits()
+    }
+    pub(crate) fn length_guard(&self) -> f64 {
+        self.shape.minimum_length_noise_guard_seconds()
+    }
+    pub(crate) fn clip_limit(&self) -> i32 {
+        let count = self.shape.maximum_clip_count();
+        if count > 0 { count + 1 } else { 0 }
+    }
+
     /// 層 A を作った学習例の数。
     pub fn example_count(&self) -> usize {
         self.example_count
@@ -141,6 +152,9 @@ impl PositionPrior {
 
         for index in 0..length {
             let example = &examples[index];
+            if !example.is_trainable() {
+                continue;
+            }
             let signals1 = &signals[index];
             let grid = &signals1.grid;
             if grid.is_empty() {
@@ -185,10 +199,6 @@ impl PositionPrior {
                     ((grid.start_pts(segment) - grid_start) as f64) * seconds_per_tick;
                 from_end_keep[band_of(duration_seconds - start_seconds)] += 1;
                 from_start_keep[band_of(start_seconds)] += 1;
-            }
-
-            if !example.is_trainable() {
-                continue;
             }
 
             // 理由文用: クリップの端の分布。

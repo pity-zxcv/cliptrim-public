@@ -102,12 +102,25 @@ struct CommandLine {
 }
 
 impl CommandLine {
+    fn argument(&self, index: usize) -> Option<&str> {
+        self.positionals.get(index).map(String::as_str)
+    }
+    fn has_single_argument(&self) -> bool {
+        self.positionals.len() == 1
+    }
+
     const VALUE_OPTIONS: &'static [&'static str] = &[
         "source", "out", "range", "name", "verify", "plan", "plan-out", "data-dir", "level",
         "since", "until", "model", "period",
     ];
-    const FLAG_OPTIONS: &'static [&'static str] =
-        &["no-sha256", "sha256", "include-priming", "help", "force"];
+    const FLAG_OPTIONS: &'static [&'static str] = &[
+        "no-sha256",
+        "sha256",
+        "include-priming",
+        "help",
+        "force",
+        "nested",
+    ];
 
     fn parse(arguments: &[String]) -> Result<Self, String> {
         let mut positionals = Vec::new();
@@ -326,11 +339,11 @@ fn eligibility_json(eligibility: &cliptrim_core::EligibilityResult) -> Value {
 // ============================== probe ==============================
 
 fn probe_command(line: &CommandLine) -> Result<u8, String> {
-    if line.positionals.len() != 1 {
+    if !line.has_single_argument() {
         return Err("probe には元動画のパスが1つ必要です。".to_string());
     }
 
-    let source_path = resolve_input_path(&line.positionals[0])?;
+    let source_path = resolve_input_path(line.argument(0).expect("checked argument count"))?;
     let locator = MediaToolLocator::create_default();
     let ffmpeg = locator
         .resolve(MediaToolKind::Ffmpeg, cliptrim_media::CancelToken::none())
@@ -420,11 +433,11 @@ fn resolve_input_path(path: &str) -> Result<String, String> {
 // ============================== index ==============================
 
 fn index_command(line: &CommandLine) -> Result<u8, String> {
-    if line.positionals.len() != 1 {
+    if !line.has_single_argument() {
         return Err("index には元動画のパスが1つ必要です。".to_string());
     }
 
-    let source_path = resolve_input_path(&line.positionals[0])?;
+    let source_path = resolve_input_path(line.argument(0).expect("checked argument count"))?;
     eprintln!("パケット索引を構築しています...");
     let result = tooling::build_index_detailed(&source_path)?;
     let index = &result.index;

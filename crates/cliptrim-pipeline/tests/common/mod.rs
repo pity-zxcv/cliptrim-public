@@ -8,7 +8,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use uuid::Uuid;
 
@@ -722,17 +722,16 @@ pub fn remove_source_with_retry(
     run: &domain::ExportRunResult,
     receipts: &[domain::OutputReceipt],
 ) -> cliptrim_core::SourceRemovalResult {
-    let deadline = Instant::now();
+    let mut attempts = cliptrim_test_support::attempts(Duration::from_secs(30));
     loop {
         let result = removal.remove_source(plan, run, receipts);
         let transient = matches!(
             result.error_code.as_deref(),
             Some("in-use") | Some("output-in-use")
         );
-        if result.removed || !transient || deadline.elapsed() > Duration::from_secs(30) {
+        if result.removed || !transient || attempts.next().is_none() {
             return result;
         }
-        std::thread::sleep(Duration::from_millis(200));
     }
 }
 

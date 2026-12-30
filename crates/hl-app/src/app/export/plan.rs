@@ -15,6 +15,9 @@ pub(in crate::app) struct ExportJobPlan {
     pub label: String,
     pub output: PathBuf,
     pub edit: EditList,
+    /// 相対パスの解決基準。計画時点で固定し、再試行が別プロジェクトの
+    /// フォルダーから解決しないようにする（監査 hl#6）。
+    pub base_dir: PathBuf,
 }
 
 fn wide_edit(edit: &EditList) -> EditList {
@@ -70,33 +73,39 @@ pub(in crate::app) fn plan_export_jobs(
     edit: &EditList,
     requested_output: &Path,
     choice: ExportFormatChoice,
+    base_dir: &Path,
 ) -> Vec<ExportJobPlan> {
     match choice {
         ExportFormatChoice::Current => vec![ExportJobPlan {
             label: "現在の設定".into(),
             output: requested_output.to_path_buf(),
             edit: edit.clone(),
+            base_dir: base_dir.to_path_buf(),
         }],
         ExportFormatChoice::Wide16x9 => vec![ExportJobPlan {
             label: "16:9".into(),
             output: requested_output.to_path_buf(),
             edit: wide_edit(edit),
+            base_dir: base_dir.to_path_buf(),
         }],
         ExportFormatChoice::Vertical9x16 => vec![ExportJobPlan {
             label: "9:16".into(),
             output: requested_output.to_path_buf(),
             edit: vertical_edit(edit),
+            base_dir: base_dir.to_path_buf(),
         }],
         ExportFormatChoice::Both => vec![
             ExportJobPlan {
                 label: "16:9".into(),
                 output: suffixed_output(requested_output, "16x9"),
                 edit: wide_edit(edit),
+                base_dir: base_dir.to_path_buf(),
             },
             ExportJobPlan {
                 label: "9:16".into(),
                 output: suffixed_output(requested_output, "9x16"),
                 edit: vertical_edit(edit),
+                base_dir: base_dir.to_path_buf(),
             },
         ],
     }
@@ -147,8 +156,11 @@ mod tests {
             &source,
             Path::new("out/highlight.mp4"),
             ExportFormatChoice::Both,
+            Path::new("."),
         );
         assert_eq!(jobs.len(), 2);
+        // 監査 hl#6: 基準ディレクトリは計画時点で各ジョブに固定される。
+        assert!(jobs.iter().all(|job| job.base_dir == Path::new(".")));
         assert_eq!(jobs[0].output, Path::new("out/highlight-16x9.mp4"));
         assert_eq!(jobs[1].output, Path::new("out/highlight-9x16.mp4"));
         assert_eq!(jobs[0].edit.project.output.width, 2560);
@@ -178,7 +190,12 @@ mod tests {
     #[test]
     fn vertical_roundtrip_returns_to_matching_horizontal_size() {
         let source = edit(1080, 1920);
-        let jobs = plan_export_jobs(&source, Path::new("out.mp4"), ExportFormatChoice::Wide16x9);
+        let jobs = plan_export_jobs(
+            &source,
+            Path::new("out.mp4"),
+            ExportFormatChoice::Wide16x9,
+            Path::new("."),
+        );
         assert_eq!(jobs[0].edit.project.output.width, 1920);
         assert_eq!(jobs[0].edit.project.output.height, 1080);
     }

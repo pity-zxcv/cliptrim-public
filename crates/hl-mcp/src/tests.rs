@@ -58,7 +58,7 @@ fn proxy_segment_preserves_speed_curve_frame_by_frame_for_every_ease() {
         let edit = edit_with_speed_curve(ease);
         let start = 0.5;
         let end = 1.5;
-        let segment = segment_editlist(&edit, start, end).expect("segment");
+        let (segment, _) = segment_editlist(&edit, start, end).expect("segment");
         let original = &edit.tracks[0].clips[0];
         let cut = &segment.tracks[0].clips[0];
         assert!(cut.time_map.output_offset.seconds() > 0.0, "{ease:?}");
@@ -115,19 +115,15 @@ fn proxy_segment_clamps_frame_rounded_style_consumption_to_source_end() {
     .expect("apply style");
 
     let output_end = shared_timeline_duration(&edit);
-    let output_fps = edit.project.output.fps.fps();
-    let rounded_end_frame = (output_end * output_fps).ceil() as usize;
-    let rounded_end = rounded_end_frame as f64 / output_fps;
-    assert!(rounded_end > output_end + 0.0005);
+    // タイムライン長はフレーム格子に揃っている（監査 hl#16）。丸めで
+    // 伸びた分の消費がソース端を超えることを直接確かめる。
     assert!(
-        edit.tracks[0].clips[0]
-            .time_map
-            .map_output_time(rounded_end)
-            > 2.0,
-        "test must reproduce frame-grid consumption past the 2s source"
+        edit.tracks[0].clips[0].time_map.map_output_time(output_end) > 2.0,
+        "test must reproduce frame-grid consumption past the 2s source: {}",
+        edit.tracks[0].clips[0].time_map.map_output_time(output_end)
     );
 
-    let segment = segment_editlist(&edit, 0.0, output_end).expect("segment");
+    let (segment, _) = segment_editlist(&edit, 0.0, output_end).expect("segment");
     let range = segment.tracks[0].clips[0].source_range;
     assert!(
         range.end_seconds() <= 2.0 + 1e-9,
@@ -226,7 +222,7 @@ fn proxy_segment_retargets_and_trims_transition_overlap() {
             rational_time(0.5),
         ));
 
-    let segment = segment_editlist(&edit, 5.75, 6.25).expect("segment");
+    let (segment, _) = segment_editlist(&edit, 5.75, 6.25).expect("segment");
     assert_eq!(segment.tracks[0].clips.len(), 2);
     assert_eq!(segment.transitions.len(), 1);
     let transition = &segment.transitions[0];
@@ -366,4 +362,160 @@ fn beat_event_alignment_uses_timemap_output_time_with_speed_changes() {
     assert!(audio_rows[0]["nearestEventDeltaMs"].as_f64().unwrap() < 1.0);
     assert!((audio_rows[0]["nearestBeatDeltaMs"].as_f64().unwrap() - 20.0).abs() < 0.1);
     let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn proxy_segment_keeps_music_in_original_output_times() {
+    // 監査 hl#21: 音声床は元の出力時間軸のまま保持し、フェードの経過と
+    // ダッキング区間がプロキシで正しく再現されるようにする。
+    let mut edit = edit_with_speed_curve(hl_editlist::Ease::Linear);
+    // 速度カーブでタイムラインが縮まないよう等速にして、区間が確実に交差するようにする。
+    for clip in &mut edit.tracks[0].clips {
+        clip.time_map = hl_editlist::TimeMap::constant(1.0);
+    }
+    let timeline_end = shared_timeline_duration(&edit);
+    assert!(timeline_end > 4.5, "timeline {timeline_end}");
+    edit.audio_tracks.push(hl_editlist::AudioTrack {
+        id: "bgm".into(),
+        path: "bgm.wav".into(),
+        start: rational_time(1.0),
+        source_start: rational_time(0.5),
+        duration: None,
+        volume: 1.0,
+        fade_in: rational_time(2.0),
+        fade_out: rational_time(1.0),
+        ducking: vec![hl_editlist::DuckingRegion {
+            start: rational_time(2.0),
+            duration: rational_time(1.0),
+            gain: 0.3,
+        }],
+    });
+    edit.audio_tracks.push(hl_editlist::AudioTrack {
+        id: "outside".into(),
+        path: "outside.wav".into(),
+        start: rational_time(20.0),
+        source_start: rational_time(0.0),
+        duration: Some(rational_time(1.0)),
+        volume: 1.0,
+        fade_in: rational_time(0.0),
+        fade_out: rational_time(0.0),
+        ducking: Vec::new(),
+    });
+
+    let (segment, segment_start) = segment_editlist(&edit, 3.0, 4.0).expect("segment");
+    assert!(segment_start > 2.9 && segment_start <= 3.0);
+    assert_eq!(segment.audio_tracks.len(), 1, "区間外のトラックは落ちる");
+    let track = &segment.audio_tracks[0];
+    assert_eq!(track.id, "bgm");
+    // 時刻はずらさない — start/sourceStart/ducking は元のまま。
+    assert!((track.start.seconds() - 1.0).abs() < 1e-9);
+    assert!((track.source_start.seconds() - 0.5).abs() < 1e-9);
+    assert!((track.ducking[0].start.seconds() - 2.0).abs() < 1e-9);
+    // duration 省略は元のタイムライン終端で確定させる。
+    let duration = track.duration.expect("materialized").seconds();
+    assert!(
+        (duration - (timeline_end - 1.0)).abs() < 1e-6,
+        "duration {duration} != timeline_end {timeline_end} - 1.0"
+    );
+    assert!(
+        validate_editlist(&segment).errors.is_empty(),
+        "segment validation failed: {:?}",
+        validate_editlist(&segment).errors
+    );
+}
+
+#[test]
+fn proxy_segment_transition_progress_reproduces_original_weights() {
+    // 監査 hl#21: 区間の端で切り詰められたクロスフェードは、補正後の重みが
+    // 元のタイムラインの同時刻と一致しなければならない。
+    let mut edit = edit_with_speed_curve(hl_editlist::Ease::Linear);
+    for clip in &mut edit.tracks[0].clips {
+        clip.time_map = hl_editlist::TimeMap::constant(1.0);
+    }
+    let mut second = edit.tracks[0].clips[0].clone();
+    second.id = "c2".into();
+    edit.tracks[0].clips.push(second);
+    edit.transitions
+        .push(hl_editlist::TransitionEdge::crossfade(
+            "c1",
+            rational_time(1.0),
+        ));
+
+    let fps = 60.0;
+    let original_layout = hl_editlist::timeline_frame_layout(&edit);
+    // クリップは 6 秒ずつ、重なり 1 秒。若い側は 5.0 秒（300 フレーム）から。
+    let younger_orig = original_layout.clip_starts[1] as f64;
+    let overlap_orig = original_layout.overlap_frames[0] as f64;
+    assert_eq!(younger_orig, 5.0 * fps);
+    assert_eq!(overlap_orig, fps);
+
+    // 重なりの途中（5.5 秒）から始まる区間 — 従来は 0% から合成し直していた。
+    let (segment, segment_start_seconds) = segment_editlist(&edit, 5.5, 8.0).expect("segment");
+    assert_eq!(segment.transitions.len(), 1);
+    let transition = &segment.transitions[0];
+    let progress = transition
+        .segment_progress
+        .expect("区間の端で切れた遷移には補正が必要");
+    assert!(
+        progress.original_duration_seconds - 1.0 < 1e-9,
+        "元の長さを保持する"
+    );
+
+    let segment_layout = hl_editlist::timeline_frame_layout(&segment);
+    let seg_start_frame = (segment_start_seconds * fps).round() as usize;
+    let ys = segment_layout.clip_starts[1] as f64;
+    let os = segment_layout.overlap_frames[0].max(1) as f64;
+    let mut compared = 0usize;
+    for frame in 0..segment_layout.total_frames {
+        // 両方のクリップが active なのは区間内の重なり部分だけ。
+        let younger_start = segment_layout.clip_starts[1];
+        let older_end = segment_layout.clip_starts[0] + segment_layout.clip_frames[0];
+        if frame < younger_start || frame >= older_end {
+            continue;
+        }
+        let base = ((frame as f64 + 0.5) - ys) / os;
+        let corrected = transition.corrected_weight(base).clamp(0.0, 1.0);
+        let global_frame = frame + seg_start_frame;
+        let expected = (((global_frame as f64) + 0.5) - younger_orig) / overlap_orig;
+        assert!(
+            (corrected - expected).abs() < 1e-6,
+            "frame {frame}: corrected {corrected} != original {expected}"
+        );
+        compared += 1;
+    }
+    assert!(compared > 0, "重なりのフレームで比較する");
+    assert!(
+        validate_editlist(&segment).errors.is_empty(),
+        "segment validation failed: {:?}",
+        validate_editlist(&segment).errors
+    );
+    // JSON に書き出して読み戻しても補正が残る（生成物の再レンダリング経路）。
+    let json = serde_json::to_string(&segment).expect("serialize");
+    let reparsed: EditList = serde_json::from_str(&json).expect("parse");
+    assert_eq!(reparsed.transitions[0].segment_progress, Some(progress));
+}
+
+#[test]
+fn proxy_segment_uncut_transition_needs_no_correction() {
+    // 重なりが区間に完全に含まれるときは従来どおりで正しいので補正は付かない。
+    let mut edit = edit_with_speed_curve(hl_editlist::Ease::Linear);
+    for clip in &mut edit.tracks[0].clips {
+        clip.time_map = hl_editlist::TimeMap::constant(1.0);
+    }
+    let mut second = edit.tracks[0].clips[0].clone();
+    second.id = "c2".into();
+    edit.tracks[0].clips.push(second);
+    edit.transitions
+        .push(hl_editlist::TransitionEdge::crossfade(
+            "c1",
+            rational_time(1.0),
+        ));
+    // 重なり [5.0, 6.0) を完全に含む区間。
+    let (segment, _) = segment_editlist(&edit, 3.0, 9.0).expect("segment");
+    assert_eq!(segment.transitions.len(), 1);
+    assert!(
+        segment.transitions[0].segment_progress.is_none(),
+        "切れていない遷移に補正は要らない: {:?}",
+        segment.transitions[0].segment_progress
+    );
 }

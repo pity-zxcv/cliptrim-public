@@ -1192,7 +1192,12 @@ async fn draft_edit_requires_preview_token_then_adopts_atomically() -> Result<()
             }),
         )
         .await?;
-    assert_tool_error_shape(&no_audio_track, "missing_audio_track");
+    // 一致するトラックがないときは代替せず audio_track_not_found と候補 id を返す（監査 hl#22）。
+    assert_tool_error_shape(&no_audio_track, "audio_track_not_found");
+    assert!(
+        no_audio_track["structuredContent"]["candidateAudioTrackIds"].is_array(),
+        "missing candidate ids: {no_audio_track}"
+    );
 
     let draft = mcp
         .call_tool(

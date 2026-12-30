@@ -16,7 +16,26 @@ use crate::learning::features;
 use super::SegmentScorer;
 use super::logistic::sigmoid;
 use super::matrix::SegmentMatrix;
-use crate::learning::trained_model::TreeSplit;
+use serde::{Deserialize, Serialize};
+/// 木 1 本のうちのノード。葉は `feature` が -1。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct TreeSplit {
+    /// 分割に使う列。葉なら -1。
+    #[serde(rename = "Feature", default)]
+    pub feature: i32,
+    /// しきい値（標準化後の値）。
+    #[serde(rename = "Threshold", default)]
+    pub threshold: f64,
+    /// しきい値以下の子。
+    #[serde(rename = "Left", default)]
+    pub left: i32,
+    /// しきい値より大きい子。
+    #[serde(rename = "Right", default)]
+    pub right: i32,
+    /// 葉の出力。
+    #[serde(rename = "Value", default)]
+    pub value: f64,
+}
 
 /// 学習に必要な学習例（録画）の下限。
 pub const MINIMUM_EXAMPLES: usize = 20;
@@ -38,6 +57,12 @@ pub const EARLY_STOPPING_ROUNDS: usize = 15;
 
 /// これ未満の相対改善は「改善なし」とみなす（ノイズで木を増やさない）。
 pub const MINIMUM_RELATIVE_IMPROVEMENT: f64 = 1e-4;
+
+/// 葉の L2 正則化（ニュートンステップの分母に加える）。
+const LEAF_L2_REGULARIZATION: f64 = 1.0;
+
+/// 葉の出力（ロジット増分）の絶対値上限。
+const MAXIMUM_LEAF_VALUE: f64 = 5.0;
 
 /// ヒストグラムのビン数。
 pub const BINS: usize = 32;
@@ -163,28 +188,53 @@ impl BoostedTrees {
     /// 1 行分の確率。
     pub fn probability(&self, row: &[f64]) -> f64 {
         let mut logit = self.initial_logit;
-        let dimension = self.column_count.min(row.len());
+        let dimension = self
+            .column_count
+            .min(row.len())
+            .min(self.mean.len())
+            .min(self.scale.len());
+        let max_steps = self.tree_feature.len();
         for (tree, &root) in self.root_per_tree.iter().enumerate() {
+            if root < 0 || (root as usize) >= self.tree_feature.len() {
+                continue;
+            }
             let mut node = root as usize;
-            while self.tree_feature[node] >= 0 {
+            let mut steps = 0usize;
+            while self.tree_feature[node] >= 0 && steps < max_steps {
+                steps += 1;
                 let feature = self.tree_feature[node] as usize;
-                if feature >= dimension {
-                    node = self.right_child[node] as usize;
-                    continue;
-                }
-
-                let value = (row[feature] - self.mean[feature]) / self.scale[feature];
-                node = if value <= self.tree_threshold[node] {
-                    self.left_child[node] as usize
+                let next = if feature >= dimension {
+                    self.right_child[node]
                 } else {
-                    self.right_child[node] as usize
+                    let scale = self.scale[feature];
+                    let value = if scale.is_finite() && scale > 0.0 {
+                        (row[feature] - self.mean[feature]) / scale
+                    } else {
+                        0.0
+                    };
+                    if value <= self.tree_threshold[node] {
+                        self.left_child[node]
+                    } else {
+                        self.right_child[node]
+                    }
                 };
+                if next < 0 || (next as usize) >= self.tree_feature.len() {
+                    break;
+                }
+                node = next as usize;
             }
 
-            logit += self.tree_weights[tree] * self.leaf_value[node];
+            let contribution = self.tree_weights[tree] * self.leaf_value[node];
+            if contribution.is_finite() {
+                logit += contribution;
+            }
         }
 
-        sigmoid(logit)
+        if logit.is_finite() {
+            sigmoid(logit)
+        } else {
+            0.5
+        }
     }
 
     /// 保存された値から復元する（`TrainedModel` の読み込みに使う）。
@@ -192,6 +242,7 @@ impl BoostedTrees {
     /// - `nodes`: 平坦に並べたノード。
     /// - `roots`: 木ごとの根。
     /// - `tree_weights`: 木ごとの重み。
+    #[allow(clippy::too_many_arguments)]
     pub fn from_parts(
         feature_schema_version: i32,
         column_count: usize,
@@ -206,6 +257,12 @@ impl BoostedTrees {
         if roots.is_empty() || roots.len() != tree_weights.len() || nodes.is_empty() {
             return None;
         }
+        if !initial_logit.is_finite() || !learning_rate.is_finite() {
+            return None;
+        }
+        if tree_weights.iter().any(|w| !w.is_finite()) {
+            return None;
+        }
         if roots
             .iter()
             .any(|&root| root < 0 || root as usize >= nodes.len())
@@ -215,6 +272,13 @@ impl BoostedTrees {
         if mean.len() < column_count || scale.len() < column_count {
             return None;
         }
+        if mean[..column_count].iter().any(|v| !v.is_finite())
+            || scale[..column_count]
+                .iter()
+                .any(|v| !v.is_finite() || *v <= 0.0)
+        {
+            return None;
+        }
 
         let mut feature = Vec::with_capacity(nodes.len());
         let mut threshold = Vec::with_capacity(nodes.len());
@@ -222,10 +286,14 @@ impl BoostedTrees {
         let mut right = Vec::with_capacity(nodes.len());
         let mut value = Vec::with_capacity(nodes.len());
         for node in nodes {
+            if !node.threshold.is_finite() || !node.value.is_finite() {
+                return None;
+            }
             // 葉（feature < 0）の子は -1 なので検査しない。以前は葉も弾いていて、
             // 保存したブースティング木を読み戻すと常に None（＝読めない）になっていた。
             if node.feature >= 0
-                && (node.left < 0
+                && (node.feature as usize >= column_count
+                    || node.left < 0
                     || node.left as usize >= nodes.len()
                     || node.right < 0
                     || node.right as usize >= nodes.len())
@@ -237,6 +305,10 @@ impl BoostedTrees {
             left.push(node.left);
             right.push(node.right);
             value.push(node.value);
+        }
+
+        if has_cycle(nodes, roots) {
+            return None;
         }
 
         Some(Self::new(BoostedTreesParts {
@@ -473,21 +545,26 @@ impl BoostedTrees {
         let mut leaf_value: Vec<f64> = Vec::new();
         let mut roots: Vec<i32> = Vec::with_capacity(maximum_trees);
         let mut best_loss = f64::INFINITY;
+        let mut best_tree_count = 0usize;
         let mut since_improvement = 0usize;
         let mut residuals = vec![0.0; row_count];
+        let mut hessians = vec![0.0; row_count];
         let mut tree_indices = vec![0i32; row_count];
         let mut tree_index_scratch = vec![0i32; row_count];
         let mut tree_scratch = TreeScratch::new(BINS);
 
         for _iteration in 0..maximum_trees {
-            // 残差（ロジスティック損失の負の勾配）。
+            // 1 次勾配（負の勾配＝残差）と 2 次勾配（ヘシアン p*(1-p)）。
             for row in 0..row_count {
-                residuals[row] = targets[row] - sigmoid(predictions[row]);
+                let p = sigmoid(predictions[row]);
+                residuals[row] = targets[row] - p;
+                hessians[row] = (p * (1.0 - p)).max(1e-6);
             }
 
             let mut tree = TreeBuilder::new(
                 bins.as_slice(),
                 &residuals,
+                &hessians,
                 row_weights,
                 dimension,
                 BINS,
@@ -508,32 +585,12 @@ impl BoostedTrees {
             // 加えないと、2 本目以降の木も 1 本目のノードを指してしまう。
             let offset = tree_feature.len() as i32;
             roots.push(offset + root);
-            for node in 0..tree.feature.len() {
-                tree_feature.push(tree.feature[node]);
-                // 学習中の木はビン番号で分割している。保存・予測は「標準化した値」で比べるので、
-                // ビン番号をそのビンの上端（の直前）の値へ換算して持つ。換算しないと、予測時に
-                // ビン番号（0〜31）と標準化値（おおむね -3〜3）を比べてしまい、木が別物になる。
-                tree_threshold.push(if tree.feature[node] >= 0 {
-                    standardized_threshold(
-                        tree.feature[node] as usize,
-                        tree.threshold[node],
-                        &feature_min,
-                        &feature_width,
-                    )
-                } else {
-                    0.0
-                });
-                left_child.push(if tree.left[node] >= 0 {
-                    offset + tree.left[node]
-                } else {
-                    -1
-                });
-                right_child.push(if tree.right[node] >= 0 {
-                    offset + tree.right[node]
-                } else {
-                    -1
-                });
-                leaf_value.push(tree.value[node]);
+            for node in tree.standardized_nodes(offset) {
+                tree_feature.push(node.feature);
+                tree_threshold.push(node.threshold);
+                left_child.push(node.left);
+                right_child.push(node.right);
+                leaf_value.push(node.value);
             }
 
             tree_weights.push(learning_rate);
@@ -554,6 +611,7 @@ impl BoostedTrees {
                 || loss < best_loss - (best_loss * MINIMUM_RELATIVE_IMPROVEMENT);
             if improved {
                 best_loss = loss;
+                best_tree_count = roots.len();
                 since_improvement = 0;
             } else {
                 since_improvement += 1;
@@ -561,6 +619,12 @@ impl BoostedTrees {
                     break;
                 }
             }
+        }
+
+        // 早期打ち切り時に改善しなかった末尾の木を巻き戻す。
+        if best_tree_count > 0 && best_tree_count < roots.len() {
+            roots.truncate(best_tree_count);
+            tree_weights.truncate(best_tree_count);
         }
 
         if roots.is_empty() {
@@ -623,12 +687,60 @@ fn standardized_threshold(
     (feature_min[feature] + ((bin + 1) as f64 * feature_width[feature])).next_down()
 }
 
+/// 木のノードグラフに循環参照があるか検査する（壊れたモデル JSON で無限ループしないため）。
+pub(crate) fn has_cycle(nodes: &[TreeSplit], roots: &[i32]) -> bool {
+    // 0 = 未訪問, 1 = 訪問中（現在の探索経路上）, 2 = 完了
+    let mut state = vec![0u8; nodes.len()];
+    let mut stack: Vec<(usize, bool)> = Vec::new();
+    for &root in roots {
+        if root < 0 || (root as usize) >= nodes.len() {
+            return true;
+        }
+        let start = root as usize;
+        if state[start] == 2 {
+            continue;
+        }
+        stack.push((start, false));
+        while let Some((node_index, expanded)) = stack.pop() {
+            if expanded {
+                state[node_index] = 2;
+                continue;
+            }
+            if state[node_index] == 2 {
+                continue;
+            }
+            if state[node_index] == 1 {
+                return true;
+            }
+            state[node_index] = 1;
+            stack.push((node_index, true));
+            let node = nodes[node_index];
+            if node.feature >= 0 {
+                for child in [node.left, node.right] {
+                    if child < 0 || (child as usize) >= nodes.len() {
+                        return true;
+                    }
+                    let c = child as usize;
+                    if state[c] == 1 {
+                        return true;
+                    }
+                    if state[c] == 0 {
+                        stack.push((c, false));
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 /// 木ごとに再利用する作業領域。中身は木の構築には影響しない。
 #[derive(Default)]
 struct TreeScratch {
     feature: Vec<i32>,
     threshold: Vec<i64>,
     bin_sums: Vec<f64>,
+    bin_hessians: Vec<f64>,
     bin_weights: Vec<f64>,
     left: Vec<i32>,
     right: Vec<i32>,
@@ -641,6 +753,7 @@ impl TreeScratch {
             feature: Vec::new(),
             threshold: Vec::new(),
             bin_sums: vec![0.0; bin_count],
+            bin_hessians: vec![0.0; bin_count],
             bin_weights: vec![0.0; bin_count],
             left: Vec::new(),
             right: Vec::new(),
@@ -661,6 +774,7 @@ impl TreeScratch {
 struct TreeBuilder<'a> {
     bins: &'a [i32],
     targets: &'a [f64],
+    hessians: &'a [f64],
     weights: &'a [f64],
     dimension: usize,
     bin_count: usize,
@@ -672,6 +786,7 @@ struct TreeBuilder<'a> {
     /// 学習中の分割はビン番号（i64 で `i32::MAX` 近くまで来ないが C# と同じ int 幅）。
     threshold: Vec<i64>,
     bin_sums: Vec<f64>,
+    bin_hessians: Vec<f64>,
     bin_weights: Vec<f64>,
     left: Vec<i32>,
     right: Vec<i32>,
@@ -679,10 +794,35 @@ struct TreeBuilder<'a> {
 }
 
 impl<'a> TreeBuilder<'a> {
+    // 保存ではビン番号を標準化した境界値に戻し、子の番号を全体の配列に合わせる。
+    fn standardized_nodes(&self, offset: i32) -> impl Iterator<Item = TreeSplit> + '_ {
+        (0..self.feature.len()).map(move |i| {
+            let feature = self.feature[i];
+            let absolute = |child: i32| if child < 0 { -1 } else { offset + child };
+            TreeSplit {
+                feature,
+                threshold: if feature < 0 {
+                    0.0
+                } else {
+                    standardized_threshold(
+                        feature as usize,
+                        self.threshold[i],
+                        self.feature_min,
+                        self.feature_width,
+                    )
+                },
+                left: absolute(self.left[i]),
+                right: absolute(self.right[i]),
+                value: self.value[i],
+            }
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn new(
         bins: &'a [i32],
         targets: &'a [f64],
+        hessians: &'a [f64],
         weights: &'a [f64],
         dimension: usize,
         bin_count: usize,
@@ -694,6 +834,7 @@ impl<'a> TreeBuilder<'a> {
         Self {
             bins,
             targets,
+            hessians,
             weights,
             dimension,
             bin_count,
@@ -703,6 +844,7 @@ impl<'a> TreeBuilder<'a> {
             feature: scratch.feature,
             threshold: scratch.threshold,
             bin_sums: scratch.bin_sums,
+            bin_hessians: scratch.bin_hessians,
             bin_weights: scratch.bin_weights,
             left: scratch.left,
             right: scratch.right,
@@ -715,6 +857,7 @@ impl<'a> TreeBuilder<'a> {
             feature: self.feature,
             threshold: self.threshold,
             bin_sums: self.bin_sums,
+            bin_hessians: self.bin_hessians,
             bin_weights: self.bin_weights,
             left: self.left,
             right: self.right,
@@ -732,7 +875,7 @@ impl<'a> TreeBuilder<'a> {
         self.build_node(indices, scratch, 0, maximum_depth)
     }
 
-    /// ノードの出力（葉の値＝残差の重み付き平均）。
+    /// ノードの出力（葉の値＝L2 正則化付きニュートンステップ）。
     fn evaluate(&self, row: &[f64], mut node: i32) -> f64 {
         while self.feature[node as usize] >= 0 {
             let feature = self.feature[node as usize] as usize;
@@ -760,27 +903,44 @@ impl<'a> TreeBuilder<'a> {
         depth: usize,
         maximum_depth: usize,
     ) -> i32 {
-        let mut sum = 0.0;
+        let mut grad_sum = 0.0;
+        let mut hess_sum = 0.0;
         let mut weight = 0.0;
         for &index in indices.iter() {
-            sum += self.weights[index as usize] * self.targets[index as usize];
-            weight += self.weights[index as usize];
+            let w = self.weights[index as usize];
+            grad_sum += w * self.targets[index as usize];
+            hess_sum += w * self.hessians[index as usize];
+            weight += w;
         }
 
-        let leaf = self.new_node(-1, 0, -1, -1, if weight > 0.0 { sum / weight } else { 0.0 });
+        let leaf_val = if weight > 0.0 {
+            (grad_sum / (hess_sum + LEAF_L2_REGULARIZATION))
+                .clamp(-MAXIMUM_LEAF_VALUE, MAXIMUM_LEAF_VALUE)
+        } else {
+            0.0
+        };
 
         if depth >= maximum_depth || indices.len() < 2 || weight < 2.0 * self.minimum_leaf_weight {
-            return leaf;
+            return self.new_node(-1, 0, -1, -1, leaf_val);
         }
 
         let mut bin_sums = std::mem::take(&mut self.bin_sums);
+        let mut bin_hessians = std::mem::take(&mut self.bin_hessians);
         let mut bin_weights = std::mem::take(&mut self.bin_weights);
-        let (best_feature, best_bin, gain) =
-            self.find_split(indices, sum, weight, &mut bin_sums, &mut bin_weights);
+        let (best_feature, best_bin, gain) = self.find_split(
+            indices,
+            grad_sum,
+            hess_sum,
+            weight,
+            &mut bin_sums,
+            &mut bin_hessians,
+            &mut bin_weights,
+        );
         self.bin_sums = bin_sums;
+        self.bin_hessians = bin_hessians;
         self.bin_weights = bin_weights;
         if best_feature < 0 || !(gain > 0.0) {
-            return leaf;
+            return self.new_node(-1, 0, -1, -1, leaf_val);
         }
 
         // 分割（同じ走査順で決まる。決定的）。左→右の順に安定分割し、
@@ -804,28 +964,25 @@ impl<'a> TreeBuilder<'a> {
         indices.copy_from_slice(&scratch[..indices.len()]);
 
         if left_len == 0 || right_len == 0 {
-            return leaf;
+            return self.new_node(-1, 0, -1, -1, leaf_val);
         }
 
         let (left, right) = indices.split_at_mut(left_len);
         let left_node = self.build_node(left, scratch, depth + 1, maximum_depth);
         let right_node = self.build_node(right, scratch, depth + 1, maximum_depth);
-        self.new_node(
-            best_feature,
-            best_bin,
-            left_node,
-            right_node,
-            if weight > 0.0 { sum / weight } else { 0.0 },
-        )
+        self.new_node(best_feature, best_bin, left_node, right_node, leaf_val)
     }
 
-    /// ヒストグラム分割。二乗誤差の減少量が最大の分割を選ぶ（同点は列番号の小さい方）。
+    /// ヒストグラム分割。2 次勾配近似（L2 正則化付き）の利得が最大の分割を選ぶ（同点は列番号の小さい方）。
+    #[allow(clippy::too_many_arguments)]
     fn find_split(
         &self,
         indices: &[i32],
-        total_sum: f64,
+        total_grad: f64,
+        total_hess: f64,
         total_weight: f64,
         bin_sums: &mut [f64],
+        bin_hessians: &mut [f64],
         bin_weights: &mut [f64],
     ) -> (i32, i64, f64) {
         if total_weight <= 0.0 {
@@ -835,8 +992,7 @@ impl<'a> TreeBuilder<'a> {
         let mut best_feature = -1;
         let mut best_bin = 0i64;
         let mut best_gain = 0.0;
-        let parent_mean = total_sum / total_weight;
-        let parent_gain = total_weight * parent_mean * parent_mean;
+        let parent_score = (total_grad * total_grad) / (total_hess + LEAF_L2_REGULARIZATION);
 
         for feature in 0..self.dimension {
             if !(self.feature_width[feature] > 0.0) {
@@ -844,17 +1000,23 @@ impl<'a> TreeBuilder<'a> {
             }
 
             bin_sums.iter_mut().for_each(|v| *v = 0.0);
+            bin_hessians.iter_mut().for_each(|v| *v = 0.0);
             bin_weights.iter_mut().for_each(|v| *v = 0.0);
             for &index in indices {
-                let bin = self.bin(index as usize, feature) as usize;
-                bin_sums[bin] += self.weights[index as usize] * self.targets[index as usize];
-                bin_weights[bin] += self.weights[index as usize];
+                let idx = index as usize;
+                let bin = self.bin(idx, feature) as usize;
+                let w = self.weights[idx];
+                bin_sums[bin] += w * self.targets[idx];
+                bin_hessians[bin] += w * self.hessians[idx];
+                bin_weights[bin] += w;
             }
 
-            let mut left_sum = 0.0;
+            let mut left_grad = 0.0;
+            let mut left_hess = 0.0;
             let mut left_weight = 0.0;
             for bin in 0..self.bin_count - 1 {
-                left_sum += bin_sums[bin];
+                left_grad += bin_sums[bin];
+                left_hess += bin_hessians[bin];
                 left_weight += bin_weights[bin];
                 let right_weight = total_weight - left_weight;
                 if left_weight < self.minimum_leaf_weight || right_weight < self.minimum_leaf_weight
@@ -862,11 +1024,11 @@ impl<'a> TreeBuilder<'a> {
                     continue;
                 }
 
-                let left_mean = left_sum / left_weight;
-                let right_mean = (total_sum - left_sum) / right_weight;
-                let gain = ((left_weight * left_mean * left_mean)
-                    + (right_weight * right_mean * right_mean))
-                    - parent_gain;
+                let right_grad = total_grad - left_grad;
+                let right_hess = (total_hess - left_hess).max(0.0);
+                let gain = ((left_grad * left_grad) / (left_hess + LEAF_L2_REGULARIZATION))
+                    + ((right_grad * right_grad) / (right_hess + LEAF_L2_REGULARIZATION))
+                    - parent_score;
 
                 if gain > best_gain + 1e-12 {
                     best_gain = gain;

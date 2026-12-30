@@ -1508,6 +1508,14 @@ float4 backdrop_fragment(BackdropFragmentInput input): SV_Target {
         0.213 - 0.213 * s, 0.715 - 0.715 * s, 0.072 + 0.928 * s);
     color = saturate(mul(sat, color) * b.brightness);
 
+    // CLIPTRIM: transmissive glass. Instead of a flat white veil, lift only the
+    // luminance floor (dark text stays legible) and let the chroma through.
+    if (b.glass.y > 0.0) {
+        float luma = dot(color, float3(0.2126, 0.7152, 0.0722));
+        float lifted = b.glass.y + (1.0 - b.glass.y) * pow(luma, 0.75);
+        color = saturate(lifted + (color - luma) * b.glass.z);
+    }
+
     // Rim light: a specular line on the edges that face the light (top left),
     // a dimmer one opposite, a soft inner glow, and shade at the bottom.
     if (b.bezel > 0.5 && any(b.light > 0.0)) {

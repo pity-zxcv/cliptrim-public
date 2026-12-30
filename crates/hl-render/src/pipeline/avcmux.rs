@@ -228,10 +228,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "hl-render-avcmux-{}-{}",
             std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
+            uuid::Uuid::new_v4().simple()
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir.join(name)

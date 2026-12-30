@@ -130,7 +130,12 @@ pub fn evaluate_transition(
     };
     if transition.shake * intensity > 0.0 {
         let params = transition.shake_params.unwrap_or_default();
-        let duration = transition.duration.seconds().max(1.0 / output_fps.max(1.0));
+        // 区間プロキシでは duration が切り詰められていても、時間基準は元の長さ（監査 hl#21）。
+        let duration = transition
+            .segment_progress
+            .map(|progress| progress.original_duration_seconds)
+            .unwrap_or_else(|| transition.duration.seconds())
+            .max(1.0 / output_fps.max(1.0));
         let elapsed = phase * duration;
         let amplitude = params.amplitude_px * transition.shake * intensity * envelope;
         result.x_px +=

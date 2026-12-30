@@ -122,6 +122,40 @@ impl TimeMap {
         Some((first, second))
     }
 
+    /// 先頭に `d` 出力秒を足し、既存のカーブを `d` だけ遅らせる。
+    /// 足した区間はカーブの先頭速度の等速で埋まる（先頭キーより前は
+    /// 先頭速度のまま評価されるため）。t=0 に同速のキーを打つので、
+    /// 検証の「最初のキーは出力時刻 0」も保たれる。先頭トリムの延長で、
+    /// 保存された履歴を使い切った先の領域に使う（監査 hl#14）。
+    pub fn prepend_fill(&self, d: f64) -> Option<Self> {
+        if !(d.is_finite() && d > 0.0) {
+            return None;
+        }
+        let keys = self.sorted_keys();
+        if keys.is_empty() {
+            // キー無しは全域等速なので構造を変える必要がない。
+            return Some(self.clone());
+        }
+        let head_speed = keys[0].speed;
+        let mut new_keys: Vec<SpeedKeyframe> = vec![SpeedKeyframe {
+            t: RationalTime::ZERO,
+            speed: head_speed,
+            ease: Ease::Linear,
+        }];
+        for key in keys {
+            // 同じ時刻の重複を避ける（ずらした先頭キーは必ず d > 0 なので anchor と衝突しない）。
+            new_keys.push(SpeedKeyframe {
+                t: rational_seconds(key.t.seconds() + d),
+                speed: key.speed,
+                ease: key.ease,
+            });
+        }
+        Some(Self {
+            keyframes: new_keys,
+            output_offset: self.output_offset,
+        })
+    }
+
     fn cut_impl(&self, start: f64, end: f64) -> Self {
         let offset = self.output_offset.seconds();
         let curve_start = offset + start;
@@ -255,6 +289,146 @@ impl TimeMap {
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
         keys
+    }
+
+    /// ソート済みキーと累積積分を一度だけ準備する評価器（監査 hl#12）。
+    /// 音声ミックスのように同じ写像へ繰り返し問い合わせる経路で、
+    /// 呼び出しごとのキー複製・整列と全区間の積分走査を省く。
+    pub fn prepare(&self) -> PreparedTimeMap {
+        PreparedTimeMap::new(self)
+    }
+}
+
+/// `TimeMap` の準備済み評価器。評価結果は `TimeMap` と同じ順序の加算で
+/// 一致する。`std::thread` にまたいで共有できるよう値だけを保持する。
+#[derive(Clone, Debug)]
+pub struct PreparedTimeMap {
+    keys: Vec<SpeedKeyframe>,
+    /// keys[i] の時刻までに消費したソース秒（先頭キー時刻での累積値）。
+    consumed_at_key: Vec<f64>,
+    /// 出力時刻 0 に対応するカーブ位置までの消費量（offset ぶん）。
+    base_consumed: f64,
+    output_offset_seconds: f64,
+}
+
+impl PreparedTimeMap {
+    fn new(map: &TimeMap) -> Self {
+        let keys = map.sorted_keys();
+        // 各キー境界での累積消費量。加算の順序は curve_map_output_time と同じ。
+        let mut consumed_at_key = vec![0.0; keys.len()];
+        if !keys.is_empty() {
+            let first_t = keys[0].t.seconds();
+            // 先頭キーより前は先頭速度の等速。先頭キーが正ならそのぶんを足す。
+            consumed_at_key[0] = if first_t > 0.0 {
+                first_t * keys[0].speed
+            } else {
+                0.0
+            };
+            for index in 0..keys.len().saturating_sub(1) {
+                let a = keys[index];
+                let b = keys[index + 1];
+                let t0 = a.t.seconds();
+                let t1 = b.t.seconds();
+                consumed_at_key[index + 1] = consumed_at_key[index];
+                if t1 > t0 {
+                    consumed_at_key[index + 1] += integrate_segment(a, b, t0.max(0.0), t1);
+                }
+            }
+        }
+        let mut prepared = Self {
+            keys,
+            consumed_at_key,
+            base_consumed: 0.0,
+            output_offset_seconds: map.output_offset.seconds(),
+        };
+        prepared.base_consumed = prepared.curve_consumed(prepared.output_offset_seconds);
+        prepared
+    }
+
+    /// カーブ時刻での瞬間速度。`TimeMap::curve_speed_at` と同じ分岐。
+    fn curve_speed_at(&self, curve_t: f64) -> f64 {
+        if self.keys.is_empty() {
+            return 1.0;
+        }
+        if curve_t <= self.keys[0].t.seconds() {
+            return self.keys[0].speed;
+        }
+        // 区間を二分探索で特定する。
+        let mut lo = 0usize;
+        let mut hi = self.keys.len() - 1;
+        while lo + 1 < hi {
+            let mid = (lo + hi) / 2;
+            if curve_t < self.keys[mid].t.seconds() {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        let a = self.keys[lo];
+        let b = self.keys[hi];
+        let t0 = a.t.seconds();
+        let t1 = b.t.seconds();
+        if curve_t < t1 {
+            if t1 <= t0 {
+                return b.speed;
+            }
+            let u = ((curve_t - t0) / (t1 - t0)).clamp(0.0, 1.0);
+            return a.speed + (b.speed - a.speed) * eased(a.ease, u);
+        }
+        self.keys.last().map(|k| k.speed).unwrap_or(1.0)
+    }
+
+    /// カーブ時刻までの消費ソース秒。`curve_map_output_time` と同じ加算順。
+    fn curve_consumed(&self, curve_t: f64) -> f64 {
+        if curve_t <= 0.0 {
+            return 0.0;
+        }
+        if self.keys.is_empty() {
+            return curve_t;
+        }
+        let first_t = self.keys[0].t.seconds();
+        if curve_t <= first_t {
+            return curve_t * self.keys[0].speed;
+        }
+        // curve_t を含む区間を二分探索で特定する。
+        let mut index = self.keys.len() - 1;
+        for i in 0..self.keys.len().saturating_sub(1) {
+            let next_t = self.keys[i + 1].t.seconds();
+            if curve_t <= next_t {
+                index = i;
+                break;
+            }
+        }
+        let mut consumed = self.consumed_at_key[index];
+        if index + 1 < self.keys.len() {
+            let a = self.keys[index];
+            let b = self.keys[index + 1];
+            let t0 = a.t.seconds();
+            let end = curve_t.min(b.t.seconds());
+            if end > t0 {
+                consumed += integrate_segment(a, b, t0.max(0.0), end);
+            }
+        } else {
+            let last = self.keys[index];
+            let last_t = last.t.seconds();
+            if curve_t > last_t {
+                consumed += (curve_t - last_t) * last.speed;
+            }
+        }
+        consumed
+    }
+
+    /// クリップローカル出力時刻での瞬間速度。
+    pub fn speed_at(&self, output_t: f64) -> f64 {
+        self.curve_speed_at(self.output_offset_seconds + output_t)
+    }
+
+    /// 出力時刻 t までに消費したソース秒（`TimeMap::map_output_time` と同値）。
+    pub fn map_output_time(&self, output_t: f64) -> f64 {
+        if output_t <= 0.0 {
+            return 0.0;
+        }
+        self.curve_consumed(self.output_offset_seconds + output_t) - self.base_consumed
     }
 }
 
@@ -519,5 +693,71 @@ mod tests {
         assert!(value.get("outputOffset").is_some());
         let decoded: TimeMap = serde_json::from_value(value).unwrap();
         assert_eq!(decoded, cut);
+    }
+}
+
+#[cfg(test)]
+mod prepared_tests {
+    use super::*;
+
+    fn varied_map() -> TimeMap {
+        TimeMap {
+            keyframes: vec![
+                SpeedKeyframe {
+                    t: rational_seconds(0.0),
+                    speed: 1.0,
+                    ease: Ease::Linear,
+                },
+                SpeedKeyframe {
+                    t: rational_seconds(2.0),
+                    speed: 3.0,
+                    ease: Ease::Linear,
+                },
+                SpeedKeyframe {
+                    t: rational_seconds(2.5),
+                    speed: 0.5,
+                    ease: Ease::Linear,
+                },
+                SpeedKeyframe {
+                    t: rational_seconds(6.0),
+                    speed: 1.5,
+                    ease: Ease::Smooth,
+                },
+            ],
+            output_offset: rational_seconds(0.25),
+        }
+    }
+
+    #[test]
+    fn prepared_matches_original_speed_and_integral() {
+        let map = varied_map();
+        let prepared = map.prepare();
+        let mut x = -0.5;
+        while x < 12.0 {
+            let a = map.speed_at(x);
+            let b = prepared.speed_at(x);
+            assert!((a - b).abs() < 1e-12, "speed_at({x}): {a} vs {b}");
+            let ai = map.map_output_time(x);
+            let bi = prepared.map_output_time(x);
+            assert!((ai - bi).abs() < 1e-9, "map_output_time({x}): {ai} vs {bi}");
+            x += 0.037;
+        }
+    }
+
+    #[test]
+    fn prepared_matches_constant_and_empty() {
+        let constant = TimeMap::constant(2.0);
+        let prepared = constant.prepare();
+        for x in [0.0, 0.5, 3.3, 40.0] {
+            assert_eq!(constant.speed_at(x), prepared.speed_at(x));
+            assert!((constant.map_output_time(x) - prepared.map_output_time(x)).abs() < 1e-12);
+        }
+        let empty = TimeMap {
+            keyframes: vec![],
+            output_offset: rational_seconds(1.0),
+        };
+        let prepared = empty.prepare();
+        assert_eq!(prepared.speed_at(2.0), empty.speed_at(2.0));
+        assert!((prepared.map_output_time(2.0) - empty.map_output_time(2.0)).abs() < 1e-12);
     }
 }

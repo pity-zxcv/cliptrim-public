@@ -5,8 +5,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::dotnet_time::DateTimeOffset;
 
-/// 特徴量定義の版（C# `FeatureBuilder.FeatureSetVersion` = `BaseSignals.FeatureSchemaVersion`）。
-pub const FEATURE_SET_VERSION: i32 = 2;
+/// 特徴量定義の版（`cliptrim_core::learning::BaseSignals::FEATURE_SCHEMA_VERSION` と常に一致させる）。
+pub const FEATURE_SET_VERSION: i32 = cliptrim_core::learning::BaseSignals::FEATURE_SCHEMA_VERSION;
 
 /// 1 セグメントあたりの特徴量の次元（C# `FeatureBuilder.FeatureCount` = `FeatureNames.Count`）。
 /// 位置 8 ＋ 映像 4 ＋ 音声 4 トラック × 8 ＋ 文脈 6 信号 × 9。
@@ -227,6 +227,10 @@ pub struct TrainedModel {
     pub tree_roots: Vec<i32>,
     /// 木ごとの重み（学習率 × 木）。
     pub tree_weights: Vec<f64>,
+    /// Platt スケーリングの傾き（既定 1.0）。
+    pub calibration_a: f64,
+    /// Platt スケーリングの切片（既定 0.0）。
+    pub calibration_b: f64,
     /// 復号パラメーター（CV で選んだ値）。
     pub decoder: DecoderParameters,
     /// 学習時の交差検証の成績。
@@ -257,20 +261,48 @@ impl TrainedModel {
         if self.column_count as usize != FEATURE_COUNT + 1 {
             return false;
         }
+        if !(self.calibration_a.is_finite()
+            && self.calibration_a > 0.0
+            && self.calibration_b.is_finite())
+        {
+            return false;
+        }
         match self.kind {
             TrainedModelKind::PositionPrior => true,
             TrainedModelKind::Logistic => {
                 self.weights.len() as i32 == self.column_count + 1
                     && self.mean.len() as i32 >= self.column_count
                     && self.scale.len() as i32 >= self.column_count
+                    && self.weights.iter().all(|v| v.is_finite())
+                    && self.mean[..self.column_count as usize]
+                        .iter()
+                        .all(|v| v.is_finite())
+                    && self.scale[..self.column_count as usize]
+                        .iter()
+                        .all(|v| v.is_finite() && *v > 0.0)
             }
             TrainedModelKind::BoostedTrees => {
+                if !self.initial_logit.is_finite() || !self.learning_rate.is_finite() {
+                    return false;
+                }
                 if self.mean.len() < self.column_count as usize
                     || self.scale.len() < self.column_count as usize
                 {
                     return false;
                 }
-                if self.tree_roots.is_empty() || self.tree_weights.len() != self.tree_roots.len() {
+                if self.mean[..self.column_count as usize]
+                    .iter()
+                    .any(|v| !v.is_finite())
+                    || self.scale[..self.column_count as usize]
+                        .iter()
+                        .any(|v| !v.is_finite() || *v <= 0.0)
+                {
+                    return false;
+                }
+                if self.tree_roots.is_empty()
+                    || self.tree_weights.len() != self.tree_roots.len()
+                    || self.tree_weights.iter().any(|v| !v.is_finite())
+                {
                     return false;
                 }
                 for &root in &self.tree_roots {
@@ -279,6 +311,9 @@ impl TrainedModel {
                     }
                 }
                 for node in &self.nodes {
+                    if !node.threshold.is_finite() || !node.value.is_finite() {
+                        return false;
+                    }
                     if node.feature < 0 {
                         continue;
                     }
@@ -290,6 +325,41 @@ impl TrainedModel {
                     }
                     if node.right < 0 || node.right as usize >= self.nodes.len() {
                         return false;
+                    }
+                }
+                // 循環参照チェック
+                let mut state = vec![0u8; self.nodes.len()];
+                let mut stack: Vec<(usize, bool)> = Vec::new();
+                for &root in &self.tree_roots {
+                    let start = root as usize;
+                    if state[start] == 2 {
+                        continue;
+                    }
+                    stack.push((start, false));
+                    while let Some((idx, expanded)) = stack.pop() {
+                        if expanded {
+                            state[idx] = 2;
+                            continue;
+                        }
+                        if state[idx] == 2 {
+                            continue;
+                        }
+                        if state[idx] == 1 {
+                            return false;
+                        }
+                        state[idx] = 1;
+                        stack.push((idx, true));
+                        let node = self.nodes[idx];
+                        if node.feature >= 0 {
+                            for child in [node.left as usize, node.right as usize] {
+                                if state[child] == 1 {
+                                    return false;
+                                }
+                                if state[child] == 0 {
+                                    stack.push((child, false));
+                                }
+                            }
+                        }
                     }
                 }
                 true

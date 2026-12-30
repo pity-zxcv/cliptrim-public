@@ -427,7 +427,7 @@ function renderDock() {
   const p = st.prev?.p ?? 0;
   const tail = Math.abs(r.e - r.dur) < .01;
   const headline = multi ? `<b>${r.ranges.length} か所</b>・計 ${Math.round(keepLen(r))} 秒を残す` : tail ? `最後の <b>${Math.round(len)} 秒</b>を残す` : `<b>${Math.round(len)} 秒</b>を残す`;
-  const statusTxt = saved ? '保存済み' : !st.prev ? '再生して確かめます' : done ? '確かめました' : p < .3 ? '始まりを再生中' : p < .8 ? '中ほどを早送り中' : '終わりを再生中';
+  const statusTxt = saved ? '保存済み' : !st.prev ? '再生して確かめます' : done ? '確かめました' : p < .3 ? '始まりを再生中' : p < .8 ? '中ほどを再生中' : '終わりを再生中';
   const seg = [[0, .3], [.3, .8], [.8, 1]].map(([a, b]) => `<i><b style="width:${Math.max(0, Math.min(1, (p - a) / (b - a))) * 100}%"></b></i>`).join('');
   const presetOn = v => Math.abs(len - v) < 1.5 && tail;
   D.innerHTML = `
@@ -445,7 +445,7 @@ function renderDock() {
       <div class="status">${saved ? '' : `<span class="steps">${seg}</span>`}<span>${statusTxt}</span></div>
       <div class="go">${saved
         ? `<button class="btn plain" id="reopen">もう一度保存し直す</button><button class="btn primary lg" id="next">次へ <span class="k">Enter</span></button>`
-        : `<button class="btn plain" id="skip" title="保存せずに次へ">スキップ</button><button class="btn primary lg" id="save" ${done ? '' : 'disabled'}>保存して次へ <span class="k">Enter</span></button>`}</div>
+        : `<button class="btn plain" id="trash" title="この録画をごみ箱へ移す">削除</button><button class="btn plain" id="skip" title="保存せずに次へ">スキップ</button><button class="btn primary lg" id="save" ${done ? '' : 'disabled'}>保存して次へ <span class="k">Enter</span></button>`}</div>
     </div>`;
   $('play').onclick = togglePlay;
   $('volBtn').onclick = () => setVol(st.vol || 40, !st.muted);
@@ -453,6 +453,15 @@ function renderDock() {
   $('volR').closest('.vol').onwheel = e => { e.preventDefault(); setVol(st.vol + (e.deltaY < 0 ? 5 : -5), false); };
   if ($('save')) $('save').onclick = saveNext;
   if ($('skip')) $('skip').onclick = () => { toast('スキップしました'); goNext(); };
+  if ($('trash')) {
+    let armed = 0;
+    $('trash').onclick = () => {
+      if (Date.now() - armed < 4000) { armed = 0; toast('ごみ箱に移しました'); goNext(); return; }
+      armed = Date.now();
+      $('trash').className = 'btn danger'; $('trash').textContent = 'ごみ箱に移す';
+      setTimeout(() => { if (armed && Date.now() - armed >= 3900 && $('trash')) { $('trash').className = 'btn plain'; $('trash').textContent = '削除'; } }, 4000);
+    };
+  }
   if ($('next')) $('next').onclick = goNext;
   if ($('reopen')) $('reopen').onclick = () => { r.state = 'todo'; setScreen('review'); };
   D.querySelectorAll('[data-p]').forEach(b => b.onclick = () => preset(b.dataset.p));

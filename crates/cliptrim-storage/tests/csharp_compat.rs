@@ -130,6 +130,8 @@ fn fixture_model() -> TrainedModel {
         nodes: vec![],
         tree_roots: vec![],
         tree_weights: vec![],
+        calibration_a: 1.0,
+        calibration_b: 0.0,
         decoder: DecoderParameters {
             on_penalty: 2.0,
             off_penalty: 1.0,

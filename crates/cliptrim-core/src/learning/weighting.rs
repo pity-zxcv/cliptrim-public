@@ -72,16 +72,28 @@ impl SegmentWeighting {
         };
 
         // クラス重み: 残す側の合計が target / 捨てる側が 1 - target になるようにする。
-        let target = self.class_balance_target.clamp(0.01, 0.99);
-        let positive_class_weight = if positives > 0 {
-            target / positive_share
+        // 片側クラスのみの録画では重み合計が半減しないよう 1.0 を維持する。
+        // また極端な不均衡（例: 1000 中 1 正例）で 1 セグメントへ過大重みが集中しないよう
+        // クラス重みに上限（20.0）を設ける。
+        const MAXIMUM_CLASS_WEIGHT: f64 = 20.0;
+        let target = if self.class_balance_target.is_finite() {
+            self.class_balance_target.clamp(0.01, 0.99)
         } else {
-            0.0
+            0.5
         };
-        let negative_class_weight = if negatives > 0 {
-            (1.0 - target) / (1.0 - positive_share)
+        let (positive_class_weight, negative_class_weight) = if positives == 0 || negatives == 0 {
+            (1.0, 1.0)
         } else {
-            0.0
+            let pos = (target / positive_share).min(MAXIMUM_CLASS_WEIGHT);
+            let neg = ((1.0 - target) / (1.0 - positive_share)).min(MAXIMUM_CLASS_WEIGHT);
+            // 上限でキャップした場合も録画合計重みが 1 になるよう正規化する。
+            let raw_total = (positives as f64 * pos) + (negatives as f64 * neg);
+            let scale = if raw_total > 0.0 {
+                count as f64 / raw_total
+            } else {
+                1.0
+            };
+            (pos * scale, neg * scale)
         };
 
         let newness = self.newness_weight(recording_index, total_recordings);

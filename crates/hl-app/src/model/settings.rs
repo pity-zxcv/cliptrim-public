@@ -80,6 +80,11 @@ impl EditorModel {
         }
         self.record_undo();
         self.edit.project.output.codec = codec;
+        // AV1 は Media Foundation が受け付けないのでソフトウェアでは書き出せない
+        // （監査 hl#8）。SW 指定のまま残さずハードウェアに合わせる。
+        if codec == Codec::Av1 && self.edit.project.output.encoder == EncoderKind::Software {
+            self.edit.project.output.encoder = EncoderKind::Hardware;
+        }
         self.after_edit_restore();
         true
     }

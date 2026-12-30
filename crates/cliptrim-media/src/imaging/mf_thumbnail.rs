@@ -204,16 +204,64 @@ impl FrameFormat {
 /// 出力フレーム。フォーマットとバイト列。フォーマットはストリーム変更で
 /// 途中に変わりうる（10bit 入力は最初 NV12 に見えて drain 時に P010 へ
 /// 切り替わる）のでフレームごとに持つ。
-struct Nv12Frame {
-    data: Vec<u8>,
-    format: FrameFormat,
+/// 縮小・変換済みの結果だけをためる受け口。原寸のフレームは復号出力から
+/// 取り出したそばで変換し、すぐ捨てる（1440p では原寸 1 枚が NV12 で 5.3 MiB、
+/// P010 で 10.5 MiB あり、範囲内の全キーをためると数百 MiB〜1 GiB に達した）。
+struct FrameSink {
+    results: Vec<(i64, ThumbnailResult)>,
+    failed: bool,
+    width: u64,
+    height: u64,
+    max_width: i32,
+    inner_parallel: bool,
+}
+
+impl FrameSink {
+    /// 原寸フレーム（NV12 か P010）をその場で縮小・変換して小さい結果だけ残す。
+    /// 変換に失敗したら batch 全体を諦める（呼び出し側は ffmpeg 経路へ退避する）。
+    fn push(&mut self, data: &[u8], format: FrameFormat, time100ns: i64) {
+        if self.failed {
+            return;
+        }
+        // P010（10-bit）は上位バイトが 10bit 値の上位 8bit に相当するので、
+        // 丸めつきで 8bit 化すればレイアウトは NV12 と同じ。色行列は
+        // HDR 収録の一般系である BT.2020 を使う（BT.709 の 10bit は稀）。
+        let (nv12, bt2020) = match format {
+            FrameFormat::Nv12 => (std::borrow::Cow::Borrowed(data), false),
+            FrameFormat::P010 => match p010_to_nv12(data) {
+                Some(v) => (std::borrow::Cow::Owned(v), true),
+                None => {
+                    self.failed = true;
+                    return;
+                }
+            },
+        };
+        match nv12_to_bgra_scaled(
+            &nv12,
+            self.width as usize,
+            self.height as usize,
+            self.max_width,
+            self.inner_parallel,
+            bt2020,
+        ) {
+            Some((bgra, w, h)) => self.results.push((
+                time100ns,
+                ThumbnailResult {
+                    bgra_pixels: bgra,
+                    width: w,
+                    height: h,
+                },
+            )),
+            None => self.failed = true,
+        }
+    }
 }
 
 /// 出力を引けるだけ引く。ストリーム変更では出力タイプを再設定し、
 /// フォーマットを更新する（バッファサイズはフォーマットからその都度計算）。
 unsafe fn drain_output(
     mft: &IMFTransform,
-    frames: &mut Vec<Nv12Frame>,
+    sink: &mut FrameSink,
     format: &mut FrameFormat,
     width: u64,
     height: u64,
@@ -238,20 +286,29 @@ unsafe fn drain_output(
             };
             let mut status = 0u32;
             let result = mft.ProcessOutput(0, std::slice::from_mut(&mut output), &mut status);
+            // 所有権は常にこちらにある: 成功・入力待ち・形式変更・失敗のどの分岐でも
+            // 両フィールドを一度だけ回収する。pEvents は使わないが、そのままでは
+            // 参照が漏れる（alhazen mf/win/mft.rs と同じ型付け）。
+            let sample = std::mem::ManuallyDrop::take(&mut output.pSample);
+            drop(std::mem::ManuallyDrop::take(&mut output.pEvents));
             match result {
                 Ok(()) => {
-                    if let Some(sample) = std::mem::ManuallyDrop::into_inner(output.pSample)
+                    if let Some(sample) = sample
                         && let Ok(buffer) = sample.ConvertToContiguousBuffer()
                     {
+                        // 入力で載せた PTS を MF が引き継ぐ — 復号順ではなく
+                        // 時刻でキーと対応付ける（perf#8。疎に投入すると出力順が
+                        // 入れ替わり得るため位置での対応付けは危険）。
+                        let time100ns = sample.GetSampleTime().unwrap_or(-1);
                         let mut ptr = std::ptr::null_mut();
                         let mut cur_len = 0u32;
                         if buffer.Lock(&mut ptr, None, Some(&mut cur_len)).is_ok() {
-                            let data = std::slice::from_raw_parts(ptr, cur_len as usize).to_vec();
+                            // コピーせずロックした画素列から直接縮小・変換する。
+                            // 原寸の Vec を作らないのでピークメモリは変換中の
+                            // 1 枚分だけになる。
+                            let data = std::slice::from_raw_parts(ptr, cur_len as usize);
+                            sink.push(data, *format, time100ns);
                             let _ = buffer.Unlock();
-                            frames.push(Nv12Frame {
-                                data,
-                                format: *format,
-                            });
                         }
                     }
                 }
@@ -566,6 +623,78 @@ pub fn decode_keyframes_native(
             seconds >= start_seconds - 0.001 && seconds < end_seconds
         })
         .collect();
+    decode_selected_keys(path, &track, keys, max_width, cancel)
+}
+
+/// 疎な要求のキー集合だけを復号する（監査 perf#8）。`targets_seconds` の各々に
+/// 最も近いキーフレームだけを選び、要求の間にあるキーは読まない。
+/// 前提が合わない入力では None（呼び出し側は ffmpeg 経路へ戻る）。
+pub fn decode_sparse_keys_native(
+    path: &str,
+    max_width: i32,
+    targets_seconds: &[f64],
+    cancel: &CancelToken,
+) -> Option<HashMap<i64, ThumbnailResult>> {
+    if targets_seconds.is_empty() {
+        return None;
+    }
+    let table = sample_table::try_read(path)?;
+    let binding = table.video_tracks();
+    let track = binding.first()?.clone();
+    let timescale = track.time_scale as f64;
+    if timescale <= 0.0 {
+        return None;
+    }
+    // キーフレームの pts 一覧を一度だけ舐める。
+    let mut key_pts: Vec<(usize, i64)> = Vec::new();
+    for i in 0..track.sample_count() {
+        let s = track.sample_at(i);
+        if s.is_key {
+            key_pts.push((i, s.pts));
+        }
+    }
+    decode_selected_keys(
+        path,
+        &track,
+        select_sparse_keys(&key_pts, targets_seconds, timescale),
+        max_width,
+        cancel,
+    )
+}
+
+/// 疎な要求のキー選択（監査 perf#8）。各要求時刻に最も近いキーフレームを
+/// 1 つずつ選び、重複を外して昇順で返す。要求の間にあるキーは含まない。
+fn select_sparse_keys(
+    key_pts: &[(usize, i64)],
+    targets_seconds: &[f64],
+    timescale: f64,
+) -> Vec<usize> {
+    let mut picked: Vec<usize> = Vec::new();
+    for &t in targets_seconds {
+        let target = t * timescale;
+        let Some(&(index, _)) = key_pts.iter().min_by(|&&(_, a), &&(_, b)| {
+            (a as f64 - target)
+                .abs()
+                .total_cmp(&(b as f64 - target).abs())
+        }) else {
+            continue;
+        };
+        if !picked.contains(&index) {
+            picked.push(index);
+        }
+    }
+    picked.sort_unstable();
+    picked
+}
+
+/// 選択済みのキー集合を復号する共通部品。キーはサンプル索引の昇順を期待する。
+fn decode_selected_keys(
+    path: &str,
+    track: &std::sync::Arc<sample_table::Mp4SampleTrack>,
+    keys: Vec<usize>,
+    max_width: i32,
+    cancel: &CancelToken,
+) -> Option<HashMap<i64, ThumbnailResult>> {
     if keys.is_empty() {
         return None;
     }
@@ -587,7 +716,7 @@ pub fn decode_keyframes_native(
     // 直列化する）。単一デコーダで直列に復号し、変換だけ並列化する。
     let results = decode_keys_worker(
         path,
-        &track,
+        track,
         &parameter_sets,
         w32,
         h32,
@@ -624,39 +753,17 @@ fn decode_keys_worker(
             return None;
         }
         let _mf_runtime = MfRuntimeGuard;
-        let (mft, _guard) = activate_decoder()?;
-
-        let input_type = MFCreateMediaType().ok()?;
-        input_type
-            .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
-            .ok()?;
-        input_type.SetGUID(&MF_MT_SUBTYPE, &hevc_guid()).ok()?;
-        input_type
-            .SetUINT64(&MF_MT_FRAME_SIZE, ((w32 as u64) << 32) | h32 as u64)
-            .ok()?;
-        mft.SetInputType(0, &input_type, 0).ok()?;
-        let out_type = mft.GetOutputAvailableType(0, 0).ok()?;
-        mft.SetOutputType(0, &out_type, 0).ok()?;
-        // 出力フォーマットを subtype で判別する。NV12（8bit）と P010（10bit）
-        // 以外が来たら前提外なので ffmpeg 経路へ戻す。なお初回は入力処理前の
-        // 既定が返るだけで、10bit 入力は drain 時のストリーム変更で P010 に
-        // 切り替わる（drain_output が追跡する）
-        let subtype = out_type.GetGUID(&MF_MT_SUBTYPE).ok()?;
-        let mut format = if subtype == MFVideoFormat_NV12 {
-            FrameFormat::Nv12
-        } else if subtype == MFVideoFormat_P010 {
-            FrameFormat::P010
-        } else {
-            mf_dbg!("mf: 未対応の subtype");
-            return None;
-        };
-        let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
-        let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
-
         let width = w32 as u64;
         let height = h32 as u64;
         let decode_started = std::time::Instant::now();
-        let mut frames: Vec<Nv12Frame> = Vec::new();
+        let mut sink = FrameSink {
+            results: Vec::new(),
+            failed: false,
+            width,
+            height,
+            max_width,
+            inner_parallel,
+        };
         let mut file = std::fs::File::open(path).ok()?;
         let mut buffer = Vec::new();
 
@@ -664,6 +771,38 @@ fn decode_keys_worker(
             if cancel.is_cancelled() {
                 return None;
             }
+            // キーごとに独立したデコーダーを立てる（perf#8）。疎な投入では 1 つの
+            // デコーダーへの連続投入が出力の順序と時刻を混線させることを実測で
+            // 確認した。キーフレームは IDR で独立なので分けても結果は同じ。
+            let (mft, _guard) = activate_decoder()?;
+
+            let input_type = MFCreateMediaType().ok()?;
+            input_type
+                .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
+                .ok()?;
+            input_type.SetGUID(&MF_MT_SUBTYPE, &hevc_guid()).ok()?;
+            input_type
+                .SetUINT64(&MF_MT_FRAME_SIZE, ((w32 as u64) << 32) | h32 as u64)
+                .ok()?;
+            mft.SetInputType(0, &input_type, 0).ok()?;
+            let out_type = mft.GetOutputAvailableType(0, 0).ok()?;
+            mft.SetOutputType(0, &out_type, 0).ok()?;
+            // 出力フォーマットを subtype で判別する。NV12（8bit）と P010（10bit）
+            // 以外が来たら前提外なので ffmpeg 経路へ戻す。なお初回は入力処理前の
+            // 既定が返るだけで、10bit 入力は drain 時のストリーム変更で P010 に
+            // 切り替わる（drain_output が追跡する）
+            let subtype = out_type.GetGUID(&MF_MT_SUBTYPE).ok()?;
+            let mut format = if subtype == MFVideoFormat_NV12 {
+                FrameFormat::Nv12
+            } else if subtype == MFVideoFormat_P010 {
+                FrameFormat::P010
+            } else {
+                mf_dbg!("mf: 未対応の subtype");
+                return None;
+            };
+            let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
+            let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+
             let entry = track.sample_at(k);
             if entry.size <= 0 {
                 return None;
@@ -699,7 +838,7 @@ fn decode_keys_worker(
                 match mft.ProcessInput(0, &sample, 0) {
                     Ok(()) => break,
                     Err(e) if e.code() == MF_E_NOTACCEPTING => {
-                        drain_output(&mft, &mut frames, &mut format, width, height);
+                        drain_output(&mft, &mut sink, &mut format, width, height);
                     }
                     Err(e) => {
                         mf_dbg!("mf: ProcessInput 失敗 key={k} code={:?}", e.code());
@@ -707,22 +846,26 @@ fn decode_keys_worker(
                     }
                 }
             }
-            drain_output(&mft, &mut frames, &mut format, width, height);
-        }
-        let _ = mft.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0);
-        for _ in 0..64 {
-            let before = frames.len();
-            drain_output(&mft, &mut frames, &mut format, width, height);
-            if frames.len() == before {
-                break;
+            drain_output(&mft, &mut sink, &mut format, width, height);
+            let _ = mft.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0);
+            for _ in 0..64 {
+                let before = sink.results.len();
+                drain_output(&mft, &mut sink, &mut format, width, height);
+                if sink.results.len() == before {
+                    break;
+                }
             }
         }
 
-        if frames.len() != keys.len() {
+        if sink.failed {
+            mf_dbg!("mf: フレームの変換に失敗");
+            return None;
+        }
+        if sink.results.len() != keys.len() {
             // 数が合わないときは対応付けが危険なので ffmpeg 経路へ
             mf_dbg!(
                 "mf: フレーム数不一致 {} vs keys {}",
-                frames.len(),
+                sink.results.len(),
                 keys.len()
             );
             return None;
@@ -735,35 +878,51 @@ fn decode_keys_worker(
             );
         }
 
-        // 変換。ワーカー内では直列（並列化はワーカー分散が担う）。
-        // 単一ワーカーのときだけフレーム内並列化を有効にする。
+        // 変換は drain のたびに済ませてある。ここでは出力の時刻とキーの
+        // 対応付け（pts）だけ行う。時刻は入力時と同じ式で引き直し、一致しない
+        // 出力が 1 つでもあれば対応付けを諦めて ffmpeg 経路へ戻す。
+        let mut by_time: HashMap<i64, ThumbnailResult> = sink.results.into_iter().collect();
         let mut results = Vec::with_capacity(keys.len());
-        for (frame, &k) in frames.iter().zip(keys.iter()) {
+        for &k in keys {
             let entry = track.sample_at(k);
-            // P010（10-bit）は上位バイトが 10bit 値の上位 8bit に相当するので、
-            // 丸めつきで 8bit 化すればレイアウトは NV12 と同じ。色行列は
-            // HDR 収録の一般系である BT.2020 を使う（BT.709 の 10bit は稀）。
-            let (nv12, bt2020) = match frame.format {
-                FrameFormat::Nv12 => (std::borrow::Cow::Borrowed(&frame.data[..]), false),
-                FrameFormat::P010 => (std::borrow::Cow::Owned(p010_to_nv12(&frame.data)?), true),
+            let time100ns = (entry.pts as f64 / timescale * 10_000_000.0) as i64;
+            let Some(thumb) = by_time.remove(&time100ns) else {
+                mf_dbg!(
+                    "mf: 出力の時刻がキーと不一致 time={time100ns} outputs={:?}",
+                    by_time.keys().collect::<Vec<_>>()
+                );
+                return None;
             };
-            let (bgra, w, h) = nv12_to_bgra_scaled(
-                &nv12,
-                width as usize,
-                height as usize,
-                max_width,
-                inner_parallel,
-                bt2020,
-            )?;
-            results.push((
-                entry.pts,
-                ThumbnailResult {
-                    bgra_pixels: bgra,
-                    width: w,
-                    height: h,
-                },
-            ));
+            results.push((entry.pts, thumb));
         }
         Some(results)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::select_sparse_keys;
+
+    // 監査 perf#8: 疎な要求には最も近いキーだけが選ばれ、間のキーは含まれない。
+    #[test]
+    fn sparse_selection_picks_only_nearest_keys() {
+        // 0.5 秒ごとのキー（timescale 1000 → 500 刻み）が 20 個ある入力。
+        let key_pts: Vec<(usize, i64)> = (0..20).map(|i| (i * 7, i as i64 * 500)).collect();
+        let picked = select_sparse_keys(&key_pts, &[1.0, 5.0, 9.0], 1000.0);
+        // 1.0s→idx2(pts1000)、5.0s→idx10、9.0s→idx18。サンプル索引は 7 倍。
+        assert_eq!(picked, vec![14, 70, 126]);
+    }
+
+    #[test]
+    fn sparse_selection_dedups_and_sorts() {
+        let key_pts: Vec<(usize, i64)> = (0..10).map(|i| (i, i as i64 * 500)).collect();
+        // 逆順の要求・同じキーに寄る要求が混ざっても昇順で一意。
+        let picked = select_sparse_keys(&key_pts, &[4.9, 1.1, 1.0, 0.9], 1000.0);
+        assert_eq!(picked, vec![2, 10 - 1]);
+    }
+
+    #[test]
+    fn sparse_selection_empty_when_no_keys() {
+        assert!(select_sparse_keys(&[], &[1.0], 1000.0).is_empty());
     }
 }

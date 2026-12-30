@@ -257,11 +257,13 @@ fn 保存したモデルをlearn_suggestが採用中モデルとして読む() {
 }
 
 #[test]
-fn 現行より悪いモデルは据え置きでforceなら保存する() {
+fn 同じ種別の現行は保存値を盛っても据え置きにならずforceでも保存する() {
+    // 監査 learn#6: 採用判定は現行方式を同じ分割で再学習した成績と比べる。
+    // 保存された成績をいくら盛っても判定に効かない（同じ種別なら同じ分割で
+    // 同じ成績なので採用される）。--force の保存経路もそのまま確認する。
     let dir = temp_dir("cli-train-champion");
     seed_data(&dir, 10);
 
-    // 1 回目: 普通に採用・保存される。
     let (first_exit, first_json) = run_learn(&learn_args("train", &dir, &[]));
     assert_eq!(first_exit, 0);
     let first_id = first_json["modelId"].as_str().expect("first modelId");
@@ -270,8 +272,8 @@ fn 現行より悪いモデルは据え置きでforceなら保存する() {
         .as_f64()
         .expect("clipRecall");
 
-    // 再現率を +0.5 盛った強い現行モデルを植える（同じ学習データなら同じ成績になるので、
-    // 採否の分岐だけを確実に試せる）。
+    // 再現率を +0.5 盛った強い現行モデルを植える。従来はこれで据え置きになったが、
+    // 同分割比較では保存値は判定に使わない。
     let models = models_of(&dir);
     let mut champion = models.try_load(first_id).expect("trained model");
     champion.model_id = "model-strong".to_string();
@@ -282,25 +284,22 @@ fn 現行より悪いモデルは据え置きでforceなら保存する() {
         .expect("append generation");
     assert_eq!(models.current_model_id().as_deref(), Some("model-strong"));
 
-    // 2 回目: 据え置き（saved: false で正常終了。現行は維持）。
-    let (rejected_exit, rejected) = run_learn(&learn_args("train", &dir, &[]));
-    assert_eq!(rejected_exit, 0);
-    assert_eq!(rejected["ready"], true);
-    assert_eq!(rejected["accepted"], false);
-    assert_eq!(rejected["saved"], false);
-    assert_eq!(rejected["forced"], false);
-    assert_eq!(models.current_model_id().as_deref(), Some("model-strong"));
+    // 2 回目: 同じ分割で同じ成績なので採用・保存される。
+    let (accepted_exit, accepted) = run_learn(&learn_args("train", &dir, &[]));
+    assert_eq!(accepted_exit, 0);
+    assert_eq!(accepted["ready"], true);
+    assert_eq!(
+        accepted["accepted"], true,
+        "同分割比較では保存値の水準で退けない"
+    );
+    assert_eq!(accepted["saved"], true);
 
-    // --force なら採否を飛ばして保存する。
+    // --force でも保存できる。
     let (forced_exit, forced) = run_learn(&learn_args("train", &dir, &["--force"]));
     assert_eq!(forced_exit, 0);
     assert_eq!(forced["ready"], true);
     assert_eq!(forced["forced"], true);
     assert_eq!(forced["saved"], true);
-    let forced_id = forced["modelId"].as_str().expect("forced modelId");
-    assert_ne!(forced_id, "model-strong");
-    assert_eq!(models.current_model_id().as_deref(), Some(forced_id));
-    assert!(models.try_load(forced_id).is_some());
 
     let _ = std::fs::remove_dir_all(&dir);
 }

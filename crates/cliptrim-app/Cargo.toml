@@ -17,6 +17,10 @@ path = "src/lib.rs"
 name = "cliptrim-app"
 path = "src/main.rs"
 
+[dev-dependencies]
+cliptrim-test-support.workspace = true
+tempfile = "3"
+
 [dependencies]
 cliptrim-core = { workspace = true }
 cliptrim-media = { workspace = true }
@@ -37,6 +41,7 @@ image = { version = "0.25", default-features = false }
 async-channel = "2.5"
 # alhazen 移行スパイク: mpv 代替の再生エンジン（フォーク — GPU 読み戻し修正 + 速度制御）
 alhazen-core = { git = "https://github.com/pity-zxcv/alhazen-core", rev = "8d86305" }
+trash = "5.4.0"
 
 # mpv を子 HWND に埋め込む（prototypes/gpui と同じ版）。アプリは Windows x64 専用。
 [dependencies.windows-sys]
@@ -45,9 +50,11 @@ features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
     "Win32_System_Threading",
     "Win32_System_SystemInformation",
     "Win32_System_JobObjects",
     "Win32_Security",
+    "Win32_Storage_FileSystem",
     "Win32_UI_WindowsAndMessaging",
 ]

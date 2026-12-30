@@ -222,7 +222,7 @@ impl EditorModel {
         let mut edit = self.edit.clone();
         let application =
             apply_style_to_editlist(&mut edit, style, target).map_err(|e| anyhow!("{e}"))?;
-        let report = validate_editlist(&edit);
+        let report = validate_editlist_for_editing(&edit);
         if !report.errors.is_empty() {
             bail!("スタイル適用後の EditList が不正です");
         }

@@ -216,8 +216,7 @@ pub(crate) fn run_playback_worker(params: &PlaybackWorkerParams) -> anyhow::Resu
     let worker_started = Instant::now();
     let edit = serde_json::from_str::<hl_editlist::EditList>(edit_json)
         .map_err(|e| anyhow::anyhow!("EditList を解釈できません: {e}"))?;
-    let audio_needed = edit.project.audio_policy == hl_editlist::AudioPolicy::Keep
-        || !edit.audio_tracks.is_empty();
+    let audio_needed = hl_editlist::editlist_has_audio(&edit);
     // Start the ranged audio decode before decoder/shader creation so the two
     // startup costs overlap. Playback then waits for the first audible audio
     // sample before starting the video clock, so a slow mix becomes startup

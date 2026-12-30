@@ -28,11 +28,10 @@ impl HlAppView {
                 events: rows
                     .into_iter()
                     .map(|row| hl_editlist::AutoDraftEvent {
-                        key: Some(format!(
-                            "{}:{}ms",
-                            source_id,
-                            (row.source_time * 1000.0).round() as i64
-                        )),
+                        // 種別・検出レーン・検出時刻を含む安定キーで、同時刻の
+                        // 別候補と衝突しない（監査 hl#19）。強制/除外の指定は
+                        // このキーを文字列のまま往復する。
+                        key: Some(format!("{}:{}", source_id, row.stable_key)),
                         time: row.source_time,
                         kind: row.kind,
                         confidence: if row.status == KillReviewStatus::Confirmed {
@@ -129,6 +128,12 @@ impl HlAppView {
                     .count();
                 let draft_id = self.next_auto_draft_id;
                 self.next_auto_draft_id = self.next_auto_draft_id.wrapping_add(1);
+                // 一覧の表示状態は修正をまたいで保つ（監査 hl#4。確認状態は
+                // 引き継がず、現版の自然終了でだけ立てる）。
+                let list_open = self
+                    .auto_draft
+                    .as_ref()
+                    .is_some_and(|state| state.list_open());
                 self.auto_draft = Some(AutoDraftUiState::new(
                     draft_id,
                     base_project_generation,
@@ -139,6 +144,9 @@ impl HlAppView {
                     style_overrides,
                     hero_overrides,
                 ));
+                if list_open && let Some(state) = &mut self.auto_draft {
+                    state.open_list();
+                }
                 self.notice = format!(
                     "下書き {clip_count} クリップ・見送り {skipped} 件・プレビューで確認してください"
                 );
@@ -154,6 +162,11 @@ impl HlAppView {
                         style_overrides,
                         hero_overrides,
                     );
+                    state.note_generation_failed();
+                }
+                // 操作内容と再生対象が食い違わないよう、古い案の再生は止める（監査 hl#5）。
+                if self.playing {
+                    self.stop_playback();
                 }
                 self.notice = format!("下書きを作れません: {error}・条件を戻すと作り直せます");
             }
@@ -175,6 +188,14 @@ impl HlAppView {
             self.request_preview();
             return;
         }
+        if self
+            .auto_draft
+            .as_ref()
+            .is_some_and(|state| state.generation_failed())
+        {
+            self.notice = "下書きの生成に失敗しています・条件を戻すと作り直せます".into();
+            return;
+        }
         let payload = self
             .auto_draft
             .as_ref()
@@ -193,6 +214,10 @@ impl HlAppView {
         let Some(state) = self.auto_draft.as_ref() else {
             return;
         };
+        if state.generation_failed() {
+            self.notice = "下書きの生成に失敗しています・条件を戻すと作り直せます".into();
+            return;
+        }
         let project_generation = self.project_generation;
         let edit_revision = self.model.revision();
         if !state.matches_edit_generation(project_generation, edit_revision) {

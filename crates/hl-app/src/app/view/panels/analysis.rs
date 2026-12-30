@@ -39,12 +39,7 @@ impl HlAppView {
                 let path = self.model.source_path(index)?;
                 let key = self.analysis_key_for_text(path);
                 if let Some(entry) = self.analysis.get(&key) {
-                    let kill = entry
-                        .document
-                        .events
-                        .iter()
-                        .filter(|event| media_analysis::is_kill_event(&event.kind))
-                        .count();
+                    // 件数は素材一覧・レビュー行と同じ候補一覧の総数で出す（監査 hl#3）。
                     let scene = entry
                         .document
                         .video
@@ -53,7 +48,8 @@ impl HlAppView {
                         .unwrap_or(0);
                     let cache = if entry.from_cache { "・cache" } else { "" };
                     Some(format!(
-                        "解析済み{cache}・キル {kill} 件・シーン {scene} 件"
+                        "解析済み{cache}・キル候補 {} 件・シーン {scene} 件",
+                        rows.len()
                     ))
                 } else if let Some(status) = self.analysis_status.get(&key) {
                     if let Some(error) = &status.error {
@@ -142,15 +138,14 @@ impl HlAppView {
                     div()
                         .text_size(theme::T12)
                         .text_color(p.label_3)
-                        .child(format!("要確認 {review_count} 件・採用は利用者が決めます"))
+                        .child(format!("要確認 {review_count} 件"))
                         .into_any_element(),
                 );
             }
             let row_index = candidate_index + 1;
             let click_row = row.clone();
             let active = self.selected_kill.as_ref().is_some_and(|selected| {
-                selected.source_index == row.source_index
-                    && (selected.source_time - row.source_time).abs() < 0.02
+                selected.source_index == row.source_index && selected.stable_key == row.stable_key
             });
             let output = row
                 .output_time
@@ -167,10 +162,9 @@ impl HlAppView {
                 .source_id(row.source_index)
                 .unwrap_or(row.source_key.as_str());
             let row_key = format!(
-                "{}-{}-{}",
+                "{}-{}",
                 crate::accessibility::automation_key(source_stable_id),
-                crate::accessibility::automation_key(&row.kind),
-                crate::accessibility::time_key(row.source_time)
+                crate::accessibility::automation_key(&row.stable_key),
             );
             let a11y_label = format!(
                 "{} {:.2} 秒・信頼度 {:.2}・{}・{}",
@@ -565,7 +559,16 @@ impl HlAppView {
                             this.kill_scroll.set_offset(point(px(0.), px(0.)));
                             cx.notify();
                         },
-                    )),
+                    ))
+                    // 絞り込みの効いている数と全体の数を並べる（監査 hl#3）。
+                    .children((total_count > 0).then(|| {
+                        div()
+                            .text_size(theme::T12)
+                            .text_color(p.label_3)
+                            .whitespace_nowrap()
+                            .child(format!("{visible_count} / {total_count} 件"))
+                            .into_any_element()
+                    })),
             )
             .child(
                 div()

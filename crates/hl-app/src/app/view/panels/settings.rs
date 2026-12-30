@@ -16,7 +16,8 @@ impl HlAppView {
                 true,
                 cx,
                 |this, _, cx| {
-                    this.model.set_output_codec(hl_editlist::Codec::H264);
+                    this.model
+                        .apply_edit(crate::model::Edit::SetOutputCodec(hl_editlist::Codec::H264));
                     cx.notify();
                 },
             )
@@ -28,7 +29,8 @@ impl HlAppView {
                 true,
                 cx,
                 |this, _, cx| {
-                    this.model.set_output_codec(hl_editlist::Codec::Hevc);
+                    this.model
+                        .apply_edit(crate::model::Edit::SetOutputCodec(hl_editlist::Codec::Hevc));
                     cx.notify();
                 },
             )
@@ -40,7 +42,8 @@ impl HlAppView {
                 true,
                 cx,
                 |this, _, cx| {
-                    this.model.set_output_codec(hl_editlist::Codec::Av1);
+                    this.model
+                        .apply_edit(crate::model::Edit::SetOutputCodec(hl_editlist::Codec::Av1));
                     cx.notify();
                 },
             )
@@ -75,7 +78,8 @@ impl HlAppView {
                 true,
                 cx,
                 move |this, _, cx| {
-                    this.model.set_output_layout(w, h, mode);
+                    this.model
+                        .apply_edit(crate::model::Edit::SetOutputLayout(w, h, mode));
                     this.request_preview();
                     cx.notify();
                 },
@@ -94,7 +98,8 @@ impl HlAppView {
                     true,
                     cx,
                     move |this, _, cx| {
-                        this.model.set_output_fps(value as u32, 1);
+                        this.model
+                            .apply_edit(crate::model::Edit::SetOutputFps(value as u32, 1));
                         this.request_preview();
                         cx.notify();
                     },
@@ -113,7 +118,8 @@ impl HlAppView {
                     true,
                     cx,
                     move |this, _, cx| {
-                        this.model.set_output_bitrate(value * 1_000_000);
+                        this.model
+                            .apply_edit(crate::model::Edit::SetOutputBitrate(value * 1_000_000));
                         cx.notify();
                     },
                 )
@@ -221,7 +227,9 @@ impl HlAppView {
                         true,
                         cx,
                         |this, _, cx| {
-                            this.model.set_output_encoder(EncoderKind::Hardware);
+                            this.model.apply_edit(crate::model::Edit::SetOutputEncoder(
+                                EncoderKind::Hardware,
+                            ));
                             cx.notify();
                         },
                     ))
@@ -229,10 +237,13 @@ impl HlAppView {
                         ("encoder", 1usize),
                         "SW",
                         output.encoder == EncoderKind::Software,
-                        true,
+                        // AV1 はソフトウェアでは書き出せない（監査 hl#8）。
+                        output.codec != hl_editlist::Codec::Av1,
                         cx,
                         |this, _, cx| {
-                            this.model.set_output_encoder(EncoderKind::Software);
+                            this.model.apply_edit(crate::model::Edit::SetOutputEncoder(
+                                EncoderKind::Software,
+                            ));
                             cx.notify();
                         },
                     )),
@@ -285,7 +296,8 @@ impl HlAppView {
                         true,
                         cx,
                         |this, _, cx| {
-                            this.model.set_audio_policy(AudioPolicy::Mute);
+                            this.model
+                                .apply_edit(crate::model::Edit::SetAudioPolicy(AudioPolicy::Mute));
                             cx.notify();
                         },
                     ))
@@ -296,7 +308,8 @@ impl HlAppView {
                         true,
                         cx,
                         |this, _, cx| {
-                            this.model.set_audio_policy(AudioPolicy::Keep);
+                            this.model
+                                .apply_edit(crate::model::Edit::SetAudioPolicy(AudioPolicy::Keep));
                             cx.notify();
                         },
                     )),

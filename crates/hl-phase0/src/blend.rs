@@ -81,6 +81,15 @@ pub struct PreparedFrame {
 }
 
 impl Blender {
+    pub fn converter(
+        &self,
+        gpu: &Gpu,
+        src: (u32, u32),
+        dst: (u32, u32),
+    ) -> Result<crate::encoder::Nv12Converter> {
+        crate::encoder::Nv12Converter::new(gpu, &self.float_texture, src, dst)
+    }
+
     pub fn new(gpu: &Gpu, width: u32, height: u32) -> Result<Self> {
         unsafe {
             let shader = compile_compute_shader(&gpu.device)?;

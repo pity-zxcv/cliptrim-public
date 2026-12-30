@@ -43,6 +43,9 @@ jobs:
           shared-key: cliptrim-rust-check
           cache-on-failure: true
 
+      - name: Install structural lint
+        run: cargo install deslop-please --version 0.3.0 --locked
+
       # ffmpeg, mpv, and .NET are intentionally absent. Tests that need them
       # print a reason and return early because CLIPTRIM_CI=1 is set.
       - name: rust-check

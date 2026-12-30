@@ -63,6 +63,22 @@ pub struct KillCandidateMeta {
     /// 利用者が直した表示・編集用の時刻。time は検出/追加時の同一性キーとして残す。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub corrected_time: Option<f64>,
+    /// 素材内で一意の安定キー（種別・検出行・検出時刻）。同時刻の別候補を
+    /// 個別に確認できるようにする（監査 hl#19）。時刻補正しても変えない。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+}
+
+/// 候補の安定キー。種別・検出レーン・検出時刻（ミリ秒）から作り、
+/// 選択・確認メタ・下書きで共有する。
+pub fn kill_candidate_key(kind: &str, lane: Option<i64>, time_seconds: f64) -> String {
+    let lane_text = lane
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| "-".to_string());
+    format!(
+        "{kind}:{lane_text}:{}ms",
+        (time_seconds * 1000.0).round() as i64
+    )
 }
 
 impl KillCandidateMeta {
@@ -121,6 +137,7 @@ impl KillReviewStore {
             status,
             manual,
             corrected_time: None,
+            key: None,
         });
     }
 
@@ -139,6 +156,7 @@ impl KillReviewStore {
             status: KillReviewStatus::Unreviewed,
             manual,
             corrected_time: Some(corrected),
+            key: None,
         });
         true
     }
@@ -156,6 +174,136 @@ impl KillReviewStore {
             status: KillReviewStatus::Unreviewed,
             manual: true,
             corrected_time: None,
+            key: None,
+        });
+        true
+    }
+
+    /// 安定キーでの参照。キー一致を優先し、キー無しの旧メタは
+    /// 時刻・種別の対応が一意のときだけ引き継ぐ（監査 hl#19）。
+    pub fn meta_for_keyed(
+        &self,
+        key: &str,
+        time: f64,
+        kind: &str,
+        manual: bool,
+    ) -> Option<&KillCandidateMeta> {
+        if let Some(found) = self
+            .candidates
+            .iter()
+            .find(|c| c.key.as_deref() == Some(key))
+        {
+            return Some(found);
+        }
+        let mut legacy = self.candidates.iter().filter(|c| {
+            c.key.is_none()
+                && c.kind == kind
+                && c.manual == manual
+                && (c.time - time).abs() <= KILL_REVIEW_TIME_TOLERANCE_SECONDS
+        });
+        match (legacy.next(), legacy.next()) {
+            (Some(found), None) => Some(found),
+            _ => None,
+        }
+    }
+
+    pub fn status_for_keyed(
+        &self,
+        key: &str,
+        time: f64,
+        kind: &str,
+        manual: bool,
+    ) -> KillReviewStatus {
+        self.meta_for_keyed(key, time, kind, manual)
+            .map(|c| c.status)
+            .unwrap_or_default()
+    }
+
+    /// 安定キーでの状態更新。旧メタを引き継ぐときはキーを刻んで以後の
+    /// 衝突を解消する。
+    pub fn set_status_keyed(
+        &mut self,
+        key: &str,
+        time: f64,
+        kind: &str,
+        manual: bool,
+        status: KillReviewStatus,
+    ) {
+        if let Some(index) = self
+            .candidates
+            .iter()
+            .position(|c| c.key.as_deref() == Some(key))
+        {
+            self.candidates[index].status = status;
+            return;
+        }
+        let mut legacy_matches = self.candidates.iter().enumerate().filter(|(_, c)| {
+            c.key.is_none()
+                && c.kind == kind
+                && c.manual == manual
+                && (c.time - time).abs() <= KILL_REVIEW_TIME_TOLERANCE_SECONDS
+        });
+        let unique_legacy = match (legacy_matches.next(), legacy_matches.next()) {
+            (Some((index, _)), None) => Some(index),
+            _ => None,
+        };
+        if let Some(index) = unique_legacy {
+            self.candidates[index].status = status;
+            self.candidates[index].key = Some(key.to_string());
+            return;
+        }
+        self.candidates.push(KillCandidateMeta {
+            time,
+            kind: kind.to_string(),
+            status,
+            manual,
+            corrected_time: None,
+            key: Some(key.to_string()),
+        });
+    }
+
+    /// 安定キーでの時刻補正。同一性キー（time/key）は変えない。
+    pub fn correct_time_keyed(
+        &mut self,
+        key: &str,
+        time: f64,
+        kind: &str,
+        manual: bool,
+        corrected: f64,
+    ) -> bool {
+        if !corrected.is_finite() || corrected < 0.0 {
+            return false;
+        }
+        if let Some(index) = self
+            .candidates
+            .iter()
+            .position(|c| c.key.as_deref() == Some(key))
+        {
+            self.candidates[index].corrected_time = Some(corrected);
+            return true;
+        }
+        let mut legacy_matches = self.candidates.iter().enumerate().filter(|(_, c)| {
+            c.key.is_none()
+                && c.kind == kind
+                && c.manual == manual
+                && (c.time - time).abs() <= KILL_REVIEW_TIME_TOLERANCE_SECONDS
+        });
+        let unique_legacy = match (legacy_matches.next(), legacy_matches.next()) {
+            (Some((index, _)), None) => Some(index),
+            _ => None,
+        };
+        if let Some(index) = unique_legacy {
+            self.candidates[index].corrected_time = Some(corrected);
+            self.candidates[index].key = Some(key.to_string());
+            return true;
+        }
+        self.candidates.push(KillCandidateMeta {
+            time,
+            kind: kind.to_string(),
+            status: KillReviewStatus::Unreviewed,
+            manual,
+            corrected_time: Some(corrected),
+            key: Some(key.to_string()),
         });
         true
     }
@@ -361,64 +509,12 @@ pub fn load_kill_review(cache_path: &Path) -> KillReviewStore {
         .unwrap_or_default()
 }
 
-#[cfg(windows)]
-fn wide_path(path: &Path) -> Vec<u16> {
-    use std::os::windows::ffi::OsStrExt;
-    path.as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect()
-}
-
-#[cfg(windows)]
-fn replace_file_overwrite(source: &Path, destination: &Path) -> std::io::Result<()> {
-    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
-    const MOVEFILE_REPLACE_EXISTING: u32 = 0x0000_0001;
-    const MOVEFILE_COPY_ALLOWED: u32 = 0x0000_0002;
-    let source = wide_path(source);
-    let destination = wide_path(destination);
-    let ok = unsafe {
-        MoveFileExW(
-            source.as_ptr(),
-            destination.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED,
-        )
-    };
-    if ok == 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-#[cfg(not(windows))]
-fn replace_file_overwrite(source: &Path, destination: &Path) -> std::io::Result<()> {
-    let _ = std::fs::remove_file(destination);
-    std::fs::rename(source, destination)
-}
-
 pub fn save_kill_review(cache_path: &Path, store: &KillReviewStore) -> Result<()> {
     let path = review_meta_path(cache_path);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("候補メタを作れません: {}", parent.display()))?;
-    }
     let json = serde_json::to_string_pretty(store)?;
-    let tmp = path.with_file_name(format!(
-        "{}.{}.tmp",
-        path.file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "analysis.user.json".into()),
-        uuid::Uuid::new_v4()
-    ));
-    std::fs::write(&tmp, json)
-        .with_context(|| format!("候補メタを書けません: {}", tmp.display()))?;
-    replace_file_overwrite(&tmp, &path).with_context(|| {
-        format!(
-            "候補メタを置けません: {} -> {}",
-            tmp.display(),
-            path.display()
-        )
-    })
+    // 一時ファイル作成・同期・置換・後始末は共有の実装に統一（監査 hl#20）。
+    cliptrim_storage::atomic_json::write_bytes(&path, json.as_bytes())
+        .with_context(|| format!("候補メタを置けません: {}", path.display()))
 }
 
 #[cfg(test)]
@@ -449,5 +545,108 @@ mod tests {
         save_kill_review(&cache, &store).unwrap();
         assert_eq!(load_kill_review(&cache), store);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod keyed_tests {
+    use super::*;
+
+    #[test]
+    fn simultaneous_lanes_are_independent() {
+        // 同時刻・同種別でも検出レーンが違えば別の候補（監査 hl#19）。
+        let mut store = KillReviewStore::default();
+        let key_a = kill_candidate_key("killFeedLineCandidate", Some(1), 10.0);
+        let key_b = kill_candidate_key("killFeedLineCandidate", Some(2), 10.0);
+        assert_ne!(key_a, key_b);
+        store.set_status_keyed(
+            &key_a,
+            10.0,
+            "killFeedLineCandidate",
+            false,
+            KillReviewStatus::Rejected,
+        );
+        assert_eq!(
+            store.status_for_keyed(&key_a, 10.0, "killFeedLineCandidate", false),
+            KillReviewStatus::Rejected
+        );
+        // もう一方は影響を受けない。
+        assert_eq!(
+            store.status_for_keyed(&key_b, 10.0, "killFeedLineCandidate", false),
+            KillReviewStatus::Unreviewed
+        );
+    }
+
+    #[test]
+    fn legacy_meta_is_adopted_only_when_unique() {
+        let mut store = KillReviewStore::default();
+        // キー無しの旧メタが 1 件だけなら引き継ぎ、キーを刻む。
+        store.set_status(10.0, "ownKillCandidate", false, KillReviewStatus::Confirmed);
+        let key = kill_candidate_key("ownKillCandidate", Some(2), 10.0);
+        assert_eq!(
+            store.status_for_keyed(&key, 10.0, "ownKillCandidate", false),
+            KillReviewStatus::Confirmed
+        );
+        store.set_status_keyed(
+            &key,
+            10.0,
+            "ownKillCandidate",
+            false,
+            KillReviewStatus::Hold,
+        );
+        let stamped = store
+            .candidates
+            .iter()
+            .find(|c| c.key.as_deref() == Some(key.as_str()));
+        assert!(
+            stamped.is_some(),
+            "legacy meta should be stamped with the key"
+        );
+        assert_eq!(store.candidates.len(), 1);
+
+        // 同じ時刻・種別の旧メタが 2 件あるときは対応が一意でないので引き継がない。
+        let mut ambiguous = KillReviewStore::default();
+        ambiguous.candidates.push(KillCandidateMeta {
+            time: 10.0,
+            kind: "killFeedLineCandidate".into(),
+            status: KillReviewStatus::Confirmed,
+            manual: false,
+            corrected_time: None,
+            key: None,
+        });
+        ambiguous.candidates.push(KillCandidateMeta {
+            time: 10.0,
+            kind: "killFeedLineCandidate".into(),
+            status: KillReviewStatus::Rejected,
+            manual: false,
+            corrected_time: None,
+            key: None,
+        });
+        let key2 = kill_candidate_key("killFeedLineCandidate", Some(1), 10.0);
+        assert_eq!(
+            ambiguous.status_for_keyed(&key2, 10.0, "killFeedLineCandidate", false),
+            KillReviewStatus::Unreviewed
+        );
+    }
+
+    #[test]
+    fn corrected_time_keeps_the_same_key() {
+        let mut store = KillReviewStore::default();
+        let key = kill_candidate_key("ownKillCandidate", Some(1), 10.0);
+        store.set_status_keyed(
+            &key,
+            10.0,
+            "ownKillCandidate",
+            false,
+            KillReviewStatus::Confirmed,
+        );
+        assert!(store.correct_time_keyed(&key, 10.0, "ownKillCandidate", false, 10.4));
+        let meta = store
+            .meta_for_keyed(&key, 10.0, "ownKillCandidate", false)
+            .unwrap();
+        assert_eq!(meta.effective_time(), 10.4);
+        // 補正後もキーは変わらない。
+        assert_eq!(meta.key.as_deref(), Some(key.as_str()));
+        assert_eq!(meta.time, 10.0);
     }
 }

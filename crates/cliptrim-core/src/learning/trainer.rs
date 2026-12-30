@@ -109,13 +109,7 @@ impl TrainerCandidate {
     }
 }
 
-/// 学習に使う 1 録画分。除外済み・学習不能は落としてある（`prepare` が作る）。
-#[derive(Debug, Clone)]
-pub struct PreparedRecording {
-    pub example: LearningExample,
-    pub signals: BaseSignals,
-    pub time: DateTimeOffset,
-}
+pub use super::evaluation::PreparedRecording;
 
 /// 学習の入力（学習例と基礎信号の対）。
 #[derive(Debug, Clone)]
@@ -146,6 +140,9 @@ impl TrainingInput {
 pub struct ModelEvaluation {
     pub metrics: EvaluationMetrics,
     pub decoder: DecoderParameters,
+    pub calibration_a: f64,
+    pub calibration_b: f64,
+    out_of_fold: Vec<Option<Vec<f64>>>,
 }
 
 /// 学習する。`current_model` を渡すとチャンピオン/チャレンジャーで採否を決める。
@@ -196,7 +193,7 @@ pub fn train(
     let candidates: &[DecoderParameters] = match &settings.decoder_grid {
         Some(grid) => grid,
         None => {
-            default_grid = default_decoder_grid(prior.shape());
+            default_grid = grid_for_limits(prior.decoder_limits());
             &default_grid
         }
     };
@@ -216,7 +213,7 @@ pub fn train(
             &labels,
             anchor,
             candidates,
-            settings.parallelize_cross_validation,
+            settings,
         ),
     ));
 
@@ -236,7 +233,7 @@ pub fn train(
                 &labels,
                 anchor,
                 candidates,
-                settings.parallelize_cross_validation,
+                settings,
             );
             // 有効な折が 0 件の空評価は採用候補に混ぜない。
             if evaluation.metrics.recording_count > 0 {
@@ -262,7 +259,7 @@ pub fn train(
                 &labels,
                 anchor,
                 candidates,
-                settings.parallelize_cross_validation,
+                settings,
             );
             if evaluation.metrics.recording_count > 0 {
                 evaluated.push((TrainedModelKind::BoostedTrees, evaluation));
@@ -315,7 +312,27 @@ pub fn train(
         }
         _ => None,
     };
-    let accepted = champion.is_none() || !is_worse(&best.1.metrics, &champion.unwrap().metrics);
+    // チャンピオン/チャレンジャー比較（計画書 §5.5・2026-12-30 監査 C2）。
+    // 現行モデルの学習に含まれていない新規録画があるときは、現行モデルの実際の重みと
+    // チャレンジャーの out-of-fold 予測を同じ新規録画集合（両者とも完全 out-of-sample）で
+    // 比較する。新規録画が無いときだけ同一分割での種別成績比較にフォールバックする。
+    let accepted = match champion {
+        None => true,
+        Some(champion_model) => {
+            if let Some((challenger_oos, champion_oos)) =
+                compare_on_unseen_recordings(champion_model, &best.1, &prepared, &features)
+            {
+                !is_worse(&challenger_oos, &champion_oos)
+            } else {
+                let same_split = evaluated
+                    .iter()
+                    .find(|(kind, _)| *kind == champion_model.kind)
+                    .map(|(_, evaluation)| &evaluation.metrics);
+                let reference = same_split.unwrap_or(&champion_model.metrics);
+                !is_worse(&best.1.metrics, reference)
+            }
+        }
+    };
     let reason = if accepted {
         format!(
             "採用: {}（CV クリップ再現率 {:.0}%）",
@@ -350,8 +367,9 @@ pub fn train(
 }
 
 /// 新モデルの成績が現行を `REJECTION_MARGIN` 以上下回るか（同じ分割で比較する前提）。
+/// 計画書 §5.5 は「0.02 以上下回ったら不採用」なので、ちょうど 0.02 でも不採用。
 pub fn is_worse(challenger: &EvaluationMetrics, champion: &EvaluationMetrics) -> bool {
-    challenger.clip_recall < champion.clip_recall - REJECTION_MARGIN
+    champion.clip_recall - challenger.clip_recall >= REJECTION_MARGIN
 }
 
 /// 学習例から、学習に使えるものだけを取り出して並べる。
@@ -387,16 +405,18 @@ pub fn prepare(input: &TrainingInput) -> Vec<PreparedRecording> {
 }
 
 /// 録画単位の交差検証で層 A の基準（末尾／先頭）を選ぶ。
+/// 同一 SHA-256 の重複録画は必ず同じ側（評価側）にまとめる。
 pub fn choose_anchor(
     prepared: &[PreparedRecording],
     features: &[RecordingFeatures],
 ) -> PositionAnchor {
     let count = prepared.len().min(features.len());
+    let groups = recording_groups(&prepared[..count]);
     let mut from_end = 0.0;
     let mut from_start = 0.0;
 
-    for fold in 0..count {
-        let training = training_indices(count, fold);
+    for group in &groups {
+        let training = training_indices_excluding(count, group);
         if training.is_empty() {
             continue;
         }
@@ -406,27 +426,27 @@ pub fn choose_anchor(
             continue;
         }
 
-        let seconds_per_tick = seconds_per_tick(&features[fold]);
-        let grid = &features[fold].context.grid;
-        let actual = prepared[fold].example.kept_ranges.clone();
         let parameters = DecoderParameters {
-            minimum_length_seconds: prior.shape().minimum_length_noise_guard_seconds(),
-            maximum_clip_count: if prior.shape().maximum_clip_count() > 0 {
-                prior.shape().maximum_clip_count() + 1
-            } else {
-                0
-            },
+            minimum_length_seconds: prior.length_guard(),
+            maximum_clip_count: prior.clip_limit(),
             ..DecoderParameters::default()
         };
 
-        for anchor in [PositionAnchor::FromEnd, PositionAnchor::FromStart] {
-            let scores = scale_to_unit(&prior.scores(grid, seconds_per_tick, Some(anchor)));
-            let predicted = decoder::decode_ranges(&features[fold], &scores, &parameters);
-            let recall = evaluation::evaluate(grid, &actual, &predicted).clip_recall;
-            if anchor == PositionAnchor::FromEnd {
-                from_end += recall;
-            } else {
-                from_start += recall;
+        for &fold in group {
+            let seconds_per_tick = seconds_per_tick(&features[fold]);
+            let grid = &features[fold].context.grid;
+            let actual = &prepared[fold].example.kept_ranges;
+
+            for anchor in [PositionAnchor::FromEnd, PositionAnchor::FromStart] {
+                let scores = scale_to_unit(&prior.scores(grid, seconds_per_tick, Some(anchor)));
+                let decoded = decoder::decode_ranges(&features[fold], &scores, &parameters);
+                let predicted: Vec<_> = decoder::select_primary(&decoded).into_iter().collect();
+                let recall = evaluation::evaluate(grid, actual, &predicted).clip_recall;
+                if anchor == PositionAnchor::FromEnd {
+                    from_end += recall;
+                } else {
+                    from_start += recall;
+                }
             }
         }
     }
@@ -441,39 +461,164 @@ pub fn evaluate_baselines(
     anchor: PositionAnchor,
 ) -> EvaluationMetrics {
     let count = prepared.len().min(features.len());
+    let groups = recording_groups(&prepared[..count]);
     // 中央値や秒の被覆率は録画ごとの平均では出せないので、集計器に溜めて最後に 1 度だけ指標化する
     // （docs/auto-cut-learning-plan.md §5.6）。
     let mut total = EvaluationAccumulator::new();
 
-    for fold in 0..count {
-        let training = training_indices(count, fold);
+    for group in &groups {
+        let training = training_indices_excluding(count, group);
         if training.is_empty() {
             continue;
         }
 
         let prior = train_prior(prepared, &training, anchor);
-        let seconds_per_tick = seconds_per_tick(&features[fold]);
-        let grid = &features[fold].context.grid;
-        let actual = prepared[fold].example.kept_ranges.clone();
         let parameters = DecoderParameters {
-            minimum_length_seconds: prior.shape().minimum_length_noise_guard_seconds(),
-            maximum_clip_count: if prior.shape().maximum_clip_count() > 0 {
-                prior.shape().maximum_clip_count() + 1
-            } else {
-                0
-            },
+            minimum_length_seconds: prior.length_guard(),
+            maximum_clip_count: prior.clip_limit(),
             ..DecoderParameters::default()
         };
 
-        let predicted = decoder::decode_ranges(
-            &features[fold],
-            &scale_to_unit(&prior.scores(grid, seconds_per_tick, Some(anchor))),
-            &parameters,
-        );
-        total.add(grid, &actual, &predicted);
+        for &fold in group {
+            let seconds_per_tick = seconds_per_tick(&features[fold]);
+            let grid = &features[fold].context.grid;
+            let actual = &prepared[fold].example.kept_ranges;
+
+            let decoded = decoder::decode_ranges(
+                &features[fold],
+                &scale_to_unit(&prior.scores(grid, seconds_per_tick, Some(anchor))),
+                &parameters,
+            );
+            let predicted: Vec<_> = decoder::select_primary(&decoded).into_iter().collect();
+            total.add(grid, actual, &predicted);
+        }
     }
 
     total.to_metrics()
+}
+
+/// 二重（入れ子の）交差検証の結果（監査 learn#5）。
+#[derive(Debug, Clone, Copy)]
+pub struct NestedEvaluation {
+    /// 外側の録画で測った成績。基準位置・長さ分布・モデル種・復号条件の選択に
+    /// その録画を一切使っていない正直な値。
+    pub metrics: EvaluationMetrics,
+    /// 外側のグループ数（同一 SHA-256 の重複例は同じ側に入れる）。
+    pub outer_groups: i32,
+    /// 内側の学習ができて採点できた録画の数。
+    pub trained_recordings: i32,
+    /// 内側が学習できず、本番の代替動作（末尾 30 秒固定）で採点した録画の数。
+    pub fallback_recordings: i32,
+}
+
+/// 未使用の録画でモデル選択後の成績を測る（監査 learn#5・計画書 §5.6）。
+///
+/// 従来の交差検証は、評価対象の正解が基準位置・長さ制約・復号条件の選択に
+/// 参加していた（選択漏洩）。ここでは外側で録画を留保し、選択は内側の
+/// 学習データだけで行う。内側では `train` をそのまま呼ぶので、モデル種や
+/// 復号パラメーターの選び方は本番と同じ手順になる。
+///
+/// 内側が学習できない折は本番の代替動作（末尾 30 秒固定）で採点し、件数を
+/// `fallback_recordings` に出す。重複例は同一 SHA-256 で必ず同じ側に入れる
+/// （`evaluation::leave_one_recording_out`）。重いので評価コマンドから使う。
+pub fn nested_evaluate(
+    input: &TrainingInput,
+    options: Option<&TrainerOptions>,
+) -> NestedEvaluation {
+    let prepared = prepare(input);
+    let mut total = EvaluationAccumulator::new();
+    let mut trained_recordings = 0i32;
+    let mut fallback_recordings = 0i32;
+    if prepared.len() < 2 {
+        return NestedEvaluation {
+            metrics: total.to_metrics(),
+            outer_groups: 0,
+            trained_recordings,
+            fallback_recordings,
+        };
+    }
+
+    let examples: Vec<LearningExample> = prepared.iter().map(|item| item.example.clone()).collect();
+    let groups = evaluation::leave_one_recording_out(&examples);
+    let outer_groups = groups.len() as i32;
+
+    for group in &groups {
+        let held_out: std::collections::HashSet<usize> = group.iter().copied().collect();
+        let inner_indices: Vec<usize> = (0..prepared.len())
+            .filter(|index| !held_out.contains(index))
+            .collect();
+
+        // 内側の選択は内側のデータだけで行う。本番の設定（木の本数・学習率など）は
+        // 各折にもそのまま渡す（監査 learn#5）。
+        let inner_result = if inner_indices.len() >= MINIMUM_RECORDINGS_FOR_TRAINING {
+            let inner_input = TrainingInput {
+                examples: inner_indices
+                    .iter()
+                    .map(|&index| prepared[index].example.clone())
+                    .collect(),
+                signals: inner_indices
+                    .iter()
+                    .map(|&index| prepared[index].signals.clone())
+                    .collect(),
+                recording_times: inner_indices
+                    .iter()
+                    .map(|&index| prepared[index].time)
+                    .collect(),
+            };
+            train(&inner_input, None, prepared[0].time, options)
+        } else {
+            None
+        };
+
+        for &held in group {
+            let recording = &prepared[held];
+            let grid = &recording.signals.grid;
+            let actual = recording.example.kept_ranges.clone();
+            let predicted: Vec<_> = match &inner_result {
+                Some(result) => {
+                    trained_recordings += 1;
+                    // 層 A はモデルに含まれないので、内側の学習例から組み直す
+                    //（本番の世代整合と同じく、内側だけの分布にする）。
+                    let inner_examples: Vec<&LearningExample> = inner_indices
+                        .iter()
+                        .map(|&index| &prepared[index].example)
+                        .collect();
+                    let inner_signals: Vec<&BaseSignals> = inner_indices
+                        .iter()
+                        .map(|&index| &prepared[index].signals)
+                        .collect();
+                    let prior = PositionPrior::train_refs(&inner_examples, &inner_signals)
+                        .with_preferred_anchor(result.model.anchor);
+                    let evaluation_features = features::build(&recording.signals);
+                    let tick_seconds = seconds_per_tick(&evaluation_features);
+                    let probabilities =
+                        result
+                            .model
+                            .score(&evaluation_features, &prior, tick_seconds);
+                    let scaled = scale_to_unit(&probabilities);
+                    let decoded = decoder::decode_ranges(
+                        &evaluation_features,
+                        &scaled,
+                        &result.model.decoder,
+                    );
+                    // 画面に出すのと同じ 1 件だけで採点する（監査 learn#1）。
+                    decoder::select_primary(&decoded).into_iter().collect()
+                }
+                None => {
+                    fallback_recordings += 1;
+                    evaluation::fixed_tail_ranges(recording, 30.0)
+                }
+            };
+            total.add(grid, &actual, &predicted);
+        }
+    }
+
+    NestedEvaluation {
+        metrics: total.to_metrics(),
+        outer_groups,
+        trained_recordings,
+        fallback_recordings,
+    }
 }
 
 /// 復号パラメーターの既定の格子（過去クリップの形から作る）。
@@ -482,28 +627,16 @@ pub fn evaluate_baselines(
 /// 5 パーセンタイルをそのまま下限にすると、予測がわずかに短いだけで実クリップを
 /// 丸ごと捨ててしまう（実測で再現率 0.915 → 0.366）。
 pub fn default_decoder_grid(shape: &super::models::ClipShapeStatistics) -> Vec<DecoderParameters> {
-    let minimum_length = if shape.is_empty() {
-        0.0
-    } else {
-        shape.minimum_length_noise_guard_seconds()
-    };
-    let maximum_clips = if shape.maximum_clip_count() > 0 {
-        shape.maximum_clip_count() + 1
-    } else {
-        0
-    };
-    let merge_gap = if shape.is_empty() {
-        0.0
-    } else {
-        minimum_length / 2.0
-    };
-    decoder_parameter_grid(minimum_length, maximum_clips, merge_gap)
+    grid_for_limits(shape.decoder_limits())
+}
+fn grid_for_limits((minimum_length, maximum_clips): (f64, i32)) -> Vec<DecoderParameters> {
+    decoder_parameter_grid(minimum_length, maximum_clips, minimum_length / 2.0)
 }
 
 // ---- 内部 ----
 
 /// 1 種類のモデルを録画単位の交差検証で評価する。折ごとに 1 回だけ学習し、
-/// out-of-fold の確率列に対して復号パラメーターの格子探索を行う。
+/// out-of-fold の確率列に対して Platt 較正（層 B のみ）と復号パラメーターの格子探索を行う。
 fn evaluate_kind(
     kind: TrainedModelKind,
     prepared: &[PreparedRecording],
@@ -511,13 +644,24 @@ fn evaluate_kind(
     labels: &[Vec<bool>],
     anchor: PositionAnchor,
     candidates: &[DecoderParameters],
-    parallelize: bool,
+    settings: &TrainerOptions,
 ) -> ModelEvaluation {
     let count = prepared.len().min(features.len());
-    let out_of_fold = fit_out_of_fold(kind, prepared, features, labels, anchor, count, parallelize);
+    let out_of_fold = fit_out_of_fold(kind, prepared, features, labels, anchor, count, settings);
+    let (calibration_a, calibration_b) = if kind == TrainedModelKind::PositionPrior {
+        (1.0, 0.0)
+    } else {
+        fit_platt_scaling(&out_of_fold, labels)
+    };
     let scaled_out_of_fold: Vec<Option<Vec<f64>>> = out_of_fold
         .iter()
-        .map(|probabilities| probabilities.as_ref().map(|values| scale_to_unit(values)))
+        .map(|probabilities| {
+            probabilities.as_ref().map(|values| {
+                let calibrated =
+                    TrainedModel::apply_calibration(values, calibration_a, calibration_b);
+                scale_to_unit(&calibrated)
+            })
+        })
         .collect();
 
     let mut best = EvaluationMetrics::empty();
@@ -536,7 +680,9 @@ fn evaluate_kind(
 
             let grid = &features[fold].context.grid;
             let actual = &prepared[fold].example.kept_ranges;
-            let predicted = decoder::decode_ranges(&features[fold], probabilities, parameters);
+            let decoded = decoder::decode_ranges(&features[fold], probabilities, parameters);
+            // 画面に出すのと同じ 1 件だけで採点する（監査 learn#1）。
+            let predicted: Vec<_> = decoder::select_primary(&decoded).into_iter().collect();
             total.add(grid, actual, &predicted);
             folds += 1;
         }
@@ -559,6 +705,9 @@ fn evaluate_kind(
     ModelEvaluation {
         metrics: best,
         decoder: best_parameters,
+        calibration_a,
+        calibration_b,
+        out_of_fold: scaled_out_of_fold,
     }
 }
 
@@ -569,13 +718,15 @@ fn fit_out_of_fold(
     labels: &[Vec<bool>],
     anchor: PositionAnchor,
     count: usize,
-    parallelize: bool,
+    settings: &TrainerOptions,
 ) -> Vec<Option<Vec<f64>>> {
-    let workers = if parallelize {
+    let groups = recording_groups(&prepared[..count]);
+    let group_count = groups.len();
+    let workers = if settings.parallelize_cross_validation {
         std::thread::available_parallelism()
             .map(|count| count.get())
             .unwrap_or(1)
-            .min(count)
+            .min(group_count)
     } else {
         1
     };
@@ -583,21 +734,25 @@ fn fit_out_of_fold(
     if workers <= 1 {
         let mut out_of_fold = vec![None; count];
         let mut scratch = FlatTrainingData::new();
-        for fold in 0..count {
-            let training = training_indices(count, fold);
+        for group in &groups {
+            let training = training_indices_excluding(count, group);
             if training.is_empty() {
                 continue;
             }
-            out_of_fold[fold] = fit_and_score(
+            let scored = fit_and_score_group(
                 kind,
                 &training,
                 prepared,
                 features,
                 labels,
-                fold,
+                group,
                 anchor,
+                settings,
                 &mut scratch,
             );
+            for (fold, value) in scored {
+                out_of_fold[fold] = value;
+            }
         }
         return out_of_fold;
     }
@@ -605,32 +760,34 @@ fn fit_out_of_fold(
     let next = std::sync::atomic::AtomicUsize::new(0);
     std::thread::scope(|scope| {
         let next = &next;
+        let groups_ref = &groups;
         let mut handles = Vec::with_capacity(workers);
         for _ in 0..workers {
             handles.push(scope.spawn(move || {
                 let mut local = Vec::new();
                 let mut scratch = FlatTrainingData::new();
                 loop {
-                    let fold = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if fold >= count {
+                    let group_index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if group_index >= group_count {
                         break;
                     }
-                    let training = training_indices(count, fold);
-                    let value = if training.is_empty() {
-                        None
-                    } else {
-                        fit_and_score(
-                            kind,
-                            &training,
-                            prepared,
-                            features,
-                            labels,
-                            fold,
-                            anchor,
-                            &mut scratch,
-                        )
-                    };
-                    local.push((fold, value));
+                    let group = &groups_ref[group_index];
+                    let training = training_indices_excluding(count, group);
+                    if training.is_empty() {
+                        continue;
+                    }
+                    let scored = fit_and_score_group(
+                        kind,
+                        &training,
+                        prepared,
+                        features,
+                        labels,
+                        group,
+                        anchor,
+                        settings,
+                        &mut scratch,
+                    );
+                    local.extend(scored);
                 }
                 local
             }));
@@ -646,91 +803,121 @@ fn fit_out_of_fold(
     })
 }
 
-/// 学習側の添字だけでモデルを当て直し、評価側の確率列を返す（評価側の情報は使わない）。
-fn fit_and_score(
+/// 学習側の添字だけでモデルを 1 回当て直し、評価側グループ（同一 SHA-256）の確率列を返す。
+#[allow(clippy::too_many_arguments)]
+fn fit_and_score_group(
     kind: TrainedModelKind,
     training_indices: &[usize],
     prepared: &[PreparedRecording],
     features: &[RecordingFeatures],
     labels: &[Vec<bool>],
-    evaluation_index: usize,
+    evaluation_group: &[usize],
     anchor: PositionAnchor,
+    settings: &TrainerOptions,
     scratch: &mut FlatTrainingData,
-) -> Option<Vec<f64>> {
+) -> Vec<(usize, Option<Vec<f64>>)> {
     if training_indices.is_empty() {
-        return None;
+        return Vec::new();
     }
 
-    let evaluation_features = &features[evaluation_index];
-    let tick_seconds = seconds_per_tick(evaluation_features);
     let local_prior = train_prior(prepared, training_indices, anchor);
 
     if kind == TrainedModelKind::PositionPrior {
-        return Some(local_prior.scores(
-            &evaluation_features.context.grid,
-            tick_seconds,
-            Some(anchor),
-        ));
+        return evaluation_group
+            .iter()
+            .map(|&fold| {
+                let eval_features = &features[fold];
+                let tick_seconds = seconds_per_tick(eval_features);
+                (
+                    fold,
+                    Some(local_prior.scores(
+                        &eval_features.context.grid,
+                        tick_seconds,
+                        Some(anchor),
+                    )),
+                )
+            })
+            .collect();
     }
 
-    let labels: Vec<&Vec<bool>> = training_indices
+    let training_labels: Vec<&Vec<bool>> = training_indices
         .iter()
         .map(|&index| &labels[index])
         .collect();
-    let weights = build_weights(prepared, Some(training_indices), &labels);
+    let weights = build_weights(prepared, Some(training_indices), &training_labels);
     fill_flat_training_rows(
         training_indices,
         features,
         &local_prior,
         anchor,
-        &labels,
+        &training_labels,
         &weights,
         scratch,
     );
-    // LOO-CV の各折は全体より 1 本少ない。この evaluate_kind は全体が MinimumExamples 以上の
+    // LOO-CV の各折は全体より 1 本以上少ない。この evaluate_kind は全体が MinimumExamples 以上の
     // ときだけ走るので、折側の下限を 1 本緩めて全折を評価する（ちょうど下限の本数でも
     // 空評価にならないようにする）。
     match kind {
-        TrainedModelKind::Logistic => LogisticModel::train_flat(
-            &mut scratch.design,
-            &scratch.targets,
-            &scratch.row_weights,
-            logistic::DEFAULT_L2,
-            logistic::MINIMUM_EXAMPLES - 1,
-            training_indices.len(),
-        )
-        .map(|model| {
-            model.score(&SegmentMatrix::create(
-                evaluation_features,
-                Some(&PositionPrior::to_log_odds(&local_prior.scores(
-                    &evaluation_features.context.grid,
-                    tick_seconds,
-                    Some(anchor),
-                ))),
-            ))
-        }),
-        TrainedModelKind::BoostedTrees => BoostedTrees::train_flat(
-            &mut scratch.design,
-            &scratch.targets,
-            &scratch.row_weights,
-            &mut scratch.bins,
-            trees::DEFAULT_LEARNING_RATE,
-            trees::MAXIMUM_TREES,
-            trees::MAXIMUM_DEPTH,
-            trees::MINIMUM_EXAMPLES - 1,
-            training_indices.len(),
-        )
-        .map(|model| {
-            model.score(&SegmentMatrix::create(
-                evaluation_features,
-                Some(&PositionPrior::to_log_odds(&local_prior.scores(
-                    &evaluation_features.context.grid,
-                    tick_seconds,
-                    Some(anchor),
-                ))),
-            ))
-        }),
-        TrainedModelKind::PositionPrior => None,
+        TrainedModelKind::Logistic => {
+            let model = LogisticModel::train_flat(
+                &mut scratch.design,
+                &scratch.targets,
+                &scratch.row_weights,
+                logistic::DEFAULT_L2,
+                logistic::MINIMUM_EXAMPLES - 1,
+                training_indices.len(),
+            );
+            evaluation_group
+                .iter()
+                .map(|&fold| {
+                    let eval_features = &features[fold];
+                    let tick_seconds = seconds_per_tick(eval_features);
+                    let scored = model.as_ref().map(|m| {
+                        m.score(&SegmentMatrix::create(
+                            eval_features,
+                            Some(&PositionPrior::to_log_odds(&local_prior.scores(
+                                &eval_features.context.grid,
+                                tick_seconds,
+                                Some(anchor),
+                            ))),
+                        ))
+                    });
+                    (fold, scored)
+                })
+                .collect()
+        }
+        TrainedModelKind::BoostedTrees => {
+            let model = BoostedTrees::train_flat(
+                &mut scratch.design,
+                &scratch.targets,
+                &scratch.row_weights,
+                &mut scratch.bins,
+                settings.learning_rate,
+                settings.maximum_trees,
+                trees::MAXIMUM_DEPTH,
+                trees::MINIMUM_EXAMPLES - 1,
+                training_indices.len(),
+            );
+            evaluation_group
+                .iter()
+                .map(|&fold| {
+                    let eval_features = &features[fold];
+                    let tick_seconds = seconds_per_tick(eval_features);
+                    let scored = model.as_ref().map(|m| {
+                        m.score(&SegmentMatrix::create(
+                            eval_features,
+                            Some(&PositionPrior::to_log_odds(&local_prior.scores(
+                                &eval_features.context.grid,
+                                tick_seconds,
+                                Some(anchor),
+                            ))),
+                        ))
+                    });
+                    (fold, scored)
+                })
+                .collect()
+        }
+        TrainedModelKind::PositionPrior => Vec::new(),
     }
 }
 
@@ -857,8 +1044,9 @@ fn build_labels(prepared: &[PreparedRecording]) -> Vec<Vec<bool>> {
 /// セグメントごとの重み。録画 1 本の合計 = 1 × 新しさ × クラス重み。
 ///
 /// `indices` が Some ならその部分集合だけ（交差検証の学習側）。
-/// C# と同じく新しさは 2 度掛けされる（`SegmentWeighting::build` 内部のリスト位置による
-/// 重みと、時刻順位による重み）。
+/// 新しさの重みは時刻順位で一度だけ掛ける。C# はリスト位置と時刻順位の 2 度掛け
+/// だったが、リスト位置はディレクトリ列挙順（内容と無関係の並び）なので、
+/// 追従性が録画の内容でなく並びに左右されていた（監査 2026-12-18 #4）。
 fn build_weights(
     prepared: &[PreparedRecording],
     indices: Option<&[usize]>,
@@ -881,15 +1069,12 @@ fn build_weights(
     let weighting = SegmentWeighting::default();
     let mut result = Vec::with_capacity(targets.len());
     for (position, &index) in targets.iter().enumerate() {
-        let mut weights =
-            weighting.build_recording(local_labels[position], position, targets.len());
-        let newness = weighting.newness_weight(rank[&index], targets.len());
-        if (newness - 1.0).abs() > 1e-12 {
-            for w in weights.iter_mut() {
-                *w *= newness;
-            }
-        }
-
+        // 新しさの重みは時刻順位で一度だけ掛ける。列挙位置（ディレクトリ列挙順は
+        // 内容と無関係）を渡すと順序依存になり、外側で掛け直すと二重になる。
+        // 新しさの重みは時刻順位で一度だけ掛ける。列挙位置（ディレクトリ列挙順は
+        // 内容と無関係）を渡すと順序依存になり、外側で掛け直すと二重になる。
+        let weights =
+            weighting.build_recording(local_labels[position], rank[&index], targets.len());
         result.push(weights);
     }
 
@@ -911,15 +1096,203 @@ fn train_prior(
     PositionPrior::train_refs(&examples, &signals).with_preferred_anchor(anchor)
 }
 
-fn training_indices(count: usize, fold: usize) -> Vec<usize> {
+fn recording_groups(prepared: &[PreparedRecording]) -> Vec<Vec<usize>> {
+    let examples: Vec<LearningExample> = prepared.iter().map(|item| item.example.clone()).collect();
+    evaluation::leave_one_recording_out(&examples)
+}
+
+fn training_indices_excluding(count: usize, excluded_group: &[usize]) -> Vec<usize> {
     let mut indices = Vec::with_capacity(count);
     for i in 0..count {
-        if i != fold {
+        if !excluded_group.contains(&i) {
             indices.push(i);
         }
     }
 
     indices
+}
+
+/// 現行モデルの学習に使われていない新規録画集合で、現行モデル実体とチャレンジャーの
+/// out-of-fold 予測を公正に比較する（両者とも完全 out-of-sample）。
+fn compare_on_unseen_recordings(
+    champion: &TrainedModel,
+    challenger: &ModelEvaluation,
+    prepared: &[PreparedRecording],
+    features: &[RecordingFeatures],
+) -> Option<(EvaluationMetrics, EvaluationMetrics)> {
+    let seen: std::collections::HashSet<&str> =
+        champion.source_sha256.iter().map(|s| s.as_str()).collect();
+    if seen.is_empty() {
+        return None;
+    }
+
+    let unseen: Vec<usize> = (0..prepared.len().min(features.len()))
+        .filter(|&i| !seen.contains(prepared[i].example.source_sha256.as_str()))
+        .collect();
+    if unseen.is_empty() {
+        return None;
+    }
+
+    // 現行モデルの世代に属する学習例から層 A を組み直す。
+    let champion_training: Vec<usize> = (0..prepared.len())
+        .filter(|&i| seen.contains(prepared[i].example.source_sha256.as_str()))
+        .collect();
+    let champion_prior = if champion_training.is_empty() {
+        return None;
+    } else {
+        train_prior(prepared, &champion_training, champion.anchor)
+    };
+
+    let mut challenger_acc = EvaluationAccumulator::new();
+    let mut champion_acc = EvaluationAccumulator::new();
+    for &i in &unseen {
+        let Some(challenger_probs) = &challenger.out_of_fold[i] else {
+            continue;
+        };
+        let eval_features = &features[i];
+        let grid = &eval_features.context.grid;
+        let actual = &prepared[i].example.kept_ranges;
+        let spt = seconds_per_tick(eval_features);
+
+        let champion_probs = scale_to_unit(&champion.score(eval_features, &champion_prior, spt));
+        let champion_decoded =
+            decoder::decode_ranges(eval_features, &champion_probs, &champion.decoder);
+        let champion_pred: Vec<_> = decoder::select_primary(&champion_decoded)
+            .into_iter()
+            .collect();
+        champion_acc.add(grid, actual, &champion_pred);
+
+        let challenger_decoded =
+            decoder::decode_ranges(eval_features, challenger_probs, &challenger.decoder);
+        let challenger_pred: Vec<_> = decoder::select_primary(&challenger_decoded)
+            .into_iter()
+            .collect();
+        challenger_acc.add(grid, actual, &challenger_pred);
+    }
+
+    if challenger_acc.recording_count() == 0 {
+        return None;
+    }
+    Some((challenger_acc.to_metrics(), champion_acc.to_metrics()))
+}
+
+/// CV の out-of-fold 確率から Platt スケーリング（`sigmoid(a * logit(p) + b)`、`a > 0`）を学習する。
+/// クラス重みなしの録画均等重みで最適化し、不均衡重みによる確率の歪みを較正する。
+fn fit_platt_scaling(out_of_fold: &[Option<Vec<f64>>], labels: &[Vec<bool>]) -> (f64, f64) {
+    let mut logits: Vec<f64> = Vec::new();
+    let mut targets: Vec<f64> = Vec::new();
+    let mut weights: Vec<f64> = Vec::new();
+    let mut positives = 0.0;
+    let mut negatives = 0.0;
+
+    for (fold, maybe_probs) in out_of_fold.iter().enumerate() {
+        let Some(probs) = maybe_probs else { continue };
+        let Some(recording_labels) = labels.get(fold) else {
+            continue;
+        };
+        let count = probs.len().min(recording_labels.len());
+        if count == 0 {
+            continue;
+        }
+        let w = 1.0 / count as f64;
+        for i in 0..count {
+            let p = if probs[i].is_finite() {
+                probs[i].clamp(1e-6, 1.0 - 1e-6)
+            } else {
+                0.5
+            };
+            let z = (p / (1.0 - p)).ln();
+            let y = if recording_labels[i] { 1.0 } else { 0.0 };
+            if y > 0.5 {
+                positives += w;
+            } else {
+                negatives += w;
+            }
+            logits.push(z);
+            targets.push(y);
+            weights.push(w);
+        }
+    }
+
+    if !(positives > 0.0) || !(negatives > 0.0) || logits.len() < 10 {
+        return (1.0, 0.0);
+    }
+
+    // 弱い L2 正則化（a は 1.0 周り、b は 0.0 周り）付き 2 変数 Newton 法。
+    const REG: f64 = 1e-2;
+    let mut a = 1.0f64;
+    let mut b = 0.0f64;
+
+    let objective = |a: f64, b: f64| -> f64 {
+        let mut ll = 0.0;
+        for i in 0..logits.len() {
+            let s = a * logits[i] + b;
+            let log1p = if s > 30.0 {
+                s + (-s).exp()
+            } else if s < -30.0 {
+                s.exp()
+            } else {
+                (1.0 + s.exp()).ln()
+            };
+            ll += weights[i] * (targets[i] * s - log1p);
+        }
+        ll - 0.5 * REG * ((a - 1.0) * (a - 1.0) + b * b)
+    };
+
+    for _ in 0..25 {
+        let mut ga = -REG * (a - 1.0);
+        let mut gb = -REG * b;
+        let mut haa = REG;
+        let mut hab = 0.0;
+        let mut hbb = REG;
+
+        for i in 0..logits.len() {
+            let z = logits[i];
+            let p = logistic::sigmoid(a * z + b);
+            let w = weights[i];
+            let r = targets[i] - p;
+            let c = w * p * (1.0 - p);
+            ga += w * r * z;
+            gb += w * r;
+            haa += c * z * z;
+            hab += c * z;
+            hbb += c;
+        }
+
+        let det = haa * hbb - hab * hab;
+        if !(det > 1e-12) {
+            break;
+        }
+        let da = (hbb * ga - hab * gb) / det;
+        let db = (-hab * ga + haa * gb) / det;
+        if !da.is_finite() || !db.is_finite() {
+            break;
+        }
+
+        let current = objective(a, b);
+        let mut step = 1.0;
+        let mut improved = false;
+        for _ in 0..10 {
+            let na = (a + step * da).clamp(0.05, 10.0);
+            let nb = (b + step * db).clamp(-10.0, 10.0);
+            if objective(na, nb) > current + 1e-12 {
+                a = na;
+                b = nb;
+                improved = true;
+                break;
+            }
+            step *= 0.5;
+        }
+        if !improved {
+            break;
+        }
+    }
+
+    if a.is_finite() && a > 0.0 && b.is_finite() {
+        (a, b)
+    } else {
+        (1.0, 0.0)
+    }
 }
 
 fn keep_mask(recording: &PreparedRecording) -> Vec<bool> {
@@ -997,6 +1370,8 @@ fn build_model(
         nodes: Vec::new(),
         tree_roots: Vec::new(),
         tree_weights: Vec::new(),
+        calibration_a: evaluation.calibration_a,
+        calibration_b: evaluation.calibration_b,
         decoder: evaluation.decoder,
         metrics: evaluation.metrics,
         baseline_metrics: EvaluationMetrics::empty(),

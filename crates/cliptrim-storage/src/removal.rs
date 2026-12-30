@@ -47,16 +47,27 @@ impl SourceRemovalService {
             return result("no-clips", "保存計画にクリップがありません。");
         }
 
-        let succeeded = run_result.clips.iter().filter(|c| c.succeeded).count();
-        if succeeded != plan.clips.len() {
+        if run_result.plan_id != plan.plan_id
+            || run_result.cancelled
+            || !run_result.all_succeeded()
+            || run_result.clips.len() != plan.clips.len()
+        {
             return result("export-incomplete", "全クリップの保存が成功していません。");
         }
 
-        let mut outputs: Vec<String> = Vec::new();
+        let mut ranges = std::collections::HashSet::new();
+        let mut outputs = std::collections::HashSet::new();
         // ハッシュ後から削除確定まで出力を開いたままにし、
         // 別プロセスによる書き換え・削除を防ぐ。
         let mut output_guards: Vec<File> = Vec::new();
         for clip in &plan.clips {
+            let Some(saved) = run_result
+                .clips
+                .iter()
+                .find(|c| c.range_id == clip.range_id)
+            else {
+                return result("export-incomplete", "保存結果に不足があります。");
+            };
             let Some(receipt) = receipts.iter().find(|r| r.range_id == clip.range_id) else {
                 return result(
                     "receipt-missing",
@@ -64,7 +75,11 @@ impl SourceRemovalService {
                 );
             };
 
-            if receipt.plan_id != plan.plan_id {
+            if !ranges.insert(clip.range_id)
+                || receipt.plan_id != plan.plan_id
+                || receipt.edit_revision != plan.edit_revision
+                || Path::new(&receipt.output_path) != Path::new(&saved.output_path)
+            {
                 return result(
                     "plan-mismatch",
                     format!("receipt の plan が一致しません: {}", clip.range_id),
@@ -88,7 +103,7 @@ impl SourceRemovalService {
 
             // FileShare.Read で開いて保持する。
             use std::os::windows::fs::OpenOptionsExt;
-            let guard = match std::fs::OpenOptions::new()
+            let mut guard = match std::fs::OpenOptions::new()
                 .read(true)
                 .share_mode(0x00000001)
                 .open(&output_path)
@@ -101,9 +116,8 @@ impl SourceRemovalService {
                     );
                 }
             };
-            output_guards.push(guard);
-
-            let identity = match win32::read_file_identity(Path::new(&output_path)) {
+            // SAFETY: guard は照合から削除確定まで閉じず、内容も同じハンドルで読む。
+            let identity = match unsafe { win32::identity_of_handle(win32::raw_handle(&guard)) } {
                 Ok(i) => i,
                 Err(e) => {
                     return result("io-error", format!("出力の実体情報を取得できません（{e}）"));
@@ -119,14 +133,13 @@ impl SourceRemovalService {
                 );
             }
 
-            let mut guard_file = output_guards.pop().unwrap();
-            let sha256 = match win32::compute_sha256_of_file(&mut guard_file) {
+            let sha256 = match win32::compute_sha256_of_file(&mut guard) {
                 Ok(s) => s,
                 Err(e) => {
                     return result("io-error", format!("出力の内容指紋を計算できません（{e}）"));
                 }
             };
-            output_guards.push(guard_file);
+            output_guards.push(guard);
             if !crate::pathutil::eq_ignore_case(&sha256, &receipt.sha256) {
                 return result(
                     "output-changed",
@@ -134,7 +147,17 @@ impl SourceRemovalService {
                 );
             }
 
-            outputs.push(output_path);
+            if crate::pathutil::eq_ignore_case(&identity.volume_serial, &plan.source.volume_serial)
+                && crate::pathutil::eq_ignore_case(&identity.file_id, &plan.source.file_id)
+            {
+                return result(
+                    "source-is-output",
+                    "出力が元動画と同じ実体です。削除しません。",
+                );
+            }
+            if !outputs.insert((identity.volume_serial, identity.file_id)) {
+                return result("duplicate-output", "複数の範囲が同じ出力を参照しています。");
+            }
         }
 
         let source_path = plan.source.canonical_path.clone();
@@ -142,22 +165,18 @@ impl SourceRemovalService {
             return result("source-missing", "元動画が見つかりません。");
         }
 
-        for output in &outputs {
-            match win32::read_file_identity(Path::new(output)) {
-                Ok(identity) => {
-                    if crate::pathutil::eq_ignore_case(
-                        &identity.volume_serial,
-                        &plan.source.volume_serial,
-                    ) && crate::pathutil::eq_ignore_case(&identity.file_id, &plan.source.file_id)
-                    {
-                        return result(
-                            "source-is-output",
-                            "出力が元動画と同じ実体です。削除しません。",
-                        );
-                    }
-                }
-                Err(_) => continue,
-            }
+        // 欠損・破損した記録で元動画の内容照合を省略してはいけない。
+        let expected_sha = &plan.source.sha256;
+        if expected_sha.len() != 64
+            || !expected_sha.bytes().all(|b| b.is_ascii_hexdigit())
+            || receipts
+                .iter()
+                .any(|r| !r.source_sha256.eq_ignore_ascii_case(expected_sha))
+        {
+            return result(
+                "source-fingerprint-mismatch",
+                "元動画の保存記録が一致しません。",
+            );
         }
 
         // 同じハンドルで内容指紋を読み取ってから削除するため、両方の権限が必要。
@@ -207,27 +226,20 @@ impl SourceRemovalService {
             );
         }
 
-        let expected_sha = receipts
-            .first()
-            .map(|r| r.source_sha256.clone())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| plan.source.sha256.clone());
-        if expected_sha.chars().count() == 64 {
-            match win32::compute_sha256_of_file(&mut handle) {
-                Ok(actual_sha) => {
-                    if !crate::pathutil::eq_ignore_case(&actual_sha, &expected_sha) {
-                        return result(
-                            "source-changed",
-                            "元動画の内容指紋が保存時と変わっています。削除しません。",
-                        );
-                    }
-                }
-                Err(e) => {
+        match win32::compute_sha256_of_file(&mut handle) {
+            Ok(actual_sha) => {
+                if !crate::pathutil::eq_ignore_case(&actual_sha, expected_sha) {
                     return result(
-                        "io-error",
-                        format!("元動画の内容指紋を計算できません（{e}）"),
+                        "source-changed",
+                        "元動画の内容指紋が保存時と変わっています。削除しません。",
                     );
                 }
+            }
+            Err(e) => {
+                return result(
+                    "io-error",
+                    format!("元動画の内容指紋を計算できません（{e}）"),
+                );
             }
         }
 

@@ -1,7 +1,5 @@
 //! AAC ネイティブ復号の速度実測（並列化の判断材料）。
 
-use std::time::Instant;
-
 use cliptrim_media::cancel::CancelToken;
 use cliptrim_media::imaging::SymphoniaWaveformService;
 
@@ -28,12 +26,12 @@ fn aac_decode_speed() {
         return;
     }
     let service = SymphoniaWaveformService::new();
-    let started = Instant::now();
-    let data = service
-        .get(&src, 1000, &CancelToken::new())
-        .expect("waveform")
-        .expect("some");
-    let elapsed = started.elapsed();
+    let (data, elapsed) = cliptrim_test_support::measure(|| {
+        service
+            .get(&src, 1000, &CancelToken::new())
+            .expect("waveform")
+            .expect("some")
+    });
     eprintln!(
         "waveform decode+peaks: {:?} (buckets={})",
         elapsed, data.bucket_count
@@ -51,10 +49,9 @@ fn aac_decode_breakdown() {
         return;
     }
     let cancel = CancelToken::new();
-    let started = Instant::now();
-    let decoded =
-        cliptrim_media::analysis::aac::decode_aac_to_mono(&src, 0, &cancel).expect("decode");
-    let decode_elapsed = started.elapsed();
+    let (decoded, decode_elapsed) = cliptrim_test_support::measure(|| {
+        cliptrim_media::analysis::aac::decode_aac_to_mono(&src, 0, &cancel).expect("decode")
+    });
     eprintln!(
         "decode_aac_to_mono: {:?} ({} samples @ {}Hz)",
         decode_elapsed,
@@ -62,12 +59,12 @@ fn aac_decode_breakdown() {
         decoded.sample_rate
     );
 
-    let started = Instant::now();
-    let s16 =
-        cliptrim_media::analysis::aac::decode_to_s16_mono(&src, 0, 8000, &cancel).expect("s16");
+    let (s16, elapsed) = cliptrim_test_support::measure(|| {
+        cliptrim_media::analysis::aac::decode_to_s16_mono(&src, 0, 8000, &cancel).expect("s16")
+    });
     eprintln!(
         "decode_to_s16_mono(8kHz) 全体: {:?} ({} bytes)",
-        started.elapsed(),
+        elapsed,
         s16.len()
     );
 }
@@ -112,13 +109,17 @@ fn aac_fast_decode_matches_and_is_faster() {
     assert_eq!(0, mismatches, "ビット一致しない");
 
     // 計測（ウォーム）
-    let started = Instant::now();
-    cliptrim_media::analysis::aac::decode_aac_to_mono(&src, 0, &cancel).expect("serial");
-    let serial_ms = started.elapsed().as_millis();
+    let serial_ms = cliptrim_test_support::measure(|| {
+        cliptrim_media::analysis::aac::decode_aac_to_mono(&src, 0, &cancel).expect("serial")
+    })
+    .1
+    .as_millis();
 
-    let started = Instant::now();
-    cliptrim_media::analysis::aac::decode_aac_to_mono_fast(&src, 0, &cancel).expect("fast");
-    let fast_ms = started.elapsed().as_millis();
+    let fast_ms = cliptrim_test_support::measure(|| {
+        cliptrim_media::analysis::aac::decode_aac_to_mono_fast(&src, 0, &cancel).expect("fast")
+    })
+    .1
+    .as_millis();
 
     eprintln!(
         "serial {}ms vs fast {}ms（{:.1}倍速）",

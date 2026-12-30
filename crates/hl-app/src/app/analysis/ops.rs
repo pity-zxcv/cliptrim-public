@@ -64,29 +64,38 @@ impl HlAppView {
         std::thread::spawn(move || {
             let AnalysisJob { key, path, video } = job;
             let cache_dir = media_analysis::default_cache_dir();
-            let evidence_dir = cache_dir.join("evidence").join(&key);
-            let options = AnalyzeOptions {
+            // 証拠画像のフォルダー名は 16 進のキャッシュキーを使う。
+            // 実体キー（v1|パス|…）は縦棒・コロンを含み Windows のフォルダー名に
+            // 使えず、PNG 保存が必ず失敗していた（監査 hl#9）。
+            let mut options = AnalyzeOptions {
                 source_type: video.then(|| "replayPov".to_string()),
-                evidence_dir: video.then_some(evidence_dir),
+                evidence_dir: None,
                 ..AnalyzeOptions::highlight_video()
             };
+            if video {
+                options.evidence_dir = media_analysis::cache_key(&path, &options)
+                    .ok()
+                    .map(|hex| cache_dir.join("evidence").join(hex));
+            }
             let _ = tx.send_blocking(WorkEvent::AnalysisStarted { key: key.clone() });
-            let ticker_stop = Arc::new(AtomicBool::new(false));
+            // 停止通知で起こせる recv_timeout にし、解析完了時に sleep の
+            // 満了を待たない（監査 hl#11）。
+            let (ticker_stop_tx, ticker_stop_rx) = std::sync::mpsc::channel::<()>();
             let ticker_tx = tx.clone();
             let ticker_key = key.clone();
-            let ticker_stop_thread = ticker_stop.clone();
             let started = Instant::now();
             let ticker = std::thread::spawn(move || {
-                while !ticker_stop_thread.load(Ordering::Relaxed) {
-                    std::thread::sleep(Duration::from_secs(2));
-                    if ticker_stop_thread.load(Ordering::Relaxed) {
-                        break;
+                loop {
+                    match ticker_stop_rx.recv_timeout(Duration::from_secs(2)) {
+                        Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                            let _ = ticker_tx.send_blocking(WorkEvent::AnalysisProgress {
+                                key: ticker_key.clone(),
+                                elapsed_seconds: started.elapsed().as_secs_f64(),
+                                progress: f64::NAN,
+                            });
+                        }
                     }
-                    let _ = ticker_tx.send_blocking(WorkEvent::AnalysisProgress {
-                        key: ticker_key.clone(),
-                        elapsed_seconds: started.elapsed().as_secs_f64(),
-                        progress: f64::NAN,
-                    });
                 }
             });
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -116,7 +125,7 @@ impl HlAppView {
                 .map_err(|e| format!("{e:#}"))
             }))
             .unwrap_or_else(|_| Err("解析 worker が途中で終了しました".to_string()));
-            ticker_stop.store(true, Ordering::Relaxed);
+            let _ = ticker_stop_tx.send(());
             let _ = ticker.join();
             let _ = tx.send_blocking(WorkEvent::AnalysisDone { key, result });
         });
@@ -182,28 +191,51 @@ impl HlAppView {
             .iter()
             .filter(|event| is_kill_row_event(event))
             .collect::<Vec<_>>();
+        let lane_of = |event: &hl_analysis::AnalysisEvent| {
+            event.details.get("lane").and_then(|value| value.as_i64())
+        };
         let mut rows = Vec::new();
         for summary in summarize_kill_events(&events) {
             let representative = summary.representative;
+            let stable_key = hl_analysis::kill_candidate_key(
+                &representative.kind,
+                lane_of(representative),
+                representative.time,
+            );
             let display_time = entry
                 .review_store
-                .meta_for(representative.time, &representative.kind, false)
+                .meta_for_keyed(
+                    &stable_key,
+                    representative.time,
+                    &representative.kind,
+                    false,
+                )
                 .map(|meta| meta.effective_time())
                 .unwrap_or(representative.time);
             let occurrence = self.clip_output_for_source_event(source_index, display_time);
             let status = summary
                 .events
                 .iter()
-                .map(|event| entry.review_store.status_for(event.time, &event.kind))
-                .find(|status| *status != KillReviewStatus::Unreviewed)
-                .unwrap_or_else(|| {
+                .map(|event| {
+                    let event_key =
+                        hl_analysis::kill_candidate_key(&event.kind, lane_of(event), event.time);
                     entry
                         .review_store
-                        .status_for(representative.time, &representative.kind)
+                        .status_for_keyed(&event_key, event.time, &event.kind, false)
+                })
+                .find(|status| *status != KillReviewStatus::Unreviewed)
+                .unwrap_or_else(|| {
+                    entry.review_store.status_for_keyed(
+                        &stable_key,
+                        representative.time,
+                        &representative.kind,
+                        false,
+                    )
                 });
             rows.push(KillCandidateRow {
                 source_index,
                 source_key: key.clone(),
+                stable_key,
                 source_time: display_time,
                 identity_time: representative.time,
                 kind: representative.kind.clone(),
@@ -240,6 +272,7 @@ impl HlAppView {
             rows.push(KillCandidateRow {
                 source_index,
                 source_key: key.clone(),
+                stable_key: hl_analysis::kill_candidate_key(&manual.kind, None, manual.time),
                 source_time: display_time,
                 identity_time: manual.time,
                 kind: manual.kind.clone(),
@@ -424,9 +457,13 @@ impl HlAppView {
             let Some(entry) = self.analysis.get_mut(&row.source_key) else {
                 return Err("解析結果がありません".to_string());
             };
-            entry
-                .review_store
-                .set_status(row.identity_time, &row.kind, row.manual, status);
+            entry.review_store.set_status_keyed(
+                &row.stable_key,
+                row.identity_time,
+                &row.kind,
+                row.manual,
+                status,
+            );
         }
         self.persist_kill_review_key(&row.source_key)?;
         match status {
@@ -449,6 +486,7 @@ impl HlAppView {
     }
 
     pub(in crate::app) fn set_selected_kill_status(&mut self, status: KillReviewStatus) {
+        self.validate_kill_selection();
         let Some(row) = self.selected_kill.clone() else {
             self.notice = "キル候補を選んでください".into();
             return;
@@ -471,6 +509,7 @@ impl HlAppView {
 
     /// 選択候補の表示・編集時刻だけを補正する。検出時刻は同一性キーとして残す。
     pub(in crate::app) fn correct_selected_kill_time(&mut self, delta_seconds: f64) {
+        self.validate_kill_selection();
         let Some(row) = self.selected_kill.clone() else {
             self.notice = "キル候補を選んでください".into();
             return;
@@ -481,9 +520,13 @@ impl HlAppView {
                 self.notice = "解析結果がありません".into();
                 return;
             };
-            entry
-                .review_store
-                .correct_time(row.identity_time, &row.kind, row.manual, corrected);
+            entry.review_store.correct_time_keyed(
+                &row.stable_key,
+                row.identity_time,
+                &row.kind,
+                row.manual,
+                corrected,
+            );
         }
         if let Err(error) = self.persist_kill_review_key(&row.source_key) {
             self.notice = format!("候補の時刻を保存できません・{error}");
@@ -500,6 +543,24 @@ impl HlAppView {
         self.notice = format!("候補時刻を {corrected:.3}s に修正しました");
     }
 
+    /// 選択中のキル候補が、今表示している素材のものか確かめる。
+    /// 素材が切り替わっていたら選択を解除する（監査 hl#2。解除しないままだと
+    /// 「却下」などが前の素材の確認メタに書き込まれる）。
+    /// 実体キーで照合するので、素材の並べ替えや差し替えでも誤適用しない。
+    pub(in crate::app) fn validate_kill_selection(&mut self) {
+        let valid = match &self.selected_kill {
+            None => return,
+            Some(row) => self
+                .current_analysis_source_index()
+                .filter(|index| *index == row.source_index)
+                .and_then(|index| self.model.source_path(index))
+                .is_some_and(|text| self.analysis_key_for_text(text) == row.source_key),
+        };
+        if !valid {
+            self.selected_kill = None;
+        }
+    }
+
     pub(in crate::app) fn select_kill_candidate(&mut self, row: KillCandidateRow) {
         if let Some(clip) = row.clip_index {
             self.model.set_selected_clip(Some(clip));
@@ -511,6 +572,7 @@ impl HlAppView {
     }
 
     pub(in crate::app) fn start_kill_audition(&mut self) {
+        self.validate_kill_selection();
         let Some(row) = self.selected_kill.clone() else {
             self.notice = "キル候補を選んでください".into();
             return;
@@ -644,6 +706,7 @@ impl HlAppView {
         let label_row = KillCandidateRow {
             source_index,
             source_key: source_key.clone(),
+            stable_key: hl_analysis::kill_candidate_key(MANUAL_KILL_KIND, None, source_time),
             source_time,
             identity_time: source_time,
             kind: MANUAL_KILL_KIND.into(),
@@ -779,6 +842,7 @@ impl HlAppView {
     }
 
     pub(in crate::app) fn create_clip_from_selected_kill_group(&mut self) {
+        self.validate_kill_selection();
         let Some(selected) = self.selected_kill.clone() else {
             self.notice = "キル候補を選んでください".into();
             return;
@@ -808,7 +872,8 @@ impl HlAppView {
                 {
                     if let Some(entry) = self.analysis.get_mut(&selected.source_key) {
                         for row in &rows {
-                            entry.review_store.set_status(
+                            entry.review_store.set_status_keyed(
+                                &row.stable_key,
                                 row.identity_time,
                                 &row.kind,
                                 row.manual,

@@ -1,11 +1,8 @@
 //! GPUI に依存しない編集モデル。EditList が唯一の正で、ここはその編集操作と
 //! undo/redo だけを持つ。画面はこのモデルを描き、操作をここへ送る。
 
-use crate::util::atomic_replace::replace_file_overwrite;
 use std::cell::Cell;
 use std::collections::HashSet;
-use std::fs::OpenOptions;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -15,8 +12,8 @@ use hl_editlist::{
     DeliveryMode, DuckingRegion, Ease, EditList, Effect, EncoderKind, EncoderQuality,
     FrameSynthesis, HighlightStyle, KillGrade, Lut, Marker, MarkerKind, OutputSettings, Project,
     PunchKind, RationalTime, SCHEMA_VERSION, ShakeParams, Source, SourceType, SpeedKeyframe,
-    StyleApplication, StyleTarget, TimeMap, TimeRange, Track, TrackKind, apply_style_to_editlist,
-    effect_density, rebase_editlist_paths, validate_editlist,
+    StyleApplication, StyleTarget, TimeMap, TimeRange, Track, TrackKind, TransitionEdge,
+    apply_style_to_editlist, effect_density, rebase_editlist_paths, validate_editlist_for_editing,
 };
 
 /// JSON に書く時刻の分解能（マイクロ秒）。240fps のフレーム境界を十分に正確に表せる。
@@ -30,6 +27,8 @@ pub use crate::analysis::{
 };
 
 mod audio;
+mod commands;
+pub(crate) use commands::Edit;
 mod draft;
 mod editing;
 mod effects;
@@ -344,45 +343,14 @@ fn next_number<'a>(ids: impl Iterator<Item = &'a str>, prefix: &str) -> u32 {
         + 1
 }
 
+/// 同じパスへの同時保存をプロセス内で直列化する。Windows の置換リネームは
+/// 同時に走ると片方が「ファイルが見つかりません」で失敗しうるため、
+/// テスト・オートセーブ・手動保存が重なっても両方成功させる（最後の書き手が
+/// 勝つのは変わらない）。
 fn write_json_atomically(path: &Path, json: &[u8]) -> std::io::Result<()> {
-    let (tmp, mut file) = create_exclusive_temp(path)?;
-    let write_result = (|| {
-        file.write_all(json)?;
-        file.sync_all()
-    })();
-    drop(file);
-    if let Err(error) = write_result {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(error);
-    }
-    if let Err(error) = replace_file_overwrite(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(error);
-    }
-    Ok(())
-}
-
-fn create_exclusive_temp(path: &Path) -> std::io::Result<(PathBuf, std::fs::File)> {
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "editlist.json".into());
-    for _ in 0..100 {
-        let tmp = path.with_file_name(format!(
-            "{name}.{}.{}.tmp",
-            std::process::id(),
-            uuid::Uuid::new_v4()
-        ));
-        match OpenOptions::new().write(true).create_new(true).open(&tmp) {
-            Ok(file) => return Ok((tmp, file)),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error),
-        }
-    }
-    Err(std::io::Error::new(
-        std::io::ErrorKind::AlreadyExists,
-        "排他的な一時ファイル名を作れません",
-    ))
+    // 一時ファイル作成・同期・置換・後始末は cliptrim-storage の共有実装に
+    // 統一する。同一パスの直列化と共有違反への再試行もあちらに揃えた（監査 hl#20）。
+    cliptrim_storage::atomic_json::write_bytes(path, json)
 }
 
 pub fn format_time(seconds: f64, millis: bool) -> String {

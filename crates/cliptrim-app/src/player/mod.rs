@@ -48,14 +48,18 @@ pub struct Player {
 }
 
 impl Player {
+    /// 実録画の映像を画面が直接描く（子ウィンドウを使わない）設定か。
+    pub fn draws_in_view() -> bool {
+        !matches!(std::env::var("CLIPTRIM_PLAYER").as_deref(), Ok("mpv"))
+    }
+
     pub fn new(parent: isize, disabled: bool) -> Self {
         Self {
             parent,
             host: None,
             mpv: None,
             alhazen: Alhazen::new(),
-            use_alhazen: !matches!(std::env::var("CLIPTRIM_PLAYER").as_deref(), Ok("mpv"))
-                && !disabled,
+            use_alhazen: Self::draws_in_view() && !disabled,
             active: false,
             volume: (40, false),
             error: None,
@@ -83,6 +87,11 @@ impl Player {
         if self.use_alhazen {
             self.alhazen.set_max_output_size(width, height);
         }
+    }
+
+    /// デモ・試験の模擬プレーヤーか（合成の映像を描いてよいのはこのときだけ）。
+    pub fn is_demo(&self) -> bool {
+        self.disabled
     }
 
     /// 実ファイルを映している（画面はプレースホルダーを描かない）。
@@ -160,10 +169,12 @@ impl Player {
         }
         if self.use_alhazen {
             self.alhazen.load(&path);
-            self.active = self.alhazen.loaded();
-            if !self.active {
-                self.error = Some("再生を始められません".into());
-            }
+            // alhazen はローダーワーカーで非同期に開く。ここで loaded() を見ても
+            // まだ false なので、active は要求が通ったことを示すだけにする。
+            // 開けなかった場合は backend の probe が先に捕まえて画面に出す
+            //（probe を通ってデコードだけ失敗する稀な場合は映像が来ないままになる。
+            //  alhazen.open_failed() で分かるので、必要ならここで error に写す）。
+            self.active = true;
             return;
         }
         self.active = self.ensure();
@@ -218,15 +229,6 @@ impl Player {
                     m.send(Cmd::SetPause(!p));
                 }
             }
-            PlayerCmd::Speed(v) => {
-                if self.use_alhazen {
-                    self.alhazen.set_speed(v);
-                } else if self.active
-                    && let Some(m) = &self.mpv
-                {
-                    m.send(Cmd::Speed(v));
-                }
-            }
             PlayerCmd::Volume { percent, muted } => {
                 self.volume = (percent, muted);
                 if self.use_alhazen {
@@ -273,12 +275,12 @@ impl Player {
     }
 
     /// alhazen が再生中か（描画を駆動するかの判断）。
-    pub fn alhazen_playing(&self) -> bool {
+    pub fn alhazen_playing(&mut self) -> bool {
         self.use_alhazen && self.alhazen.playing()
     }
 
     /// alhazen の最新フレーム（画面の描画用）。
-    pub fn frame(&self) -> Option<alhazen::Frame> {
+    pub fn frame(&mut self) -> Option<alhazen::Frame> {
         if self.use_alhazen && self.active {
             self.alhazen.frame()
         } else {

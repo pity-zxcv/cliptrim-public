@@ -17,7 +17,9 @@ pub const SCHEMA_VERSION: i32 = 1;
 ///
 /// 2: キーフレーム比・最大フレーム比・無音率・帯域比・音声レートも録画内正規化へ
 /// （生の比は録画ごとの水準が違いすぎて、別素材で確率が全域 0 に潰れた。実装メモ 0r）。
-pub const FEATURE_SCHEMA_VERSION: i32 = 2;
+/// 3: 文脈 9 列（mean/max/delta）の列別正規化、無フレーム音声セグメントの -100 dBFS 扱い、
+/// 定数信号ランクの 0.0 化（2026-12-30 学習モデル徹底監査）。
+pub const FEATURE_SCHEMA_VERSION: i32 = 3;
 
 /// 音声トラックの上限（計画書 §4.2 の「最大 4」）。
 pub const MAXIMUM_AUDIO_TRACKS: usize = 4;

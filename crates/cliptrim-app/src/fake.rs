@@ -128,20 +128,28 @@ struct Inner {
     indexes: HashMap<PathBuf, Arc<PacketIndex>>,
     waveform_ready: Vec<PathBuf>,
     thumbs_ready: Vec<PathBuf>,
+    /// request_row_thumb の呼び出し記録（テスト用）。
+    row_thumb_requests: Vec<PathBuf>,
     suggestion_ready: Vec<PathBuf>,
     export: HashMap<PathBuf, ExportState>,
     /// 保存を完了時に失敗させる試験用の理由。
     export_failures: HashMap<PathBuf, String>,
     /// 保存の起動を拒否する試験用の理由。
     export_rejections: HashMap<PathBuf, String>,
+    /// 索引づくりを失敗させる試験用の理由。
+    index_failures: HashMap<PathBuf, String>,
+    /// 削除・ごみ箱への移動を失敗させる試験用の理由。
+    delete_failures: HashMap<PathBuf, String>,
     verification: HashMap<PathBuf, VerificationState>,
     settings: AppSettings,
     learning: Option<LearningInfo>,
 }
 
 /// 合成データを返す `Backend`。U1 の画面実装と backend 呼び出しの試験用。
+#[derive(Clone)]
 pub struct FakeBackend {
-    inner: Mutex<Inner>,
+    // Arc で共有: 試験が Controller に渡したあとも注入口を操作できるように。
+    inner: Arc<Mutex<Inner>>,
     durations: FakeJobDurations,
     confirmation_playback_probe: Arc<AtomicBool>,
 }
@@ -178,6 +186,29 @@ impl FakeBackend {
             .lock()
             .unwrap()
             .export_rejections
+            .insert(path.to_path_buf(), message.to_string());
+    }
+
+    /// その録画の索引づくりを失敗させる（試験用）。
+    pub fn fail_index(&self, path: &Path, message: &str) {
+        self.inner
+            .lock()
+            .unwrap()
+            .index_failures
+            .insert(path.to_path_buf(), message.to_string());
+    }
+
+    /// 索引づくりの失敗の注入を外す（試験用）。
+    pub fn fail_index_clear(&self, path: &Path) {
+        self.inner.lock().unwrap().index_failures.remove(path);
+    }
+
+    /// その録画の削除・ごみ箱への移動を失敗させる（試験用）。
+    pub fn fail_delete(&self, path: &Path, message: &str) {
+        self.inner
+            .lock()
+            .unwrap()
+            .delete_failures
             .insert(path.to_path_buf(), message.to_string());
     }
 
@@ -227,7 +258,7 @@ impl FakeBackend {
             ..Inner::default()
         };
         Self {
-            inner: Mutex::new(inner),
+            inner: Arc::new(Mutex::new(inner)),
             durations,
             confirmation_playback_probe: Arc::new(AtomicBool::new(false)),
         }
@@ -248,9 +279,12 @@ impl FakeBackend {
         for (id, path, kind) in finished {
             match kind {
                 JobKind::Index => {
-                    inner
-                        .events
-                        .push_back(BackendEvent::IndexReady { path: path.clone() });
+                    // 失敗の注入がある録画は ready にしない（job_status が Failed を返す）。
+                    if !inner.index_failures.contains_key(&path) {
+                        inner
+                            .events
+                            .push_back(BackendEvent::IndexReady { path: path.clone() });
+                    }
                 }
                 JobKind::Thumbnails => {
                     inner.thumbs_ready.push(path.clone());
@@ -296,16 +330,19 @@ impl FakeBackend {
                     inner.events.push_back(BackendEvent::RecordingsChanged);
                 }
                 JobKind::Delete => {
+                    let failure = inner.delete_failures.remove(&path);
                     let mut freed = 0;
-                    if let Some(rec) = inner.recordings.iter_mut().find(|r| r.path == path) {
+                    if failure.is_none()
+                        && let Some(rec) = inner.recordings.iter_mut().find(|r| r.path == path)
+                    {
                         rec.state = RecordingState::Deleted;
                         freed = Self::freed_of(rec);
                     }
                     inner.events.push_back(BackendEvent::SourceRemoved {
                         path: path.clone(),
-                        removed: true,
+                        removed: failure.is_none(),
                         freed_bytes: freed,
-                        message: None,
+                        message: failure,
                     });
                     inner.events.push_back(BackendEvent::RecordingsChanged);
                 }
@@ -605,6 +642,10 @@ fn fake_waveform(duration_ticks: i64, suggested_start: i64, seed: u32) -> Wavefo
 }
 
 impl Backend for FakeBackend {
+    fn is_demo(&self) -> bool {
+        true
+    }
+
     fn recordings_dir(&self) -> Option<PathBuf> {
         self.inner.lock().unwrap().dir.clone()
     }
@@ -811,6 +852,9 @@ impl Backend for FakeBackend {
         if !done {
             return None;
         }
+        if inner.index_failures.contains_key(path) {
+            return None;
+        }
         let rec = inner.recordings.iter().find(|r| r.path == path)?.clone();
         let index = Arc::new(self.build_index(&rec));
         inner.indexes.insert(path.to_path_buf(), index.clone());
@@ -825,6 +869,14 @@ impl Backend for FakeBackend {
             path,
             self.durations.thumbnails,
         )
+    }
+
+    fn request_row_thumb(&self, path: &Path) {
+        self.inner
+            .lock()
+            .unwrap()
+            .row_thumb_requests
+            .push(path.to_path_buf());
     }
 
     fn thumbnails(&self, path: &Path) -> Vec<TimelineThumbnail> {
@@ -951,6 +1003,16 @@ impl Backend for FakeBackend {
         }
     }
 
+    fn unskip_recording(&self, path: &Path) {
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(rec) = inner.recordings.iter_mut().find(|r| r.path == path)
+            && rec.state == RecordingState::Skipped
+        {
+            rec.state = RecordingState::Unprocessed;
+            inner.events.push_back(BackendEvent::RecordingsChanged);
+        }
+    }
+
     fn start_export(&self, request: &ExportRequest) -> BackendResult<JobId> {
         let mut inner = self.inner.lock().unwrap();
         self.poll(&mut inner);
@@ -983,7 +1045,7 @@ impl Backend for FakeBackend {
             || request.approval.last_write_time != rec.last_write
         {
             return Err(BackendError::ExportRejected(
-                "録画が変わりました・開き直して確かめてください".to_string(),
+                "録画が変わりました・開き直してください".to_string(),
             ));
         }
         if request.approval.ranges.len() != request.clips.len()
@@ -1185,6 +1247,44 @@ impl Backend for FakeBackend {
         Ok(self.start_job(&mut inner, JobKind::Delete, path, self.durations.delete))
     }
 
+    fn trash_source(&self, source: &SourceIdentity) -> BackendResult<JobId> {
+        let path = Path::new(&source.canonical_path);
+        let mut inner = self.inner.lock().unwrap();
+        self.poll(&mut inner);
+        let rec = Self::find_recording(&inner, path)?;
+        if rec.size != source.size
+            || rec.last_write.utc_ticks() != source.last_write_utc_ticks
+            || source.volume_serial != "FAKEVOL"
+            || source.file_id != rec.thumb_seed.to_string()
+        {
+            return Err(BackendError::RemovalRejected(REASON_SOURCE_CHANGED.into()));
+        }
+        if rec.is_writing {
+            return Err(BackendError::RemovalRejected(
+                "録画を書き込み中です".to_string(),
+            ));
+        }
+        // 完了時の処理は片付けの削除と同じ（Deleted にして SourceRemoved を出す）。
+        // 強検証や照合のゲートだけが無い。
+        Ok(self.start_job(&mut inner, JobKind::Delete, path, self.durations.delete))
+    }
+
+    fn restore_trashed(&self, path: &Path) -> BackendResult<()> {
+        let mut inner = self.inner.lock().unwrap();
+        let rec = inner
+            .recordings
+            .iter_mut()
+            .find(|r| r.path == path && r.state == RecordingState::Deleted)
+            .ok_or_else(|| BackendError::NotFound(path.display().to_string()))?;
+        rec.state = RecordingState::Unprocessed;
+        inner.events.push_back(BackendEvent::SourceRestored {
+            path: path.to_path_buf(),
+            message: None,
+        });
+        inner.events.push_back(BackendEvent::RecordingsChanged);
+        Ok(())
+    }
+
     fn dismiss_attention(&self, path: &Path, at: MediaTime) {
         let mut inner = self.inner.lock().unwrap();
         if let Some(rec) = inner.recordings.iter_mut().find(|r| r.path == path) {
@@ -1270,7 +1370,17 @@ impl Backend for FakeBackend {
         match inner.jobs.get(&job.0) {
             None => JobStatus::Cancelled,
             Some(j) if j.cancelled => JobStatus::Cancelled,
-            Some(j) if j.done => JobStatus::Completed,
+            Some(j) if j.done => {
+                if matches!(j.kind, JobKind::Index)
+                    && let Some(message) = inner.index_failures.get(&j.path)
+                {
+                    JobStatus::Failed {
+                        message: message.clone(),
+                    }
+                } else {
+                    JobStatus::Completed
+                }
+            }
             Some(j) => JobStatus::Running {
                 fraction: Some(
                     (Instant::now().duration_since(j.started).as_secs_f64()
@@ -1363,6 +1473,14 @@ mod tests {
             b.open_recording(Path::new(r"D:\obs\none.mp4")),
             Err(BackendError::NotFound(_))
         ));
+    }
+
+    #[test]
+    fn request_row_thumb_is_recorded() {
+        let b = fake();
+        let path = b.list_recordings().unwrap()[0].path.clone();
+        b.request_row_thumb(&path);
+        assert_eq!(b.inner.lock().unwrap().row_thumb_requests, vec![path]);
     }
 
     #[test]
@@ -1580,7 +1698,9 @@ mod tests {
                 .state
         };
         assert_eq!(row(&b), RecordingState::Preparing);
-        std::thread::sleep(wait + Duration::from_millis(5));
+        for job in b.inner.lock().unwrap().jobs.values_mut() {
+            job.started -= Duration::from_millis(300);
+        }
         assert_eq!(b.next_poll(), Some(Duration::ZERO), "終わったら通知がある");
         assert!(
             b.drain_events()

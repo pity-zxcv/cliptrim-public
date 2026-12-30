@@ -75,12 +75,21 @@ pub(crate) fn get_kill_review_response(analysis_path: &Path) -> Result<Value> {
                 && (candidate.time - representative.time).abs() <= 0.02
         });
         if !exists {
+            let lane = representative
+                .details
+                .get("lane")
+                .and_then(|value| value.as_i64());
             candidates.push(KillCandidateMeta {
                 time: representative.time,
                 kind: representative.kind.clone(),
                 status: KillReviewStatus::Unreviewed,
                 manual: false,
                 corrected_time: None,
+                key: Some(hl_analysis::kill_candidate_key(
+                    &representative.kind,
+                    lane,
+                    representative.time,
+                )),
             });
         }
     }

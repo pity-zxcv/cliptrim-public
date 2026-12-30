@@ -143,6 +143,9 @@ impl HlAppView {
     }
 
     pub(in crate::app) fn render_export_confirm(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        // 確認を開いたあとの編集（Undo など）で内容が古くならないよう、
+        // 表示のたびに現在の編集へ組み直す（監査 hl#6）。
+        self.refresh_pending_export_if_stale();
         let Some(pending) = &self.pending_export else {
             return div().into_any_element();
         };
@@ -448,7 +451,7 @@ impl HlAppView {
             self.model.undo_depth() > 0,
             cx,
             |this, _, cx| {
-                if this.model.undo() {
+                if this.model.apply_edit(crate::model::Edit::Undo) {
                     this.synchronize_bin_with_model();
                     this.preview_key = None;
                     this.preview_queue.invalidate_completed();
@@ -464,7 +467,7 @@ impl HlAppView {
             self.model.redo_depth() > 0,
             cx,
             |this, _, cx| {
-                if this.model.redo() {
+                if this.model.apply_edit(crate::model::Edit::Redo) {
                     this.synchronize_bin_with_model();
                     this.preview_key = None;
                     this.preview_queue.invalidate_completed();
@@ -627,11 +630,12 @@ impl HlAppView {
     pub(in crate::app) fn render_bin(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.pal;
         let row_count = self.bin.len();
+        // 実体キーは登録時の保持値を使い、描画では stat しない（監査 hl#10）。
         let thumb_requests = self
             .bin
             .iter()
             .map(|meta| {
-                let key = media_key_for_path(&meta.path);
+                let key = self.cached_media_key(&meta.path);
                 (
                     format!("src:{key}:poster"),
                     meta.path.clone(),
@@ -648,7 +652,7 @@ impl HlAppView {
             .enumerate()
             .map(|(i, meta)| {
                 let selected = self.selected_bin == Some(i);
-                let key = media_key_for_path(&meta.path);
+                let key = self.cached_media_key(&meta.path);
                 let chip = if self.analysis.contains_key(&key) {
                     ("解析済み".to_string(), p.ok)
                 } else if let Some(status) = self.analysis_status.get(&key) {
@@ -666,10 +670,16 @@ impl HlAppView {
                 };
                 let thumb_key = format!("src:{key}:poster");
                 let thumb = self.thumbnail(&thumb_key);
-                let kill_count = self
-                    .analysis
-                    .get(&key)
-                    .map_or(0, |entry| entry.document.events.len());
+                // 件数はレビュー行と同じ候補一覧から出す（監査 hl#3）。
+                // イベントの生数はシーン変化などを含むので使わない。
+                let kill_count = (0..self.model.source_count())
+                    .find(|&si| {
+                        self.model
+                            .source_path(si)
+                            .map(|path| self.analysis_key_for_text(path) == key)
+                            .unwrap_or(false)
+                    })
+                    .map_or(0, |si| self.kill_rows_for_source(si).len());
                 let progress = self.analysis_status.get(&key).map_or(
                     if self.analysis.contains_key(&key) {
                         1.0
@@ -839,7 +849,7 @@ impl HlAppView {
                                                     .text_size(theme::T12)
                                                     .text_color(p.label_3)
                                                     .whitespace_nowrap()
-                                                    .child(format!("キル {kill_count}"))
+                                                    .child(format!("キル候補 {kill_count} 件"))
                                                     .into_any_element()
                                             }))
                                             .children((progress > 0.0 && progress < 1.0).then(

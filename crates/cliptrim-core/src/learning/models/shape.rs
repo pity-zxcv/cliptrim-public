@@ -24,6 +24,16 @@ pub const MINIMUM_LENGTH_QUANTILE: f64 = 0.05;
 pub const NOISE_GUARD_MEDIAN_FRACTION: f64 = 0.25;
 
 impl ClipShapeStatistics {
+    pub(crate) fn decoder_limits(&self) -> (f64, i32) {
+        let minimum = if self.is_empty() {
+            0.0
+        } else {
+            self.minimum_length_noise_guard_seconds()
+        };
+        let maximum = self.maximum_clip_count();
+        (minimum, if maximum > 0 { maximum + 1 } else { 0 })
+    }
+
     /// 記録が無いときの値。
     pub fn empty() -> Self {
         Self::default()

@@ -5,7 +5,7 @@
 mod common;
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use cliptrim_media::cancel::CancelToken;
 use cliptrim_media::error::MediaError;
@@ -41,11 +41,11 @@ fn get_command() -> Vec<serde_json::Value> {
 fn 要求が期限切れになるとmpvが応答しませんでしたを含む() {
     let server = FakeMpvPipeServer::create(PipeServerMode::Silent);
     let client = connect(&server.pipe_path);
-    let start = Instant::now();
-    let error = client
-        .send_command(&get_command(), CancelToken::none())
-        .expect_err("応答しないのに成功しました");
-    let elapsed = start.elapsed();
+    let (error, elapsed) = cliptrim_test_support::measure(|| {
+        client
+            .send_command(&get_command(), CancelToken::none())
+            .expect_err("応答しないのに成功しました")
+    });
     let MediaError::Tool(tool) = &error else {
         panic!("MediaError::Tool ではありません: {error:?}");
     };
@@ -68,11 +68,11 @@ fn 書き込みが詰まるとパイプ書き込み段階で期限切れ() {
         json!("x"),
         json!("a".repeat(1024 * 1024)),
     ];
-    let start = Instant::now();
-    let error = client
-        .send_command(&arguments, CancelToken::none())
-        .expect_err("書き込みが詰まるのに成功しました");
-    let elapsed = start.elapsed();
+    let (error, elapsed) = cliptrim_test_support::measure(|| {
+        client
+            .send_command(&arguments, CancelToken::none())
+            .expect_err("書き込みが詰まるのに成功しました")
+    });
     let MediaError::Tool(tool) = &error else {
         panic!("MediaError::Tool ではありません: {error:?}");
     };
@@ -100,11 +100,11 @@ fn 使用不可の接続は即座に失敗する() {
     let _ = client.send_command(&arguments, CancelToken::none());
     assert!(client.is_broken());
 
-    let start = Instant::now();
-    let error = client
-        .send_command(&get_command(), CancelToken::none())
-        .expect_err("使用不可接続で成功しました");
-    let elapsed = start.elapsed();
+    let (error, elapsed) = cliptrim_test_support::measure(|| {
+        client
+            .send_command(&get_command(), CancelToken::none())
+            .expect_err("使用不可接続で成功しました")
+    });
     let MediaError::Tool(tool) = &error else {
         panic!("MediaError::Tool ではありません: {error:?}");
     };
@@ -126,20 +126,16 @@ fn 応答しない接続は応答期限切れでも使用不可にならない()
 
 #[test]
 fn 呼び出し側のキャンセルは期限切れとして扱わない() {
-    let server = FakeMpvPipeServer::create(PipeServerMode::Silent);
+    let server = FakeMpvPipeServer::create(PipeServerMode::StallAfterFirstRead);
     let client = connect(&server.pipe_path);
     let token = CancelToken::new();
-    let cancel_thread = {
-        let token = token.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(150));
-            token.cancel();
-        })
-    };
-    let start = Instant::now();
-    let result = client.send_command(&get_command(), &token);
-    let elapsed = start.elapsed();
-    cancel_thread.join().unwrap();
+    let worker = token.clone();
+    let request = std::thread::spawn(move || {
+        cliptrim_test_support::measure(|| client.send_command(&get_command(), &worker))
+    });
+    assert!(server.wait_first_bytes(REQUEST_TIMEOUT + SLACK));
+    token.cancel();
+    let (result, elapsed) = request.join().unwrap();
     assert!(
         matches!(result, Err(MediaError::Cancelled)),
         "result={result:?}"
@@ -187,16 +183,16 @@ fn コマンドエラーはmpvコマンドエラーになる() {
 fn 接続期限切れはtoolエラー() {
     // 誰も listen していないパイプ名へ短い期限で接続する。
     let pipe_path = r"\\.\pipe\cliptrim-test-no-such-pipe";
-    let start = Instant::now();
-    let error = MpvIpcClient::connect(
-        pipe_path,
-        Duration::from_millis(500),
-        REQUEST_TIMEOUT,
-        CancelToken::none(),
-    )
-    .err()
-    .expect("存在しないパイプに接続できました");
-    let elapsed = start.elapsed();
+    let (error, elapsed) = cliptrim_test_support::measure(|| {
+        MpvIpcClient::connect(
+            pipe_path,
+            Duration::from_millis(500),
+            REQUEST_TIMEOUT,
+            CancelToken::none(),
+        )
+        .err()
+        .expect("存在しないパイプに接続できました")
+    });
     assert!(matches!(error, MediaError::Tool { .. }), "error={error:?}");
     assert!(
         elapsed < Duration::from_millis(500) + SLACK,
@@ -207,22 +203,20 @@ fn 接続期限切れはtoolエラー() {
 #[test]
 fn 起動接続のキャンセルはcancelledエラー() {
     let token = CancelToken::new();
-    let cancel_thread = {
-        let token = token.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(150));
-            token.cancel();
-        })
-    };
-    let result = MpvIpcClient::connect(
-        r"\\.\pipe\cliptrim-test-no-such-pipe",
-        Duration::from_secs(30),
-        REQUEST_TIMEOUT,
-        &token,
-    );
-    cancel_thread.join().unwrap();
+    let worker = token.clone();
+    let connecting = std::thread::spawn(move || {
+        MpvIpcClient::connect(
+            r"\\.\pipe\cliptrim-test-no-such-pipe",
+            Duration::from_secs(30),
+            REQUEST_TIMEOUT,
+            &worker,
+        )
+        .err()
+    });
+    token.cancel();
+    let result = connecting.join().unwrap();
     assert!(
-        matches!(result.err(), Some(MediaError::Cancelled)),
+        matches!(result, Some(MediaError::Cancelled)),
         "接続がキャンセルされませんでした"
     );
 }

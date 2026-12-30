@@ -1,5 +1,5 @@
-# Serializes every build entry point that uses the shared cargo target dir
-# (%LOCALAPPDATA%\cliptrim-target\shared): rust-check.ps1, publish-rust.ps1,
+﻿# Serializes every build entry point that uses the shared cargo target dir
+# (%LOCALAPPDATA%\cargo-targets\cliptrim): rust-check.ps1, publish-rust.ps1,
 # publish-highlight.ps1. Parallel agents building into the same target caused
 # rustc 0xc0000005 crashes and LNK1201 PDB write failures (2026-11), and a
 # publish must also finish copying artifacts before another build relinks them.

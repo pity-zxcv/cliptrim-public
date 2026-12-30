@@ -490,8 +490,6 @@ impl FfmpegThumbnailService {
         requests: &[ThumbnailRequest],
         cancel: &CancelToken,
     ) -> MediaResult<Option<HashMap<i64, ThumbnailResult>>> {
-        let tool = self.locator.resolve(MediaToolKind::Ffmpeg, cancel)?;
-
         let time_base = requests[pending[0]].video_time_base;
         let mut min_pts = i64::MAX;
         let mut max_pts = i64::MIN;
@@ -506,17 +504,23 @@ impl FfmpegThumbnailService {
 
         // まずネイティブ（Media Foundation）で試す。前提が合わなければ ffmpeg へ
         // （docs/implementation-notes.md N4。HEVC デコーダの無い環境・非対応入力は None）。
+        // 要求のキーだけを疎に渡す — 5 点の間にある全キーまで読まない（監査 perf#8）。
         #[cfg(windows)]
-        if let Some(frames) = crate::imaging::mf_thumbnail::decode_keyframes_native(
-            full_path,
-            max_width,
-            start_seconds,
-            span_seconds,
-            cancel,
-        ) && !frames.is_empty()
         {
-            return Ok(Some(frames));
+            let targets: Vec<f64> = pending
+                .iter()
+                .map(|&index| time_base.to_seconds(requests[index].video_pts))
+                .collect();
+            if let Some(frames) = crate::imaging::mf_thumbnail::decode_sparse_keys_native(
+                full_path, max_width, &targets, cancel,
+            ) && !frames.is_empty()
+            {
+                return Ok(Some(frames));
+            }
         }
+
+        // ffmpeg は MF で取れなかったときだけ解決する（起動コスト・未インストール環境）。
+        let tool = self.locator.resolve(MediaToolKind::Ffmpeg, cancel)?;
 
         let decode_mode = self.decode_mode();
         let use_hardware = match decode_mode {

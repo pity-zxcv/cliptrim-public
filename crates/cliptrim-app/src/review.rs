@@ -1,25 +1,22 @@
 //! 確認再生（ui-spec v4 §3.3）の手順と、再生位置による「最後まで見た」の判定。
 //!
-//! GPUI にもプレーヤーにも依存しない。[`Plan`] は 1 つの範囲をどう流すか（始まり 3 秒を等速 →
-//! 中ほどを 4 倍速 → 終わり 3 秒を等速。20 秒以下は全編を等速。端だけを動かしたときは始まりと
-//! 終わりだけ）、[`Run`] はプレーヤーが報告した位置で区間を進め、飛ばした・戻った・止まったら
-//! 中断する（C# 版 `ReviewCoordinator.OnPositionChanged` と同じ考え方）。
+//! GPUI にもプレーヤーにも依存しない。[`Plan`] は 1 つの範囲をどう流すか（全編を等速で。
+//! 端だけを動かしたときは始まり 3 秒と終わり 3 秒だけ）、[`Run`] はプレーヤーが報告した位置で
+//! 区間を進め、飛ばした・戻った・止まったら中断する（C# 版 `ReviewCoordinator.OnPositionChanged`
+//! と同じ考え方）。
 //!
 //! 位置は実再生では mpv の `time-pos` の通知（`observe_property`）または alhazen の映像 PTS、
 //! デモ・試験では [`SimPlayer`]（同じ命令に従う模擬の時計）から来る。どちらでも [`Run`] は
 //! 同じ規則で判定するが、実録画で位置を取れないときは模擬時計へ退避しない。
 //!
 //! 刻みの許容は素材から取る: 1 コマ（映像のフレーム間隔）と 1 tick（映像の time_base）。
-//! 前進の上限は「1 秒 × 速度」（C# と同じ。画面の描画ごとに間引いて読んでも誤検知しない幅）。
+//! 前進の上限は 1 秒（画面の描画ごとに間引いて読んでも誤検知しない幅）。
 
-use crate::controller::PlayerCmd;
-use crate::model::{Effect, Range};
+use crate::recording::{Effect, PlayerCmd, Range};
 
-/// 始まり・終わりを等速で流す長さ（秒）。
+/// 端の確認再生で始まり・終わりを流す長さ（秒）。
 pub const EDGE_S: f64 = 3.0;
-/// 中ほどの速度。
-pub const MIDDLE_SPEED: f64 = 4.0;
-/// これ以下の範囲は全編を等速で流す（秒）。
+/// これ以下の範囲は端だけの確認でも全編を流す（秒）。
 pub const FULL_MAX_S: f64 = 20.0;
 /// 位置が動かないまま、これだけ経ったら止まったとみなす（ms）。
 pub const STALL_MS: f64 = 3000.0;
@@ -55,7 +52,6 @@ pub struct Span {
     pub phase: Phase,
     pub s: f64,
     pub e: f64,
-    pub speed: f64,
 }
 
 /// 1 つの範囲の流し方。
@@ -63,72 +59,57 @@ pub struct Span {
 pub struct Plan {
     pub range: Range,
     pub spans: Vec<Span>,
-    /// 20 秒以下: 全編を等速。線は時間の割合（30% / 50% / 20%）で進める。
-    pub short: bool,
     /// 端の確認再生（始まりと終わりだけ。中ほどの線は即座に満たす）。
     pub edge_only: bool,
 }
 
-/// 進みの線の区切り（短い範囲の全編等速で使う）。
+/// 進みの線の区切り（全編の確認再生で使う。30% / 50% / 20%）。
 pub const STEPS: [(f64, f64); 3] = [(0.0, 0.3), (0.3, 0.8), (0.8, 1.0)];
 
 impl Plan {
     pub fn new(range: Range, edge_only: bool) -> Self {
         let (s, e) = (range.s, range.e);
         let len = (e - s).max(0.0);
-        if len <= FULL_MAX_S {
+        let edge_only = edge_only && len > FULL_MAX_S;
+        if !edge_only {
+            // 全編を等速で流す。線は時間の割合（30% / 50% / 20%）で進める。
             return Self {
                 range,
                 spans: vec![Span {
                     phase: Phase::Head,
                     s,
                     e,
-                    speed: 1.0,
                 }],
-                short: true,
                 edge_only: false,
             };
         }
         let head_end = (s + EDGE_S).min(e);
         let tail_start = (e - EDGE_S).max(head_end);
-        let mut spans = vec![Span {
-            phase: Phase::Head,
-            s,
-            e: head_end,
-            speed: 1.0,
-        }];
-        if !edge_only {
-            spans.push(Span {
-                phase: Phase::Middle,
-                s: head_end,
-                e: tail_start,
-                speed: MIDDLE_SPEED,
-            });
-        }
-        spans.push(Span {
-            phase: Phase::Tail,
-            s: tail_start,
-            e,
-            speed: 1.0,
-        });
         Self {
             range,
-            spans,
-            short: false,
-            edge_only,
+            spans: vec![
+                Span {
+                    phase: Phase::Head,
+                    s,
+                    e: head_end,
+                },
+                Span {
+                    phase: Phase::Tail,
+                    s: tail_start,
+                    e,
+                },
+            ],
+            edge_only: true,
         }
     }
 
     /// 区間 `span` の位置 `t` での進みの線（0..1 × 3）。
     pub fn lines(&self, span: usize, t: f64) -> [f64; 3] {
-        if self.short {
+        if !self.edge_only {
             let p = self.fraction(t);
             return STEPS.map(|(a, b)| ((p - a) / (b - a)).clamp(0.0, 1.0));
         }
-        let mut out = [0.0; 3];
-        if self.edge_only {
-            out[1] = 1.0;
-        }
+        let mut out = [0.0, 1.0, 0.0];
         for (i, sp) in self.spans.iter().enumerate() {
             let v = if i < span {
                 1.0
@@ -147,7 +128,7 @@ impl Plan {
         out
     }
 
-    /// 範囲の中の割合（短い範囲の線と文言に使う）。
+    /// 範囲の中の割合（線と文言に使う）。
     pub fn fraction(&self, t: f64) -> f64 {
         let len = self.range.len();
         if len <= 0.0 {
@@ -159,24 +140,14 @@ impl Plan {
 
     /// 進みの割合 p（0..1。スクリーンショットの止め絵用）に当たる位置と区間。
     pub fn at_fraction(&self, p: f64) -> (usize, f64) {
-        if self.short {
-            return (0, self.range.s + self.range.len() * p.clamp(0.0, 1.0));
-        }
-        // 線の区切り（30 / 50 / 20）に合わせて段を選ぶ。
         let p = p.clamp(0.0, 1.0);
-        let (phase, f) = if p < 0.3 {
-            (Phase::Head, p / 0.3)
-        } else if p < 0.8 {
-            (Phase::Middle, (p - 0.3) / 0.5)
-        } else {
-            (Phase::Tail, (p - 0.8) / 0.2)
-        };
-        let i = self
-            .spans
-            .iter()
-            .position(|s| s.phase == phase)
-            .unwrap_or(0);
+        if !self.edge_only {
+            return (0, self.range.s + self.range.len() * p);
+        }
+        // 端の確認再生は始まりと終わりだけ: 前半は始まり、後半は終わりの区間に置く。
+        let i = if p < 0.5 { 0 } else { self.spans.len() - 1 };
         let sp = self.spans[i];
+        let f = (if p < 0.5 { p } else { p - 0.5 }) * 2.0;
         (i, sp.s + (sp.e - sp.s) * f)
     }
 }
@@ -209,7 +180,7 @@ impl Tolerance {
 /// 中断の理由。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Abort {
-    /// 区間を飛ばした（前進が 1 秒 × 速度を超えた）。
+    /// 区間を飛ばした（前進が 1 秒を超えた）。
     Jumped,
     /// 再生位置が戻った。
     WentBack,
@@ -224,8 +195,8 @@ pub enum Abort {
 pub enum Step {
     /// そのまま流す（位置を取り込んだ。シーク待ちのあいだの古い位置は取り込まない）。
     Continue,
-    /// 次の区間へ。`seek` が Some ならそこへ飛んでから流す（端の確認再生の終わり）。
-    Next { seek: Option<f64>, speed: f64 },
+    /// 次の区間へ。そこへ飛んでから流す（端の確認再生の終わり）。
+    Next { seek: f64 },
     /// 範囲を最後まで流した。
     Done,
     /// 確認にならなかった（済みにしない）。
@@ -236,6 +207,9 @@ pub enum Step {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Run {
     pub plan: Plan,
+    /// 録画の末尾だけに停止時の猶予を適用する。長さが不明なら適用しない。
+    source_duration: Option<f64>,
+    span_started_ms: f64,
     pub span: usize,
     /// シークを頼み、位置が届くのを待っている（届くまでの位置は古いので判定しない）。
     pub awaiting: Option<f64>,
@@ -248,11 +222,34 @@ pub struct Run {
 }
 
 impl Run {
-    /// 始める。呼び出し側は `seek(first.s)`・`speed(first.speed)`・`play` を出す。
+    pub fn range(&self) -> Range {
+        self.plan.range
+    }
+    pub fn freeze(&mut self, p: f64) -> f64 {
+        self.frozen = Some(p);
+        self.plan.at_fraction(p).1
+    }
+    pub fn progress(&self) -> f64 {
+        self.frozen.unwrap_or_else(|| self.plan.fraction(self.t))
+    }
+    pub fn is_frozen(&self) -> bool {
+        self.frozen.is_some()
+    }
+
+    pub fn for_recording(plan: Plan, now_ms: f64, duration: f64) -> Self {
+        Self {
+            source_duration: Some(duration),
+            ..Self::start(plan, now_ms)
+        }
+    }
+
+    /// 始める。呼び出し側は `seek(first.s)`・`play` を出す。
     pub fn start(plan: Plan, now_ms: f64) -> Self {
         let s = plan.spans[0].s;
         Self {
             plan,
+            source_duration: None,
+            span_started_ms: now_ms,
             span: 0,
             awaiting: Some(s),
             t: s,
@@ -273,9 +270,6 @@ impl Run {
     /// 進みの線。
     pub fn lines(&self) -> [f64; 3] {
         if let Some(p) = self.frozen {
-            if self.plan.short {
-                return STEPS.map(|(a, b)| ((p - a) / (b - a)).clamp(0.0, 1.0));
-            }
             let (i, t) = self.plan.at_fraction(p);
             return self.plan.lines(i, t);
         }
@@ -302,10 +296,17 @@ impl Run {
         let t = tol.quantize(t);
         let eps = tol.eps();
         let sp = self.current();
-        let max_step = sp.speed.max(1.0);
+        // 等速の再生で 1 回の報告が進みうる上限。これを超える前進は飛ばしたとみなす。
+        let max_step = 1.0;
+        if !t.is_finite() {
+            return Step::Abort(Abort::Unavailable);
+        }
+        // 1 秒未満の飛びを繰り返しても等速再生とは認めない。
+        let elapsed = (now_ms - self.span_started_ms).max(0.0) / 1000.0;
+        let ahead = t - sp.s > elapsed + eps.max(0.1);
         if let Some(target) = self.awaiting {
             // シークが届いた位置だけを受け取る。届かないまま止まっていたら中断。
-            if t >= target - eps && t <= target + max_step {
+            if !ahead && t >= target - eps && t <= target + max_step && t < sp.e - eps {
                 self.awaiting = None;
                 self.t = t;
                 self.moved_ms = now_ms;
@@ -319,7 +320,7 @@ impl Run {
             if t < sp.s - eps || step < -eps {
                 return Step::Abort(Abort::WentBack);
             }
-            if step > max_step {
+            if step > max_step || ahead {
                 return Step::Abort(Abort::Jumped);
             }
             if step > 1e-9 {
@@ -327,7 +328,11 @@ impl Run {
                 self.moved_ms = now_ms;
             } else {
                 let still = now_ms - self.moved_ms;
-                let near_end = sp.e - self.t <= END_SLACK_S;
+                let near_end = self
+                    .source_duration
+                    .is_some_and(|d| (d - sp.e).abs() <= eps)
+                    && self.t > sp.s + eps
+                    && sp.e - self.t <= END_SLACK_S;
                 if !(near_end && still >= END_STALL_MS) {
                     if still >= STALL_MS {
                         return Step::Abort(Abort::Stalled);
@@ -347,35 +352,22 @@ impl Run {
             return Step::Done;
         }
         self.span += 1;
+        self.span_started_ms = now_ms;
         let next = self.current();
         self.moved_ms = now_ms;
-        if (next.s - sp.e).abs() <= eps && next.speed >= sp.speed {
-            // 続きの区間で速くなる（速度を変えるだけ。切り替えの遅れは等速で少し長く見るだけ）。
-            Step::Next {
-                seek: None,
-                speed: next.speed,
-            }
-        } else {
-            // 離れた区間（端の確認再生の終わり）か、遅くなる（中ほど → 終わり）。遅くなるときも
-            // 区間の始まりへ正確に戻す: 速度の切り替えはプレーヤーで数百 ms 遅れ（実測で 4 倍速の
-            // まま約 1 秒進んだ）、そのままでは終わりの 3 秒の一部を早送りしてしまう。
-            self.awaiting = Some(next.s);
-            self.t = next.s;
-            Step::Next {
-                seek: Some(next.s),
-                speed: next.speed,
-            }
-        }
+        // 次の区間は離れている（端の確認再生の終わり）: 始まりへ正確に飛んでから流す。
+        self.awaiting = Some(next.s);
+        self.t = next.s;
+        Step::Next { seek: next.s }
     }
 }
 
 /// プレーヤーが無いとき（FakeBackend の合成の映像・試験）の模擬の再生。
-/// mpv と同じ命令（シーク・再生 / 停止・速度）に従い、時間 × 速度で位置を進める。
+/// mpv と同じ命令（シーク・再生 / 停止）に従い、時間で位置を進める。
 #[derive(Debug, Clone, PartialEq)]
 pub struct SimPlayer {
     pub t: f64,
     pub playing: bool,
-    pub speed: f64,
     /// 録画の長さ（末尾で止まる。不明なら止めない）。
     pub dur: Option<f64>,
 }
@@ -385,7 +377,6 @@ impl Default for SimPlayer {
         Self {
             t: 0.0,
             playing: false,
-            speed: 1.0,
             dur: None,
         }
     }
@@ -404,7 +395,6 @@ impl SimPlayer {
         match e {
             Effect::Seek(t) => self.seek(*t),
             Effect::Play(p) => self.playing = *p,
-            Effect::Speed(v) => self.speed = *v,
             _ => {}
         }
     }
@@ -414,13 +404,11 @@ impl SimPlayer {
         match c {
             PlayerCmd::Load(_) | PlayerCmd::Unload => {
                 self.playing = false;
-                self.speed = 1.0;
                 self.t = 0.0;
             }
             PlayerCmd::Reload => {}
             PlayerCmd::Seek(t) => self.seek(*t),
             PlayerCmd::Play(p) => self.playing = *p,
-            PlayerCmd::Speed(v) => self.speed = *v,
             PlayerCmd::Volume { .. } => {}
         }
     }
@@ -429,7 +417,7 @@ impl SimPlayer {
         if !self.playing {
             return;
         }
-        self.t += dt_s.max(0.0) * self.speed;
+        self.t += dt_s.max(0.0);
         if let Some(d) = self.dur
             && self.t >= d
         {
@@ -437,6 +425,23 @@ impl SimPlayer {
             self.playing = false;
         }
     }
+}
+
+/// 録画全体の確認の進み（0..1）。複数の範囲は長さで重みをつける。
+pub(crate) fn overall_progress(ranges: &[Range], run: Option<&Run>, confirmed: &[Range]) -> f64 {
+    let total: f64 = ranges.iter().map(Range::len).sum();
+    if total <= 0.0 {
+        return 0.0;
+    }
+    let seen: f64 = ranges
+        .iter()
+        .map(|x| match run {
+            Some(run) if run.range() == *x => x.len() * run.progress(),
+            _ if confirmed.contains(x) => x.len(),
+            _ => 0.0,
+        })
+        .sum();
+    (seen / total).clamp(0.0, 1.0)
 }
 
 #[cfg(test)]
@@ -448,15 +453,14 @@ mod tests {
         tick: 1.0 / 15360.0,
     };
 
-    /// 計画を模擬の再生で流し、出た段と速度と最終結果を返す。
-    fn play_through(plan: Plan, jump_at: Option<(f64, f64)>) -> (Vec<(Phase, f64)>, Step, f64) {
+    /// 計画を模擬の再生で流し、出た段と最終結果を返す。
+    fn play_through(plan: Plan, jump_at: Option<(f64, f64)>) -> (Vec<Phase>, Step, f64) {
         let mut sim = SimPlayer::default();
         let mut run = Run::start(plan, 0.0);
         let first = run.current();
         sim.seek(first.s);
-        sim.speed = first.speed;
         sim.playing = true;
-        let mut seen = vec![(first.phase, first.speed)];
+        let mut seen = vec![first.phase];
         let mut now = 0.0;
         let mut jumped = false;
         loop {
@@ -471,12 +475,9 @@ mod tests {
             }
             match run.on_position(sim.t, now, TOL) {
                 Step::Continue => {}
-                Step::Next { seek, speed } => {
-                    if let Some(s) = seek {
-                        sim.seek(s);
-                    }
-                    sim.speed = speed;
-                    seen.push((run.phase(), speed));
+                Step::Next { seek } => {
+                    sim.seek(seek);
+                    seen.push(run.phase());
                 }
                 other => return (seen, other, now),
             }
@@ -485,37 +486,26 @@ mod tests {
     }
 
     #[test]
-    fn long_range_plays_head_fast_middle_tail() {
-        let plan = Plan::new(Range::new(100.0, 140.0), false);
-        assert_eq!(plan.spans.len(), 3);
-        assert_eq!(plan.spans[1].speed, MIDDLE_SPEED);
-        assert_eq!((plan.spans[1].s, plan.spans[1].e), (103.0, 137.0));
-        let (seen, end, ms) = play_through(plan, None);
-        assert_eq!(
-            seen,
-            vec![(Phase::Head, 1.0), (Phase::Middle, 4.0), (Phase::Tail, 1.0)]
-        );
-        assert_eq!(end, Step::Done);
-        // 3 + 34/4 + 3 = 14.5 秒。
-        assert!((ms / 1000.0 - 14.5).abs() < 0.2, "{ms}");
-    }
-
-    #[test]
-    fn short_range_plays_all_at_normal_speed() {
-        let plan = Plan::new(Range::new(10.0, 25.0), false);
-        assert!(plan.short);
-        let (seen, end, ms) = play_through(plan.clone(), None);
-        assert_eq!(seen, vec![(Phase::Head, 1.0)]);
-        assert_eq!(end, Step::Done);
-        assert!((ms / 1000.0 - 15.0).abs() < 0.1);
+    fn full_check_plays_everything_at_normal_speed() {
+        // 長さにかかわらず 1 区間を等速で流す（早送りはしない）。
+        for (s, e) in [(100.0, 140.0), (10.0, 25.0)] {
+            let plan = Plan::new(Range::new(s, e), false);
+            assert_eq!(plan.spans.len(), 1);
+            assert_eq!((plan.spans[0].s, plan.spans[0].e), (s, e));
+            let (seen, end, ms) = play_through(plan.clone(), None);
+            assert_eq!(seen, vec![Phase::Head]);
+            assert_eq!(end, Step::Done);
+            assert!((ms / 1000.0 - (e - s)).abs() < 0.1, "{ms}");
+        }
         // 線は時間の割合（30 / 50 / 20）。
+        let plan = Plan::new(Range::new(10.0, 25.0), false);
         let l = plan.lines(0, 10.0 + 15.0 * 0.55);
         assert!(
             l[0] == 1.0 && (l[1] - 0.5).abs() < 1e-9 && l[2] == 0.0,
             "{l:?}"
         );
         // 端だけを動かしても短い範囲は全編。
-        assert!(Plan::new(Range::new(10.0, 25.0), true).short);
+        assert!(!Plan::new(Range::new(10.0, 25.0), true).edge_only);
     }
 
     #[test]
@@ -528,14 +518,14 @@ mod tests {
             "中ほどの線は即座に満たす"
         );
         let (seen, end, ms) = play_through(plan, None);
-        assert_eq!(seen, vec![(Phase::Head, 1.0), (Phase::Tail, 1.0)]);
+        assert_eq!(seen, vec![Phase::Head, Phase::Tail]);
         assert_eq!(end, Step::Done);
         assert!((ms / 1000.0 - 6.0).abs() < 0.1);
     }
 
     #[test]
     fn skipping_ahead_is_not_a_review() {
-        // 中ほどの途中で 20 秒先へ飛んだ（4 倍速でも 1 回の前進は 4 秒まで）。
+        // 途中で 20 秒先へ飛んだ（等速の 1 回の前進は 1 秒まで）。
         let plan = Plan::new(Range::new(0.0, 60.0), false);
         let (_, end, _) = play_through(plan, Some((10.0, 30.0)));
         assert_eq!(end, Step::Abort(Abort::Jumped));
@@ -581,10 +571,43 @@ mod tests {
     }
 
     #[test]
+    fn stale_end_or_stationary_start_cannot_approve_a_short_cut() {
+        let mut run = Run::start(Plan::new(Range::new(1.0, 1.4), false), 0.0);
+        run.source_duration = Some(1.4);
+        assert_eq!(run.on_position(1.4, 16.0, TOL), Step::Continue);
+        assert!(run.awaiting.is_some());
+        assert_eq!(run.on_position(1.0, 32.0, TOL), Step::Continue);
+        assert_eq!(
+            run.on_position(1.0, 32.0 + STALL_MS, TOL),
+            Step::Abort(Abort::Stalled)
+        );
+    }
+
+    #[test]
+    fn stopping_before_an_interior_cut_is_not_eof() {
+        let mut run = Run::start(Plan::new(Range::new(1.0, 1.4), false), 0.0);
+        run.source_duration = Some(10.0);
+        assert_eq!(run.on_position(1.0, 0.0, TOL), Step::Continue);
+        assert_eq!(run.on_position(1.2, 200.0, TOL), Step::Continue);
+        assert_eq!(
+            run.on_position(1.2, 200.0 + STALL_MS, TOL),
+            Step::Abort(Abort::Stalled)
+        );
+    }
+
+    #[test]
+    fn subsecond_jump_cannot_finish_a_preview_in_one_tick() {
+        let mut run = Run::start(Plan::new(Range::new(1.0, 1.8), false), 0.0);
+        assert_eq!(run.on_position(1.0, 0.0, TOL), Step::Continue);
+        assert_eq!(run.on_position(1.8, 16.0, TOL), Step::Abort(Abort::Jumped));
+    }
+
+    #[test]
     fn stopping_at_end_of_file_counts_as_reaching_the_end() {
         // 録画の末尾 179.0 で終わる範囲。mpv は最後のフレーム（終わりの 1 コマ手前より前）で止まる。
         let plan = Plan::new(Range::new(170.0, 179.0), false);
         let mut run = Run::start(plan, 0.0);
+        run.source_duration = Some(179.0);
         let mut now = 0.0;
         let mut t = 170.0;
         while t < 178.9 {
@@ -619,10 +642,15 @@ mod tests {
     }
 
     #[test]
-    fn frozen_fraction_maps_to_phases() {
+    fn frozen_fraction_maps_into_the_range() {
+        // 全編の確認再生では範囲の中の割合の位置。
         let plan = Plan::new(Range::new(0.0, 60.0), false);
+        assert_eq!(plan.at_fraction(0.5), (0, 30.0));
+        // 端の確認再生では前半は始まり、後半は終わりの区間。
+        let plan = Plan::new(Range::new(0.0, 60.0), true);
         assert_eq!(plan.at_fraction(0.1).0, 0);
-        assert_eq!(plan.at_fraction(0.5).0, 1);
-        assert_eq!(plan.at_fraction(0.9).0, 2);
+        assert_eq!(plan.at_fraction(0.9).0, 1);
+        let (_, t) = plan.at_fraction(1.0);
+        assert_eq!(t, 60.0);
     }
 }

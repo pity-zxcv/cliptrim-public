@@ -257,6 +257,9 @@ pub enum Icon {
     Film,
     Sun,
     Moon,
+    Minus,
+    Plus,
+    Sliders,
 }
 
 impl Icon {
@@ -266,6 +269,7 @@ impl Icon {
             Icon::Check => 12.0,
             Icon::Minimize | Icon::Maximize | Icon::Close => 10.0,
             Icon::Film => 28.0,
+            Icon::Sliders => 18.0,
             Icon::Sun | Icon::Moon => 16.0,
             _ => 16.0,
         }
@@ -386,6 +390,28 @@ pub fn paint_icon(window: &mut Window, b: Bounds<Pixels>, icon: Icon, color: Hsl
             stroke_path(window, k, &[m(0.0, 0.0), m(10.0, 10.0)], color);
             stroke_path(window, k, &[m(10.0, 0.0), m(0.0, 10.0)], color);
         }
+        Icon::Minus | Icon::Plus => {
+            stroke_path(window, 1.6 * k, &[m(3.0, 8.0), m(13.0, 8.0)], color);
+            if matches!(icon, Icon::Plus) {
+                stroke_path(window, 1.6 * k, &[m(8.0, 3.0), m(8.0, 13.0)], color);
+            }
+        }
+        Icon::Sliders => {
+            for (y, knob) in [(5.0, 11.0), (13.0, 7.0)] {
+                let w = 1.5 * k;
+                stroke_path(window, w, &[m(2.0, y), m(knob - 2.0, y)], color);
+                stroke_path(window, w, &[m(knob + 2.0, y), m(16.0, y)], color);
+                let (x, top) = m(knob - 2.5, y - 2.5);
+                window.paint_quad(quad(
+                    Bounds::new(point(px(x), px(top)), size(px(5.0 * k), px(5.0 * k))),
+                    px(2.5 * k),
+                    theme::rgba(0, 0, 0, 0.0),
+                    px(w),
+                    color,
+                    BorderStyle::Solid,
+                ));
+            }
+        }
         Icon::Sun => {
             let (cx, cy) = m(8.0, 8.0);
             let r = 3.0 * k;
@@ -461,6 +487,21 @@ pub fn icon(icon: Icon, side: f32, color: Hsla) -> impl IntoElement {
     )
     .w(px(side))
     .h(px(side))
+    .flex_shrink_0()
+}
+
+/// 一覧の開閉のしるし。`k` が 0 で下向き、1 で上向き。
+pub fn chevron(k: f32, color: Hsla) -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |b, _, window, _| {
+            let (x, y) = (f32::from(b.origin.x), f32::from(b.origin.y));
+            let (side, mid) = (y + 4.5 + 3.5 * k, y + 8.0 - 3.5 * k);
+            let pts = [(x + 2.5, side), (x + 6.0, mid), (x + 9.5, side)];
+            stroke_path(window, 1.6, &pts, color);
+        },
+    )
+    .size(px(12.))
     .flex_shrink_0()
 }
 

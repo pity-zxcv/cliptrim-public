@@ -3,6 +3,7 @@ use crate::app::*;
 impl HlAppView {
     pub(in crate::app) fn select_bin(&mut self, index: usize) {
         self.selected_bin = Some(index);
+        self.validate_kill_selection();
         if let Some(path) = self.bin.get(index).map(|meta| meta.path.clone()) {
             self.prioritize_analysis_path(&path);
         }

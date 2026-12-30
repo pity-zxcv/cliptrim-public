@@ -74,6 +74,30 @@ pub fn create_simple(count: usize, seed: i32, seconds_per_recording: f64) -> Vec
     create(count, seed, seconds_per_recording, false)
 }
 
+/// 製品実態版: 各録画の保存範囲を末尾寄りの 1 つだけに絞る。
+///
+/// 製品では 1 本の録画から保存する範囲は 1 つで、2 つ以上の録画は学習に使わない。
+/// リプレイ末尾のトリムなので、複数の見せ場があるときは末尾寄り（最後の）ものを
+/// ユーザーが選んだことにする。信号は全イベントで立ったままなので、モデルは
+/// 「末尾寄りの熱い場所を 1 つ選ぶ」という実際の判別問題を解くことになる。
+/// 表示 1 件の再現率を正直に測る品質試験はこちらを使う（C# パリティ試験は
+/// 入力を合わせるため `create` のまま）。
+#[allow(dead_code)]
+pub fn create_end_trimmed(
+    count: usize,
+    seed: i32,
+    seconds_per_recording: f64,
+    random_labels: bool,
+) -> Vec<Sample> {
+    let mut samples = create(count, seed, seconds_per_recording, random_labels);
+    for sample in samples.iter_mut() {
+        if let Some(last) = sample.example.kept_ranges.last().copied() {
+            sample.example.kept_ranges = vec![last];
+        }
+    }
+    samples
+}
+
 fn create_one(index: i32, seed: i32, seconds_per_recording: f64, random_labels: bool) -> Sample {
     let mut random = DotNetRandom::new(seed);
     let total_seconds = seconds_per_recording.max(40.0);

@@ -5,6 +5,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/cliptrim-test-support",
     "crates/cliptrim-core",
     "crates/cliptrim-media",
     "crates/cliptrim-storage",
@@ -26,6 +27,7 @@ edition = "2024"
 
 # 依存版はここで一元管理する。docs/rust-migration-research.md 付録 A が根拠。
 [workspace.dependencies]
+cliptrim-test-support = { path = "crates/cliptrim-test-support" }
 cliptrim-core = { path = "crates/cliptrim-core" }
 cliptrim-media = { path = "crates/cliptrim-media" }
 cliptrim-storage = { path = "crates/cliptrim-storage" }

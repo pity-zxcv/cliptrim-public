@@ -225,7 +225,9 @@ impl HlAppView {
             };
             let _ = this.update(cx, |v, cx| {
                 let text = hl_editlist::editlist_path_text(&path);
-                if v.model.set_lut_path(target, &text) {
+                if v.model
+                    .apply_edit(crate::model::Edit::SetLutPath(target, &text))
+                {
                     v.notice = "LUT を設定しました".into();
                     v.request_preview();
                 }
@@ -326,6 +328,7 @@ impl HlAppView {
                 }
                 self.reset_project_preview_generation();
                 self.stop_playback();
+                self.detach_project_scoped_export_state();
                 self.notice = "EditList を開きました".into();
                 self.request_preview();
             }

@@ -3,7 +3,7 @@
 //!
 //! - **保存の成否・戻り値・例外の意味を変えない**（不変条件 I5）。内側の結果はそのまま返し、
 //!   学習の失敗はログへ流すだけ。
-//! - 記録するかどうかの判断は `ExportRunResult::all_succeeded` だけ。1 件でも失敗した
+//! - 記録には `ExportRunResult::completed_plan` を使う。取消や 1 件でも失敗した
 //!   保存は「残すと決めた範囲」が確定していないため、正解ラベルにしない（計画書 §4.3）。
 //! - 保存の本体（R4 の担当）はクロージャで受ける。このクレートは R4 の型に依存しない。
 
@@ -62,7 +62,7 @@ impl LearningExportService {
         let Some(recorder) = &self.recorder else {
             return Ok(result);
         };
-        if !result.all_succeeded() {
+        if !result.completed_plan(plan) {
             return Ok(result);
         }
 

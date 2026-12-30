@@ -112,7 +112,8 @@ impl HlAppView {
                 move |this, delta| {
                     if let Some(current) = this.model.audio_tracks().get(index) {
                         let t = current.start.seconds() + delta;
-                        this.model.move_audio_track(index, t);
+                        this.model
+                            .apply_edit(crate::model::Edit::MoveAudioTrack(index, t));
                     }
                 },
             ))
@@ -163,7 +164,8 @@ impl HlAppView {
                 move |this, delta| {
                     if let Some(current) = this.model.audio_tracks().get(index) {
                         let t = current.source_start.seconds() + delta;
-                        this.model.set_audio_source_start(index, t);
+                        this.model
+                            .apply_edit(crate::model::Edit::SetAudioSourceStart(index, t));
                     }
                 },
             ))
@@ -178,8 +180,10 @@ impl HlAppView {
                     if let Some(current) = this.model.audio_tracks().get(index).cloned() {
                         let base = this.audio_effective_duration(index);
                         let _ = current;
-                        this.model
-                            .set_audio_duration(index, Some((base + delta).max(0.1)));
+                        this.model.apply_edit(crate::model::Edit::SetAudioDuration(
+                            index,
+                            Some((base + delta).max(0.1)),
+                        ));
                     }
                 },
             ))
@@ -201,7 +205,8 @@ impl HlAppView {
                         track.duration.is_some(),
                         cx,
                         move |this, _, cx| {
-                            this.model.set_audio_duration(index, None);
+                            this.model
+                                .apply_edit(crate::model::Edit::SetAudioDuration(index, None));
                             cx.notify();
                         },
                     ))
@@ -222,7 +227,10 @@ impl HlAppView {
                 cx,
                 move |this, delta| {
                     if let Some(current) = this.model.audio_tracks().get(index) {
-                        this.model.set_audio_volume(index, current.volume + delta);
+                        this.model.apply_edit(crate::model::Edit::SetAudioVolume(
+                            index,
+                            current.volume + delta,
+                        ));
                     }
                 },
             ))
@@ -235,11 +243,11 @@ impl HlAppView {
                 cx,
                 move |this, delta| {
                     if let Some(current) = this.model.audio_tracks().get(index) {
-                        this.model.set_audio_fades(
+                        this.model.apply_edit(crate::model::Edit::SetAudioFades(
                             index,
                             current.fade_in.seconds() + delta,
                             current.fade_out.seconds(),
-                        );
+                        ));
                     }
                 },
             ))
@@ -252,11 +260,11 @@ impl HlAppView {
                 cx,
                 move |this, delta| {
                     if let Some(current) = this.model.audio_tracks().get(index) {
-                        this.model.set_audio_fades(
+                        this.model.apply_edit(crate::model::Edit::SetAudioFades(
                             index,
                             current.fade_in.seconds(),
                             current.fade_out.seconds() + delta,
-                        );
+                        ));
                     }
                 },
             ));
@@ -359,13 +367,14 @@ impl HlAppView {
                             .get(index)
                             .and_then(|t| t.ducking.get(selected_duck))
                         {
-                            this.model.update_ducking_region(
-                                index,
-                                selected_duck,
-                                r.start.seconds() + delta,
-                                r.duration.seconds(),
-                                r.gain,
-                            );
+                            this.model
+                                .apply_edit(crate::model::Edit::UpdateDuckingRegion(
+                                    index,
+                                    selected_duck,
+                                    r.start.seconds() + delta,
+                                    r.duration.seconds(),
+                                    r.gain,
+                                ));
                         }
                     },
                 ))
@@ -383,13 +392,14 @@ impl HlAppView {
                             .get(index)
                             .and_then(|t| t.ducking.get(selected_duck))
                         {
-                            this.model.update_ducking_region(
-                                index,
-                                selected_duck,
-                                r.start.seconds(),
-                                r.duration.seconds() + delta,
-                                r.gain,
-                            );
+                            this.model
+                                .apply_edit(crate::model::Edit::UpdateDuckingRegion(
+                                    index,
+                                    selected_duck,
+                                    r.start.seconds(),
+                                    r.duration.seconds() + delta,
+                                    r.gain,
+                                ));
                         }
                     },
                 ))
@@ -407,13 +417,14 @@ impl HlAppView {
                             .get(index)
                             .and_then(|t| t.ducking.get(selected_duck))
                         {
-                            this.model.update_ducking_region(
-                                index,
-                                selected_duck,
-                                r.start.seconds(),
-                                r.duration.seconds(),
-                                r.gain + delta,
-                            );
+                            this.model
+                                .apply_edit(crate::model::Edit::UpdateDuckingRegion(
+                                    index,
+                                    selected_duck,
+                                    r.start.seconds(),
+                                    r.duration.seconds(),
+                                    r.gain + delta,
+                                ));
                         }
                     },
                 ))
@@ -424,7 +435,11 @@ impl HlAppView {
                     true,
                     cx,
                     move |this, _, cx| {
-                        this.model.remove_ducking_region(index, selected_duck);
+                        this.model
+                            .apply_edit(crate::model::Edit::RemoveDuckingRegion(
+                                index,
+                                selected_duck,
+                            ));
                         this.selected_ducking = 0;
                         cx.notify();
                     },
@@ -439,7 +454,8 @@ impl HlAppView {
                 true,
                 cx,
                 move |this, _, cx| {
-                    this.model.remove_audio_track(index);
+                    this.model
+                        .apply_edit(crate::model::Edit::RemoveAudioTrack(index));
                     cx.notify();
                 },
             ))

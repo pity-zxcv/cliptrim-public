@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use cliptrim_core::{IndexProgress, PacketEntry, PacketFlags, PacketIndex, PacketTrack};
 
-use crate::cache::{MediaIndexCache, MediaToolIdentity};
+use crate::cache::MediaIndexCache;
 use crate::cancel::CancelToken;
 use crate::error::{MediaError, MediaResult};
 use crate::index::PacketIndexBuildResult;
@@ -27,7 +27,7 @@ use crate::probe::ProbeOutcome;
 use crate::probe::document::FfprobeDocument;
 use crate::probe::ffprobe::{FfprobeProbe, map_stream, resolve_input_path};
 use crate::process::{self, ProcessPriority};
-use crate::tools::{MediaTool, MediaToolKind, MediaToolLocator};
+use crate::tools::MediaTool;
 use crate::win32::{self, Win32FileIdentity};
 
 /// パケット取得の読み取り単位。
@@ -123,8 +123,10 @@ impl FfprobePacketIndexer {
         &self.probe
     }
 
-    fn locator(&self) -> &MediaToolLocator {
-        self.probe.locator()
+    pub fn uncached(mut self) -> Self {
+        self.enable_disk_cache = false;
+        self.enable_in_memory_reuse = false;
+        self
     }
 
     fn log(&self, message: &str) {
@@ -197,9 +199,7 @@ impl FfprobePacketIndexer {
             .enable_disk_cache
             .then(|| MediaIndexCache::create_default(self.disk_cache_directory.as_deref()))
             .flatten();
-        let tool_identity = disk_cache.as_ref().and_then(|_| {
-            MediaToolIdentity::try_read(self.locator().find_executable(MediaToolKind::Ffprobe))
-        });
+        let tool_identity = disk_cache.as_ref().and_then(|_| self.probe.tool_identity());
         let file_identity = disk_cache
             .as_ref()
             .and(tool_identity.as_ref())
@@ -245,9 +245,7 @@ impl FfprobePacketIndexer {
                 }
             }
 
-            let tool = self
-                .locator()
-                .resolve(MediaToolKind::Ffprobe, CancelToken::none())?;
+            let tool = self.probe.resolve_ffprobe()?;
 
             // 大きな入力では時間範囲を分割した並行取得を先に試す。検査に通らなければ単一パスで作り直す。
             if self.output_format == PacketIndexFormat::Csv

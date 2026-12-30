@@ -10,12 +10,7 @@ pub mod exporter;
 pub mod ffprobe;
 pub mod hevc_decode;
 pub mod native_mux;
-pub mod output_packets;
-pub mod packets;
-pub mod payload;
-pub mod priming;
 pub mod process;
-pub mod sample_table;
 pub mod strong_verification;
 pub mod timings;
 pub mod verifier;
@@ -28,3 +23,6 @@ pub use exporter::{FfmpegExportService, ProgressReporter, format_seconds, withou
 pub use priming::{PrimingAudioRange, PrimingAudioSource, covers, length_seconds};
 pub use strong_verification::StrongVerificationService;
 pub use verifier::{MAX_DETAIL_LENGTH, OutputVerifier};
+
+mod container;
+pub use container::{output_packets, packets, payload, priming, sample_table};

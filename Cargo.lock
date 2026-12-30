@@ -1067,13 +1067,16 @@ dependencies = [
  "cliptrim-media",
  "cliptrim-pipeline",
  "cliptrim-storage",
+ "cliptrim-test-support",
  "gpui-kit",
  "hl-analysis",
  "image",
  "raw-window-handle",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
+ "trash",
  "uuid",
  "windows-sys 0.59.0",
 ]
@@ -1114,6 +1117,7 @@ version = "0.1.0"
 dependencies = [
  "cliptrim-core",
  "cliptrim-storage",
+ "cliptrim-test-support",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
@@ -1124,8 +1128,8 @@ dependencies = [
 name = "cliptrim-media"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "cliptrim-core",
+ "cliptrim-test-support",
  "rust_h265",
  "serde",
  "serde_json",
@@ -1145,6 +1149,7 @@ dependencies = [
  "cliptrim-core",
  "cliptrim-media",
  "cliptrim-storage",
+ "cliptrim-test-support",
  "serde",
  "serde_json",
  "uuid",
@@ -1154,8 +1159,8 @@ dependencies = [
 name = "cliptrim-storage"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "cliptrim-core",
+ "cliptrim-test-support",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -1164,6 +1169,10 @@ dependencies = [
  "uuid",
  "windows-sys 0.59.0",
 ]
+
+[[package]]
+name = "cliptrim-test-support"
+version = "0.1.0"
 
 [[package]]
 name = "cocoa"
@@ -2952,6 +2961,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "cliptrim-media",
+ "cliptrim-storage",
  "hl-editlist",
  "hl-render",
  "png 0.18.1",
@@ -2970,6 +2980,7 @@ dependencies = [
  "anyhow",
  "async-channel",
  "cliptrim-media",
+ "cliptrim-storage",
  "cpal",
  "gpui-kit",
  "gpui-pre-windows",
@@ -2992,6 +3003,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+ "uuid",
 ]
 
 [[package]]
@@ -3035,11 +3047,13 @@ dependencies = [
  "anyhow",
  "clap",
  "cliptrim-media",
+ "cliptrim-test-support",
  "hl-editlist",
  "png 0.18.1",
  "serde",
  "serde_json",
  "shiguredo_mp4",
+ "uuid",
  "widestring",
  "windows 0.62.2",
 ]
@@ -3442,6 +3456,7 @@ dependencies = [
  "portable-atomic",
  "portable-atomic-util",
  "serde_core",
+ "windows-link 0.2.1",
 ]
 
 [[package]]
@@ -6957,6 +6972,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "trash"
+version = "5.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7363f9516b65bd2e855f4e6c3338b1a98efc2773c25349c958908897e1170ded"
+dependencies = [
+ "jiff",
+ "libc",
+ "log",
+ "objc2 0.6.5",
+ "objc2-foundation 0.3.2",
+ "once_cell",
+ "percent-encoding",
+ "scopeguard",
+ "urlencoding",
+ "windows 0.62.2",
+ "windows-core 0.62.2",
+]
+
+[[package]]
 name = "ttf-parser"
 version = "0.25.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7115,6 +7149,12 @@ dependencies = [
  "percent-encoding",
  "serde",
 ]
+
+[[package]]
+name = "urlencoding"
+version = "2.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "daf8dba3b7eb870caf1ddeed7bc9d2a049f3cfdfae7cb521b087cc33ae4c49da"
 
 [[package]]
 name = "usvg"

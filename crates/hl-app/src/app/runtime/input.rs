@@ -149,7 +149,8 @@ impl HlAppView {
             self.selected_kill = Some(row);
         } else if let Some(marker) = self.hit_marker(x, y, w) {
             let additive = ev.modifiers.control;
-            self.model.select_marker(marker, additive);
+            self.model
+                .apply_edit(crate::model::Edit::SelectMarker(marker, additive));
             let mut indices = self.model.selected_marker_indices();
             if indices.is_empty() {
                 indices.push(marker);
@@ -208,7 +209,8 @@ impl HlAppView {
             crate::accessibility::TimelineItemKind::Marker => {
                 self.speed_focus = false;
                 self.selected_speed_key = None;
-                self.model.select_marker(item.index, false);
+                self.model
+                    .apply_edit(crate::model::Edit::SelectMarker(item.index, false));
             }
         }
     }
@@ -248,7 +250,9 @@ impl HlAppView {
                 self.drag_undo.record_once(&mut self.model);
                 if self
                     .model
-                    .trim_clip_output_edge_no_record(index, edge, delta)
+                    .apply_edit(crate::model::Edit::TrimClipOutputEdgeNoRecord(
+                        index, edge, delta,
+                    ))
                 {
                     self.drag = Some(Drag::Trim {
                         index,
@@ -298,7 +302,10 @@ impl HlAppView {
                     if !moved {
                         self.drag_undo.record_once(&mut self.model);
                     }
-                    if self.model.reorder_clip_no_record(index, new_index) {
+                    if self
+                        .model
+                        .apply_edit(crate::model::Edit::ReorderClipNoRecord(index, new_index))
+                    {
                         self.drag = Some(Drag::MoveClip {
                             index: new_index,
                             moved: true,
@@ -329,7 +336,10 @@ impl HlAppView {
                 let t = self.timeline_time_at(x);
                 self.drag_undo.record_once(&mut self.model);
                 self.model
-                    .move_audio_track_no_record(index, t - grab_offset);
+                    .apply_edit(crate::model::Edit::MoveAudioTrackNoRecord(
+                        index,
+                        t - grab_offset,
+                    ));
             }
             Drag::TrimAudio {
                 index,
@@ -340,12 +350,15 @@ impl HlAppView {
                 let b = self.tl_bounds.get();
                 let t = self.timeline_time_at(f32::from(pos.x - b.origin.x));
                 self.drag_undo.record_once(&mut self.model);
-                if self.model.trim_audio_track_edge_no_record(
-                    index,
-                    edge,
-                    t - last_t,
-                    effective_duration,
-                ) {
+                if self
+                    .model
+                    .apply_edit(crate::model::Edit::TrimAudioTrackEdgeNoRecord(
+                        index,
+                        edge,
+                        t - last_t,
+                        effective_duration,
+                    ))
+                {
                     self.drag = Some(Drag::TrimAudio {
                         index,
                         edge,
@@ -359,7 +372,13 @@ impl HlAppView {
                 let t = self.timeline_time_at(f32::from(pos.x - b.origin.x));
                 let indices = self.model.selected_marker_indices();
                 self.drag_undo.record_once(&mut self.model);
-                if self.model.move_markers_no_record(&indices, t - last_t) {
+                if self
+                    .model
+                    .apply_edit(crate::model::Edit::MoveMarkersNoRecord(
+                        &indices,
+                        t - last_t,
+                    ))
+                {
                     self.drag = Some(Drag::MoveMarkers { last_t: t });
                 }
             }
@@ -371,7 +390,8 @@ impl HlAppView {
                 let b = cell.get();
                 let x = f32::from(pos.x - b.origin.x);
                 let value = (x / f32::from(b.size.width).max(1.0)).clamp(0.0, 1.0) as f64;
-                self.model.set_lut_intensity_no_record(target, value);
+                self.model
+                    .apply_edit(crate::model::Edit::SetLutIntensityNoRecord(target, value));
             }
         }
         cx.notify();
@@ -473,7 +493,8 @@ impl HlAppView {
                     Ok(value) if value.is_finite() => {
                         match input.target {
                             NumericInputTarget::AudioStart(index) => {
-                                self.model.move_audio_track(index, value);
+                                self.model
+                                    .apply_edit(crate::model::Edit::MoveAudioTrack(index, value));
                             }
                         }
                         self.request_preview();
@@ -502,14 +523,14 @@ impl HlAppView {
             match k.key.as_str() {
                 "s" => self.save_current(window, cx),
                 "z" if !k.modifiers.shift => {
-                    self.model.undo();
+                    self.model.apply_edit(crate::model::Edit::Undo);
                     self.synchronize_bin_with_model();
                     self.preview_key = None;
                     self.preview_queue.invalidate_completed();
                     self.request_preview();
                 }
                 "y" | "z" => {
-                    self.model.redo();
+                    self.model.apply_edit(crate::model::Edit::Redo);
                     self.synchronize_bin_with_model();
                     self.preview_key = None;
                     self.preview_queue.invalidate_completed();
@@ -547,13 +568,15 @@ impl HlAppView {
                 if self.speed_focus {
                     if let (Some(clip), Some(key)) =
                         (self.model.selected_clip(), self.selected_speed_key)
-                        && self.model.delete_speed_key(clip, key)
+                        && self
+                            .model
+                            .apply_edit(crate::model::Edit::DeleteSpeedKey(clip, key))
                     {
                         self.selected_speed_key = None;
                         self.request_preview();
                     }
                 } else if let Some(index) = self.model.selected_clip()
-                    && self.model.delete_clip(index)
+                    && self.model.apply_edit(crate::model::Edit::DeleteClip(index))
                 {
                     self.stop_playback();
                     self.request_preview();

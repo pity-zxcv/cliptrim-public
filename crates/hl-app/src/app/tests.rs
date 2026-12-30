@@ -75,6 +75,51 @@ fn failed_rebuild_keeps_modification_state_but_invalidates_confirmation() {
     assert_eq!(state.id, 11);
 }
 
+#[test]
+fn auto_draft_list_stays_open_across_modifications() {
+    // 監査 hl#4: 初回確認で開いた一覧は、型変更などで確認状態が消えても
+    // 開いたまま保つ。採用の可否（previewed_for）は変わらず厳格なまま。
+    let mut state = empty_state();
+    assert!(!state.list_open());
+    state.begin_preview(7);
+    state.note_preview_frame(7);
+    assert!(state.finish_preview(7, true, true));
+    assert!(state.list_open());
+    assert!(state.previewed_for(2, 3));
+
+    let mut excluded = BTreeSet::new();
+    excluded.insert("cluster-5".to_string());
+    state.replace_mods(excluded, BTreeSet::new(), BTreeMap::new(), BTreeMap::new());
+    assert!(state.list_open(), "修正後も一覧は開いたまま");
+    assert!(!state.previewed_for(2, 3), "採用には現版の再確認が要る");
+}
+
+#[test]
+fn generation_failed_blocks_preview_and_adoption_until_rebuilt() {
+    // 監査 hl#5: 再生成に失敗した間は、古い案の確認状態に関わらず
+    // 再生・採用を止める。作り直しに成功すると新しい状態が来るので
+    // フラグは残らない。
+    let mut state = empty_state();
+    state.begin_preview(7);
+    state.note_preview_frame(7);
+    assert!(state.finish_preview(7, true, true));
+    state.note_generation_failed();
+    assert!(state.generation_failed());
+    // 失敗の記録は確認状態（confirmation）とは独立に残る。
+    let fresh = empty_state();
+    assert!(!fresh.generation_failed());
+}
+
+#[test]
+fn auto_draft_list_open_requires_first_natural_completion() {
+    // 途中停止や途中のフレームでは一覧は開かない。
+    let mut state = empty_state();
+    state.begin_preview(7);
+    state.note_preview_frame(7);
+    assert!(!state.finish_preview(7, false, true));
+    assert!(!state.list_open());
+}
+
 fn render_report(path: &str) -> RenderReport {
     RenderReport {
         output_path: path.to_string(),
@@ -119,11 +164,13 @@ fn export_retry_jobs_keep_only_failed_formats() {
             label: "16:9".to_string(),
             output: PathBuf::from("wide.mp4"),
             edit: edit.clone(),
+            base_dir: PathBuf::from("."),
         },
         ExportJobPlan {
             label: "9:16".to_string(),
             output: PathBuf::from("vertical.mp4"),
             edit,
+            base_dir: PathBuf::from("."),
         },
     ];
     let outcomes = vec![
@@ -178,4 +225,13 @@ fn placed_candidate_audition_does_not_claim_linear_source_mapping() {
         source_end: 10.0,
     };
     assert_eq!(audition.source_time_at_output(6.0), None);
+}
+
+#[test]
+fn auto_draft_plan_is_shared_not_deep_copied() {
+    // 監査 hl#10: 描画ごとの深い複製を避けるため、plan() は共有参照を返す。
+    let state = empty_state();
+    let a = state.plan();
+    let b = state.plan();
+    assert!(std::rc::Rc::ptr_eq(&a, &b));
 }

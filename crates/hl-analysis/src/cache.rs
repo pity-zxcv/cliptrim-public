@@ -9,7 +9,9 @@ use anyhow::{Context, Result, bail};
 use cliptrim_media::CancelToken;
 use serde::{Deserialize, Serialize};
 
-use crate::video::{extract_analysis_frames, write_evidence_contact_strip, write_rgb_png};
+use crate::video::{
+    extract_analysis_frames_with_cancel_and_progress, write_evidence_contact_strip, write_rgb_png,
+};
 use crate::{AnalysisDocument, AnalyzeOptions, analyze_media_with_cancel_and_progress};
 
 const CACHE_VERSION: u32 = 3;
@@ -101,43 +103,6 @@ fn read_cache(path: &Path, key: &str) -> Option<AnalysisDocument> {
     (envelope.cache_version == CACHE_VERSION && envelope.key == key).then_some(envelope.document)
 }
 
-#[cfg(windows)]
-fn wide_path(path: &Path) -> Vec<u16> {
-    use std::os::windows::ffi::OsStrExt;
-
-    path.as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect()
-}
-
-#[cfg(windows)]
-fn replace_file_overwrite(source: &Path, destination: &Path) -> std::io::Result<()> {
-    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
-
-    const MOVEFILE_REPLACE_EXISTING: u32 = 0x0000_0001;
-    const MOVEFILE_COPY_ALLOWED: u32 = 0x0000_0002;
-    let source = wide_path(source);
-    let destination = wide_path(destination);
-    let ok = unsafe {
-        MoveFileExW(
-            source.as_ptr(),
-            destination.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED,
-        )
-    };
-    if ok == 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-#[cfg(not(windows))]
-fn replace_file_overwrite(source: &Path, destination: &Path) -> std::io::Result<()> {
-    let _ = std::fs::remove_file(destination);
-    std::fs::rename(source, destination)
-}
-
 fn write_cache(path: &Path, key: &str, document: &AnalysisDocument) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
@@ -149,30 +114,17 @@ fn write_cache(path: &Path, key: &str, document: &AnalysisDocument) -> Result<()
         document: without_evidence_paths(document),
     };
     let json = serde_json::to_string_pretty(&envelope)?;
-    let tmp = path.with_file_name(format!(
-        "{}.{}.tmp",
-        path.file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "analysis.json".into()),
-        uuid::Uuid::new_v4()
-    ));
-    std::fs::write(&tmp, json)
-        .with_context(|| format!("解析キャッシュを書けません: {}", tmp.display()))?;
-    match replace_file_overwrite(&tmp, path) {
+    // 一時ファイル作成・同期・置換・後始末は共有の実装に統一（監査 hl#20）。
+    // 他プロセスが先に解析結果を置いた場合の検査はここに残す。
+    match cliptrim_storage::atomic_json::write_bytes(path, json.as_bytes()) {
         Ok(()) => Ok(()),
-        Err(replace_error) => {
+        Err(write_error) => {
             // 別プロセスが先に同じキャッシュを完成させた場合はそれを使う。
-            let _ = std::fs::remove_file(&tmp);
             if read_cache(path, key).is_some() {
                 Ok(())
             } else {
-                Err(replace_error).with_context(|| {
-                    format!(
-                        "解析キャッシュを置けません: {} -> {}",
-                        tmp.display(),
-                        path.display()
-                    )
-                })
+                Err(write_error)
+                    .with_context(|| format!("解析キャッシュを置けません: {}", path.display()))
             }
         }
     }
@@ -221,6 +173,8 @@ fn materialize_missing_evidence(
     media_path: &Path,
     options: &AnalyzeOptions,
     document: AnalysisDocument,
+    cancel: &CancelToken,
+    progress: Option<&dyn Fn(f64)>,
 ) -> AnalysisDocument {
     let Some(dir) = options.evidence_dir.as_deref() else {
         return document;
@@ -244,8 +198,19 @@ fn materialize_missing_evidence(
     if missing_times.is_empty() {
         return document;
     }
-    let Ok(frames) = extract_analysis_frames(media_path, &missing_times, options.sample_width)
-    else {
+    // 証拠画像の再抽出にも中止・進行率を引き継ぐ（監査 hl#11）。
+    // 抽出の進行率は全体の 0.0..=0.9 に写し、完了は呼び出し側で 1.0 を送る。
+    let extract_progress =
+        progress.map(|notify| move |fraction: f64| notify((fraction * 0.9).clamp(0.0, 0.9)));
+    let Ok(frames) = extract_analysis_frames_with_cancel_and_progress(
+        media_path,
+        &missing_times,
+        options.sample_width,
+        cancel,
+        extract_progress
+            .as_ref()
+            .map(|notify| notify as &dyn Fn(f64)),
+    ) else {
         return document;
     };
     if frames.is_empty() {
@@ -362,11 +327,13 @@ pub fn analyze_cached_with_cancel_and_progress(
     let key = cache_key(path, options)?;
     let cache_path = cache_file_path(cache_dir, &key);
     if let Some(document) = read_cache(&cache_path, &key) {
+        // 証拠画像の再生成が終わってから 100% を通知する（監査 hl#11）。
+        let document = materialize_missing_evidence(path, options, document, cancel, progress);
         if let Some(progress) = progress {
             progress(1.0);
         }
         return Ok(CachedAnalysis {
-            document: materialize_missing_evidence(path, options, document),
+            document,
             cache_path,
             from_cache: true,
         });

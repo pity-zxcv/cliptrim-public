@@ -250,7 +250,7 @@ impl MediaIndexCache {
 
             // 書き込み前にサイズを見積もる。上限を超える索引はキャッシュしない。
             let mut estimated = INDEX_HEADER_ESTIMATED_BYTES;
-            for track in build.index.tracks() {
+            for track in build.index.iter_tracks() {
                 estimated += track.count() as u64 * PACKET_CONTENT_ESTIMATED_BYTES_PER_PACKET
                     + PACKET_CONTENT_ESTIMATED_OVERHEAD_BYTES;
             }
@@ -323,7 +323,7 @@ impl MediaIndexCache {
                 push_json_string(&mut buffer, diagnostic);
             }
             buffer.push_str("],\"streams\":[");
-            for (i, track) in build.index.tracks().iter().enumerate() {
+            for (i, track) in build.index.iter_tracks().enumerate() {
                 if i > 0 {
                     buffer.push(',');
                 }

@@ -646,9 +646,10 @@ pub fn analyze_video_samples(
                 score: comparison.histogram_change,
                 confidence,
             });
+            // 証拠画像の保存失敗で解析全体を止めない（監査 hl#9。
+            // 時刻・候補・拍は画像がなくても使える）。
             let evidence_frame_path = evidence_dir
-                .map(|dir| write_evidence_frame(dir, "scene", current, false))
-                .transpose()?;
+                .and_then(|dir| write_evidence_frame(dir, "scene", current, false).ok());
             let mut details = serde_json::Map::new();
             details.insert("histogramChange".into(), comparison.histogram_change.into());
             details.insert("motion".into(), comparison.motion.into());
@@ -721,7 +722,7 @@ pub fn analyze_video_samples(
             } else {
                 "killfeed"
             };
-            event.evidence_frame_path = Some(write_evidence_frame(dir, prefix, sample, true)?);
+            event.evidence_frame_path = write_evidence_frame(dir, prefix, sample, true).ok();
             if let Ok(strip) = write_evidence_contact_strip(dir, prefix, samples, event.time, true)
             {
                 event

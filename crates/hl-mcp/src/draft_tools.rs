@@ -44,7 +44,30 @@ impl HlMcpServer {
         let mut preview_token_expired = false;
         let stored = input.preview_token.as_ref().and_then(|token| {
             if let Some(stored) = self.drafts.lock().unwrap().get(token).cloned() {
-                return Some(stored);
+                // メモリに残っていても記録の期限・存否は保存側で確かめる
+                // （監査 hl#24）。稼働中と再起動後で採否が変わらないようにし、
+                // 期限切れ・記録削除では再確認を促す。
+                return match load_preview_draft(self.workspace_path(), token) {
+                    PreviewDraftLookup::Found {
+                        expires_at_unix_seconds,
+                        ..
+                    } => {
+                        preview_expires_at = Some(expires_at_unix_seconds);
+                        Some(stored)
+                    }
+                    PreviewDraftLookup::Expired {
+                        expires_at_unix_seconds,
+                    } => {
+                        preview_expires_at = Some(expires_at_unix_seconds);
+                        preview_token_expired = true;
+                        self.drafts.lock().unwrap().remove(token);
+                        None
+                    }
+                    PreviewDraftLookup::Missing => {
+                        self.drafts.lock().unwrap().remove(token);
+                        None
+                    }
+                };
             }
             match load_preview_draft(self.workspace_path(), token) {
                 PreviewDraftLookup::Found {
@@ -206,24 +229,41 @@ impl HlMcpServer {
                 ));
             };
             let music_media = PathBuf::from(&music.media.path);
-            let track = edit
-                    .audio_tracks
-                    .iter()
-                    .find(|track| media_path_matches(editlist_base, &track.path, &music_media))
-                    .or_else(|| edit.audio_tracks.first())
-                    .ok_or_else(|| {
-                        invalid_input(
-                            "musicAnalysisPath",
-                            "the EditList has no audio track for the analyzed music bed",
-                            "Add the music bed with add_audio_track, run analyze_media on that audio file, then retry draft_edit with musicAnalysisPath",
-                            Some(json!({"code": "missing_audio_track", "missingAudioTrack": true})),
-                        )
-                    })?;
-            beat_markers = audio_track_marker_beats(
-                track,
-                audio,
-                shared_timeline_duration(&edit).max(audio.duration_seconds),
-            );
+            // 一致しないときに先頭トラックへ代替しない（監査 hl#22）。
+            // 通常の拍取り込みと同じく、明示 id か素材パスで照合し、一致なしは
+            // 候補 id とともに audio_track_not_found を返す。
+            let matching = edit
+                .audio_tracks
+                .iter()
+                .filter(|track| {
+                    input
+                        .music_audio_track_id
+                        .as_ref()
+                        .is_some_and(|id| id == &track.id)
+                        || (input.music_audio_track_id.is_none()
+                            && media_path_matches(editlist_base, &track.path, &music_media))
+                })
+                .collect::<Vec<_>>();
+            if matching.is_empty() {
+                return Err(invalid_input(
+                    "musicAnalysisPath",
+                    "no audio track in the EditList matches this music analysis",
+                    "Add the music file as an audioTrack first, or pass musicAudioTrackId for the intended track",
+                    Some(json!({
+                        "code": "audio_track_not_found",
+                        "analysisMediaPath": music.media.path,
+                        "candidateAudioTrackIds": edit.audio_tracks.iter().map(|track| track.id.clone()).collect::<Vec<_>>(),
+                    })),
+                ));
+            }
+            // 同じ曲を複数配置している場合はすべての配置へ拍を写す
+            //（import_beat_markers と同じ規則）。
+            let fallback_duration = shared_timeline_duration(&edit).max(audio.duration_seconds);
+            for track in matching {
+                beat_markers.extend(audio_track_marker_beats(track, audio, fallback_duration));
+            }
+            beat_markers.sort_by(|a, b| a.0.total_cmp(&b.0));
+            beat_markers.dedup_by(|a, b| (a.0 - b.0).abs() < 0.012 && a.1 == b.1);
         }
 
         let (library, style_base) = if let Some(path) = &input.style_path {
@@ -337,10 +377,19 @@ impl HlMcpServer {
                 ));
             }
             let validation = validation_json(&plan.validation);
+            // 別フォルダーへ書く確認用の複製は、区間プロキシと同じく参照を
+            // 写し先の基準へ付け替える（監査 hl#23）。採用用の原本
+            // （stored.plan.edit）とハッシュは元の基準のまま残す。
+            let mut preview_edit = plan.edit.clone();
+            let editlist_dir = editlist_path.parent().unwrap_or_else(|| Path::new("."));
+            let draft_dir = draft_path.parent().unwrap_or_else(|| Path::new("."));
+            if draft_dir != editlist_dir {
+                rebase_editlist_paths(&mut preview_edit, editlist_dir, draft_dir);
+            }
             let (_, _, _) = self
                     .write_editlist_transaction(
                         &draft_path,
-                        &plan.edit,
+                        &preview_edit,
                         "draft_edit_preview",
                         json!({"editlistPath": input.editlist_path, "analysisPaths": input.analysis_paths}),
                         json!({"previewToken": preview_token}),

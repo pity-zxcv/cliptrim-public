@@ -91,26 +91,6 @@ impl BaseSignalExtractor {
         Self::new(Arc::new(NoAudioFeatureExtractor), false)
     }
 
-    /// ffmpeg 既定実装で作る。
-    #[cfg(feature = "tools-cli")]
-    pub fn with_ffmpeg() -> Self {
-        Self::new(
-            Arc::new(crate::analysis::FfmpegAudioFeatureExtractor::new()),
-            true,
-        )
-    }
-
-    /// ネイティブ（symphonia）実装で作る。ffmpeg 経路との数値差は
-    /// 実素材で rms 中央値 0.005dB・p99 0.468dB と学習へ無影響の水準
-    /// （audio_feature_parity_tests。docs/implementation-notes.md N5）。
-    #[cfg(feature = "tools-cli")]
-    pub fn with_native() -> Self {
-        Self::new(
-            Arc::new(crate::analysis::SymphoniaAudioFeatureExtractor::new()),
-            true,
-        )
-    }
-
     /// 索引から基礎信号を作る。音声の抽出に失敗しても映像統計だけで返す（I5）。
     pub fn extract(
         &self,
@@ -158,7 +138,7 @@ impl BaseSignalExtractor {
             .collect();
 
         let extracted = match self.audio.extract(
-            &index.source().canonical_path,
+            index.source_path(),
             &indices,
             &time_bases,
             index.video().time_base(),
@@ -188,10 +168,32 @@ impl BaseSignalExtractor {
             }
 
             let frames = &features.frames;
+            // PCM 先頭を 0 基準で生成した frame_start_pts に、音声トラックの開始 PTS オフセット
+            // （映像 time_base 換算済み）を加算して映像セグメントと正確に揃える。
+            let start_offset_pts = if !track.is_empty() && frames.frame_start_pts[0] == 0 {
+                let audio_tb = track.time_base();
+                let video_tb = index.video().time_base();
+                if audio_tb == video_tb {
+                    track.start_pts()
+                } else {
+                    rescale(track.start_pts(), audio_tb, video_tb).unwrap_or(0)
+                }
+            } else {
+                0
+            };
+            let frame_start_pts = if start_offset_pts != 0 {
+                frames
+                    .frame_start_pts
+                    .iter()
+                    .map(|&pts| pts.saturating_add(start_offset_pts))
+                    .collect()
+            } else {
+                frames.frame_start_pts.clone()
+            };
             result.push(BaseSignalAudio {
                 segment_count: grid.count(),
                 packet_bytes,
-                frame_start_pts: frames.frame_start_pts.clone(),
+                frame_start_pts,
                 frame_length_pts: frames.frame_length_pts,
                 rms_db: frames.rms_db.clone(),
                 peak: frames.peak.clone(),
@@ -216,7 +218,7 @@ pub fn create_grid(index: &PacketIndex) -> SegmentGrid {
 
 /// 録画レベルの情報を索引から組み立てる（ファイル名・フォルダ・解像度・fps）。
 pub fn create_header(index: &PacketIndex, captured_at: Option<DateTimeOffset>) -> BaseSignalHeader {
-    let path = &index.source().canonical_path;
+    let path = index.source_path();
     let video = index.video().descriptor().video.as_ref();
     let (rate_numerator, rate_denominator) =
         parse_frame_rate(video.map(|v| v.average_frame_rate.as_str()));
@@ -247,6 +249,15 @@ pub fn build_video_signals(index: &PacketIndex, grid: &SegmentGrid) -> BaseSigna
     let mut key_frame_bytes = vec![0i64; count];
     let mut max_frame_bytes = vec![0i32; count];
     let mut frame_count = vec![0i32; count];
+    if count == 0 {
+        return BaseSignalVideo {
+            segment_count: 0,
+            total_bytes,
+            key_frame_bytes,
+            max_frame_bytes,
+            frame_count,
+        };
+    }
 
     for packet in index.video().packets() {
         let segment = clamp_segment(grid, packet.pts);
@@ -286,7 +297,10 @@ pub fn build_audio_packet_bytes(
         let pts = if audio_time_base == video_time_base {
             packet.pts
         } else {
-            rescale(packet.pts, audio_time_base, video_time_base).unwrap_or(packet.pts)
+            let Ok(rescaled) = rescale(packet.pts, audio_time_base, video_time_base) else {
+                continue;
+            };
+            rescaled
         };
         bytes[clamp_segment(grid, pts)] += i64::from(packet.size);
     }
@@ -359,19 +373,13 @@ pub(crate) fn track_features_from_pcm(
         return Ok(None);
     }
 
-    // サンプル番号 → 音声 PTS → 映像 time_base。音声 time_base が分からない場合は
-    // サンプルレートから time_base を組み立てる（24 kHz 等では約分されない値でも正確に換算できる）。
-    let resolved_audio_time_base = match audio_time_base {
-        Some(tb) if tb.numerator() > 0 && tb.denominator() > 0 => tb,
-        _ => TimeBase::new(1, super::audio_frame::SAMPLE_RATE as i64).unwrap(),
-    };
+    // サンプル番号（1/16000）→ 映像 time_base へ直接換算する（二段階の床丸め誤差を避ける）。
+    let _ = audio_time_base;
     let sample_time_base = TimeBase::new(1, super::audio_frame::SAMPLE_RATE as i64).unwrap();
     let mut frame_pts = Vec::with_capacity(analysis.frame_count());
     for &start in &analysis.frame_start_samples {
-        let audio_pts = rescale(start, sample_time_base, resolved_audio_time_base)
-            .map_err(|e| crate::error::MediaError::tool(format!("PTS 換算に失敗しました: {e}")))?;
         frame_pts.push(
-            rescale(audio_pts, resolved_audio_time_base, video_time_base).map_err(|e| {
+            rescale(start, sample_time_base, video_time_base).map_err(|e| {
                 crate::error::MediaError::tool(format!("PTS 換算に失敗しました: {e}"))
             })?,
         );

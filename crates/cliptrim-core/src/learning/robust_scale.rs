@@ -69,7 +69,7 @@ pub fn normalize(values: &[f64]) -> Vec<f64> {
     result
 }
 
-/// 録画内順位を 0〜1 へ写す（同値は平均順位）。セグメントが 1 個なら全 0（情報なし）。
+/// 録画内順位を 0〜1 へ写す（同値は平均順位）。セグメントが 1 個、または全要素同値なら全 0（情報なし）。
 pub fn ranks(values: &[f64]) -> Vec<f64> {
     let count = values.len();
     let mut result = vec![0.0; count];
@@ -77,15 +77,27 @@ pub fn ranks(values: &[f64]) -> Vec<f64> {
         return result;
     }
 
+    // 非有限値は 0.0 に潰してソート・タイ判定の破綻を防ぐ。
+    let clean: Vec<f64> = values
+        .iter()
+        .map(|&v| if v.is_finite() { v } else { 0.0 })
+        .collect();
+
     // (値, 元の添字) で安定ソート。同値の並びは結果に影響しない
     // （同値グループは全員に同じ平均順位を割り当てるため）。
     let mut order: Vec<usize> = (0..count).collect();
-    order.sort_by(|&a, &b| values[a].total_cmp(&values[b]));
+    order.sort_by(|&a, &b| clean[a].total_cmp(&clean[b]));
+
+    // 全要素同値（音声なしの全 0 など）は情報なしとして全 0 を返す。
+    // 0.5 を返すと文脈窓のエッジ（空窓 0.0）との段差で偽のスパイク特徴が生まれる。
+    if (clean[order[count - 1]] - clean[order[0]]).abs() <= MINIMUM_SPREAD {
+        return result;
+    }
 
     let mut index = 0usize;
     while index < count {
         let mut group_end = index;
-        while group_end + 1 < count && values[order[group_end + 1]] == values[order[index]] {
+        while group_end + 1 < count && clean[order[group_end + 1]] == clean[order[index]] {
             group_end += 1;
         }
 
@@ -101,10 +113,21 @@ pub fn ranks(values: &[f64]) -> Vec<f64> {
 }
 
 fn standard_deviation(values: &[f64], center: f64) -> f64 {
-    let mut sum = 0.0;
-    for value in values {
-        let delta = value - center;
-        sum += delta * delta;
+    let max_abs = values
+        .iter()
+        .filter(|v| v.is_finite())
+        .map(|v| (v - center).abs())
+        .fold(0.0f64, f64::max);
+    if !(max_abs > 0.0) {
+        return 0.0;
     }
-    (sum / values.len() as f64).sqrt()
+    let mut sum = 0.0;
+    for &value in values {
+        if !value.is_finite() {
+            continue;
+        }
+        let scaled = (value - center) / max_abs;
+        sum += scaled * scaled;
+    }
+    max_abs * (sum / values.len() as f64).sqrt()
 }

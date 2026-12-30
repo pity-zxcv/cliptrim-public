@@ -186,7 +186,7 @@ pub fn build(signals: &BaseSignals) -> RecordingFeatures {
     let grid = &signals.grid;
     let segment_count = grid.count();
     let duration_seconds = duration_seconds(signals);
-    let segment_seconds = median_segment_seconds(grid);
+    let segment_seconds = median_segment_seconds(grid, signals.header.seconds_per_tick());
     let context = RecordingFeatureContext {
         grid: grid.clone(),
         duration_seconds,
@@ -295,12 +295,31 @@ pub fn build(signals: &BaseSignals) -> RecordingFeatures {
 
     let mut normalized_context: Vec<Vec<f64>> = Vec::with_capacity(CONTEXT_SIGNAL_COUNT);
     for signal in 0..CONTEXT_SIGNAL_COUNT {
-        // 窓の値も録画内で正規化してから使う（録画間の水準差を吸収する）。
-        // ばらつきの無い信号（音声なしの全ゼロなど）は 0 のままでよく、「その信号が無い」を表す。
-        normalized_context.push(robust_scale::normalize(&build_window_features(
-            &context_values[signal],
-            &segment_mid,
-        )));
+        // 窓の 9 列（4 窓の mean/max ＋ 前後差 delta）は分布が異なるため、
+        // フラット配列一括ではなく列ごとにセグメント方向へ独立正規化する。
+        // 音声トラック 0 が無い場合の音声系文脈信号（signal >= 2）は全ゼロのままにする。
+        let has_signal = signal < 2
+            || signals
+                .audio
+                .first()
+                .is_some_and(|track| !track.frame_start_pts.is_empty());
+        if !has_signal {
+            normalized_context.push(vec![0.0; segment_count * CONTEXT_FEATURE_COUNT_PER_SIGNAL]);
+            continue;
+        }
+        let raw = build_window_features(&context_values[signal], &segment_mid);
+        let mut normalized = vec![0.0; raw.len()];
+        let mut column_values = vec![0.0; segment_count];
+        for k in 0..CONTEXT_FEATURE_COUNT_PER_SIGNAL {
+            for i in 0..segment_count {
+                column_values[i] = raw[(i * CONTEXT_FEATURE_COUNT_PER_SIGNAL) + k];
+            }
+            let z = robust_scale::normalize(&column_values);
+            for i in 0..segment_count {
+                normalized[(i * CONTEXT_FEATURE_COUNT_PER_SIGNAL) + k] = z[i];
+            }
+        }
+        normalized_context.push(normalized);
     }
 
     // ---- 行の組み立て ----
@@ -311,8 +330,9 @@ pub fn build(signals: &BaseSignals) -> RecordingFeatures {
         let mut column = 0usize;
 
         // 位置。「末尾からの秒」はリプレイ終端から何秒前かで、癖が最も出るところ。
+        // 1 秒未満の録画でも実録画長を超えないよう duration_seconds 基準で測る。
         let from_start = segment_start[i];
-        let from_end = (total_seconds - segment_mid[i]).max(0.0);
+        let from_end = (duration_seconds - segment_mid[i]).max(0.0);
         put(row, &mut column, from_start);
         put(row, &mut column, from_end);
         put(row, &mut column, log1_plus(from_start.max(0.0)));
@@ -577,6 +597,11 @@ fn build_audio_signals(
             signals.silence_rate[segment] = silence_sum / count as f64;
             signals.band_low_ratio[segment] = if total > 0.0 { low / total } else { 0.0 };
             signals.band_high_ratio[segment] = if total > 0.0 { high / total } else { 0.0 };
+        } else {
+            // フレームがあるトラックで、このセグメントだけ音声フレームが無い場合は無音扱い。
+            // 0.0 dBFS のまま残すとデジタルフルスケール爆音として z=+8.0 / rank=1.0 に化ける。
+            signals.rms_db[segment] = -100.0;
+            signals.silence_rate[segment] = 1.0;
         }
 
         let seconds = segment_length[segment];
@@ -600,14 +625,14 @@ fn duration_seconds(signals: &BaseSignals) -> f64 {
     ((end - start) as f64) * signals.header.seconds_per_tick()
 }
 
-fn median_segment_seconds(grid: &SegmentGrid) -> f64 {
-    if grid.count() == 0 {
+fn median_segment_seconds(grid: &SegmentGrid, seconds_per_tick: f64) -> f64 {
+    if grid.count() == 0 || !(seconds_per_tick > 0.0) {
         return 0.0;
     }
     let lengths: Vec<f64> = (0..grid.count())
         .map(|i| grid.length_ticks(i) as f64)
         .collect();
-    robust_scale::median(&lengths)
+    robust_scale::median(&lengths) * seconds_per_tick
 }
 
 fn put(row: &mut [f32], column: &mut usize, value: f64) {

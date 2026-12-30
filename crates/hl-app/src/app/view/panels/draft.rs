@@ -14,19 +14,22 @@ impl HlAppView {
                 state.previewed_for(self.project_generation, self.model.revision()),
                 state.is_previewing(),
                 state.excluded_cluster_keys.clone(),
+                state.list_open(),
+                state.generation_failed(),
             )
         });
 
         let mut body = v_flex().gap(px(8.));
-        body = body.child(
-            div()
-                .text_size(theme::T13)
-                .font_weight(theme::W500)
-                .child("自動下書き"),
-        );
 
-        let Some((plan, previewed, previewing, excluded)) = snapshot else {
+        let Some((plan, previewed, previewing, excluded, list_open, generation_failed)) = snapshot
+        else {
             return body
+                .child(
+                    div()
+                        .text_size(theme::T13)
+                        .font_weight(theme::W500)
+                        .child("自動下書き"),
+                )
                 .child(
                     div()
                         .text_size(theme::T12)
@@ -59,6 +62,23 @@ impl HlAppView {
             })
             .count();
         let skipped = plan.candidates.len().saturating_sub(adopted);
+        let chip: Option<(&str, gpui::Hsla)> = if previewed {
+            Some(("確認済み", p.label_3))
+        } else if list_open {
+            Some(("変更あり・再確認", p.label))
+        } else {
+            None
+        };
+        let mut title_row = h_flex().items_center().gap(px(8.)).child(
+            div()
+                .text_size(theme::T13)
+                .font_weight(theme::W500)
+                .child("自動下書き"),
+        );
+        if let Some((label, color)) = chip {
+            title_row = title_row.child(div().text_size(theme::T12).text_color(color).child(label));
+        }
+        body = body.child(title_row);
         let duration = plan
             .clips
             .iter()
@@ -178,7 +198,7 @@ impl HlAppView {
                         "プレビュー"
                     },
                     false,
-                    true,
+                    !generation_failed,
                     cx,
                     |this, _, cx| {
                         this.preview_auto_draft();
@@ -205,154 +225,182 @@ impl HlAppView {
                 ),
         );
 
+        // 候補の整列と行生成は一覧を開いているときだけ行う（監査 hl#10）。
         let mut rows = Vec::new();
-        for (index, clip) in plan.clips.iter().enumerate() {
-            let cluster_key = clip.cluster_key.clone();
-            let style_name = self
-                .style_library
-                .styles
-                .iter()
-                .find(|style| style.id == clip.style_id)
-                .map(|style| style.name.clone())
-                .unwrap_or_else(|| clip.style_id.clone());
-            let source_label = self
-                .model
-                .source_path_by_id(&clip.source_id)
-                .map(draft_source_label)
-                .unwrap_or_else(|| clip.source_id.clone());
-            let detail = draft_clip_detail(
-                &source_label,
-                &format_time(clip.hero_source_time, true),
-                &style_name,
-                clip.cluster_size,
-                clip.density_thinned,
-            );
-            let exclude_key = cluster_key.clone();
-            let style_key = cluster_key.clone();
-            let hero_key = cluster_key.clone();
-            rows.push(
-                h_flex()
-                    .items_center()
-                    .gap(px(4.))
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .text_size(theme::T12)
-                                    .font_weight(theme::W500)
-                                    .child(format!("クリップ {}", index + 1)),
-                            )
-                            .child(
-                                div()
-                                    .text_size(theme::T12)
-                                    .text_color(p.label_3)
-                                    .text_ellipsis()
-                                    .child(detail),
-                            ),
-                    )
-                    .child(self.mini_button(
-                        format!("draft-hero-{index}"),
-                        "主キル",
-                        clip.cluster_size >= 2,
-                        cx,
-                        move |this, _, cx| {
-                            this.cycle_auto_draft_hero(hero_key.clone());
-                            cx.notify();
-                        },
-                    ))
-                    .child(self.mini_button(
-                        format!("draft-style-{index}"),
-                        "型を変える",
-                        true,
-                        cx,
-                        move |this, _, cx| {
-                            this.cycle_auto_draft_style(style_key.clone());
-                            cx.notify();
-                        },
-                    ))
-                    .child(self.mini_button(
-                        format!("draft-exclude-{index}"),
-                        "除外",
-                        true,
-                        cx,
-                        move |this, _, cx| {
-                            this.toggle_auto_draft_cluster(exclude_key.clone());
-                            cx.notify();
-                        },
-                    ))
-                    .into_any_element(),
-            );
+        if list_open {
+            for (index, clip) in plan.clips.iter().enumerate() {
+                let cluster_key = clip.cluster_key.clone();
+                let style_name = self
+                    .style_library
+                    .styles
+                    .iter()
+                    .find(|style| style.id == clip.style_id)
+                    .map(|style| style.name.clone())
+                    .unwrap_or_else(|| clip.style_id.clone());
+                let source_label = self
+                    .model
+                    .source_path_by_id(&clip.source_id)
+                    .map(draft_source_label)
+                    .unwrap_or_else(|| clip.source_id.clone());
+                let detail = draft_clip_detail(
+                    &source_label,
+                    &format_time(clip.hero_source_time, true),
+                    &style_name,
+                    clip.cluster_size,
+                    clip.density_thinned,
+                );
+                let exclude_key = cluster_key.clone();
+                let style_key = cluster_key.clone();
+                let hero_key = cluster_key.clone();
+                rows.push(
+                    h_flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .text_size(theme::T12)
+                                        .font_weight(theme::W500)
+                                        .child(format!("クリップ {}", index + 1)),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(theme::T12)
+                                        .text_color(p.label_3)
+                                        .text_ellipsis()
+                                        .child(detail),
+                                ),
+                        )
+                        .child(self.mini_button(
+                            format!("draft-hero-{index}"),
+                            "主キル",
+                            clip.cluster_size >= 2,
+                            cx,
+                            move |this, _, cx| {
+                                this.cycle_auto_draft_hero(hero_key.clone());
+                                cx.notify();
+                            },
+                        ))
+                        .child(self.mini_button(
+                            format!("draft-style-{index}"),
+                            "型を変える",
+                            true,
+                            cx,
+                            move |this, _, cx| {
+                                this.cycle_auto_draft_style(style_key.clone());
+                                cx.notify();
+                            },
+                        ))
+                        .child(self.mini_button(
+                            format!("draft-exclude-{index}"),
+                            "除外",
+                            true,
+                            cx,
+                            move |this, _, cx| {
+                                this.toggle_auto_draft_cluster(exclude_key.clone());
+                                cx.notify();
+                            },
+                        ))
+                        .into_any_element(),
+                );
+            }
+            // 除外中はクラスタ単位で全件出し、素材名と時刻を付ける（監査 hl#5）。
+            for key in excluded.iter() {
+                let key = key.clone();
+                // 主キル（クラスタの先頭候補）の素材名と時刻を出す。
+                let label = plan
+                    .candidates
+                    .iter()
+                    .filter(|c| c.cluster_key.as_deref() == Some(key.as_str()))
+                    .min_by(|a, b| a.source_time.total_cmp(&b.source_time))
+                    .map(|c| {
+                        let source = self
+                            .model
+                            .source_path_by_id(&c.source_id)
+                            .map(draft_source_label)
+                            .unwrap_or_else(|| c.source_id.clone());
+                        format!("{source}・{}", format_time(c.source_time, true))
+                    })
+                    .unwrap_or_else(|| "除外中のクリップ".to_string());
+                rows.push(
+                    h_flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(theme::T12)
+                                .text_color(p.label_3)
+                                .text_ellipsis()
+                                .child(format!("除外中・{label}")),
+                        )
+                        .child(self.mini_button(
+                            format!("draft-restore-{}", rows.len()),
+                            "戻す",
+                            true,
+                            cx,
+                            move |this, _, cx| {
+                                this.toggle_auto_draft_cluster(key.clone());
+                                cx.notify();
+                            },
+                        ))
+                        .into_any_element(),
+                );
+            }
+            let skipped_candidates = sorted_skipped_auto_draft_candidates(&plan.candidates);
+            for (index, candidate) in skipped_candidates.into_iter().enumerate() {
+                let status = match candidate.status {
+                    hl_editlist::AutoDraftCandidateStatus::SkippedNotOwn => "自分以外",
+                    hl_editlist::AutoDraftCandidateStatus::SkippedLowConfidence => "低確度",
+                    hl_editlist::AutoDraftCandidateStatus::SkippedRejected => "却下",
+                    hl_editlist::AutoDraftCandidateStatus::SkippedDuplicate => "重複",
+                    hl_editlist::AutoDraftCandidateStatus::SkippedExcluded => "除外中",
+                    _ => "見送り",
+                };
+                let event_key = candidate.key.clone();
+                // 見送り行にも素材名を付ける（監査 hl#5）。
+                let source = self
+                    .model
+                    .source_path_by_id(&candidate.source_id)
+                    .map(draft_source_label)
+                    .unwrap_or_else(|| candidate.source_id.clone());
+                rows.push(
+                    h_flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(theme::T12)
+                                .text_color(p.label_3)
+                                .text_ellipsis()
+                                .child(format!(
+                                    "{source}・{}・{:.2}・{}",
+                                    format_time(candidate.source_time, true),
+                                    candidate.confidence,
+                                    status
+                                )),
+                        )
+                        .child(self.mini_button(
+                            format!("draft-force-{index}"),
+                            "追加",
+                            true,
+                            cx,
+                            move |this, _, cx| {
+                                this.force_auto_draft_event(event_key.clone());
+                                cx.notify();
+                            },
+                        ))
+                        .into_any_element(),
+                );
+            }
         }
-        for key in excluded.iter().take(4) {
-            let key = key.clone();
-            rows.push(
-                h_flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_size(theme::T12)
-                            .text_color(p.label_3)
-                            .child("除外中のクリップ"),
-                    )
-                    .child(self.mini_button(
-                        format!("draft-restore-{}", rows.len()),
-                        "戻す",
-                        true,
-                        cx,
-                        move |this, _, cx| {
-                            this.toggle_auto_draft_cluster(key.clone());
-                            cx.notify();
-                        },
-                    ))
-                    .into_any_element(),
-            );
-        }
-        let skipped_candidates = sorted_skipped_auto_draft_candidates(&plan.candidates);
-        for (index, candidate) in skipped_candidates.into_iter().enumerate() {
-            let status = match candidate.status {
-                hl_editlist::AutoDraftCandidateStatus::SkippedNotOwn => "自分以外",
-                hl_editlist::AutoDraftCandidateStatus::SkippedLowConfidence => "低確度",
-                hl_editlist::AutoDraftCandidateStatus::SkippedRejected => "却下",
-                hl_editlist::AutoDraftCandidateStatus::SkippedDuplicate => "重複",
-                hl_editlist::AutoDraftCandidateStatus::SkippedExcluded => "除外中",
-                _ => "見送り",
-            };
-            let event_key = candidate.key.clone();
-            rows.push(
-                h_flex()
-                    .items_center()
-                    .gap(px(4.))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_size(theme::T12)
-                            .text_color(p.label_3)
-                            .text_ellipsis()
-                            .child(format!(
-                                "候補 {}・{:.2}・{}",
-                                format_time(candidate.source_time, true),
-                                candidate.confidence,
-                                status
-                            )),
-                    )
-                    .child(self.mini_button(
-                        format!("draft-force-{index}"),
-                        "追加",
-                        true,
-                        cx,
-                        move |this, _, cx| {
-                            this.force_auto_draft_event(event_key.clone());
-                            cx.notify();
-                        },
-                    ))
-                    .into_any_element(),
-            );
-        }
-        if previewed {
+        if list_open {
             body = body.child(
                 div()
                     .id("draft-candidate-list")

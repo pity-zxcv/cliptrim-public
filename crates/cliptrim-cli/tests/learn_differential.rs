@@ -323,6 +323,9 @@ fn learn_status_同じ学習データでcsと一致() {
     assert!(diffs.is_empty(), "{} 件の差分", diffs.len());
 }
 
+// 2026-12-30 学習モデル監査（FEATURE_SCHEMA_VERSION v3・Logistic/GBDT/Platt/Viterbi 修正）で
+// 凍結済み C# v2 の学習・推論結果から意図的に分岐。`learn status`（データ互換）は引き続き検査する。
+#[ignore = "2026-12-30 学習モデル監査（FEATURE_SCHEMA_VERSION v3）で凍結済み C# v2 から意図的に分岐"]
 #[test]
 fn learn_eval_同じ学習データでcsと一致() {
     if ci_skip::should_skip_dotnet() {
@@ -341,6 +344,7 @@ fn learn_eval_同じ学習データでcsと一致() {
     assert!(diffs.is_empty(), "{} 件の差分", diffs.len());
 }
 
+#[ignore = "2026-12-30 学習モデル監査（FEATURE_SCHEMA_VERSION v3）で凍結済み C# v2 から意図的に分岐"]
 #[test]
 fn learn_train_同じ学習データでcsと一致() {
     if ci_skip::should_skip_dotnet() {
@@ -373,6 +377,7 @@ fn learn_train_同じ学習データでcsと一致() {
     assert!(diffs.is_empty(), "{} 件の差分", diffs.len());
 }
 
+#[ignore = "2026-12-30 学習モデル監査（FEATURE_SCHEMA_VERSION v3）で凍結済み C# v2 から意図的に分岐"]
 #[test]
 fn learn_suggest_学習済みモデルでcsと一致() {
     if ci_skip::should_skip_dotnet() {

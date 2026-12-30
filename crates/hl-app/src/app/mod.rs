@@ -23,8 +23,7 @@ use hl_editlist::{
 };
 use hl_render::preview_playback::PlaybackPreviewQuality;
 use hl_render::render::{
-    RenderOptions, RenderReport, RenderStage, render_timeline_preview_frame,
-    render_typed_editlist_with_progress,
+    RenderOptions, RenderReport, RenderStage, render_typed_editlist_with_progress,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
@@ -132,19 +131,25 @@ struct AutoDraftUiState {
     id: u64,
     base_project_generation: u64,
     base_edit_revision: u64,
-    plan: AutoDraftPlan,
+    /// 案は不変で、修正は全体を作り直す。描画ごとの深い複製を避けるため共有する（監査 hl#10）。
+    plan: Rc<AutoDraftPlan>,
     confirmation: Option<AutoDraftConfirmation>,
+    /// 初回確認後に開いた一覧の表示状態。現版の確認状態（confirmation）とは
+    /// 分けて持ち、修正で確認が消えても一覧とスクロール位置を保つ（監査 hl#4）。
+    list_open: bool,
     previewing_generation: Option<u64>,
     preview_frame_seen: bool,
     excluded_cluster_keys: BTreeSet<String>,
     force_event_keys: BTreeSet<String>,
     style_overrides: BTreeMap<String, String>,
     hero_overrides: BTreeMap<String, String>,
+    /// 直近の再生成に失敗した（全除外など）。古い案の再生・採用を止める（監査 hl#5）。
+    generation_failed: bool,
 }
 
 impl AutoDraftUiState {
-    fn plan(&self) -> AutoDraftPlan {
-        self.plan.clone()
+    fn plan(&self) -> Rc<AutoDraftPlan> {
+        Rc::clone(&self.plan)
     }
 
     fn is_previewing(&self) -> bool {
@@ -228,15 +233,25 @@ impl AutoDraftUiState {
             id,
             base_project_generation: project_generation,
             base_edit_revision: edit_revision,
-            plan,
+            plan: Rc::new(plan),
             confirmation: None,
+            list_open: false,
             previewing_generation: None,
             preview_frame_seen: false,
             excluded_cluster_keys,
             force_event_keys,
             style_overrides,
             hero_overrides,
+            generation_failed: false,
         }
+    }
+
+    fn note_generation_failed(&mut self) {
+        self.generation_failed = true;
+    }
+
+    fn generation_failed(&self) -> bool {
+        self.generation_failed
     }
 
     fn begin_preview(&mut self, playback_generation: u64) {
@@ -274,6 +289,7 @@ impl AutoDraftUiState {
             project_generation: self.base_project_generation,
             edit_revision: self.base_edit_revision,
         });
+        self.list_open = true;
         true
     }
 
@@ -288,6 +304,14 @@ impl AutoDraftUiState {
                 && confirmation.project_generation == project_generation
                 && confirmation.edit_revision == edit_revision
         })
+    }
+
+    fn list_open(&self) -> bool {
+        self.list_open
+    }
+
+    fn open_list(&mut self) {
+        self.list_open = true;
     }
 
     fn replace_mods(
@@ -336,6 +360,9 @@ struct NumericInput {
 struct KillCandidateRow {
     source_index: usize,
     source_key: String,
+    /// 素材内で一意の安定キー（種別・検出レーン・検出時刻）。確認メタと
+    /// 下書きで共有し、同時刻の別候補と衝突しない（監査 hl#19）。
+    stable_key: String,
     source_time: f64,
     identity_time: f64,
     kind: String,
@@ -478,6 +505,9 @@ enum Drag {
 }
 
 struct ExportState {
+    /// 開始時点のプロジェクト世代。再試行は同じ世代でのみ有効にする
+    /// （監査 hl#6。別プロジェクトを開いたあとの再試行を切り離す）。
+    project_generation: u64,
     done: usize,
     total: usize,
     frame_counts: Vec<usize>,
@@ -496,6 +526,10 @@ struct PendingExport {
     choice: ExportFormatChoice,
     jobs: Vec<ExportJobPlan>,
     preflight: ExportPreflight,
+    /// 確認内容を組んだ時点のプロジェクト世代と編集版。編集が変われば
+    /// 確認内容を組み直す（監査 hl#6）。
+    project_generation: u64,
+    edit_revision: u64,
 }
 
 #[derive(Clone, Debug)]

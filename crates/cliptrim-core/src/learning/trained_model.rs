@@ -12,8 +12,6 @@
 //!
 //! C# `ClipTrim.Core.Learning.TrainedModel` / `TrainedModelKind` / `TreeSplit`。
 
-use serde::{Deserialize, Serialize};
-
 use super::decoder::DecoderParameters;
 use super::evaluation::EvaluationMetrics;
 use super::features::{self, RecordingFeatures};
@@ -55,25 +53,7 @@ impl TrainedModelKind {
     }
 }
 
-/// 木 1 本のうちのノード。葉は `feature` が -1。
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct TreeSplit {
-    /// 分割に使う列。葉なら -1。
-    #[serde(rename = "Feature", default)]
-    pub feature: i32,
-    /// しきい値（標準化後の値）。
-    #[serde(rename = "Threshold", default)]
-    pub threshold: f64,
-    /// しきい値以下の子。
-    #[serde(rename = "Left", default)]
-    pub left: i32,
-    /// しきい値より大きい子。
-    #[serde(rename = "Right", default)]
-    pub right: i32,
-    /// 葉の出力。
-    #[serde(rename = "Value", default)]
-    pub value: f64,
-}
+pub use super::models::trees::TreeSplit;
 
 /// 学習済みモデル。
 #[derive(Debug, Clone)]
@@ -110,6 +90,10 @@ pub struct TrainedModel {
     pub tree_roots: Vec<i32>,
     /// 木ごとの重み（学習率 × 木）。
     pub tree_weights: Vec<f64>,
+    /// Platt スケーリングの傾き（既定 1.0、必ず正）。
+    pub calibration_a: f64,
+    /// Platt スケーリングの切片（既定 0.0）。
+    pub calibration_b: f64,
     /// 復号パラメーター（CV で選んだ値）。
     pub decoder: DecoderParameters,
     /// 学習時の交差検証の成績。
@@ -164,15 +148,38 @@ impl TrainedModel {
             return prior_probabilities;
         };
 
-        scorer.score(&SegmentMatrix::create(
+        let raw = scorer.score(&SegmentMatrix::create(
             features,
             Some(&PositionPrior::to_log_odds(&prior_probabilities)),
-        ))
+        ));
+        Self::apply_calibration(&raw, self.calibration_a, self.calibration_b)
     }
 
-    /// 保存された値から推論器を組み立てる。使えない（版が違う）なら None。
+    /// Platt スケーリング（`sigmoid(a * logit(p) + b)`）を確率列に適用する。
+    /// `a == 1.0 && b == 0.0` または不正値なら恒等変換。
+    pub fn apply_calibration(probabilities: &[f64], a: f64, b: f64) -> Vec<f64> {
+        if !(a.is_finite() && a > 0.0 && b.is_finite())
+            || ((a - 1.0).abs() <= 1e-12 && b.abs() <= 1e-12)
+        {
+            return probabilities.to_vec();
+        }
+        probabilities
+            .iter()
+            .map(|&p| {
+                let clamped = if p.is_finite() {
+                    p.clamp(1e-6, 1.0 - 1e-6)
+                } else {
+                    0.5
+                };
+                let logit = (clamped / (1.0 - clamped)).ln();
+                super::models::logistic::sigmoid(a * logit + b)
+            })
+            .collect()
+    }
+
+    /// 保存された値から推論器を組み立てる。使えない（版が違う・破損）なら None。
     pub fn to_scorer(&self) -> Option<Scorer> {
-        if self.feature_schema_version != features::FEATURE_SET_VERSION {
+        if !self.is_valid() {
             return None;
         }
 
@@ -201,6 +208,12 @@ impl TrainedModel {
         if self.column_count != features::feature_count() + 1 {
             return false;
         }
+        if !(self.calibration_a.is_finite()
+            && self.calibration_a > 0.0
+            && self.calibration_b.is_finite())
+        {
+            return false;
+        }
 
         match self.kind {
             TrainedModelKind::PositionPrior => true,
@@ -208,12 +221,32 @@ impl TrainedModel {
                 self.weights.len() == self.column_count + 1
                     && self.mean.len() >= self.column_count
                     && self.scale.len() >= self.column_count
+                    && self.weights.iter().all(|v| v.is_finite())
+                    && self.mean[..self.column_count].iter().all(|v| v.is_finite())
+                    && self.scale[..self.column_count]
+                        .iter()
+                        .all(|v| v.is_finite() && *v > 0.0)
             }
             TrainedModelKind::BoostedTrees => {
+                if !self.initial_logit.is_finite() || !self.learning_rate.is_finite() {
+                    return false;
+                }
                 if self.mean.len() < self.column_count || self.scale.len() < self.column_count {
                     return false;
                 }
-                if self.tree_roots.is_empty() || self.tree_weights.len() != self.tree_roots.len() {
+                if self.mean[..self.column_count]
+                    .iter()
+                    .any(|v| !v.is_finite())
+                    || self.scale[..self.column_count]
+                        .iter()
+                        .any(|v| !v.is_finite() || *v <= 0.0)
+                {
+                    return false;
+                }
+                if self.tree_roots.is_empty()
+                    || self.tree_weights.len() != self.tree_roots.len()
+                    || self.tree_weights.iter().any(|v| !v.is_finite())
+                {
                     return false;
                 }
                 for &root in &self.tree_roots {
@@ -223,6 +256,9 @@ impl TrainedModel {
                 }
 
                 for node in &self.nodes {
+                    if !node.threshold.is_finite() || !node.value.is_finite() {
+                        return false;
+                    }
                     if node.feature < 0 {
                         continue;
                     }
@@ -237,7 +273,7 @@ impl TrainedModel {
                     }
                 }
 
-                true
+                !super::models::trees::has_cycle(&self.nodes, &self.tree_roots)
             }
         }
     }

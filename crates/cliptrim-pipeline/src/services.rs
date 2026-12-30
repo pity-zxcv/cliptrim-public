@@ -40,6 +40,18 @@ pub struct ExportServices {
 }
 
 impl ExportServices {
+    pub fn run_export(
+        &self,
+        plan: &cliptrim_core::ExportPlan,
+        progress: Option<&cliptrim_media::export::exporter::ProgressReporter>,
+        cancel: &cliptrim_media::cancel::CancelToken,
+    ) -> cliptrim_core::progress::ExportRunResult {
+        self.exporter.run(plan, progress, cancel)
+    }
+    pub fn load_receipts(&self) -> Vec<cliptrim_storage::domain::OutputReceipt> {
+        self.receipts.load_all()
+    }
+
     /// 既定構成（既定のツール探索・新しい検証器・priming 一時置き場は既定）。
     pub fn new(paths: ClipTrimPaths) -> io::Result<Self> {
         Self::with_parts(
@@ -80,7 +92,7 @@ impl ExportServices {
         verifier: Arc<OutputVerifier>,
         priming_temp_directory: Option<&str>,
     ) -> io::Result<Self> {
-        let mut exporter = FfmpegExportService::new(
+        let exporter = FfmpegExportService::new(
             locator.clone(),
             verifier.clone(),
             Arc::new(TransactionFactoryAdapter::new(
@@ -88,8 +100,8 @@ impl ExportServices {
             )),
             Some(Arc::new(ReceiptSinkAdapter::new(receipts.clone()))),
             priming_temp_directory,
-        );
-        exporter.set_write_mode(cliptrim_media::export::exporter::ExportWriteMode::from_env());
+        )
+        .with_environment_mode();
         Ok(Self {
             paths,
             journal,

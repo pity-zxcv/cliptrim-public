@@ -770,8 +770,14 @@ fn onset_envelope_shape(envelope: &Envelope, time: f64) -> (f64, f64, f64, f64, 
         let high = before + rise_span * 0.9;
         let mut low_index = None;
         let mut high_index = None;
-        for index in center..=peak_index {
-            let value = f64::from(envelope.rms[index]);
+        for (index, &sample) in envelope
+            .rms
+            .iter()
+            .enumerate()
+            .take(peak_index + 1)
+            .skip(center)
+        {
+            let value = f64::from(sample);
             if low_index.is_none() && value >= low {
                 low_index = Some(index);
             }

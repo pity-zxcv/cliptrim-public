@@ -463,6 +463,19 @@ fn default_transition_intensity() -> f64 {
     1.0
 }
 
+/// 区間プロキシ用の進行補正（監査 hl#21）。区間の幾何で計算した重み w に
+/// `weight_scale * w + weight_offset` を適用すると、元のタイムラインでの
+/// 位相（0..1）を再現できる。元の重なりが区間の端で切り詰められたときだけ付く。
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct TransitionSegmentProgress {
+    pub weight_scale: f64,
+    pub weight_offset: f64,
+    /// 元の遷移の長さ（秒）。シェイクの時間基準は区間で切り詰められた
+    /// duration ではなくこちらを使う。
+    pub original_duration_seconds: f64,
+}
+
 /// A transition starts at the end of `after_clip_id` and overlaps that clip
 /// with the next clip in the single video track.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -471,6 +484,8 @@ pub struct TransitionEdge {
     pub after_clip_id: String,
     pub kind: TransitionKind,
     pub duration: RationalTime,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub segment_progress: Option<TransitionSegmentProgress>,
     #[serde(default)]
     pub punch: f64,
     #[serde(default)]
@@ -500,6 +515,17 @@ impl TransitionEdge {
             intensity: 1.0,
             radial_blur: 0.0,
             chromatic_aberration: 0.0,
+            segment_progress: None,
+        }
+    }
+}
+
+impl TransitionEdge {
+    /// 区間プロキシでは幾何で求めた重みを元の位相へ補正する（監査 hl#21）。
+    pub fn corrected_weight(&self, base_weight: f64) -> f64 {
+        match self.segment_progress {
+            Some(progress) => base_weight * progress.weight_scale + progress.weight_offset,
+            None => base_weight,
         }
     }
 }
@@ -537,4 +563,61 @@ pub enum SmartRender {
     Auto,
     /// Always use the normal full re-encode path.
     Off,
+}
+
+/// 出力に音声が載るかどうかの共有判定（監査 hl#18）。
+/// ゲーム音を残す指定・音声トラック・効果音のどれかがあれば真。
+/// 書き出し側の合成とプレビュー側の再生開始待ちで同じ規則を使う。
+pub fn editlist_has_audio(edit: &EditList) -> bool {
+    edit.project.audio_policy == AudioPolicy::Keep
+        || !edit.audio_tracks.is_empty()
+        || !edit.sfx_events.is_empty()
+}
+
+#[cfg(test)]
+mod has_audio_tests {
+    use super::*;
+
+    fn minimal_edit() -> EditList {
+        EditList {
+            schema_version: SCHEMA_VERSION,
+            project: Project {
+                output: OutputSettings {
+                    width: 1920,
+                    height: 1080,
+                    fps: RationalRate::FPS_60,
+                    codec: Codec::H264,
+                    bitrate: 12_000_000,
+                    encoder: EncoderKind::Hardware,
+                    encoder_quality: EncoderQuality::Speed,
+                    bit_depth: 8,
+                    transfer: OutputTransfer::Sdr,
+                },
+                audio_policy: AudioPolicy::Mute,
+                lut: None,
+            },
+            sources: Vec::new(),
+            tracks: Vec::new(),
+            markers: Vec::new(),
+            audio_tracks: Vec::new(),
+            transitions: Vec::new(),
+            sfx_events: Vec::new(),
+            delivery: None,
+            smart_render: None,
+        }
+    }
+
+    #[test]
+    fn sfx_only_edit_counts_as_audible() {
+        let mut edit = minimal_edit();
+        assert!(!editlist_has_audio(&edit));
+        edit.sfx_events.push(SfxEvent {
+            id: "sfx-1".into(),
+            at: RationalTime::ZERO,
+            kind: SfxKind::BassDrop,
+            gain: 1.0,
+            duration: None,
+        });
+        assert!(editlist_has_audio(&edit));
+    }
 }

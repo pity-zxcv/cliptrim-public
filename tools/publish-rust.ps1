@@ -48,7 +48,7 @@ if ($env:CLIPTRIM_USE_SCCACHE -ne '1') {
 # 固定 shared target を使う（rust-check.ps1 と同じ決め方。複製ごとの target を
 # 増やさない）。
 if (-not $env:CARGO_TARGET_DIR) {
-    $env:CARGO_TARGET_DIR = Join-Path $env:LOCALAPPDATA 'cliptrim-target\shared'
+    $env:CARGO_TARGET_DIR = Join-Path $env:LOCALAPPDATA 'cargo-targets\cliptrim'
     Write-Host "CARGO_TARGET_DIR is unset; using $env:CARGO_TARGET_DIR"
 }
 
@@ -267,17 +267,19 @@ try {
         ) + $dependencyLines | Set-Content -LiteralPath $rustNoticesPath -Encoding UTF8
     }
 
-    @"
-ClipTrim（Rust 版）に同梱している第三者ソフトウェア
-
-同梱物: tools\mpv\mpv.exe,
-        vcruntime140*.dll など Visual C++ ランタイム DLL（exe と同じフォルダー）
-
+    $mpvNotice = if ($mpv) {
+        @'
 - mpv 0.42.0
   - 配布元: https://github.com/mpv-player/mpv/releases/tag/v0.42.0
     （mpv 公式 CI の x86_64-w64-mingw32-full ビルド）
   - ライセンス: GNU General Public License v3（mpv-LICENSE-GPL.txt）
   - ソース: https://github.com/mpv-player/mpv
+'@
+    } else { '' }
+    @"
+ClipTrim（Rust 版）に同梱している第三者ソフトウェア
+
+$mpvNotice
 - Microsoft Visual C++ ランタイム（vcruntime140*.dll / msvcp140*.dll ほか）
   - Visual Studio の再頒布可能ファイル（VC\Redist\MSVC）をそのまま同梱
   - © Microsoft Corporation
@@ -291,11 +293,15 @@ ClipTrim - 無劣化クリップ編集（Rust 版）
 cliptrim-app.exe をダブルクリックして起動してください。
 初回のアカウント登録・コマンド入力・SDKのインストールは不要です。
 
+確認画面の削除を2回押すと、動画をごみ箱へ移します。
+同名の新しい録画を守るため、ごみ箱の動画には「 (ClipTrim-識別子)」が付きます。
+復元後に元の名前へ戻す場合は、同名の録画を上書きしないようにしてください。
+片付け画面での削除は完全削除です。ごみ箱からは復元できません。
+
 cliptrim.exe はコマンドライン版です（probe/index/export/verify/learn）。
 「cliptrim --help」で使い方を表示します。
 
-このフォルダーにはmpvを同梱しています。
-EXEと同じフォルダーのtoolsも必要なので、移動する場合はフォルダーごと移動してください。
+移動する場合は、実行ファイルと一緒にフォルダーごと移動してください。
 '@ | Set-Content -LiteralPath (Join-Path $installPath 'はじめに.txt') -Encoding UTF8
 
     # バージョン確認は配置先の同梱物を実行する（ダウンロード領域からは何も実行しない）。
@@ -318,7 +324,7 @@ EXEと同じフォルダーのtoolsも必要なので、移動する場合はフ
         WorkspaceVersion = $workspaceVersion
         Executable = $appExePath
         CliExecutable = $cliExePath
-        BundledTools = $(if ($mpv) { @('tools\mpv\mpv.exe') } else { @() })
+        BundledTools = @(if ($mpv) { 'tools\mpv\mpv.exe' })
         ToolVersions = [ordered]@{ Mpv = $mpvVersion }
         VcRuntimeVersion = $vcRuntimeVersion
         VcRuntimeFiles = $vcRuntimeFiles

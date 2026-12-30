@@ -3,7 +3,6 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
 
 use cliptrim_core::learning::datetime::DateTimeOffset;
 use cliptrim_core::learning::{
@@ -208,6 +207,21 @@ fn 保存成功で学習例が残る() {
         "保存できた範囲が 1 件以上あるので学習に使える"
     );
     assert_eq!(example.commits.len(), 1);
+}
+
+#[test]
+fn 取消や別の範囲の成功は学習例にしない() {
+    let (_root, paths) = make_paths();
+    let source = source(&"b".repeat(64));
+    let plan = plan(&source, vec![clip(144_000, 320_000, "clip01.mp4")]);
+    let recorder = recorder_no_index(&paths);
+    let mut cancelled = run(&plan, true);
+    cancelled.cancelled = true;
+    recorder.record_commit(&plan, &cancelled);
+    let mut unrelated = run(&plan, true);
+    unrelated.clips[0].range_id = uuid::Uuid::new_v4();
+    recorder.record_commit(&plan, &unrelated);
+    assert!(recorder.examples().try_load(&source.sha256).is_none());
 }
 
 #[test]
@@ -595,9 +609,8 @@ fn 抽出が終わっていれば削除の待機はすぐ返る() {
     recorder.record_commit(&plan, &run(&plan, true));
 
     // 抽出は index_factory が None を返すのですぐ終わる。待っても長くかからない。
-    let started = Instant::now();
-    recorder.ensure_features_persisted(&source);
-    let elapsed = started.elapsed();
+    let ((), elapsed) =
+        cliptrim_test_support::measure(|| recorder.ensure_features_persisted(&source));
 
     assert!(
         elapsed.as_secs() < 5,
@@ -1044,4 +1057,58 @@ fn 複数回保存でも残った計画ファイルから過去の範囲を復�
         .expect("plan-2");
     assert_eq!(first.final_ranges[0].start_pts, 144_000);
     assert_eq!(second.final_ranges[0].start_pts, 600_000);
+}
+
+#[test]
+fn 短縮の保存し直しで教師は直近の確定範囲になる() {
+    // 監査 learn#8: 初回 [144000,320000) を [200000,320000) に短縮して保存し直すと、
+    // 和集合ではなく直近の確定範囲が教師になる。履歴はコミットに残る。
+    let (_root, paths) = make_paths();
+    let source = source(&"8".repeat(64));
+    let recorder = recorder_no_index(&paths);
+
+    let first = plan(&source, vec![clip(144_000, 320_000, "clip01.mp4")]);
+    recorder.record_commit(&first, &run(&first, true));
+
+    let mut second = plan(&source, vec![clip(200_000, 320_000, "clip02.mp4")]);
+    second.plan_id = "plan-2".to_string();
+    recorder.record_commit(&second, &run(&second, true));
+
+    let example = recorder
+        .examples()
+        .try_load(&source.sha256)
+        .expect("学習例がある");
+    assert_eq!(1, example.kept_ranges.len());
+    assert_eq!(200_000, example.kept_ranges[0].start_pts);
+    assert_eq!(320_000, example.kept_ranges[0].end_pts);
+    assert_eq!(2, example.commits.len());
+    assert!(!example.commits[0].is_resave, "初回は訂正ではない");
+    assert!(example.commits[1].is_resave, "2 回目は開き直しの訂正");
+    // 各コミットには保存時点の範囲が固定されている。
+    assert_eq!(144_000, example.commits[0].ranges[0].start_pts);
+    assert_eq!(200_000, example.commits[1].ranges[0].start_pts);
+}
+
+#[test]
+fn ずらした保存し直しは和集合にせず直近の範囲を教師にする() {
+    // 和集合なら [144000,400000) になるところ、訂正なので [200000,400000) が教師。
+    let (_root, paths) = make_paths();
+    let source = source(&"9".repeat(64));
+    let recorder = recorder_no_index(&paths);
+
+    let first = plan(&source, vec![clip(144_000, 320_000, "clip01.mp4")]);
+    recorder.record_commit(&first, &run(&first, true));
+
+    let mut second = plan(&source, vec![clip(200_000, 400_000, "clip02.mp4")]);
+    second.plan_id = "plan-2".to_string();
+    recorder.record_commit(&second, &run(&second, true));
+
+    let example = recorder
+        .examples()
+        .try_load(&source.sha256)
+        .expect("学習例がある");
+    assert_eq!(1, example.kept_ranges.len());
+    assert_eq!(200_000, example.kept_ranges[0].start_pts);
+    assert_eq!(400_000, example.kept_ranges[0].end_pts);
+    assert!(example.is_trainable(), "単一範囲の教師として残る");
 }

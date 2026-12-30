@@ -25,14 +25,14 @@ powershell -File tools/lint-grid.ps1
 
 ## 不変条件（壊すな）
 
-- **元動画・クリップを勝手に消さない**。削除は強検証の成功 + ユーザー確認の両方が必要
+- **元動画・クリップを勝手に消さない**。完全な削除は強検証の成功 + ユーザー確認の両方が必要。例外: 確認画面の「ごみ箱」（1 回押し + その場で「元に戻す」。従来の Frost 画面では 2 段階の「削除」）と backend の `trash_source` は**ごみ箱へ移すだけ**の軽い口で、復元できるため強検証を待たない（ui-spec §3.4）
 - **提案・自動化は必ずプレビュー経由**。全件確認が終わるまで保存ボタンは開かない
 - **学習は fail-open**。特徴抽出・学習・提案・除外メタの失敗で編集・保存を止めない
 - 録画の実体キー = パス + サイズ + 更新時刻（`LearningSignalCache.KeyOf`）。SHA-256 は保存時点で未確定のことがあるため、保存前に効く仕組み（学習の記録対象外など）に SHA は使わない
 
 ## Rust 版（移行中・こちらが本流）
 
-計画の正本は `docs/rust-rewrite-plan.md`、画面の正本は `design/mock/frost-v2.html`（Frost テーマ。構成はモック v3 `design/mock/index.html` のまま）と `docs/ui-spec.md` v4。
+計画の正本は `docs/rust-rewrite-plan.md`、画面の正本は `design/mock/clear.html`（ガラスの画面・既定）と `docs/ui-spec.md` §0。従来の画面は `--look frost` で開き、正本は `design/mock/frost-v2.html` と ui-spec v4 §1 以降。
 製品の思想: リプレイ末尾の自動トリム専用。範囲は基本 1 つ、2 つ以上の録画は学習に使わない。汎用の編集機能は作らない。
 
 ```powershell
@@ -40,7 +40,7 @@ powershell -File tools/lint-grid.ps1
 powershell -File tools/rust-check.ps1
 ```
 
-- 画面（`crates/cliptrim-app`）の規則は ui-spec v4 §9（トークン）・§10（余白・角丸・文字・色・動き・コピー）に従う。下の「UI 変更時の合格条件」は C# 版のもので、Rust 版の画面には使わない
+- 画面（`crates/cliptrim-app`）の規則は、ガラスの画面は ui-spec §0、Frost の画面は §9（トークン）・§10（余白・角丸・文字・色・動き・コピー）に従う。下の「UI 変更時の合格条件」は C# 版のもので、Rust 版の画面には使わない
 - C# 版（下記）は差分試験の正解として残す。変更しない
 - **`CARGO_TARGET_DIR` を明示設定しない**（export・env 指定・ツール側の上書きすべて禁止）。rust-check.ps1 は全クローン/worktree/セッション複製で 1 つの固定 shared target を使う設計になっており、外側で上書きすると target が複製ごとに増殖してディスクを数百 GB 食う（2026-11 に実害済み）。cargo を直接呼ぶ場合も同様に未設定のままにする
 

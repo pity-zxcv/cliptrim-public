@@ -114,6 +114,11 @@ pub struct FfmpegExportService {
 }
 
 impl FfmpegExportService {
+    pub fn with_environment_mode(mut self) -> Self {
+        self.write_mode = ExportWriteMode::from_env();
+        self
+    }
+
     /// `verifier` は強検証（`StrongVerificationService`）と共有するため `Arc`。
     /// `priming_temp_directory` は AAC の先行パケット保持用に音声のみを複製する場所。
     /// `None` なら `%LOCALAPPDATA%\ClipTrim\cache\temp`。

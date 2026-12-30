@@ -30,11 +30,16 @@ impl Ambient {
         &mut self,
         t: f64,
         seed: u32,
-        real: Option<(u32, u32, Arc<[u8]>)>,
+        real: Option<(u32, u32, Arc<[u8]>, f64)>,
         pal: &Palette,
         glass: bool,
     ) -> Option<Arc<RenderImage>> {
-        let qt = (t * 2.0).round().max(0.0) as u64;
+        // 実映像はフレームの pts、仮想映像は時刻を 1/30 秒単位に丸めたものを鍵にする。
+        // 再生中は映像に追従して滑らかに変わり、停止中は鍵が変わらないので作り直さない。
+        // シーク後は届いた新しいフレームの pts で必ず一度は作り直される（位置だけを
+        // 見ると、シーク直後の古いフレームで焼いたまま更新が止まることがある）。
+        let time_key = real.as_ref().map_or(t, |(_, _, _, pts)| *pts);
+        let qt = (time_key * 30.0).round().max(0.0) as u64;
         let key = (seed, qt, pal.dark, glass);
         if self.key == Some(key)
             && let Some(img) = &self.img
@@ -42,7 +47,7 @@ impl Ambient {
             return Some(img.clone());
         }
         let video = real
-            .map(|(w, h, bgra)| downsample_real(w, h, &bgra))
+            .map(|(w, h, bgra, _)| downsample_real(w, h, &bgra))
             .unwrap_or_else(|| synthetic_video(t, seed));
         let pixels = bake(&video, pal, glass);
         let raw = image::RgbaImage::from_raw(AW, AH, pixels)?;
@@ -182,6 +187,84 @@ fn read_bgra(img: &[u8], x: usize, y: usize) -> [f32; 3] {
     ]
 }
 
+/// VW×VH の映像を半径 5 の箱型ブラーでぼかす。分離して滑走窓で数えるので
+/// 1 画素あたり定数時間。端では境界内の件数で割り直す。
+/// 焼き付け側が出力画素ごとに 11×11 を読み直すと映像 1 枚あたり百万回の
+/// 読み出しになり、フレーム単位の作り直しに間に合わないため先にぼかす。
+fn blur_video(video: &[u8]) -> Vec<[f32; 3]> {
+    let (w, h) = (VW as usize, VH as usize);
+    const R: i32 = 5;
+    let mut tmp = vec![[0.0f32; 3]; w * h];
+    let mut out = vec![[0.0f32; 3]; w * h];
+    for y in 0..h {
+        let mut acc = [0.0f32; 3];
+        let mut n = 0.0f32;
+        for xi in -R..=R {
+            if (0..w as i32).contains(&xi) {
+                let c = read_bgra(video, xi as usize, y);
+                acc[0] += c[0];
+                acc[1] += c[1];
+                acc[2] += c[2];
+                n += 1.0;
+            }
+        }
+        for x in 0..w {
+            let inv = if n > 0.0 { 1.0 / n } else { 0.0 };
+            tmp[y * w + x] = [acc[0] * inv, acc[1] * inv, acc[2] * inv];
+            let add = x as i32 + 1 + R;
+            let sub = x as i32 - R;
+            if add < w as i32 {
+                let c = read_bgra(video, add as usize, y);
+                acc[0] += c[0];
+                acc[1] += c[1];
+                acc[2] += c[2];
+                n += 1.0;
+            }
+            if sub >= 0 {
+                let c = read_bgra(video, sub as usize, y);
+                acc[0] -= c[0];
+                acc[1] -= c[1];
+                acc[2] -= c[2];
+                n -= 1.0;
+            }
+        }
+    }
+    for x in 0..w {
+        let mut acc = [0.0f32; 3];
+        let mut n = 0.0f32;
+        for yi in -R..=R {
+            if (0..h as i32).contains(&yi) {
+                let c = tmp[yi as usize * w + x];
+                acc[0] += c[0];
+                acc[1] += c[1];
+                acc[2] += c[2];
+                n += 1.0;
+            }
+        }
+        for y in 0..h {
+            let inv = if n > 0.0 { 1.0 / n } else { 0.0 };
+            out[y * w + x] = [acc[0] * inv, acc[1] * inv, acc[2] * inv];
+            let add = y as i32 + 1 + R;
+            let sub = y as i32 - R;
+            if add < h as i32 {
+                let c = tmp[add as usize * w + x];
+                acc[0] += c[0];
+                acc[1] += c[1];
+                acc[2] += c[2];
+                n += 1.0;
+            }
+            if sub >= 0 {
+                let c = tmp[sub as usize * w + x];
+                acc[0] -= c[0];
+                acc[1] -= c[1];
+                acc[2] -= c[2];
+                n -= 1.0;
+            }
+        }
+    }
+    out
+}
+
 fn bake(video: &[u8], p: &Palette, glass: bool) -> Vec<u8> {
     let mut out = vec![0u8; (AW * AH * 4) as usize];
     let bg = hsla_rgb(p.bg);
@@ -190,6 +273,7 @@ fn bake(video: &[u8], p: &Palette, glass: bool) -> Vec<u8> {
     let aa = Rgba::from(p.orb_a).a;
     let ab = Rgba::from(p.orb_b).a;
     let amb = if glass { p.amb_opacity } else { 0.12 };
+    let blurred = blur_video(video);
     let mut grain_seed = 0x9e3779b9u32;
     for y in 0..AH as usize {
         for x in 0..AW as usize {
@@ -205,33 +289,20 @@ fn bake(video: &[u8], p: &Palette, glass: bool) -> Vec<u8> {
                 let d = (dx * dx + dy * dy).sqrt();
                 c = lerp(c, orb, (1.0 - d / 0.7).clamp(0.0, 1.0) * alpha);
             }
-            let vx = (u * 1.24 - 0.12) * VW as f32;
-            let vy = (v * 1.24 - 0.12) * VH as f32;
-            let mut acc = [0.0f32; 3];
-            let mut n = 0.0f32;
-            for oy in -5..=5 {
-                for ox in -5..=5 {
-                    let xx = (vx + ox as f32 * 0.9).round() as i32;
-                    let yy = (vy + oy as f32 * 0.9).round() as i32;
-                    if (0..VW as i32).contains(&xx) && (0..VH as i32).contains(&yy) {
-                        let cc = read_bgra(video, xx as usize, yy as usize);
-                        acc[0] += cc[0];
-                        acc[1] += cc[1];
-                        acc[2] += cc[2];
-                        n += 1.0;
-                    }
-                }
+            // 霞は窓より 1.24 倍広く敷く（mock の inset: -12%）。範囲外は端の
+            // 画素に吸着する。ぼかし済みなので隣との差は滑らかで、吸着は見えない。
+            let sx = ((u * 1.24 - 0.12) * VW as f32)
+                .round()
+                .clamp(0.0, VW as f32 - 1.0) as usize;
+            let sy = ((v * 1.24 - 0.12) * VH as f32)
+                .round()
+                .clamp(0.0, VH as f32 - 1.0) as usize;
+            let mut acc = blurred[sy * VW as usize + sx];
+            let mean = acc[0] * 0.2126 + acc[1] * 0.7152 + acc[2] * 0.0722;
+            for ch in &mut acc {
+                *ch = (mean + (*ch - mean) * 1.5).clamp(0., 255.);
             }
-            if n > 0.0 {
-                acc[0] /= n;
-                acc[1] /= n;
-                acc[2] /= n;
-                let mean = acc[0] * 0.2126 + acc[1] * 0.7152 + acc[2] * 0.0722;
-                for ch in &mut acc {
-                    *ch = (mean + (*ch - mean) * 1.5).clamp(0., 255.);
-                }
-                c = lerp(c, acc, amb);
-            }
+            c = lerp(c, acc, amb);
             let dx = (u - 0.5) / 0.6;
             let dy = (v - 0.4) / 0.45;
             let d = (dx * dx + dy * dy).sqrt();

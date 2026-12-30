@@ -34,7 +34,7 @@ impl HlAppView {
             model.set_selected_audio_track(Some(0));
         }
         if !model.markers().is_empty() {
-            model.select_marker(0, false);
+            model.apply_edit(crate::model::Edit::SelectMarker(0, false));
         }
         let initial_impact = model.selected_clip().and_then(|clip| {
             model
@@ -224,7 +224,13 @@ impl HlAppView {
         if let Some(out) = this.opts.auto_export.clone() {
             // --auto-export is a non-interactive regression/automation path; the
             // interactive export dialog remains behind the preflight confirmation.
-            let jobs = plan_export_jobs(&this.model.editlist(), &out, ExportFormatChoice::Current);
+            let base_dir = this.model.base_dir();
+            let jobs = plan_export_jobs(
+                &this.model.editlist(),
+                &out,
+                ExportFormatChoice::Current,
+                &base_dir,
+            );
             this.start_export(jobs);
         }
         this

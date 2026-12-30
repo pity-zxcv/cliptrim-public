@@ -64,7 +64,7 @@ impl EditorModel {
             .with_context(|| format!("EditList を解釈できません: {}", path.display()))?;
         let edit: EditList = serde_json::from_str(&text)
             .with_context(|| format!("EditList を解釈できません: {}", path.display()))?;
-        let report = validate_editlist(&edit);
+        let report = validate_editlist_for_editing(&edit);
         if !report.errors.is_empty() {
             let details = report
                 .errors

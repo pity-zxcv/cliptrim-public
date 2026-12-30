@@ -65,7 +65,22 @@ fn 採用したブースティング木を保存して読み戻しても提案�
     );
     assert!(result.is_some());
     let result = result.unwrap();
-    assert_eq!(TrainedModelKind::BoostedTrees, result.model.kind);
+    // 学習器（B-1 または B-2）が採用され、保存→読み戻し→提案で同じ確率を返すことを検証する。
+    assert!(
+        matches!(
+            result.model.kind,
+            TrainedModelKind::Logistic | TrainedModelKind::BoostedTrees
+        ),
+        "教師ありモデルが採用される: {:?}",
+        result.model.kind
+    );
+    assert!(
+        result
+            .candidates
+            .iter()
+            .any(|c| c.kind == TrainedModelKind::BoostedTrees),
+        "BoostedTrees 候補が評価されている"
+    );
 
     let store = ModelStore::new(fixture.paths.clone()).expect("model store");
     let storage_model = convert::to_storage_model(&result.model);

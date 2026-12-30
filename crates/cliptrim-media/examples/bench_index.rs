@@ -8,9 +8,7 @@ use std::time::Instant;
 fn main() {
     let path = std::env::args().nth(1).expect("usage: bench_index <mp4>");
 
-    let mut indexer = FfprobePacketIndexer::create_default();
-    indexer.enable_disk_cache = false;
-    indexer.enable_in_memory_reuse = false;
+    let indexer = FfprobePacketIndexer::create_default().uncached();
     let clock = Instant::now();
     let result = indexer.build(&path, None);
     let ffprobe_elapsed = clock.elapsed();

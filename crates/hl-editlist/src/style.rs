@@ -801,6 +801,7 @@ fn upsert_style_transition(edit: &mut EditList, style: &HighlightStyle, clip_id:
         intensity: template.intensity,
         radial_blur: template.radial_blur,
         chromatic_aberration: template.chromatic_aberration,
+        segment_progress: None,
     };
     if let Some(existing) = edit
         .transitions

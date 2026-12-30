@@ -203,7 +203,10 @@ impl HlAppView {
                         -0.05
                     };
                     weak.update(cx, |this, cx| {
-                        if this.model.set_lut_intensity(target, intensity + delta) {
+                        if this.model.apply_edit(crate::model::Edit::SetLutIntensity(
+                            target,
+                            intensity + delta,
+                        )) {
                             this.request_preview();
                         }
                         cx.notify();
@@ -217,7 +220,10 @@ impl HlAppView {
                     return;
                 };
                 weak.update(cx, |this, cx| {
-                    if this.model.set_lut_intensity(target, value) {
+                    if this
+                        .model
+                        .apply_edit(crate::model::Edit::SetLutIntensity(target, value))
+                    {
                         this.request_preview();
                     }
                     cx.notify();
@@ -235,7 +241,10 @@ impl HlAppView {
                     let b = down_cell.get();
                     let x = f32::from(ev.position.x - b.origin.x);
                     let value = (x / f32::from(b.size.width).max(1.0)).clamp(0.0, 1.0) as f64;
-                    if this.model.set_lut_intensity(target, value) {
+                    if this
+                        .model
+                        .apply_edit(crate::model::Edit::SetLutIntensity(target, value))
+                    {
                         this.drag = Some(Drag::LutIntensity { target });
                     }
                     cx.notify();
@@ -299,7 +308,7 @@ impl HlAppView {
                                 cx,
                                 move |this, _, cx| {
                                     if let Some(target) = clear_target {
-                                        this.model.clear_lut(target);
+                                        this.model.apply_edit(crate::model::Edit::ClearLut(target));
                                         this.request_preview();
                                     }
                                     cx.notify();

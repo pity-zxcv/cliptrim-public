@@ -73,23 +73,23 @@ pub fn decode_aac_to_mono(
         let audio_tracks: Vec<_> = reader
             .tracks()
             .iter()
-            .filter(|t| {
-                t.codec_params
-                    .as_ref()
-                    .and_then(|p| p.audio())
-                    .is_some_and(|a| a.codec == CODEC_ID_AAC)
-            })
+            .filter(|t| t.codec_params.as_ref().and_then(|p| p.audio()).is_some())
             .collect();
         let Some(track) = audio_tracks.get(audio_ordinal) else {
             return Err(MediaError::tool(format!(
-                "{audio_ordinal} 番目の AAC 音声トラックがありません: {path}"
+                "{audio_ordinal} 番目の音声トラックがありません: {path}"
             )));
         };
         let params = track
             .codec_params
             .as_ref()
             .and_then(|p| p.audio())
-            .expect("AAC フィルタ済み")
+            .filter(|a| a.codec == CODEC_ID_AAC)
+            .ok_or_else(|| {
+                MediaError::tool(format!(
+                    "{audio_ordinal} 番目の音声トラックは AAC ではありません: {path}"
+                ))
+            })?
             .clone();
         (
             track.id,
@@ -216,23 +216,23 @@ pub fn decode_aac_to_mono_fast(
         let audio_tracks: Vec<_> = reader
             .tracks()
             .iter()
-            .filter(|t| {
-                t.codec_params
-                    .as_ref()
-                    .and_then(|p| p.audio())
-                    .is_some_and(|a| a.codec == CODEC_ID_AAC)
-            })
+            .filter(|t| t.codec_params.as_ref().and_then(|p| p.audio()).is_some())
             .collect();
         let Some(track) = audio_tracks.get(audio_ordinal) else {
             return Err(MediaError::tool(format!(
-                "{audio_ordinal} 番目の AAC 音声トラックがありません: {path}"
+                "{audio_ordinal} 番目の音声トラックがありません: {path}"
             )));
         };
         let params = track
             .codec_params
             .as_ref()
             .and_then(|p| p.audio())
-            .expect("AAC フィルタ済み")
+            .filter(|a| a.codec == CODEC_ID_AAC)
+            .ok_or_else(|| {
+                MediaError::tool(format!(
+                    "{audio_ordinal} 番目の音声トラックは AAC ではありません: {path}"
+                ))
+            })?
             .clone();
         (
             params,
@@ -268,8 +268,9 @@ pub fn decode_aac_to_mono_fast(
     let mut sample_rate = 0u32;
     let mut buffer: Vec<u8> = Vec::new();
     let count = track.sample_count();
-    // 予想出力量を先に確保して伸長コピーを避ける（1024 サンプル/フレーム・2ch 想定）。
-    interleaved.reserve(count * 2048);
+    // 予想出力量を先に確保して伸長コピーを避ける（1024 サンプル/フレーム・2ch 想定、上限付き）。
+    const MAX_PREALLOC_SAMPLES: usize = 48_000 * 2 * 600;
+    interleaved.reserve(count.saturating_mul(2048).min(MAX_PREALLOC_SAMPLES));
 
     for ordinal in 0..count {
         if ordinal % 256 == 0 {
@@ -313,7 +314,9 @@ pub fn decode_aac_to_mono_fast(
             sample_rate = decoded.spec().rate();
         }
         if frame_channels != channels {
-            break;
+            return Err(MediaError::tool(format!(
+                "音声チャンネル数が途中で変化しました: {path}"
+            )));
         }
         let frame_len = decoded.frames() * frame_channels;
         let offset = interleaved.len();
@@ -406,7 +409,7 @@ fn decode_source_cached(
 ) -> MediaResult<std::sync::Arc<DecodedMono>> {
     let key = decode_key(path, audio_ordinal);
     {
-        let cache = DECODE_CACHE.lock().unwrap();
+        let cache = DECODE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((k, v)) = cache.as_ref()
             && *k == key
         {
@@ -423,7 +426,7 @@ fn decode_source_cached(
     };
     let decoded = std::sync::Arc::new(decoded);
     if decoded.samples.len() <= DECODE_CACHE_MAX_SAMPLES {
-        *DECODE_CACHE.lock().unwrap() = Some((key, decoded.clone()));
+        *DECODE_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some((key, decoded.clone()));
     }
     Ok(decoded)
 }
@@ -444,7 +447,7 @@ pub fn decode_to_s16_mono(
 /// 出力サンプルごとに係数を正規化して DC ゲインを 1 に保つ。
 /// swresample とは係数が違うため、サンプル完全一致にはならない（許容誤差は実測で記録）。
 fn resample_sinc(input: &[f32], in_rate: u32, out_rate: u32) -> Vec<f32> {
-    if input.is_empty() {
+    if input.is_empty() || in_rate == 0 || out_rate == 0 {
         return Vec::new();
     }
     // 入力サンプルあたりの出力 1 サンプル分の幅。
@@ -585,8 +588,7 @@ impl AudioFeatureExtractor for SymphoniaAudioFeatureExtractor {
         video_time_base: TimeBase,
         cancel: &CancelToken,
     ) -> MediaResult<Vec<TrackFeatures>> {
-        assert!(!path.trim().is_empty(), "パスが空です");
-        if audio_stream_indices.is_empty() || !Path::new(path).is_file() {
+        if path.trim().is_empty() || audio_stream_indices.is_empty() || !Path::new(path).is_file() {
             return Ok(Vec::new());
         }
 

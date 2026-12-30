@@ -1,4 +1,4 @@
-﻿//! 保存・検証・削除の進行と結果の共有型（C# `ClipTrim.Core.Abstractions` の型部分）。
+//! 保存・検証・削除の進行と結果の共有型（C# `ClipTrim.Core.Abstractions` の型部分）。
 //! 実行ロジック（IExportService 等）は R4 の仕事。ここには型だけを置く。
 
 use serde::{Deserialize, Serialize};
@@ -89,6 +89,20 @@ impl ExportRunResult {
 
     pub fn all_succeeded(&self) -> bool {
         !self.clips.is_empty() && self.clips.iter().all(|c| c.succeeded)
+    }
+
+    /// 途中で取り消した実行では、完了分だけが成功していることがある。
+    pub fn completed_plan(&self, plan: &crate::export_plan::ExportPlan) -> bool {
+        if self.cancelled
+            || self.plan_id != plan.plan_id
+            || !self.all_succeeded()
+            || self.clips.len() != plan.clips.len()
+        {
+            return false;
+        }
+        let mut pending: std::collections::HashSet<_> =
+            plan.clips.iter().map(|clip| clip.range_id).collect();
+        self.clips.iter().all(|clip| pending.remove(&clip.range_id))
     }
 }
 

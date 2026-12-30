@@ -68,7 +68,7 @@ impl LearningSignalCache {
     /// この録画の基礎信号。抽出が走っていればそのハンドルを、無ければ新しく始めて返す。
     /// 返すハンドルは共有なので、待つ側は `wait_cancel` などを使い、計算自体は取り消さない。
     pub fn get_or_start(&self, index: &PacketIndex) -> SignalTask {
-        let key = Self::key_of(index.source());
+        let key = index.recording_key();
         let mut state = self.state.lock().unwrap();
         if let Some(existing) = Self::find(&mut state, &key) {
             return existing;

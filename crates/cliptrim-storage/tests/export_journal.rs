@@ -87,33 +87,25 @@ fn stale_entry(output_dir: &Path) -> ExportJournalEntry {
 }
 
 /// 別スレッドで同じ名前の mutex を保持する（別プロセスの更新中を模す）。
-fn hold_mutex(journal_path: &Path) -> (thread::JoinHandle<()>, Arc<Mutex<bool>>, Arc<Mutex<bool>>) {
+type HeldMutex = (thread::JoinHandle<()>, std::sync::mpsc::Sender<()>);
+
+fn hold_mutex(journal_path: &Path) -> HeldMutex {
     let name = cliptrim_storage::journal::get_mutex_name(journal_path);
-    let acquired = Arc::new(Mutex::new(false));
-    let release = Arc::new(Mutex::new(false));
-    let (acq, rel) = (acquired.clone(), release.clone());
+    let (ready, acquired) = std::sync::mpsc::channel();
+    let (release, done) = std::sync::mpsc::channel();
     let handle = thread::spawn(move || {
         let mutex = win32::CrossProcessMutex::create(&name).unwrap();
-        let outcome = mutex.try_wait(15_000);
-        *acq.lock().unwrap() = outcome.is_acquired();
-        while !*rel.lock().unwrap() {
-            thread::sleep(Duration::from_millis(10));
-        }
+        assert!(mutex.try_wait(15_000).is_acquired());
+        ready.send(()).unwrap();
+        let _ = done.recv();
         mutex.release();
     });
-    // acquired まで待つ。
-    let start = std::time::Instant::now();
-    while !*acquired.lock().unwrap() {
-        if start.elapsed() > Duration::from_secs(10) {
-            panic!("journal の mutex を取得できませんでした");
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
-    (handle, acquired, release)
+    acquired.recv_timeout(Duration::from_secs(16)).unwrap();
+    (handle, release)
 }
 
-fn release_mutex(holder: (thread::JoinHandle<()>, Arc<Mutex<bool>>, Arc<Mutex<bool>>)) {
-    *holder.2.lock().unwrap() = true;
+fn release_mutex(holder: HeldMutex) {
+    holder.1.send(()).unwrap();
     holder.0.join().unwrap();
 }
 
