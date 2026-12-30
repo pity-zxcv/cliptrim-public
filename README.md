@@ -46,8 +46,8 @@ OBS のインスタントリプレイなどの録画 MP4 から必要な場面�
 ## クイックスタート（ビルド・起動）
 
 ```powershell
-git clone https://github.com/pity-zxcv/cliptrim.git
-cd cliptrim
+git clone https://github.com/pity-zxcv/cliptrim-public.git
+cd cliptrim-public
 
 # アプリだけを試す場合
 cargo run --locked -p cliptrim-app -- --fake
