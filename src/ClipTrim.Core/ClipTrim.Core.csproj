@@ -1,7 +1,0 @@
-<Project Sdk="Microsoft.NET.Sdk">
-  <PropertyGroup>
-    <TargetFramework>net10.0</TargetFramework>
-    <RootNamespace>ClipTrim.Core</RootNamespace>
-    <AssemblyName>ClipTrim.Core</AssemblyName>
-  </PropertyGroup>
-</Project>
