@@ -139,8 +139,11 @@ fn main() -> Result<()> {
             ("1080p60", "measure-1080p60.json"),
             ("1440p60", "measure-1440p60.json"),
         ] {
-            let edit = PathBuf::from(r"%LOCALAPPDATA%\ClipTrim-dev-artifacts\phase4")
-                .join(edit);
+            let edit =
+                PathBuf::from(std::env::var_os("LOCALAPPDATA").context("LOCALAPPDATA is unset")?)
+                    .join("ClipTrim-dev-artifacts")
+                    .join("phase4")
+                    .join(edit);
             for backend in ["mf", &best] {
                 for run in 1..=args.full_runs {
                     let mp4 = out.join(format!(

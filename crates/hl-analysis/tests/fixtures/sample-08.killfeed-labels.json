@@ -1,0 +1,87 @@
+{
+  "schemaVersion": 1,
+  "mediaFile": "sample-08.mp4",
+  "mediaRoot": "./samples",
+  "labeling": {
+    "method": "Blind holdout labeling: inspected 2 fps killfeed-ROI contact sheets and zoomed crops without running the detector on these recordings; rows visible at the first frame were labeled at 0.0; non-kill feed rows use otherFeed.",
+    "labeledBy": "hl-w4 worker",
+    "labeledAt": "2026-11-29",
+    "contactSheetArtifact": "samples/sample-08/labeled",
+    "w6Corrections": "Added only rows verified directly in the blind contact-sheet/zoom evidence while investigating w4 FP causes; see docs/highlight-phase5-results.md w6."
+  },
+  "events": [
+    {
+      "time": 0.0,
+      "kind": "otherKill"
+    },
+    {
+      "time": 0.0,
+      "kind": "otherKill"
+    },
+    {
+      "time": 0.0,
+      "kind": "ownKill"
+    },
+    {
+      "time": 0.0,
+      "kind": "ownKill"
+    },
+    {
+      "time": 66.5,
+      "kind": "otherKill"
+    },
+    {
+      "time": 75.0,
+      "kind": "otherKill"
+    },
+    {
+      "time": 76.5,
+      "kind": "otherKill"
+    },
+    {
+      "time": 76.5,
+      "kind": "ownKill"
+    },
+    {
+      "time": 84.5,
+      "kind": "ownKill"
+    },
+    {
+      "time": 89.5,
+      "kind": "otherKill",
+      "note": "w6 correction: zoomed crop at 89.5 shows a distinct kill row (おはよう -> YodaThe14th) replacing the expired 84.5 row."
+    },
+    {
+      "time": 131.0,
+      "kind": "ownKill"
+    },
+    {
+      "time": 135.0,
+      "kind": "otherKill"
+    },
+    {
+      "time": 138.0,
+      "kind": "otherKill"
+    },
+    {
+      "time": 143.0,
+      "kind": "otherKill"
+    },
+    {
+      "time": 143.0,
+      "kind": "otherKill"
+    },
+    {
+      "time": 144.5,
+      "kind": "otherKill"
+    },
+    {
+      "time": 162.5,
+      "kind": "otherKill"
+    },
+    {
+      "time": 168.0,
+      "kind": "ownDeath"
+    }
+  ]
+}

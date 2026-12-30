@@ -2968,6 +2968,7 @@ dependencies = [
  "rustfft",
  "serde",
  "serde_json",
+ "sha2 0.11.1",
  "uuid",
  "windows 0.62.2",
  "windows-sys 0.59.0",

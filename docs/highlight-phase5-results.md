@@ -163,7 +163,7 @@ ffmpeg -hide_banner -loglevel error -ss 0 -t 180 -i "D:/obs/<media>" \
 
 crop は 2560x1440 における ROI `x=0.66,y=0.06,w=0.34,h=0.22` の整数近似で、1 tile は 0.5 秒、1 sheet は row-major に 30 秒、6 sheet で 180 秒を見る。`labeled/sheetNN.png` は各 tile に秒数を重ねた確認用である。行が視認できるようになった時刻を 0.5 秒単位で記録し、黄色強調が attacker 側なら `ownKill`、victim 側なら `ownDeath`、それ以外のキル行は `otherKill` とする。ラウンド開始 UI・スコアボード・中央装備表示はキルフィード行に数えない。同時表示の複数行は同時刻の重複イベントとして数える。
 
-この手順で `Replay 2026-11-29 10-34-28.mp4` に 15 行（`ownKill` 1・`ownDeath` 2・`otherKill` 12）を付け、`crates/hl-analysis/tests/fixtures/sample-16.killfeed-labels.json` へ追加した。先頭ですでに見えている行は初出時刻を推定できないため 0.0 秒とした。`sample-17.mp4` も走査したが fixture 化は未了である。
+この手順で `sample-16.mp4` に 15 行（`ownKill` 1・`ownDeath` 2・`otherKill` 12）を付け、`crates/hl-analysis/tests/fixtures/sample-16.killfeed-labels.json` へ追加した。先頭ですでに見えている行は初出時刻を推定できないため 0.0 秒とした。`sample-17.mp4` も走査したが fixture 化は未了である。
 
 ### 計測
 

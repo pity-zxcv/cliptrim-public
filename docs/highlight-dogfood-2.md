@@ -7,7 +7,7 @@
 - `D:\obs\sample-10.mp4`（読み取りのみ）
 - `D:\obs\sample-11.mp4`（読み取りのみ）
 - `D:\obs\sample-12.mp4`（読み取りのみ）
-- `D:\obs\Replay 2026-11-29 10-34-28.mp4`（読み取りのみ）
+- `D:\obs\sample-16.mp4`（読み取りのみ）
 - 合成 BGM: `gui-assets/dogfood2-drums-120bpm.wav`（90 秒・120 bpm・キック/スネア/ハットを合成）
 
 ## GUI 結果

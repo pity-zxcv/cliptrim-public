@@ -1,0 +1,77 @@
+{
+  "schemaVersion": 1,
+  "mediaFile": "sample-03.mp4",
+  "mediaRoot": "./samples",
+  "labeling": {
+    "method": "Blind test labeling before detector evaluation: independently scanned full recording at 1 fps contact sheets, used a loose frame/row-change aid only to prioritize zoomed visual verification, and labeled first visibility in the 2 fps tight crop. Rows whose exact count or own-kill attribution remained ambiguous after zoom are marked uncertain and excluded by the standard evaluator.",
+    "labeledBy": "hl-w6 worker",
+    "labeledAt": "2026-11-29",
+    "contactSheetArtifact": "samples/sample-03/labeled"
+  },
+  "events": [
+    {
+      "time": 0,
+      "kind": "ownKill"
+    },
+    {
+      "time": 0,
+      "kind": "otherKill"
+    },
+    {
+      "time": 0,
+      "kind": "otherKill"
+    },
+    {
+      "time": 3,
+      "kind": "otherKill"
+    },
+    {
+      "time": 10,
+      "kind": "otherKill"
+    },
+    {
+      "time": 78,
+      "kind": "otherKill"
+    },
+    {
+      "time": 86.5,
+      "kind": "otherKill"
+    },
+    {
+      "time": 92,
+      "kind": "otherKill"
+    },
+    {
+      "time": 92.5,
+      "kind": "otherKill"
+    },
+    {
+      "time": 94.5,
+      "kind": "otherKill"
+    },
+    {
+      "time": 105,
+      "kind": "otherKill"
+    },
+    {
+      "time": 161,
+      "kind": "otherKill"
+    },
+    {
+      "time": 164.5,
+      "kind": "otherKill"
+    },
+    {
+      "time": 166,
+      "kind": "otherKill"
+    },
+    {
+      "time": 167,
+      "kind": "ownKill"
+    },
+    {
+      "time": 167,
+      "kind": "ownKill"
+    }
+  ]
+}

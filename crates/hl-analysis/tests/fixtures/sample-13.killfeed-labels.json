@@ -1,0 +1,32 @@
+{
+  "schemaVersion": 1,
+  "mediaFile": "sample-13.mp4",
+  "mediaRoot": "./samples",
+  "labeling": {
+    "method": "2fps キルログ切り抜きの目視。必要な箇所は原生高精度フレームで確認し、行が視認できるようになった時刻を約0.25秒単位で記録した",
+    "labeledBy": "phase3b worker",
+    "labeledAt": "2026-11-27"
+  },
+  "events": [
+    { "time": 3.5, "kind": "otherKill" },
+    { "time": 10.0, "kind": "otherKill" },
+    { "time": 10.5, "kind": "ownKill" },
+    { "time": 15.0, "kind": "otherKill" },
+    { "time": 17.5, "kind": "ownKill" },
+    { "time": 24.5, "kind": "ownDeath" },
+    { "time": 29.5, "kind": "otherKill" },
+    { "time": 53.0, "kind": "otherKill" },
+    { "time": 57.0, "kind": "otherKill" },
+    { "time": 119.0, "kind": "otherKill" },
+    { "time": 120.5, "kind": "ownKill" },
+    { "time": 121.0, "kind": "otherKill" },
+    { "time": 124.5, "kind": "otherKill" },
+    { "time": 126.0, "kind": "ownKill" },
+    { "time": 126.0, "kind": "ownKill" },
+    { "time": 131.0, "kind": "ownKill" },
+    { "time": 153.5, "kind": "ownDeath" },
+    { "time": 158.0, "kind": "otherFeed" },
+    { "time": 158.8, "kind": "otherKill" },
+    { "time": 162.5, "kind": "ownKill" }
+  ]
+}

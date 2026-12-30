@@ -1,0 +1,61 @@
+{
+  "schemaVersion": 1,
+  "mediaFile": "sample-01.mp4",
+  "mediaRoot": "./samples",
+  "labeling": {
+    "method": "Blind holdout labeling: inspected 2 fps killfeed-ROI contact sheets and zoomed crops without running the detector on these recordings; rows visible at the first frame were labeled at 0.0; non-kill feed rows use otherFeed.",
+    "labeledBy": "hl-w4 worker",
+    "labeledAt": "2026-11-29",
+    "contactSheetArtifact": "samples/sample-01/labeled"
+  },
+  "events": [
+    {
+      "time": 19.0,
+      "kind": "ownKill"
+    },
+    {
+      "time": 42.5,
+      "kind": "otherKill"
+    },
+    {
+      "time": 50.5,
+      "kind": "ownKill"
+    },
+    {
+      "time": 73.0,
+      "kind": "otherKill"
+    },
+    {
+      "time": 75.5,
+      "kind": "otherKill"
+    },
+    {
+      "time": 79.0,
+      "kind": "otherKill"
+    },
+    {
+      "time": 137.5,
+      "kind": "ownKill"
+    },
+    {
+      "time": 140.0,
+      "kind": "otherKill"
+    },
+    {
+      "time": 158.5,
+      "kind": "otherKill"
+    },
+    {
+      "time": 160.0,
+      "kind": "otherKill"
+    },
+    {
+      "time": 160.0,
+      "kind": "ownKill"
+    },
+    {
+      "time": 167.5,
+      "kind": "ownKill"
+    }
+  ]
+}

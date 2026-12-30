@@ -1,6 +1,4 @@
 # ClipTrim Rust 版ワークスペース（docs/rust-rewrite-plan.md §3）
-# C# のソリューション（ClipTrim.slnx）は差分試験の正解として残す。
-# prototypes/ は workspace に含めない（試作は独立したビルド）。
 
 [workspace]
 resolver = "3"
@@ -67,7 +65,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_Threading",
 ] }
 
-# GPUI。版の変動が激しいため試作と同じ版で固定（prototypes/gpui/README.md §5）。
+# GPUI は API の変動が大きいため版を固定する。
 # 上げるときは作業として見積もる。
 gpui-kit = { version = "=0.9.1", default-features = false }
 raw-window-handle = "0.6"

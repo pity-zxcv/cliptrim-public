@@ -146,7 +146,7 @@ try {
     $rcCompiler = Resolve-WindowsResourceCompiler
     if ($rcCompiler -and -not $env:RC) { $env:RC = $rcCompiler }
     Write-Host 'cargo build --release（cliptrim-app / cliptrim-cli）を実行しています...'
-    & cargo build --release --locked -p cliptrim-cli -p cliptrim-app
+    & cargo build --release --locked -p cliptrim-cli -p cliptrim-app -p hl-analysis --bins
     if ($LASTEXITCODE -ne 0) { throw "cargo build に失敗しました（終了コード $LASTEXITCODE）。" }
     foreach ($exe in @('cliptrim-app.exe', 'cliptrim.exe')) {
         if (-not (Test-Path -LiteralPath (Join-Path $releaseDir $exe) -PathType Leaf)) {
@@ -197,6 +197,9 @@ try {
 
     $licenseDirectory = Join-Path $installPath 'licenses'
     New-Item -ItemType Directory -Path $licenseDirectory -Force | Out-Null
+    Copy-Item -LiteralPath (Join-Path $releaseDir 'hl-audio-template.exe') -Destination $installPath
+    Copy-Item -LiteralPath (Join-Path $projectRoot 'LICENSE') -Destination $licenseDirectory
+    Copy-Item -LiteralPath (Join-Path $projectRoot 'vendor\gpui-pre\LICENSE-APACHE') -Destination $licenseDirectory
 
     if ($mpv) {
         Write-Host '再生ツールを同梱しています...'

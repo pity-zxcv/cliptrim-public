@@ -10,7 +10,7 @@ use hl_render::preview_playback::{PlaybackPreviewQuality, TimelinePreviewRendere
 fn main() -> anyhow::Result<()> {
     let path = std::env::args()
         .nth(1)
-        .unwrap_or_else(|| "D:/obs/sample-15.mp4".into());
+        .unwrap_or_else(|| "samples/sample-15.mp4".into());
     let output = std::env::args()
         .nth(2)
         .map(PathBuf::from)

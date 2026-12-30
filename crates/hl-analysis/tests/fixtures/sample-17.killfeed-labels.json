@@ -1,0 +1,79 @@
+{
+  "schemaVersion": 1,
+  "mediaFile": "sample-17.mp4",
+  "mediaRoot": "./samples",
+  "labeling": {
+    "method": "Blind holdout labeling: inspected 2 fps killfeed-ROI contact sheets and zoomed crops without running the detector on these recordings; rows visible at the first frame were labeled at 0.0; non-kill feed rows use otherFeed.",
+    "labeledBy": "hl-w4 worker",
+    "labeledAt": "2026-11-29",
+    "contactSheetArtifact": "samples/sample-17/labeled",
+    "w6Corrections": "Added only rows verified directly in the blind contact-sheet/zoom evidence while investigating w4 FP causes; see docs/highlight-phase5-results.md w6."
+  },
+  "events": [
+    {
+      "time": 7.5,
+      "kind": "ownDeath"
+    },
+    {
+      "time": 8.5,
+      "kind": "otherKill"
+    },
+    {
+      "time": 55.5,
+      "kind": "otherKill"
+    },
+    {
+      "time": 56.5,
+      "kind": "otherKill"
+    },
+    {
+      "time": 57.5,
+      "kind": "otherKill"
+    },
+    {
+      "time": 59.0,
+      "kind": "otherKill"
+    },
+    {
+      "time": 76.0,
+      "kind": "ownDeath"
+    },
+    {
+      "time": 76.5,
+      "kind": "otherKill"
+    },
+    {
+      "time": 76.5,
+      "kind": "otherKill"
+    },
+    {
+      "time": 77.0,
+      "kind": "otherKill"
+    },
+    {
+      "time": 77.5,
+      "kind": "otherKill"
+    },
+    {
+      "time": 144.5,
+      "kind": "ownKill"
+    },
+    {
+      "time": 148.0,
+      "kind": "otherKill"
+    },
+    {
+      "time": 154.5,
+      "kind": "ownKill"
+    },
+    {
+      "time": 159.5,
+      "kind": "ownKill",
+      "note": "w6 correction: the contact sheet shows a new yellow-bordered Cilly -> クローヴ row appearing at 159.5 after the 154.5 row fades."
+    },
+    {
+      "time": 166.0,
+      "kind": "ownKill"
+    }
+  ]
+}

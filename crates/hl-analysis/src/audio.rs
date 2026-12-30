@@ -1,9 +1,9 @@
+use crate::templates::own_templates;
 use anyhow::Result;
 use cliptrim_media::CancelToken;
 use hl_render::audio::PcmAudio;
 use rustfft::Fft;
 use rustfft::num_complex::Complex32;
-use std::sync::OnceLock;
 
 use crate::check_cancel;
 use crate::model::{AudioAnalysis, AudioOnset, Beat, Envelope, SignalSeries, TempoEstimate};
@@ -426,38 +426,6 @@ fn build_onset(
     }
 }
 
-struct OwnTemplates {
-    hit: Vec<f32>,
-    kill: Vec<Vec<f32>>,
-}
-
-fn own_templates() -> &'static OwnTemplates {
-    static TEMPLATES: OnceLock<OwnTemplates> = OnceLock::new();
-    TEMPLATES.get_or_init(|| OwnTemplates {
-        hit: decode_template(include_bytes!("audio_templates/hit_r27_57_245.s16le")),
-        kill: [
-            include_bytes!("audio_templates/kill_r0624_142_386.s16le").as_slice(),
-            include_bytes!("audio_templates/kill_r0624_149_567.s16le").as_slice(),
-            include_bytes!("audio_templates/kill_r0624_157_658.s16le").as_slice(),
-            include_bytes!("audio_templates/kill_r0624_159_682.s16le").as_slice(),
-            include_bytes!("audio_templates/kill_r25_10_869.s16le").as_slice(),
-            include_bytes!("audio_templates/kill_r25_16_977.s16le").as_slice(),
-            include_bytes!("audio_templates/kill_r25_120_301.s16le").as_slice(),
-            include_bytes!("audio_templates/kill_r25_125_602.s16le").as_slice(),
-            include_bytes!("audio_templates/kill_r25_130_337.s16le").as_slice(),
-            include_bytes!("audio_templates/kill_r25_162_435.s16le").as_slice(),
-            include_bytes!("audio_templates/kill_r26_53_921.s16le").as_slice(),
-            include_bytes!("audio_templates/kill_r26_64_104.s16le").as_slice(),
-            include_bytes!("audio_templates/kill_r26_156_575.s16le").as_slice(),
-            include_bytes!("audio_templates/kill_r26_164_150.s16le").as_slice(),
-            include_bytes!("audio_templates/kill_r26_169_377.s16le").as_slice(),
-        ]
-        .iter()
-        .map(|bytes| decode_template(bytes))
-        .collect(),
-    })
-}
-
 #[derive(Clone, Debug)]
 pub struct GuidedKillSound {
     pub time: f64,
@@ -471,7 +439,19 @@ pub struct GuidedKillSound {
 /// every waveform lag instead of relying on a broadband onset grid, so a kill
 /// sound embedded in the final shot can still be found.
 pub fn detect_guided_kill_sounds(pcm: &PcmAudio, visual_times: &[f64]) -> Vec<GuidedKillSound> {
-    if visual_times.is_empty() || pcm.samples.is_empty() || pcm.channels == 0 {
+    scan_kills(pcm, visual_times, &own_templates().kill)
+}
+
+fn scan_kills(
+    pcm: &PcmAudio,
+    visual_times: &[f64],
+    templates: &[Vec<f32>],
+) -> Vec<GuidedKillSound> {
+    if templates.is_empty()
+        || visual_times.is_empty()
+        || pcm.samples.is_empty()
+        || pcm.channels == 0
+    {
         return Vec::new();
     }
     let mono = mono_samples(pcm);
@@ -494,7 +474,7 @@ pub fn detect_guided_kill_sounds(pcm: &PcmAudio, visual_times: &[f64]) -> Vec<Gu
         let segment = &mono[start..end];
         let mut scans = Vec::new();
         let mut aggregate = Vec::<f64>::new();
-        for template in &own_templates().kill {
+        for template in templates {
             if template.len() + 16 >= segment.len() {
                 continue;
             }
@@ -537,13 +517,10 @@ pub fn detect_guided_kill_sounds(pcm: &PcmAudio, visual_times: &[f64]) -> Vec<Gu
                 template_index,
             })
         };
-        // The aggregate of fifteen templates is much smaller than a single best
-        // correlation even for a true kill sound (typically 0.05–0.17 in the
-        // leave-one-recording-out scan). This threshold only rejects numerical
-        // noise; whether a visual row is a real own kill remains the visual
-        // detector's decision.
+        // Averaging fewer independent waveforms raises the noise floor.
+        // Keep the original threshold for the full dictionary.
         if let Some(candidate) = best
-            && candidate.correlation >= 0.025
+            && candidate.correlation >= 0.025 * (15.0 / templates.len() as f64).sqrt()
         {
             result.retain(|existing: &GuidedKillSound| {
                 (existing.time - candidate.time).abs() > 0.12
@@ -632,15 +609,6 @@ fn correlation_scan(segment: &[f32], template: &[f32]) -> Vec<f32> {
         };
     }
     output
-}
-
-fn decode_template(bytes: &[u8]) -> Vec<f32> {
-    bytes
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|chunk| i16::from_le_bytes(*chunk) as f32 / 32768.0)
-        .collect()
 }
 
 fn hit_template_correlation(mono: &[f32], sample_rate: u32, time: f64) -> f64 {
@@ -989,6 +957,24 @@ mod tests {
 #[cfg(test)]
 mod guided_scan_tests {
     use super::correlation_scan;
+
+    #[test]
+    fn guided_scan_uses_available_references_only() {
+        let mut pcm = super::PcmAudio {
+            channels: 1,
+            sample_rate: 48_000,
+            samples: vec![0; 48_000],
+        };
+        for (i, s) in pcm.samples[12000..24000].iter_mut().enumerate() {
+            *s = ((i as u32).wrapping_mul(2654435761) >> 16) as i16;
+        }
+        let template = super::mono_samples(&pcm)[12000..24000].to_vec();
+        assert!(super::scan_kills(&pcm, &[0.3], &[]).is_empty());
+        let found = super::scan_kills(&pcm, &[0.3], &[template]);
+        assert_eq!(found.len(), 1);
+        assert!((found[0].time - 0.25).abs() < 0.0001);
+        assert!(found[0].correlation > 0.99);
+    }
 
     fn noise_template(len: usize) -> Vec<f32> {
         (0..len)

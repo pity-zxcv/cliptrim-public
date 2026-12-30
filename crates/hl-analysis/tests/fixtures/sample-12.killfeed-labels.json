@@ -1,0 +1,27 @@
+{
+  "schemaVersion": 1,
+  "mediaFile": "sample-12.mp4",
+  "mediaRoot": "./samples",
+  "labeling": {
+    "method": "2fps キルログ切り抜きの目視。複数行が同時に出る箇所は原生高精度フレームで確認し、行が視認できるようになった時刻を0.5秒単位で記録した",
+    "labeledBy": "phase3c worker",
+    "labeledAt": "2026-11-27"
+  },
+  "events": [
+    { "time": 58.0, "kind": "otherKill" },
+    { "time": 65.5, "kind": "otherKill" },
+    { "time": 70.0, "kind": "otherKill" },
+    { "time": 71.0, "kind": "otherKill" },
+    { "time": 71.5, "kind": "otherKill" },
+    { "time": 82.0, "kind": "otherKill" },
+    { "time": 90.5, "kind": "otherKill" },
+    { "time": 98.0, "kind": "otherKill" },
+    { "time": 142.0, "kind": "ownKill" },
+    { "time": 145.5, "kind": "otherKill" },
+    { "time": 149.5, "kind": "otherKill" },
+    { "time": 149.5, "kind": "ownKill" },
+    { "time": 150.0, "kind": "ownKill" },
+    { "time": 158.0, "kind": "ownKill" },
+    { "time": 160.0, "kind": "ownKill" }
+  ]
+}

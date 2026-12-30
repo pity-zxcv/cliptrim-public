@@ -1,0 +1,104 @@
+{
+  "schemaVersion": 1,
+  "mediaFile": "sample-07.mp4",
+  "mediaRoot": "./samples",
+  "labeling": {
+    "method": "Blind holdout labeling: inspected 2 fps killfeed-ROI contact sheets and zoomed crops without running the detector on these recordings; rows visible at the first frame were labeled at 0.0; non-kill feed rows use otherFeed. The media file was disambiguated from the overlapping replay by pixel comparison.",
+    "labeledBy": "hl-w4 worker",
+    "labeledAt": "2026-11-29",
+    "contactSheetArtifact": "samples/sample-07/labeled",
+    "w6Corrections": "Added only rows verified directly in the blind contact-sheet/zoom evidence while investigating w4 FP causes; see docs/highlight-phase5-results.md w6."
+  },
+  "events": [
+    {
+      "time": 3.5,
+      "kind": "otherKill"
+    },
+    {
+      "time": 4.5,
+      "kind": "otherKill"
+    },
+    {
+      "time": 17.5,
+      "kind": "otherKill"
+    },
+    {
+      "time": 18.0,
+      "kind": "otherKill"
+    },
+    {
+      "time": 26.0,
+      "kind": "otherKill"
+    },
+    {
+      "time": 28.0,
+      "kind": "otherKill",
+      "note": "w6 correction: the 2 fps contact sheet shows a second kill row (フレンド申請送って... -> クローヴ) appearing below the 26.0 row at 28.0."
+    },
+    {
+      "time": 75.5,
+      "kind": "otherKill"
+    },
+    {
+      "time": 75.5,
+      "kind": "ownDeath"
+    },
+    {
+      "time": 76.0,
+      "kind": "otherKill"
+    },
+    {
+      "time": 78.0,
+      "kind": "otherKill"
+    },
+    {
+      "time": 78.0,
+      "kind": "otherKill"
+    },
+    {
+      "time": 80.0,
+      "kind": "otherKill"
+    },
+    {
+      "time": 95.5,
+      "kind": "otherKill"
+    },
+    {
+      "time": 141.0,
+      "kind": "otherKill"
+    },
+    {
+      "time": 143.0,
+      "kind": "otherKill"
+    },
+    {
+      "time": 145.0,
+      "kind": "otherKill"
+    },
+    {
+      "time": 145.5,
+      "kind": "otherKill",
+      "note": "w6 correction: the dense 143-146 sequence has a fourth kill row (クローヴ -> フレンド申請送って...) entering at the bottom at 145.5."
+    },
+    {
+      "time": 155.0,
+      "kind": "ownKill"
+    },
+    {
+      "time": 160.5,
+      "kind": "ownKill"
+    },
+    {
+      "time": 168.0,
+      "kind": "ownKill"
+    },
+    {
+      "time": 169.5,
+      "kind": "ownKill"
+    },
+    {
+      "time": 170.5,
+      "kind": "ownDeath"
+    }
+  ]
+}

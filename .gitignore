@@ -1,5 +1,21 @@
 # build outputs
 bin/
+!crates/*/src/bin/
+*.exe
+*.dll
+*.pdb
+*.zip
+/nul
+*.s16le
+*.mp4
+*.mkv
+*.mov
+*.wav
+*.bundle
+.env
+.env.*
+tmp-*
+crates/cliptrim-app/screenshots/*.png
 obj/
 artifacts/
 *.user
@@ -20,6 +36,6 @@ out/
 *.log
 /tools/dotnet-install.ps1
 .wt/
-  
-# proptest の失敗ケース永続ファイル  
-*.proptest-regressions  
+
+# proptest 縺ｮ螟ｱ謨励こ繝ｼ繧ｹ豌ｸ邯壹ヵ繧｡繧､繝ｫ
+*.proptest-regressions

@@ -1,0 +1,12 @@
+{
+  "schemaVersion": 1,
+  "mediaFile": "sample-05.mp4",
+  "mediaRoot": "./samples",
+  "labeling": {
+    "method": "Blind test labeling before detector evaluation: independently scanned full recording at 1 fps contact sheets, used a loose frame/row-change aid only to prioritize zoomed visual verification, and labeled first visibility in the 2 fps tight crop. Rows whose exact count or own-kill attribution remained ambiguous after zoom are marked uncertain and excluded by the standard evaluator.",
+    "labeledBy": "hl-w6 worker",
+    "labeledAt": "2026-11-29",
+    "contactSheetArtifact": "samples/sample-05/labeled"
+  },
+  "events": []
+}

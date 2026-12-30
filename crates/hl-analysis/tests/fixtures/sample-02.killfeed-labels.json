@@ -1,0 +1,99 @@
+{
+  "schemaVersion": 1,
+  "mediaFile": "sample-02.mp4",
+  "mediaRoot": "./samples",
+  "labeling": {
+    "method": "Blind holdout labeling: inspected 2 fps killfeed-ROI contact sheets and zoomed crops without running the detector on these recordings; rows visible at the first frame were labeled at 0.0; non-kill feed rows use otherFeed.",
+    "labeledBy": "hl-w4 worker",
+    "labeledAt": "2026-11-29",
+    "contactSheetArtifact": "samples/sample-02/labeled",
+    "w6Corrections": "Moved the 120.0 row to 121.0 using exact frame-strip evidence; see docs/highlight-phase5-results.md w6."
+  },
+  "events": [
+    {
+      "time": 0.0,
+      "kind": "otherKill"
+    },
+    {
+      "time": 0.0,
+      "kind": "ownDeath"
+    },
+    {
+      "time": 1.5,
+      "kind": "otherKill"
+    },
+    {
+      "time": 4.5,
+      "kind": "otherKill"
+    },
+    {
+      "time": 6.5,
+      "kind": "otherKill"
+    },
+    {
+      "time": 14.0,
+      "kind": "otherKill"
+    },
+    {
+      "time": 15.0,
+      "kind": "otherKill"
+    },
+    {
+      "time": 69.5,
+      "kind": "ownKill"
+    },
+    {
+      "time": 71.5,
+      "kind": "otherKill"
+    },
+    {
+      "time": 74.5,
+      "kind": "ownKill"
+    },
+    {
+      "time": 75.0,
+      "kind": "otherKill"
+    },
+    {
+      "time": 78.5,
+      "kind": "otherKill"
+    },
+    {
+      "time": 80.0,
+      "kind": "ownKill"
+    },
+    {
+      "time": 121.0,
+      "kind": "otherKill",
+      "note": "w6 correction: exact 4 fps crop evidence shows no row pixels through 120.50 and the row fully visible at 120.75; under the 2 fps first-visible labeling convention it is labeled at 121.0."
+    },
+    {
+      "time": 129.5,
+      "kind": "otherKill"
+    },
+    {
+      "time": 129.5,
+      "kind": "otherKill"
+    },
+    {
+      "time": 137.0,
+      "kind": "ownKill"
+    },
+    {
+      "time": 146.5,
+      "kind": "ownKill"
+    },
+    {
+      "time": 148.0,
+      "kind": "ownKill"
+    },
+    {
+      "time": 150.0,
+      "kind": "ownKill"
+    },
+    {
+      "time": 151.5,
+      "kind": "ownKill"
+    }
+  ]
+}

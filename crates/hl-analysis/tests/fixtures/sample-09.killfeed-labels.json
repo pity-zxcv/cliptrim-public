@@ -1,0 +1,71 @@
+{
+  "schemaVersion": 1,
+  "mediaFile": "sample-09.mp4",
+  "mediaRoot": "./samples",
+  "labeling": {
+    "method": "Blind holdout labeling: inspected 2 fps killfeed-ROI contact sheets and zoomed crops without running the detector on these recordings; rows visible at the first frame were labeled at 0.0; non-kill feed rows use otherFeed.",
+    "labeledBy": "hl-w4 worker",
+    "labeledAt": "2026-11-29",
+    "contactSheetArtifact": "samples/sample-09/labeled",
+    "w6Corrections": "Moved the persistent Cilly/Cilly non-kill feed row from the originally inferred 138.0 to its evidenced first visibility at 134.5; see docs/highlight-phase5-results.md w6."
+  },
+  "events": [
+    {
+      "time": 39.5,
+      "kind": "otherKill"
+    },
+    {
+      "time": 41.5,
+      "kind": "otherKill"
+    },
+    {
+      "time": 95.5,
+      "kind": "otherKill"
+    },
+    {
+      "time": 95.5,
+      "kind": "otherKill"
+    },
+    {
+      "time": 134.0,
+      "kind": "ownDeath"
+    },
+    {
+      "time": 134.5,
+      "kind": "otherFeed",
+      "note": "w6 correction: the Cilly/Cilly non-kill feed row is already visible below the 134.0 death row at 134.5 and remains visible through the 138.0 row."
+    },
+    {
+      "time": 138.0,
+      "kind": "otherKill"
+    },
+    {
+      "time": 141.0,
+      "kind": "ownKill"
+    },
+    {
+      "time": 141.5,
+      "kind": "otherFeed"
+    },
+    {
+      "time": 141.5,
+      "kind": "ownKill"
+    },
+    {
+      "time": 144.5,
+      "kind": "otherKill"
+    },
+    {
+      "time": 145.0,
+      "kind": "otherKill"
+    },
+    {
+      "time": 150.0,
+      "kind": "ownKill"
+    },
+    {
+      "time": 151.5,
+      "kind": "ownKill"
+    }
+  ]
+}

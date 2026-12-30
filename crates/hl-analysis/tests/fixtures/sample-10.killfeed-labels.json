@@ -1,0 +1,100 @@
+{
+  "schemaVersion": 1,
+  "mediaFile": "sample-10.mp4",
+  "mediaRoot": "./samples",
+  "labeling": {
+    "method": "候補時刻の原生高精細キルログ切り抜きを目視確認し、黄縁・武器/非キルアイコン・被害者表示から種別を判定した過学習確認用ホールドアウト",
+    "labeledBy": "phase3e worker",
+    "labeledAt": "2026-11-28"
+  },
+  "events": [
+    {
+      "time": 22.75,
+      "kind": "otherKill"
+    },
+    {
+      "time": 23.75,
+      "kind": "otherKill"
+    },
+    {
+      "time": 26.75,
+      "kind": "otherKill"
+    },
+    {
+      "time": 31.75,
+      "kind": "otherKill"
+    },
+    {
+      "time": 34.25,
+      "kind": "ownKill"
+    },
+    {
+      "time": 39.0,
+      "kind": "ownDeath"
+    },
+    {
+      "time": 39.5,
+      "kind": "otherFeed"
+    },
+    {
+      "time": 41.75,
+      "kind": "otherKill"
+    },
+    {
+      "time": 43.75,
+      "kind": "ownDeath"
+    },
+    {
+      "time": 47.0,
+      "kind": "otherKill"
+    },
+    {
+      "time": 48.5,
+      "kind": "otherKill"
+    },
+    {
+      "time": 49.25,
+      "kind": "otherKill"
+    },
+    {
+      "time": 56.75,
+      "kind": "ownKill"
+    },
+    {
+      "time": 98.5,
+      "kind": "otherKill"
+    },
+    {
+      "time": 104.5,
+      "kind": "otherKill"
+    },
+    {
+      "time": 122.75,
+      "kind": "ownKill"
+    },
+    {
+      "time": 139.5,
+      "kind": "ownKill"
+    },
+    {
+      "time": 144.25,
+      "kind": "ownKill"
+    },
+    {
+      "time": 152.75,
+      "kind": "ownKill"
+    },
+    {
+      "time": 152.75,
+      "kind": "otherKill"
+    },
+    {
+      "time": 154.75,
+      "kind": "ownKill"
+    },
+    {
+      "time": 156.25,
+      "kind": "ownKill"
+    }
+  ]
+}

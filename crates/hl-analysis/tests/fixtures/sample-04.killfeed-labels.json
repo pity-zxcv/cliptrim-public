@@ -1,0 +1,81 @@
+{
+  "schemaVersion": 1,
+  "mediaFile": "sample-04.mp4",
+  "mediaRoot": "./samples",
+  "labeling": {
+    "method": "Blind test labeling before detector evaluation: independently scanned full recording at 1 fps contact sheets, used a loose frame/row-change aid only to prioritize zoomed visual verification, and labeled first visibility in the 2 fps tight crop. Rows whose exact count or own-kill attribution remained ambiguous after zoom are marked uncertain and excluded by the standard evaluator.",
+    "labeledBy": "hl-w6 worker",
+    "labeledAt": "2026-11-29",
+    "contactSheetArtifact": "samples/sample-04/labeled"
+  },
+  "events": [
+    {
+      "time": 0.5,
+      "kind": "otherKill"
+    },
+    {
+      "time": 9,
+      "kind": "otherKill"
+    },
+    {
+      "time": 21,
+      "kind": "otherKill"
+    },
+    {
+      "time": 59.5,
+      "kind": "otherKill"
+    },
+    {
+      "time": 67,
+      "kind": "otherKill"
+    },
+    {
+      "time": 136.5,
+      "kind": "otherKill"
+    },
+    {
+      "time": 146,
+      "kind": "otherKill"
+    },
+    {
+      "time": 150,
+      "kind": "otherKill"
+    },
+    {
+      "time": 153,
+      "kind": "otherKill"
+    },
+    {
+      "time": 153.5,
+      "kind": "ownKill"
+    },
+    {
+      "time": 157,
+      "kind": "ownKill"
+    },
+    {
+      "time": 161,
+      "kind": "ownKill"
+    },
+    {
+      "time": 162.5,
+      "kind": "ownKill",
+      "certainty": "uncertain"
+    },
+    {
+      "time": 166.5,
+      "kind": "ownKill",
+      "certainty": "uncertain"
+    },
+    {
+      "time": 166.5,
+      "kind": "ownKill",
+      "certainty": "uncertain"
+    },
+    {
+      "time": 169,
+      "kind": "ownKill",
+      "certainty": "uncertain"
+    }
+  ]
+}

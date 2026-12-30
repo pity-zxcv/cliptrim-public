@@ -13,6 +13,7 @@ hl-editlist = { workspace = true }
 hl-render = { workspace = true }
 png = "0.18.0"
 rustfft = "6.4.1"
+sha2.workspace = true
 serde = { workspace = true }
 serde_json = { workspace = true }
 uuid = { workspace = true }

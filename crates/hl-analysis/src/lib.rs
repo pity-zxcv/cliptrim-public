@@ -8,6 +8,7 @@ mod labels;
 mod model;
 mod review;
 mod scaler;
+mod templates;
 mod video;
 
 use std::path::{Path, PathBuf};
@@ -35,6 +36,7 @@ pub use labels::*;
 pub use model::*;
 pub use review::*;
 pub use scaler::RgbFrame;
+pub use templates::register_audio_template;
 pub use video::{
     BOTTOM_HUD_ROI, KILL_FEED_ROI, TimedRgbFrame, analyze_video_samples, extract_analysis_frames,
     extract_analysis_frames_with_cancel, extract_analysis_frames_with_cancel_and_progress,
@@ -212,6 +214,9 @@ pub fn analyze_media_with_cancel_and_progress(
             .map(|event| event.time)
             .collect::<Vec<_>>();
         let guided_kill_sounds = audio::detect_guided_kill_sounds(pcm_audio, &guided_visual_times);
+        if templates::own_templates().kill.is_empty() {
+            events.extend(tonal_kill_candidates(&audio.onsets, &guided_visual_times));
+        }
         // The onset-grid detector and the continuous visual-guided scan describe
         // the same acoustic event. Keep the latter when both are present because
         // it is not quantized to the broadband onset time.
@@ -239,7 +244,10 @@ pub fn analyze_media_with_cancel_and_progress(
             );
             details.insert("killTemplateCorrelation".into(), guided.correlation.into());
             details.insert("killTemplateIndex".into(), guided.template_index.into());
-            details.insert("templateDictionarySize".into(), 15usize.into());
+            details.insert(
+                "templateDictionarySize".into(),
+                templates::own_templates().kill.len().into(),
+            );
             let confidence = (0.50 + guided.correlation.clamp(0.0, 1.0) * 0.42).min(0.94);
             events.push(AnalysisEvent {
                 time: guided.time,
@@ -532,6 +540,57 @@ fn classify_audio_onset(onset: &AudioOnset) -> Vec<AudioOnsetClassification> {
     let _ = concentrated_change_score;
 
     result
+}
+
+// Require independent visual and spectral evidence in the absence of a bank.
+// Never infer a new visual kill from this lower-confidence acoustic hint.
+fn tonal_kill_candidates(onsets: &[AudioOnset], times: &[f64]) -> Vec<AnalysisEvent> {
+    let mut candidates = Vec::new();
+    for &visual in times {
+        let nearest = onsets
+            .iter()
+            .filter(|o| {
+                (o.time - visual).abs() <= 0.35
+                    && o.decay_150ms >= 0.72
+                    && o.spectral_peak_fraction >= 0.10
+                    && o.spectral_centroid_hz <= 4_500.0
+                    && o.peak_rms >= 0.07
+            })
+            .min_by(|a, b| (a.time - visual).abs().total_cmp(&(b.time - visual).abs()));
+        let Some(onset) = nearest else { continue };
+        if candidates
+            .iter()
+            .any(|e: &AnalysisEvent| (onset.time - e.time).abs() <= 0.12)
+        {
+            continue;
+        }
+        let mut details = serde_json::Map::new();
+        details.insert("classifier".into(), "visual-guided tonal tail".into());
+        details.insert("linkedVisualOwnKillTime".into(), visual.into());
+        details.insert("stage".into(), "killConfirm".into());
+        details.insert("templateDictionarySize".into(), 0.into());
+        candidates.push(AnalysisEvent {
+            time: onset.time,
+            kind: "killConfirmSoundCandidate".into(),
+            confidence: 0.5,
+            evidence_frame_path: None,
+            details,
+        });
+    }
+    candidates
+}
+
+#[test]
+fn tonal_fallback_requires_both_signals_and_deduplicates() {
+    let onset: AudioOnset = serde_json::from_value(serde_json::json!({
+        "time": 1.0, "strength": 0.8, "spectralCentroidHz": 2000.0,
+        "peakRms": 0.11, "spectralPeakFraction": 0.12, "decay150ms": 0.81
+    }))
+    .unwrap();
+    let onsets = [onset];
+    assert!(tonal_kill_candidates(&onsets, &[2.0]).is_empty());
+    assert!(tonal_kill_candidates(&[], &[1.0]).is_empty());
+    assert_eq!(tonal_kill_candidates(&onsets, &[1.0, 1.1]).len(), 1);
 }
 
 fn add_kill_confirmation_events(events: &mut Vec<AnalysisEvent>) {

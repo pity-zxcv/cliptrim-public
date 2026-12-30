@@ -6,7 +6,7 @@
 
 素材は `D:\obs` の読み取り専用リプレイ 4 本。いずれも 2560x1440 / 240fps / HEVC / 約 180 秒。
 
-- `Replay 2026-11-29 10-34-28.mp4`
+- `sample-16.mp4`
 - `sample-17.mp4`
 - `sample-14.mp4`
 - `sample-13.mp4`

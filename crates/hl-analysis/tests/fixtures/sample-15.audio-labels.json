@@ -1,0 +1,53 @@
+{
+  "schemaVersion": 1,
+  "mediaFile": "sample-15.mp4",
+  "mediaRoot": "./samples",
+  "labelMethod": "Killfeed-guided manual review assisted by waveform/spectrogram inspection, continuous reference-template scan peaks, and high-resolution broadband rise edges. Fatal hits beginning inside the final shot are marked maskedByFire. These labels are intended as holdout material because their kill templates are not in the embedded dictionary.",
+  "matchToleranceSeconds": 0.05,
+  "evaluationWindows": [
+    {
+      "start": 56.746,
+      "end": 58.15,
+      "reason": "own kill near 57.5"
+    }
+  ],
+  "events": [
+    {
+      "time": 57.178,
+      "kind": "fire",
+      "certainty": "medium",
+      "note": "sharp broadband shot transient selected in kill window"
+    },
+    {
+      "time": 57.273,
+      "kind": "fire",
+      "certainty": "medium",
+      "note": "sharp broadband shot transient selected in kill window"
+    },
+    {
+      "time": 57.373,
+      "kind": "fire",
+      "certainty": "medium",
+      "note": "sharp broadband shot transient selected in kill window"
+    },
+    {
+      "time": 57.44,
+      "kind": "fire",
+      "certainty": "medium",
+      "note": "sharp broadband shot transient selected in kill window"
+    },
+    {
+      "time": 57.44,
+      "kind": "hit",
+      "certainty": "medium",
+      "note": "fatal hit inferred at final broadband shot onset immediately before kill confirmation",
+      "audibility": "maskedByFire"
+    },
+    {
+      "time": 57.496,
+      "kind": "killConfirm",
+      "certainty": "medium",
+      "note": "continuous reference-template scan peak base1 corr 0.61; checked against broadband/tail spectrogram shape"
+    }
+  ]
+}

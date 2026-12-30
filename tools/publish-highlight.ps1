@@ -98,7 +98,7 @@ try {
     $rcCompiler = Resolve-WindowsResourceCompiler
     if ($rcCompiler -and -not $env:RC) { $env:RC = $rcCompiler }
     Write-Host 'cargo build --release -p hl-app -p hl-mcp...'
-    & cargo build --release --locked -p hl-app -p hl-mcp
+    & cargo build --release --locked -p hl-app -p hl-mcp -p hl-analysis --bins
     if ($LASTEXITCODE -ne 0) { throw "cargo build failed (exit code $LASTEXITCODE)." }
     $builtExe = Join-Path $releaseDir 'hl-app.exe'
     if (-not (Test-Path -LiteralPath $builtExe -PathType Leaf)) {
@@ -148,6 +148,9 @@ try {
     Write-Host 'writing license notices...'
     $licenseDirectory = Join-Path $installPath 'licenses'
     New-Item -ItemType Directory -Path $licenseDirectory -Force | Out-Null
+    Copy-Item -LiteralPath (Join-Path $releaseDir 'hl-audio-template.exe') -Destination $installPath
+    Copy-Item -LiteralPath (Join-Path $projectRoot 'LICENSE') -Destination $licenseDirectory
+    Copy-Item -LiteralPath (Join-Path $projectRoot 'vendor\gpui-pre\LICENSE-APACHE') -Destination $licenseDirectory
 
     # cargo tree gives the dependency closure actually used by hl-app (normal
     # dependencies only). The license token is empty for workspace crates and a

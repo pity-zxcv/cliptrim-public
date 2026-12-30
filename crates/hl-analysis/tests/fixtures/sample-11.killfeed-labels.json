@@ -1,0 +1,28 @@
+{
+  "schemaVersion": 1,
+  "mediaFile": "sample-11.mp4",
+  "mediaRoot": "./samples",
+  "labeling": {
+    "method": "2fps キルログ切り抜きの目視。同時出現・行入れ替わり箇所は単発切り抜きで確認し、行が視認できるようになった時刻を約0.25秒単位で記録した",
+    "labeledBy": "phase3d worker",
+    "labeledAt": "2026-11-28"
+  },
+  "events": [
+    { "time": 51.0, "kind": "ownDeath" },
+    { "time": 51.0, "kind": "otherKill" },
+    { "time": 52.5, "kind": "otherKill" },
+    { "time": 73.5, "kind": "ownKill" },
+    { "time": 74.5, "kind": "otherKill" },
+    { "time": 78.0, "kind": "otherKill" },
+    { "time": 81.0, "kind": "otherKill" },
+    { "time": 81.5, "kind": "ownDeath" },
+    { "time": 85.5, "kind": "otherKill" },
+    { "time": 141.5, "kind": "ownKill" },
+    { "time": 143.5, "kind": "ownDeath" },
+    { "time": 145.5, "kind": "otherKill" },
+    { "time": 160.0, "kind": "otherKill" },
+    { "time": 160.5, "kind": "ownKill" },
+    { "time": 162.0, "kind": "otherKill" },
+    { "time": 175.5, "kind": "ownDeath" }
+  ]
+}

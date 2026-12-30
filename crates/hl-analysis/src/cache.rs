@@ -61,7 +61,7 @@ fn file_signature(path: &Path) -> Result<(u64, u64, u32)> {
 /// 永続キャッシュには単純な FNV-1a を使う。実体の材料はパス・サイズ・更新時刻。
 pub fn cache_key(path: &Path, options: &AnalyzeOptions) -> Result<String> {
     let (size, secs, nanos) = file_signature(path)?;
-    let text = format!(
+    let mut text = format!(
         "{}|{}|{}.{:09}|fps={:.6}|width={}|max={:?}|type={:?}|kf={}|v{}",
         normalized_path(path),
         size,
@@ -74,6 +74,7 @@ pub fn cache_key(path: &Path, options: &AnalyzeOptions) -> Result<String> {
         options.killfeed_mode.as_str(),
         CACHE_VERSION
     );
+    text.push_str(&crate::templates::own_templates().cache_suffix);
     let mut hash = 0xcbf29ce484222325u64;
     for byte in text.as_bytes() {
         hash ^= u64::from(*byte);

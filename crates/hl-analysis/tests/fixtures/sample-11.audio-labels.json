@@ -1,0 +1,137 @@
+{
+  "schemaVersion": 1,
+  "mediaFile": "sample-11.mp4",
+  "mediaRoot": "./samples",
+  "labelMethod": "Killfeed-guided manual review assisted by waveform/spectrogram inspection, continuous reference-template scan peaks, and high-resolution broadband rise edges. Fatal hits beginning inside the final shot are marked maskedByFire. These labels are intended as holdout material because their kill templates are not in the embedded dictionary.",
+  "matchToleranceSeconds": 0.05,
+  "evaluationWindows": [
+    {
+      "start": 72.646,
+      "end": 74.15,
+      "reason": "own kill near 73.5"
+    },
+    {
+      "start": 140.706,
+      "end": 142.15,
+      "reason": "own kill near 141.5"
+    },
+    {
+      "start": 159.75,
+      "end": 161.248,
+      "reason": "own kill near 160.5"
+    }
+  ],
+  "events": [
+    {
+      "time": 73.181,
+      "kind": "fire",
+      "certainty": "medium",
+      "note": "sharp broadband shot transient selected in kill window"
+    },
+    {
+      "time": 73.265,
+      "kind": "fire",
+      "certainty": "medium",
+      "note": "sharp broadband shot transient selected in kill window"
+    },
+    {
+      "time": 73.341,
+      "kind": "fire",
+      "certainty": "medium",
+      "note": "sharp broadband shot transient selected in kill window"
+    },
+    {
+      "time": 73.396,
+      "kind": "fire",
+      "certainty": "medium",
+      "note": "sharp broadband shot transient selected in kill window"
+    },
+    {
+      "time": 73.396,
+      "kind": "hit",
+      "certainty": "medium",
+      "note": "fatal hit inferred at final broadband shot onset immediately before kill confirmation",
+      "audibility": "maskedByFire"
+    },
+    {
+      "time": 73.396,
+      "kind": "killConfirm",
+      "certainty": "medium",
+      "note": "continuous reference-template scan peak base1 corr 0.55; checked against broadband/tail spectrogram shape"
+    },
+    {
+      "time": 141.185,
+      "kind": "fire",
+      "certainty": "medium",
+      "note": "sharp broadband shot transient selected in kill window"
+    },
+    {
+      "time": 141.263,
+      "kind": "fire",
+      "certainty": "medium",
+      "note": "sharp broadband shot transient selected in kill window"
+    },
+    {
+      "time": 141.341,
+      "kind": "fire",
+      "certainty": "medium",
+      "note": "sharp broadband shot transient selected in kill window"
+    },
+    {
+      "time": 141.417,
+      "kind": "fire",
+      "certainty": "medium",
+      "note": "sharp broadband shot transient selected in kill window"
+    },
+    {
+      "time": 141.417,
+      "kind": "hit",
+      "certainty": "medium",
+      "note": "fatal hit inferred at final broadband shot onset immediately before kill confirmation",
+      "audibility": "maskedByFire"
+    },
+    {
+      "time": 141.456,
+      "kind": "killConfirm",
+      "certainty": "medium",
+      "note": "continuous reference-template scan peak base1 corr 0.28; checked against broadband/tail spectrogram shape"
+    },
+    {
+      "time": 160.187,
+      "kind": "fire",
+      "certainty": "medium",
+      "note": "sharp broadband shot transient selected in kill window"
+    },
+    {
+      "time": 160.242,
+      "kind": "fire",
+      "certainty": "medium",
+      "note": "sharp broadband shot transient selected in kill window"
+    },
+    {
+      "time": 160.309,
+      "kind": "fire",
+      "certainty": "medium",
+      "note": "sharp broadband shot transient selected in kill window"
+    },
+    {
+      "time": 160.598,
+      "kind": "killConfirm",
+      "certainty": "medium",
+      "note": "continuous reference-template scan peak base2 corr 0.17; checked against broadband/tail spectrogram shape"
+    },
+    {
+      "time": 160.623,
+      "kind": "fire",
+      "certainty": "medium",
+      "note": "sharp broadband shot transient selected in kill window"
+    },
+    {
+      "time": 160.623,
+      "kind": "hit",
+      "certainty": "medium",
+      "note": "fatal hit inferred at final broadband shot onset immediately before kill confirmation",
+      "audibility": "maskedByFire"
+    }
+  ]
+}

@@ -1,0 +1,157 @@
+{
+  "schemaVersion": 1,
+  "mediaFile": "sample-12.mp4",
+  "mediaRoot": "./samples",
+  "labelMethod": "Manual inspection of mono waveform, 0-12 kHz spectrogram, onset envelopes, and reference/self-template correlation peaks. Times are acoustic onsets, not killfeed row visibility times. Fatal hits that begin inside the final shot are marked maskedByFire.",
+  "matchToleranceSeconds": 0.05,
+  "evaluationWindows": [
+    {
+      "start": 141.3,
+      "end": 142.95,
+      "reason": "own kill near 142.0"
+    },
+    {
+      "start": 148.9,
+      "end": 150.35,
+      "reason": "close own kills near 149.5/150.0"
+    },
+    {
+      "start": 157.2,
+      "end": 158.35,
+      "reason": "isolated fatal shot near 158.0"
+    },
+    {
+      "start": 159.2,
+      "end": 160.45,
+      "reason": "own kill near 160.0"
+    }
+  ],
+  "events": [
+    {
+      "time": 141.76,
+      "kind": "fire",
+      "certainty": "high",
+      "note": "shot transient"
+    },
+    {
+      "time": 141.91,
+      "kind": "fire",
+      "certainty": "high",
+      "note": "shot transient"
+    },
+    {
+      "time": 142.01,
+      "kind": "fire",
+      "certainty": "high",
+      "note": "final shot transient"
+    },
+    {
+      "time": 142.029,
+      "kind": "hit",
+      "certainty": "high",
+      "note": "distinct sustained high-frequency headshot ding lines",
+      "hitType": "headshot"
+    },
+    {
+      "time": 142.01,
+      "kind": "hit",
+      "certainty": "high",
+      "note": "fatal hit masked by final gunshot",
+      "audibility": "maskedByFire"
+    },
+    {
+      "time": 142.386,
+      "kind": "killConfirm",
+      "certainty": "high",
+      "note": "template-correlated kill onset"
+    },
+    {
+      "time": 149.16,
+      "kind": "fire",
+      "certainty": "high",
+      "note": "shot transient"
+    },
+    {
+      "time": 149.26,
+      "kind": "fire",
+      "certainty": "high",
+      "note": "shot transient"
+    },
+    {
+      "time": 149.39,
+      "kind": "fire",
+      "certainty": "high",
+      "note": "shot transient"
+    },
+    {
+      "time": 149.341,
+      "kind": "hit",
+      "certainty": "high",
+      "note": "distinct sustained high-frequency headshot ding lines",
+      "hitType": "headshot"
+    },
+    {
+      "time": 149.48,
+      "kind": "fire",
+      "certainty": "high",
+      "note": "final shot transient"
+    },
+    {
+      "time": 149.48,
+      "kind": "hit",
+      "certainty": "high",
+      "note": "fatal hit masked by final gunshot",
+      "audibility": "maskedByFire"
+    },
+    {
+      "time": 149.567,
+      "kind": "killConfirm",
+      "certainty": "high",
+      "note": "shared acoustic kill onset for close double kill"
+    },
+    {
+      "time": 157.658,
+      "kind": "fire",
+      "certainty": "high",
+      "note": "isolated fatal shot transient after silence"
+    },
+    {
+      "time": 157.658,
+      "kind": "hit",
+      "certainty": "high",
+      "note": "fatal hit masked by final gunshot",
+      "audibility": "maskedByFire"
+    },
+    {
+      "time": 157.658,
+      "kind": "killConfirm",
+      "certainty": "high",
+      "note": "kill confirmation starts inside isolated final-shot transient"
+    },
+    {
+      "time": 159.55,
+      "kind": "fire",
+      "certainty": "high",
+      "note": "shot transient"
+    },
+    {
+      "time": 159.65,
+      "kind": "fire",
+      "certainty": "high",
+      "note": "final shot transient"
+    },
+    {
+      "time": 159.65,
+      "kind": "hit",
+      "certainty": "high",
+      "note": "fatal hit masked by final gunshot",
+      "audibility": "maskedByFire"
+    },
+    {
+      "time": 159.682,
+      "kind": "killConfirm",
+      "certainty": "high",
+      "note": "template-correlated kill onset"
+    }
+  ]
+}

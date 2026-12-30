@@ -18,7 +18,7 @@
 
 dogfood と同じ解析済み 4 ソースと 120bpm 音楽 bed で MCP 計測した。初回 draft は 16 クリップ、dogfood の 6 場面に合わせるreviewでは 10 クラスタ除外で 6 クリップになった。生成 0.162s・修正版生成 0.062s、利用者相当操作は 14 回（生成1・除外10・preview1・採用1・書き出し1）で、dogfood 手動 97 click・約38分に対し操作数は大きく減った。最終 25.167s/1510frame 書き出しは 13.919s（1.81x realtime, AMF）だった。計測 artifact は `%LOCALAPPDATA%\ClipTrim-dev-artifacts\hl-v4-autodraft\` にある。
 
-制限: `sample-15.mp4` は D:\obs に残っていないため、draft タイミングと解析は本来の 4 本のものを使い、レンダリング時だけ同形式 240fps の `Replay 2026-11-29 10-34-28.mp4` をそのソースの身代わりにした。proxy 全体レンダーは `decoder made no progress while waiting for frame 39847` で失敗したが、同じ draft の最終レンダーは成功し、2s/12s/24s のフレームを確認した。修正版 density は 25.156s に Impact 5 個（1.99/10s）で、最低 style budget 1.6/10s を hero だけでは満たせないケースでは間引きが不十分だったため、追加修正で複数 hero accent の最終手段間引きを regression test に入れた。
+制限: `sample-15.mp4` は D:\obs に残っていないため、draft タイミングと解析は本来の 4 本のものを使い、レンダリング時だけ同形式 240fps の `sample-16.mp4` をそのソースの身代わりにした。proxy 全体レンダーは `decoder made no progress while waiting for frame 39847` で失敗したが、同じ draft の最終レンダーは成功し、2s/12s/24s のフレームを確認した。修正版 density は 25.156s に Impact 5 個（1.99/10s）で、最低 style budget 1.6/10s を hero だけでは満たせないケースでは間引きが不十分だったため、追加修正で複数 hero accent の最終手段間引きを regression test に入れた。
 
 
 ## Highlight v1: 演出の型×拍合わせ・解析 4fps 統一・MCP validation/外部更新（2026-11-29）

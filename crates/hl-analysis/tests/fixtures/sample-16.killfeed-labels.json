@@ -1,0 +1,28 @@
+{
+  "schemaVersion": 1,
+  "mediaFile": "sample-16.mp4",
+  "mediaRoot": "./samples",
+  "labeling": {
+    "method": "2fps キルフィード ROI コンタクトシート（0.5秒/タイル）の目視。行が視認できるようになった時刻を0.5秒単位で記録し、自陣営の黄色強調が攻撃側なら ownKill、被害側なら ownDeath、それ以外は otherKill とした。ラウンド開始UI・スコアボード・中央の装備表示はキルフィード行に数えない",
+    "labeledBy": "hl-v6 worker",
+    "labeledAt": "2026-11-29",
+    "contactSheetArtifact": "samples/sample-16/labeled"
+  },
+  "events": [
+    { "time": 0.0, "kind": "otherKill" },
+    { "time": 3.0, "kind": "ownDeath" },
+    { "time": 36.5, "kind": "otherKill" },
+    { "time": 49.0, "kind": "otherKill" },
+    { "time": 49.0, "kind": "otherKill" },
+    { "time": 51.5, "kind": "otherKill" },
+    { "time": 127.0, "kind": "otherKill" },
+    { "time": 135.0, "kind": "otherKill" },
+    { "time": 143.5, "kind": "otherKill" },
+    { "time": 148.5, "kind": "ownKill" },
+    { "time": 151.0, "kind": "ownDeath" },
+    { "time": 152.5, "kind": "otherKill" },
+    { "time": 158.0, "kind": "otherKill" },
+    { "time": 162.0, "kind": "otherKill" },
+    { "time": 168.0, "kind": "otherKill" }
+  ]
+}

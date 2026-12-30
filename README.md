@@ -4,12 +4,12 @@ OBS のインスタントリプレイなどの録画 MP4 から必要な場面�
 
 使い込むほど端末内で利用者の切り取り方の癖を学習し、録画を開いた時点でトリム範囲を自動提案します。
 
-![ClipTrim Dark Mode](crates/cliptrim-app/screenshots/u3-review-tail-dark.png)
+![合成データを表示したダークモードの確認画面](crates/cliptrim-app/screenshots/review-dark.png)
 
 <details>
 <summary>ライトモードのスクリーンショット</summary>
 
-![ClipTrim Light Mode](crates/cliptrim-app/screenshots/u3-review-light.png)
+![合成データを表示したライトモードの確認画面](crates/cliptrim-app/screenshots/review-light.png)
 
 </details>
 
@@ -38,7 +38,8 @@ OBS のインスタントリプレイなどの録画 MP4 から必要な場面�
 
 - **OS**: Windows 10 / 11 (x64)
 - **ツールチェーン**: Rust（`rust-toolchain.toml` に記載のバージョンを `rustup` が自動選択します）
-- **任意（CLI 書き出し・mpv 再生・結合テスト用）**: FFmpeg / ffprobe 8.1.1+、mpv 0.42+
+- **ビルド**には Visual Studio Build Tools の「C++ によるデスクトップ開発」、x64 MSVC、Windows SDK が必要です。
+- **通常の再生とカット保存**には FFmpeg や mpv の追加インストールは不要です。全テストには FFmpeg / ffprobe、mpv、一部の試験には対応 GPU や実素材が必要です。
 
 ---
 
@@ -47,6 +48,16 @@ OBS のインスタントリプレイなどの録画 MP4 から必要な場面�
 ```powershell
 git clone https://github.com/pity-zxcv/cliptrim.git
 cd cliptrim
+
+# アプリだけを試す場合
+cargo run --locked -p cliptrim-app -- --fake
+```
+
+実際の録画を開く場合は `--fake` を外します。開発用の全体検証には次の準備も必要です。
+
+```powershell
+# テスト用の FFmpeg / ffprobe と mpv を取得（ハッシュ照合あり）
+powershell -File tools\fetch-media-tools.ps1
 
 # 構造検査ツール（初回のみ）
 cargo install deslop-please --version 0.3.0 --locked
@@ -68,10 +79,7 @@ powershell -File tools\rust-check.ps1
 ### 配布用パッケージ（自己完結 zip）の作成
 
 ```powershell
-# 必要に応じて固定版の FFmpeg / mpv を取得（SHA-256 検証済み）
-.\tools\fetch-media-tools.ps1
-
-# リリースビルドと zip 出力（mpv を同梱する場合は -IncludeMpv を追加）
+# リリースビルドと zip 出力（既定では mpv を含みません）
 .\tools\publish-rust.ps1 -ZipPath out\dist-rust\ClipTrim-rust-win-x64.zip
 ```
 
@@ -85,6 +93,20 @@ powershell -File tools\rust-check.ps1
 4. 不要な元動画は確認画面の「ごみ箱」から移動（`Ctrl+Z` で復元可）するか、強検証後の片付け画面から削除できます。
 
 ---
+
+## ハイライト解析の参照音（任意）
+
+通常のトリムと自動学習には参照音は不要です。ハイライト解析では、参照音がなくても画面のイベントと音の特徴から候補を探します。波形照合を併用するには、利用権のある手元の録画から効果音が始まる時刻を秒で指定します。
+
+```powershell
+# 例。スロット 0 は命中音、1〜15 はキル確認音
+.\hl-audio-template.exe ".\sample.mp4" 12.340 0
+.\hl-audio-template.exe ".\sample.mp4" 24.510 1
+```
+
+登録ツールは指定区間の音声を 48 kHz モノラルで `%LOCALAPPDATA%\ClipTrim\audio-templates\` に保存します。命中音は 180 ms、キル確認音は 250 ms です。既存ファイルは上書きしません。変更後はアプリを再起動してください。参照音の有無や内容によって検出結果が変わります。
+
+参照音の保存先は絶対パスの環境変数 `CLIPTRIM_AUDIO_TEMPLATES` で変更できます。参照音や実録画をリポジトリに追加したり配布物に含めたりしないでください。
 
 ## ヘッドレス CLI（`cliptrim`）
 
@@ -144,5 +166,6 @@ docs/                     設計書・仕様書・監査記録
 
 ## ライセンス
 
-- 本リポジトリのコードは **MIT License** の下で公開しています。詳細は [LICENSE](LICENSE) を参照してください。
+- ClipTrim の独自コードには [MIT License](LICENSE) が適用されます。外部ライブラリや利用者が用意した映像・音声の権利はそれぞれの権利者に帰属します。
+- 本プロジェクトは Riot Games による承認、提供、後援を受けていません。VALORANT は Riot Games, Inc. の商標です。
 - `vendor/gpui-pre` および `vendor/gpui-pre-windows` は元のライセンス（**Apache-2.0**）に従います。
