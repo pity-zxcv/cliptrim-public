@@ -891,6 +891,13 @@ impl<'a> PacketAccumulator<'a> {
             ));
         };
 
+        if document
+            .streams
+            .iter()
+            .any(|s| s.is_video() && s.codec_name.eq_ignore_ascii_case("h264"))
+        {
+            return Err(MediaError::input("H.264 の IDR を確認できません。"));
+        }
         // 安全境界の候補: 映像の K フラグ付きパケット。PTS 昇順・重複なしで持つ。
         let mut boundaries = Vec::new();
         let mut seen = HashSet::new();

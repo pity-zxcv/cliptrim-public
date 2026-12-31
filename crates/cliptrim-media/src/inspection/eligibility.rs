@@ -1,7 +1,7 @@
 //! 入力適格性の判定（C# `ClipTrim.Media.Probe.EligibilityValidator`）。
 //! technical-spec §5、design §4。
 //!
-//! 初版の受け入れ対象は「MP4 / HEVC Main 8bit 4:2:0 / IDR ベース / AAC-LC」だけ。
+//! MP4 / HEVC・AVC 8bit 4:2:0 / AAC-LC を対象とする。
 //! それ以外（CRA・open GOP・VFR・10bit・HDR・MKV など）は「未検証」として
 //! Blocking を返す。文言は C# と同じ日本語（差分試験でキー単位の一致を見る）。
 
@@ -84,14 +84,18 @@ pub fn validate_index(index: &PacketIndex, first_video_frame_is_key: bool) -> El
         ));
     }
 
-    if video.count() >= 3 {
+    if video.count() >= 2 {
         let packets = video.packets();
-        let nominal = packets[1].pts - packets[0].pts;
         let mut irregular = 0;
         let mut first_irregular = -1i64;
         for i in 1..packets.len() {
-            let delta = packets[i].pts - packets[i - 1].pts;
-            if delta == nominal {
+            let prev = &packets[i - 1];
+            let delta = packets[i].pts.checked_sub(prev.pts);
+            if prev.duration > 0
+                && packets[i].duration > 0
+                && delta == Some(prev.duration)
+                && packets[i].dts.checked_sub(prev.dts) == delta
+            {
                 continue;
             }
             irregular += 1;
@@ -105,8 +109,7 @@ pub fn validate_index(index: &PacketIndex, first_video_frame_is_key: bool) -> El
                 codes::INDEX_FRAME_DURATION_IRREGULAR,
                 EligibilitySeverity::Blocking,
                 format!(
-                    "映像のフレーム間隔が一定ではありません（基準 {nominal} tick、不一致 {irregular} 件、最初の例は通し番号 {first_irregular}）。\
-                     可変フレームレートは未検証のため保存できません。"
+                    "映像の時刻とフレーム長が一致しません（不一致 {irregular} 件、最初の例は通し番号 {first_irregular}）。"
                 ),
             ));
         }
@@ -226,25 +229,28 @@ fn validate_video_streams<'a>(
         ));
     }
 
-    if !video.codec_name.eq_ignore_ascii_case("hevc") {
+    let avc = video.codec_name.eq_ignore_ascii_case("h264");
+    if !avc && !video.codec_name.eq_ignore_ascii_case("hevc") {
         issues.push(EligibilityIssue::new(
             codes::VIDEO_CODEC_UNSUPPORTED,
             EligibilitySeverity::Blocking,
             format!(
-                "映像コーデック '{}' は未検証です。初版は HEVC（H.265）だけを扱います。",
+                "映像コーデック '{}' は未検証です。HEVC（H.265）か H.264 を使用してください。",
                 video.codec_name
             ),
         ));
     }
 
-    if !video.profile.eq_ignore_ascii_case("Main") {
+    if !(video.profile.eq_ignore_ascii_case("Main")
+        || avc
+            && ["Baseline", "Constrained Baseline", "High"]
+                .iter()
+                .any(|p| video.profile.eq_ignore_ascii_case(p)))
+    {
         issues.push(EligibilityIssue::new(
             codes::VIDEO_PROFILE_UNSUPPORTED,
             EligibilitySeverity::Blocking,
-            format!(
-                "HEVC プロファイル '{}' は未検証です。初版は Main（8bit）だけを扱います。",
-                video.profile
-            ),
+            format!("映像プロファイル '{}' は未検証です。", video.profile),
         ));
     }
 
@@ -262,7 +268,12 @@ fn validate_video_streams<'a>(
         ));
     }
 
-    if !ACCEPTED_CODEC_TAGS
+    let tags = if avc {
+        &["avc1"][..]
+    } else {
+        ACCEPTED_CODEC_TAGS
+    };
+    if !tags
         .iter()
         .any(|accepted| video.codec_tag_string.eq_ignore_ascii_case(accepted))
     {
@@ -270,7 +281,7 @@ fn validate_video_streams<'a>(
             codes::VIDEO_CODEC_TAG_UNSUPPORTED,
             EligibilitySeverity::Blocking,
             format!(
-                "codec tag '{}' は未検証です。初版は hev1 / hvc1 だけを扱います。",
+                "codec tag '{}' はこのコーデックでは未検証です。",
                 video.codec_tag_string
             ),
         ));
@@ -311,7 +322,7 @@ fn validate_video_streams<'a>(
                 codes::VIDEO_VARIABLE_FRAME_RATE,
                 EligibilitySeverity::Blocking,
                 format!(
-                    "r_frame_rate={} と avg_frame_rate={} が一致しません。可変フレームレートは未検証です。",
+                    "r_frame_rate={} と avg_frame_rate={} が一致しません。この解析方法ではフレーム間隔の変化を確認できません。",
                     video.r_frame_rate, video.average_frame_rate
                 ),
             ));

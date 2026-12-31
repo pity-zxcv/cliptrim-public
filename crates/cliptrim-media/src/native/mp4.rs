@@ -258,9 +258,15 @@ pub fn expand_samples(
     let shift = elst_shift(trak, movie_timescale, last_dts)?;
     if shift != 0 {
         for sample in &mut samples {
-            sample.dts -= shift;
-            sample.pts -= shift;
-            sample.discard = sample.dts + sample.duration <= 0;
+            sample.dts = sample
+                .dts
+                .checked_sub(shift)
+                .ok_or_else(|| fail_closed("DTS overflow"))?;
+            sample.pts = sample
+                .pts
+                .checked_sub(shift)
+                .ok_or_else(|| fail_closed("PTS overflow"))?;
+            sample.discard = sample.dts.saturating_add(sample.duration) <= 0;
         }
     }
 
@@ -297,7 +303,7 @@ fn chunk_offsets(stbl: &StblBox) -> Vec<u64> {
 /// 受理できるのは「1 件・media_rate=1.0・media_time>=0・編集範囲が全パケットの
 /// 開始位置をカバーする」形だけ（OBS 録画の media_time=0 や、AAC priming スキップの
 /// media_time=1024 を含む。最終パケットの末尾が編集範囲を跨ぐのは ffprobe と同じく許容）。
-/// 空編集（media_time<0）・複数件・レート変換・カバーしない編集は fail-closed。
+/// ReLive の音声先頭の空編集は、続く編集が全サンプルを保持するときだけ遅延として扱う。
 pub fn elst_shift(trak: &TrakBox, movie_timescale: u64, last_sample_dts: i64) -> MediaResult<i64> {
     let Some(elst) = trak
         .edts_box
@@ -309,12 +315,28 @@ pub fn elst_shift(trak: &TrakBox, movie_timescale: u64, last_sample_dts: i64) ->
     if elst.entries.is_empty() {
         return Ok(0);
     }
-    if elst.entries.len() != 1 {
-        return Err(fail_closed(
-            "edit list（elst）が複数の編集を含む入力は未検証です",
-        ));
-    }
-    let entry = &elst.entries[0];
+    let (entry, delay) = match elst.entries.as_slice() {
+        [entry] => (entry, 0),
+        [gap, entry]
+            if handler_type(trak) == *b"soun"
+                && gap.media_time == -1
+                && gap.media_rate.integer == 1
+                && gap.media_rate.fraction == 0
+                && entry.media_time == 0
+                && entry.edit_duration > 0
+                && movie_timescale > 0 =>
+        {
+            let scale = u128::from(movie_timescale);
+            let ticks =
+                u128::from(gap.edit_duration) * u128::from(trak.mdia_box.mdhd_box.timescale.get());
+            (
+                entry,
+                i64::try_from((ticks + scale / 2) / scale)
+                    .map_err(|_| fail_closed("audio delay overflow"))?,
+            )
+        }
+        _ => return Err(fail_closed("未対応の複数編集です")),
+    };
     if entry.media_time < 0 {
         return Err(fail_closed(
             "edit list（elst）の空編集を含む入力は未検証です",
@@ -343,7 +365,10 @@ pub fn elst_shift(trak: &TrakBox, movie_timescale: u64, last_sample_dts: i64) ->
             }
         }
     }
-    Ok(entry.media_time)
+    if last_sample_dts.checked_add(delay).is_none() {
+        return Err(fail_closed("音声の開始遅延が時刻の上限を超えます"));
+    }
+    Ok(entry.media_time - delay)
 }
 
 /// stsd の最初のサンプル記述を返す。空なら None。
@@ -363,11 +388,12 @@ pub fn read_colr(trak: &TrakBox) -> Option<ColrInfo> {
     let unknowns: &[shiguredo_mp4::boxes::UnknownBox] = match entry {
         SampleEntry::Hev1(b) => &b.unknown_boxes,
         SampleEntry::Hvc1(b) => &b.unknown_boxes,
+        SampleEntry::Avc1(b) => &b.unknown_boxes,
         SampleEntry::Mp4a(_) => return None,
         _ => return None,
     };
     for unknown in unknowns {
-        if unknown.box_type == BoxType::Normal(*b"colr") && unknown.payload.len() >= 8 {
+        if unknown.box_type == BoxType::Normal(*b"colr") && unknown.payload.len() >= 10 {
             let p = &unknown.payload;
             let colour_type = u32::from_be_bytes([p[0], p[1], p[2], p[3]]);
             if colour_type != u32::from_be_bytes(*b"nclx") {

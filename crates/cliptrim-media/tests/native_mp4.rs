@@ -204,6 +204,69 @@ fn native_probeはffprobeと同じ構造の結果を返す() {
 }
 
 #[test]
+fn avcの可変間隔と先頭の音声遅延を保持する() {
+    if common::skip_ci("ffmpeg/ffprobe") {
+        return;
+    }
+    let Ok(ffmpeg) = MediaToolLocator::create_default().resolve(
+        cliptrim_media::tools::MediaToolKind::Ffmpeg,
+        cliptrim_media::CancelToken::none(),
+    ) else {
+        return;
+    };
+    let dir = common::TempDir::new("avc");
+    let path = dir.combine("variable.mp4");
+    let run = std::process::Command::new(ffmpeg.executable_path)
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=320x240:rate=30:duration=3",
+            "-itsoffset",
+            "0.030",
+            "-f",
+            "lavfi",
+            "-i",
+            "anullsrc=r=48000:cl=stereo:d=3",
+            "-vf",
+            r"select=not(eq(n\,10))",
+            "-fps_mode",
+            "vfr",
+            "-c:v",
+            "libx264",
+            "-bf",
+            "0",
+            "-g",
+            "30",
+            "-c:a",
+            "aac",
+        ])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let actual = NativePacketIndexer::new()
+        .build_detailed(&path.to_string_lossy(), None)
+        .unwrap();
+    assert!(
+        actual.eligibility().is_supported,
+        "{:?}",
+        actual.eligibility().issues
+    );
+    let video = actual.index.tracks()[0].packets();
+    assert_eq!(video.len(), 89);
+    assert_eq!(video[9].duration, 2 * video[0].duration);
+    assert!(actual.index.tracks()[1].packets()[0].pts > 0);
+    assert_eq!(actual.index.safe_boundary_pts().len(), 3);
+}
+
+#[test]
 fn native_indexerはffprobeと同じ索引を作る() {
     if common::skip_ci("ffmpeg/ffprobe") {
         return;
@@ -327,4 +390,32 @@ fn elstは受理できる形だけシフトとして返す() {
     // 映像は no-op（0）、音声は priming 分の +1024（pts/dts を -1024 シフトする）。
     assert_eq!(shifts[0], (*b"vide", 0));
     assert_eq!(shifts[1], (*b"soun", 1024));
+
+    // 先頭の空編集と通常編集の組み合わせで音声だけを遅延させる。
+    let mut audio = header.moov.trak_boxes.into_iter().nth(1).unwrap();
+    let edits = &mut audio
+        .edts_box
+        .as_mut()
+        .unwrap()
+        .elst_box
+        .as_mut()
+        .unwrap()
+        .entries;
+    edits[0].media_time = 0;
+    let mut gap = edits[0].clone();
+    gap.media_time = -1;
+    gap.edit_duration = 6;
+    edits.insert(0, gap);
+    assert_eq!(elst_shift(&audio, 1000, 0).unwrap(), -288);
+    assert!(elst_shift(&audio, 1000, 1_000_000_000).is_err());
+    audio
+        .edts_box
+        .as_mut()
+        .unwrap()
+        .elst_box
+        .as_mut()
+        .unwrap()
+        .entries[1]
+        .media_time = 5;
+    assert!(elst_shift(&audio, 1000, 0).is_err());
 }

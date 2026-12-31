@@ -189,7 +189,11 @@ impl NativePacketIndexer {
             .and_then(first_sample_entry)
             .map(|entry| matches!(entry, SampleEntry::Hev1(_) | SampleEntry::Hvc1(_)))
             .unwrap_or(false);
-        if is_hevc {
+        let avc = matches!(
+            video_trak.and_then(first_sample_entry),
+            Some(SampleEntry::Avc1(_))
+        );
+        if is_hevc || avc {
             let stbl = &video_trak.expect("checked").mdia_box.minf_box.stbl_box;
             if stbl.stss_box.is_none() {
                 return Err(fail_closed(
@@ -205,8 +209,8 @@ impl NativePacketIndexer {
         // 境界にしない（C# 版より厳しい fail-closed）。
         let mut boundaries = Vec::new();
         let mut seen = HashSet::new();
-        if is_hevc {
-            let length_size = hevc_length_size(video_trak.expect("checked"))?;
+        if is_hevc || avc {
+            let length_size = nal_length_size(video_trak.expect("checked"))?;
             for packet in video_track.packets() {
                 if !packet.is_key() {
                     continue;
@@ -219,7 +223,8 @@ impl NativePacketIndexer {
                         "キーフレームの読み取りに失敗しました（書き込み中か切り詰め）: {error}"
                     ))
                 })?;
-                let is_irap = is_hevc_irap(&data, length_size).map_err(|message| {
+                let inspect = if avc { is_avc_idr } else { is_hevc_irap };
+                let is_irap = inspect(&data, length_size).map_err(|message| {
                     fail_closed(format!("キーフレームの NAL 解析に失敗しました: {message}"))
                 })?;
                 if is_irap {
@@ -242,7 +247,8 @@ impl NativePacketIndexer {
         }
         boundaries.sort();
 
-        let first_video_packet_is_key = video_track.packets()[0].is_key();
+        let first_video_packet_is_key = video_track.packets()[0].is_key()
+            && (!avc || boundaries.first() == Some(&video_track.packets()[0].pts));
         let mut head_fallback = false;
         if !first_video_packet_is_key {
             diagnostics.push(format!(
@@ -300,9 +306,43 @@ impl NativePacketIndexer {
     }
 }
 
-/// hev1/hvc1 の hvcC から length-prefixed NAL の長さサイズを取る。
-fn hevc_length_size(trak: &TrakBox) -> MediaResult<LengthSize> {
+#[test]
+fn avc_requires_idr_slices() {
+    let length = LengthSize::from_length_size_minus_one(3).unwrap();
+    let idr = [0, 0, 0, 2, 0x65, 0x88];
+    let inter = [0, 0, 0, 2, 0x41, 0x88];
+    assert!(is_avc_idr(&idr, length).unwrap());
+    assert!(!is_avc_idr(&inter, length).unwrap());
+    assert!(!is_avc_idr(&[idr, inter].concat(), length).unwrap());
+    assert!(is_avc_idr(&idr[..5], length).is_err());
+}
+
+fn is_avc_idr(data: &[u8], length_size: LengthSize) -> Result<bool, String> {
+    use shiguredo_mp4::bitstream::h264::{H264NalUnitType, parse_length_prefixed_nal_units};
+    let mut idr = false;
+    for nal in parse_length_prefixed_nal_units(data, length_size).map_err(|e| e.to_string())? {
+        match nal.nal_unit_type {
+            H264NalUnitType::IdrSlice if nal.data.len() > 1 && nal.data[0] & 0x60 != 0 => {
+                idr = true
+            }
+            H264NalUnitType::IdrSlice
+            | H264NalUnitType::NonIdrSlice
+            | H264NalUnitType::Other(2..=4 | 19..=21) => return Ok(false),
+            _ => {}
+        }
+    }
+    Ok(idr)
+}
+
+/// avcC または hvcC から NAL 長フィールドの幅を取る。
+fn nal_length_size(trak: &TrakBox) -> MediaResult<LengthSize> {
     let hvcc = match first_sample_entry(trak) {
+        Some(SampleEntry::Avc1(entry)) => {
+            return LengthSize::from_length_size_minus_one(
+                entry.avcc_box.length_size_minus_one.get(),
+            )
+            .map_err(|_| fail_closed("avcC の lengthSizeMinusOne が不正です"));
+        }
         Some(SampleEntry::Hev1(entry)) => &entry.hvcc_box,
         Some(SampleEntry::Hvc1(entry)) => &entry.hvcc_box,
         _ => return Err(fail_closed("hvcC がありません")),

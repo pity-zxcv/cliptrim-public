@@ -18,7 +18,11 @@ use crate::export::sample_table::{self, Mp4SampleTrack};
 /// 出力ファイルのパケット列を読む。`ignore_edit_list` が true なら物理格納、
 /// false なら提示内容（ffprobe 既定相当）。
 pub fn try_read_packets(path: &str, ignore_edit_list: bool) -> Option<Vec<ExportPacket>> {
-    let table = sample_table::try_read(path)?;
+    let table = if ignore_edit_list {
+        sample_table::try_read(path)
+    } else {
+        sample_table::try_read_with_delay(path)
+    }?;
     let mut packets = Vec::new();
     for (stream_index, track) in table.tracks.iter().enumerate() {
         // 提示側の編集情報。物理側や編集情報が無いトラックはそのまま。

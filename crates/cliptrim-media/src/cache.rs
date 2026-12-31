@@ -57,7 +57,7 @@ pub const PROBE_MAGIC: &str = "ClipTrimProbeCache";
 pub const INDEX_MAGIC: &str = "ClipTrimIndexCache";
 /// 保存形式の版。形式を変えたら上げる（古いファイルは読まれず作り直される）。
 pub const PROBE_SCHEMA: i64 = 1;
-pub const INDEX_SCHEMA: i64 = 1;
+pub const INDEX_SCHEMA: i64 = 2;
 /// 1 エントリの上限。これを超える入力はキャッシュしない。
 pub const MAXIMUM_ENTRY_BYTES: u64 = 64 * 1024 * 1024;
 

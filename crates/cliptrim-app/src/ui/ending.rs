@@ -124,7 +124,7 @@ impl AppView {
             v_flex()
                 .items_center()
                 .gap(px(24.))
-                .child(Self::large_title("OBSの録画フォルダを選んでください"))
+                .child(Self::large_title("録画フォルダを選んでください"))
                 .child(self.capsule(
                     "empty-pick",
                     "フォルダを選択",

@@ -1,4 +1,4 @@
-//! MP4 の stsd を読み、映像の hvcC・音声の esds（AudioSpecificConfig）の
+//! MP4 の stsd を読み、映像の hvcC / avcC・音声の esds（AudioSpecificConfig）の
 //! 実バイト列を取り出す（C# `Mp4CodecConfigReader.cs` の移植）。
 //!
 //! ffprobe は extradata のバイト列を返さないため、codec config の維持を
@@ -21,7 +21,7 @@ use crate::native::mp4::{fourcc, handler_type, read_header};
 pub struct Mp4CodecConfig {
     /// サンプルエントリーの形式（"hev1" / "mp4a" など）。
     pub format: String,
-    /// 比較対象の実バイト。映像は hvcC の payload、音声は esds 内の
+    /// 比較対象の実バイト。映像は hvcC / avcC の payload、音声は esds 内の
     /// AudioSpecificConfig（DecoderSpecificInfo の実バイト）。
     pub config_bytes: Vec<u8>,
     /// `config_bytes` の長さ。
@@ -43,7 +43,7 @@ pub struct Mp4CodecConfigSnapshot {
     pub audios: Vec<Mp4CodecConfig>,
 }
 
-const VIDEO_FORMATS: &[&str] = &["hvc1", "hev1", "hvc2", "hev2"];
+const VIDEO_FORMATS: &[&str] = &["hvc1", "hev1", "hvc2", "hev2", "avc1"];
 
 /// SampleEntry の固定部（reserved 6 バイト + data_reference_index 2 バイト）。
 const SAMPLE_ENTRY_FIXED_BYTES: usize = 8;
@@ -140,7 +140,7 @@ fn entry_config(entry: &SampleEntry) -> (String, Option<Vec<u8>>) {
                 .as_ref()
                 .map(|info| info.payload.clone()),
         ),
-        SampleEntry::Avc1(_) => ("avc1".to_string(), None),
+        SampleEntry::Avc1(b) => ("avc1".to_string(), encode_payload(&b.avcc_box)),
         SampleEntry::Vp08(_) => ("vp08".to_string(), None),
         SampleEntry::Vp09(_) => ("vp09".to_string(), None),
         SampleEntry::Av01(_) => ("av01".to_string(), None),

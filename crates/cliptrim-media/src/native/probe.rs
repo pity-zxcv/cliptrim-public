@@ -154,6 +154,39 @@ fn map_trak(header: &Mp4Header, trak: &TrakBox, index: i32) -> MediaResult<Ffpro
             fill_hevc(&mut info, &entry.hvcc_box, &entry.visual, trak, stbl)?;
             info.codec_tag_string = "hvc1".to_string();
         }
+        Some(SampleEntry::Avc1(entry)) => {
+            let avcc = &entry.avcc_box;
+            info.codec_name = "h264".into();
+            info.codec_tag_string = "avc1".into();
+            info.codec_long_name = "H.264 / AVC".into();
+            info.extradata_size = encode_len(avcc).saturating_sub(8) as i32;
+            info.level = Some(i32::from(avcc.avc_level_indication));
+            if let Some(bytes) = avcc.sps_list.first()
+                && let Ok(sps) = shiguredo_mp4::bitstream::h264::parse_sps(bytes)
+                && sps.profile_level_id.profile_idc == avcc.avc_profile_indication
+                && !avcc.pps_list.is_empty()
+            {
+                info.profile = match avcc.avc_profile_indication {
+                    66 if avcc.profile_compatibility & 64 != 0 => "Constrained Baseline",
+                    66 => "Baseline",
+                    77 => "Main",
+                    100 => "High",
+                    _ => "unknown",
+                }
+                .into();
+                info.width = i32::from(sps.width);
+                info.height = i32::from(sps.height);
+                info.coded_width = info.width;
+                info.coded_height = info.height;
+                if sps.chroma_format_idc == 1
+                    && sps.bit_depth_luma_minus8 == 0
+                    && sps.bit_depth_chroma_minus8 == 0
+                {
+                    info.pixel_format = "yuv420p".into();
+                }
+            }
+            fill_video_metadata(&mut info, trak, stbl)?;
+        }
         Some(SampleEntry::Mp4a(entry)) => {
             fill_aac(&mut info, entry, trak);
         }
@@ -278,7 +311,14 @@ fn fill_hevc(
         info.coded_height = i32::from(visual.height);
     }
 
-    // B フレームの有無は ctts の正のオフセットで見る（負オフセットは expand 側で拒否済み）。
+    fill_video_metadata(info, trak, stbl)
+}
+
+fn fill_video_metadata(
+    info: &mut FfprobeStreamInfo,
+    trak: &TrakBox,
+    stbl: &shiguredo_mp4::boxes::StblBox,
+) -> MediaResult<()> {
     let has_b_frames = stbl
         .ctts_box
         .as_ref()

@@ -174,10 +174,15 @@ impl Mp4SampleTable {
 
 /// MP4 のサンプル表を読む。読めない場合は `None`。
 pub fn try_read(path: &str) -> Option<Mp4SampleTable> {
-    try_read_inner(path).ok().flatten()
+    try_read_inner(path, false).ok().flatten()
 }
 
-fn try_read_inner(path: &str) -> std::io::Result<Option<Mp4SampleTable>> {
+/// 音声の先頭だけに空編集がある場合、索引と同じ提示時刻で照合する。
+pub(crate) fn try_read_with_delay(path: &str) -> Option<Mp4SampleTable> {
+    try_read_inner(path, true).ok().flatten()
+}
+
+fn try_read_inner(path: &str, apply_delay: bool) -> std::io::Result<Option<Mp4SampleTable>> {
     let mut file = std::fs::File::open(path)?;
     let file_length = file.metadata()?.len() as i64;
     if file_length < 8 {
@@ -192,9 +197,25 @@ fn try_read_inner(path: &str) -> std::io::Result<Option<Mp4SampleTable>> {
     let movie_time_scale = i64::from(moov.mvhd_box.timescale.get());
     let mut tracks = Vec::new();
     for trak in &moov.trak_boxes {
-        let Some(track) = build_track(trak, file_length) else {
+        let Some(mut track) = build_track(trak, file_length) else {
             return Ok(None);
         };
+        if apply_delay && track.edit_list.len() == 2 {
+            let Ok(shift) = crate::native::mp4::elst_shift(
+                trak,
+                movie_time_scale as u64,
+                track.last_sample().dts,
+            ) else {
+                return Ok(None);
+            };
+            for tick in track.pts.iter_mut().chain(&mut track.dts) {
+                let Some(value) = tick.checked_sub(shift) else {
+                    return Ok(None);
+                };
+                *tick = value;
+            }
+            track.edit_list.clear();
+        }
         tracks.push(Arc::new(track));
     }
 

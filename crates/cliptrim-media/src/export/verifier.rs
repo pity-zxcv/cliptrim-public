@@ -342,7 +342,7 @@ impl OutputVerifier {
                     &plan.source.canonical_path,
                     output_path,
                 ),
-                build_geometry_and_color_check(source_probe, output_probe),
+                build_geometry_and_color_check(clip, source_probe, output_probe),
                 build_audio_format_check(clip, source_probe, output_probe),
             ];
             timings.record(
@@ -885,7 +885,7 @@ fn try_read_source_packets_from_mp4(
     source_path: &str,
     probe: &FfprobeDocument,
 ) -> Option<SourcePacketTable> {
-    let table = sample_table::try_read(source_path)?;
+    let table = sample_table::try_read_with_delay(source_path)?;
 
     let video_streams = probe.video_streams();
     let audio_streams = probe.audio_streams();
@@ -929,13 +929,13 @@ fn map_tracks(
             return false;
         }
         if let Some(start_pts) = stream.start_pts
-            && start_pts != 0
+            && start_pts != track.sample_at(0).pts
         {
             return false;
         }
         let last = track.last_sample();
         if let Some(duration_ticks) = stream.duration_ticks
-            && duration_ticks != last.dts + i64::from(last.duration)
+            && duration_ticks != last.dts - track.sample_at(0).dts + i64::from(last.duration)
         {
             return false;
         }
@@ -1443,17 +1443,24 @@ fn build_video_timestamp_check(
         };
 
         let expected = source.pts - clip.video_in_pts;
-        if packet.pts == expected {
+        if packet.pts == expected
+            && packet.duration == source.duration
+            && packet.dts == source.dts - clip.video_in_pts
+        {
             continue;
         }
         mismatches += 1;
         if first_mismatch.is_none() {
             first_mismatch = Some(format!(
-                "index={index} ordinal={} 期待PTS={expected} 出力PTS={} (元PTS={}, 原点={})",
+                "index={index} ordinal={} 期待PTS={expected} 出力PTS={} (元PTS={}, 原点={}, 期待DTS={}, 出力DTS={}, 期待長={}, 出力長={})",
                 clip.video.first_ordinal + index as i32,
                 packet.pts,
                 source.pts,
-                clip.video_in_pts
+                clip.video_in_pts,
+                source.dts - clip.video_in_pts,
+                packet.dts,
+                source.duration,
+                packet.duration
             ));
         }
     }
@@ -1580,11 +1587,20 @@ fn build_audio_timestamp_check(
         let mut stream_mismatches = 0i64;
         let mut first_mismatch: Option<String> = None;
 
-        // 提示原点: 先頭パケットの PTS + 非提示サンプル数が 0（= 共通原点）であること。
-        if !packets.is_empty() && packets[0].pts + i64::from(packets[0].skip_samples) != 0 {
+        // 元音声が共通原点より遅れて始まる場合も、元の遅れをそのまま要求する。
+        let expected_start = source_table
+            .try_get(selection.stream_index, 0)
+            .map(|p| p.pts.saturating_sub(origin).max(0))
+            .unwrap_or(0);
+        if !packets.is_empty()
+            && packets[0]
+                .pts
+                .checked_add(i64::from(packets[0].skip_samples))
+                != Some(expected_start)
+        {
             stream_mismatches += 1;
             first_mismatch = Some(format!(
-                "提示原点が0ではありません 先頭PTS={} 非提示サンプル={}",
+                "提示開始位置が期待値 {expected_start} と異なります 先頭PTS={} 非提示サンプル={}",
                 packets[0].pts, packets[0].skip_samples
             ));
         }

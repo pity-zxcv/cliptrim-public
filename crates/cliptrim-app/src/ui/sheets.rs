@@ -1116,12 +1116,7 @@ impl AppView {
                 v_flex()
                     .mt(px(18.))
                     .gap(px(14.))
-                    .child(place(
-                        "OBSの録画フォルダ",
-                        self.m.dir_label.clone(),
-                        None,
-                        dir,
-                    ))
+                    .child(place("録画フォルダ", self.m.dir_label.clone(), None, dir))
                     .child(place(
                         "動画の保存先",
                         self.m.output_label.clone().unwrap_or_default(),

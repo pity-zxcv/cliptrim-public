@@ -1,6 +1,6 @@
 # ClipTrim
 
-OBS のインスタントリプレイなどの録画 MP4 から必要な場面だけを切り出し、**再エンコードせずに無劣化で保存**する Windows (x64) 向けローカル専用デスクトップアプリです。Rust と [GPUI](https://www.gpui.rs/) で実装されています。
+OBS や AMD Radeon ReLive などで録画した MP4 から必要な場面だけを切り出し、**再エンコードせずに無劣化で保存**する Windows (x64) 向けローカル専用デスクトップアプリです。Rust と [GPUI](https://www.gpui.rs/) で実装されています。
 
 使い込むほど端末内で利用者の切り取り方の癖を学習し、録画を開いた時点でトリム範囲を自動提案します。
 
@@ -39,7 +39,8 @@ OBS のインスタントリプレイなどの録画 MP4 から必要な場面�
 - **OS**: Windows 10 / 11 (x64)
 - **ツールチェーン**: Rust（`rust-toolchain.toml` に記載のバージョンを `rustup` が自動選択します）
 - **ビルド**には Visual Studio Build Tools の「C++ によるデスクトップ開発」、x64 MSVC、Windows SDK が必要です。
-- **通常の再生とカット保存**には FFmpeg や mpv の追加インストールは不要です。全テストには FFmpeg / ffprobe、mpv、一部の試験には対応 GPU や実素材が必要です。
+- **対応する録画**は MP4 の HEVC Main（hev1 / hvc1）または H.264（avc1、Baseline / Constrained Baseline / Main / High）で、8bit 4:2:0、B フレームなし、音声は AAC-LC が対象です。フレーム間隔が変わっても、時刻と各フレームの長さが連続する録画は元の間隔を保ちます。録画ソフトや設定によっては保存できません。
+- HEVC の通常の再生とカット保存には FFmpeg や mpv の追加インストールは不要です。**H.264 の保存時の復号検証には FFmpeg が必要**です。ffmpeg と ffprobe を PATH に追加してください。全テストには FFmpeg / ffprobe、mpv、一部の試験には対応 GPU や実素材が必要です。
 
 ---
 
@@ -87,7 +88,7 @@ powershell -File tools\rust-check.ps1
 
 ## 基本的な使い方
 
-1. `cliptrim-app.exe` を起動し、OBS の録画フォルダーを選択します。
+1. `cliptrim-app.exe` を起動し、録画フォルダーを選択します。
 2. リストから録画を開き、提案範囲（または末尾 30 秒 / 60 秒プリセット）を確認再生します。必要に応じて開始・終了位置をタイムライン上で調整します。
 3. 確認が終わったら `Enter`（または「保存して次へ」）で無劣化保存します。
 4. 不要な元動画は確認画面の「ごみ箱」から移動（`Ctrl+Z` で復元可）するか、強検証後の片付け画面から削除できます。

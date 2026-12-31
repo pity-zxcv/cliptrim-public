@@ -60,7 +60,7 @@ fn 未対応コンテナーの理由メッセージは日本語で具体的() {
 
 #[test]
 fn 未対応の映像コーデックはblocking() {
-    for codec in ["h264", "av1"] {
+    for codec in ["vp9", "av1"] {
         let result = validate(
             &common::ProbeJsonSpec {
                 video_codec: codec.to_string(),
@@ -74,6 +74,24 @@ fn 未対応の映像コーデックはblocking() {
                 .blocking()
                 .any(|i| i.code == codes::VIDEO_CODEC_UNSUPPORTED)
         );
+    }
+}
+
+#[test]
+fn avcには対応するタグとプロファイルが必要() {
+    for (tag, profile, expected) in [
+        ("avc1", "Main", true),
+        ("avc1", "High", true),
+        ("avc1", "High 10", false),
+        ("hev1", "Main", false),
+    ] {
+        let spec = common::ProbeJsonSpec {
+            video_codec: "h264".into(),
+            video_codec_tag: tag.into(),
+            video_profile: profile.into(),
+            ..Default::default()
+        };
+        assert_eq!(validate(&spec.build()).is_supported, expected);
     }
 }
 

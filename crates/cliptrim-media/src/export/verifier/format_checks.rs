@@ -162,7 +162,7 @@ pub(super) fn build_codec_config_check(
                     .map(|c| c.config_size)
                     .unwrap_or(0);
                 details.push(format!(
-                    "codec config ボックス一致（hvcC {video_bytes} bytes / AudioSpecificConfig {audio_bytes} bytes）"
+                    "codec config ボックス一致（映像 {video_bytes} bytes / AudioSpecificConfig {audio_bytes} bytes）"
                 ));
             }
         }
@@ -172,7 +172,7 @@ pub(super) fn build_codec_config_check(
         check(
             VerificationCheckCode::CodecConfig,
             true,
-            "codec・codec_tag・profile・extradata、および hvcC / AAC AudioSpecificConfig の実バイト列を維持",
+            "codec・codec_tag・profile・extradata、および映像設定 / AAC AudioSpecificConfig の実バイト列を維持",
             0,
         )
     } else {
@@ -247,6 +247,8 @@ fn describe_config(config: &Mp4CodecConfig) -> String {
         config.format,
         if config.format == "mp4a" {
             "AudioSpecificConfig"
+        } else if config.format == "avc1" {
+            "avcC"
         } else {
             "hvcC"
         },
@@ -255,6 +257,7 @@ fn describe_config(config: &Mp4CodecConfig) -> String {
 }
 
 pub(super) fn build_geometry_and_color_check(
+    clip: &ExportClip,
     source_probe: &FfprobeDocument,
     output_probe: &FfprobeDocument,
 ) -> VerificationCheck {
@@ -333,9 +336,27 @@ pub(super) fn build_geometry_and_color_check(
         &output_video.display_aspect_ratio,
     );
     if !source_video.average_frame_rate.is_empty() {
+        // 可変間隔の映像では、選択した区間のフレーム数と長さで平均を求める。
+        let base = source_video.time_base;
+        let num = i64::from(clip.video_frame_count).checked_mul(base.denominator());
+        let den = (clip.video_out_pts_exclusive - clip.video_in_pts).checked_mul(base.numerator());
+        let expected = match (num, den) {
+            (Some(n), Some(d)) if n > 0 && d > 0 => {
+                let gcd = cliptrim_core::gcd(n, d);
+                format!("{}/{}", n / gcd, d / gcd)
+            }
+            _ => {
+                return check(
+                    VerificationCheckCode::GeometryAndColor,
+                    false,
+                    "区間の平均フレームレートを算出できません",
+                    1,
+                );
+            }
+        };
         compare_text(
             "avg_frame_rate",
-            &source_video.average_frame_rate,
+            &expected,
             &output_video.average_frame_rate,
         );
     }

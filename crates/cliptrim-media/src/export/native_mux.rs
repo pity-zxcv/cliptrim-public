@@ -84,7 +84,7 @@ pub fn write_clip(
     let source_path = plan.source.canonical_path.clone();
     let header = mp4::read_header(Path::new(&source_path))
         .map_err(|e| precondition(format!("moov を読めません: {e}")))?;
-    let table = sample_table::try_read(&source_path)
+    let table = sample_table::try_read_with_delay(&source_path)
         .ok_or_else(|| precondition("サンプル表を読めません"))?;
 
     let video_time_base = source_probe
@@ -391,10 +391,11 @@ fn build_audio_track(
     let origin = rescale(clip.video_in_pts, video_time_base, audio_time_base)
         .map_err(|e| precondition(format!("共通原点を計算できません: {e}")))?;
     let media_time = origin - first_source_pts;
-    if media_time < 0 {
-        return Err(precondition(format!(
-            "音声 stream {stream_index} の先頭が共通原点より後ろにあります（media_time が負）"
-        )));
+    if media_time < 0
+        && (i128::from(media_time) * i128::from(MOVIE_TIMESCALE)) % i128::from(track.time_scale)
+            != 0
+    {
+        return Err(precondition("音声の遅延を正確に表現できません"));
     }
 
     let timescale = u32::try_from(track.time_scale)
@@ -724,14 +725,30 @@ fn build_trak(
 
     // 編集情報: 映像は media_time=0 の no-op（ffmpeg の出力に合わせる）、
     // 音声は priming 隠しの media_time。
+    let mut entries = Vec::new();
+    let mut duration = presented;
+    if track.media_time < 0 {
+        let gap = u64::try_from(
+            -i128::from(track.media_time) * i128::from(MOVIE_TIMESCALE)
+                / i128::from(track.timescale),
+        )
+        .map_err(|_| precondition("音声遅延が大きすぎます"))?;
+        duration = duration
+            .checked_sub(gap)
+            .ok_or_else(|| precondition("音声遅延が提示長を超えます"))?;
+        entries.push(ElstEntry {
+            edit_duration: gap,
+            media_time: -1,
+            media_rate: FixedPointNumber::new(1i16, 0i16),
+        });
+    }
+    entries.push(ElstEntry {
+        edit_duration: duration,
+        media_time: track.media_time.max(0),
+        media_rate: FixedPointNumber::new(1i16, 0i16),
+    });
     let edts_box = Some(EdtsBox {
-        elst_box: Some(ElstBox {
-            entries: vec![ElstEntry {
-                edit_duration: presented,
-                media_time: track.media_time,
-                media_rate: FixedPointNumber::new(1i16, 0i16),
-            }],
-        }),
+        elst_box: Some(ElstBox { entries }),
         unknown_boxes: Vec::new(),
     });
 
