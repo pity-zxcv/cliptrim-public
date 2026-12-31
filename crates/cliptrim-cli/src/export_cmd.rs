@@ -183,11 +183,12 @@ pub fn export_command(line: &CommandLine) -> Result<u8, String> {
     let timer = Instant::now();
     let run = services.exporter().run(&plan, None, &cancel);
     let elapsed_ms = timer.elapsed().as_millis() as i64;
+    let exported = run.plan_as_exported(&plan);
 
     let mut strong_reports: HashMap<Uuid, VerificationReport> = HashMap::new();
     if verify_level == VerificationLevel::Strong {
         for clip_result in run.clips.iter().filter(|clip| clip.succeeded) {
-            let Some(clip) = plan
+            let Some(clip) = exported
                 .clips
                 .iter()
                 .find(|clip| clip.range_id == clip_result.range_id)
@@ -196,7 +197,7 @@ pub fn export_command(line: &CommandLine) -> Result<u8, String> {
             };
             eprintln!("[強検証] {}", clip.output_file_name);
             match services.verifier().verify(
-                &plan,
+                &exported,
                 clip,
                 &clip_result.output_path,
                 VerificationLevel::Strong,
@@ -211,7 +212,7 @@ pub fn export_command(line: &CommandLine) -> Result<u8, String> {
     }
 
     if let Some(plan_out) = line.value("plan-out") {
-        plan_file_save(plan_out, &plan)?;
+        plan_file_save(plan_out, &exported)?;
         eprintln!("plan を保存しました: {}", full_path(plan_out));
     }
 

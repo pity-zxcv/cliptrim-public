@@ -79,6 +79,27 @@ pub struct ExportRunResult {
 }
 
 impl ExportRunResult {
+    /// 実際に書き出した構成の計画。強検証と計画の控えはこちらを使う。
+    /// 音声の先行サンプルを保持できず単一入力へ戻した範囲は `effective_clip` が実物で、
+    /// 元の計画と照合すると出力が正しくても不合格になる。
+    pub fn plan_as_exported(
+        &self,
+        plan: &crate::export_plan::ExportPlan,
+    ) -> crate::export_plan::ExportPlan {
+        let mut exported = plan.clone();
+        for clip in &mut exported.clips {
+            if let Some(effective) = self
+                .clips
+                .iter()
+                .find(|r| r.range_id == clip.range_id)
+                .and_then(|r| r.effective_clip.as_ref())
+            {
+                *clip = effective.clone();
+            }
+        }
+        exported
+    }
+
     pub fn succeeded(&self) -> Vec<&ExportClipResult> {
         self.clips.iter().filter(|c| c.succeeded).collect()
     }

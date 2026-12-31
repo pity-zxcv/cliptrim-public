@@ -489,23 +489,6 @@ fn outcome_of(run: &ExportRunResult) -> ExportOutcome {
 }
 
 /// 保存の控え（計画ファイル・範囲・出力・盛り上がり）を書く。
-/// 控える計画は、実際に書き出した構成にする。音声の先行サンプルを保持できず単一入力へ
-/// 戻した範囲は `effective_clip` が実物で、元の計画のまま控えると再起動後の強検証が通らない。
-fn plan_as_exported(plan: &ExportPlan, run: &ExportRunResult) -> ExportPlan {
-    let mut exported = plan.clone();
-    for clip in &mut exported.clips {
-        if let Some(effective) = run
-            .clips
-            .iter()
-            .find(|r| r.range_id == clip.range_id)
-            .and_then(|r| r.effective_clip.as_ref())
-        {
-            *clip = effective.clone();
-        }
-    }
-    exported
-}
-
 fn remember(
     s: &Arc<Shared>,
     req: &ExportRequest,
@@ -513,7 +496,7 @@ fn remember(
     run: &ExportRunResult,
 ) -> Result<SavedRecord, String> {
     let plan_path = s.ledger.plan_path(&plan.plan_id);
-    if let Err(e) = plan_file::save(&plan_path.to_string_lossy(), &plan_as_exported(plan, run)) {
+    if let Err(e) = plan_file::save(&plan_path.to_string_lossy(), &run.plan_as_exported(plan)) {
         return Err(format!("保存計画を控えられませんでした: {e}"));
     }
     let tb = plan.movie_time_base;
