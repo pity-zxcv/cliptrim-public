@@ -361,14 +361,44 @@ impl AppView {
         let heights: Vec<f32> = entries.iter().map(Entry::height).collect();
         let full = heights.iter().sum::<f32>();
         let list_h = full.min(f32::from(view.height) - 130.0).max(ITEM_H);
-        let from = self.sheets.pick.get().size;
-        let from_w = f32::from(from.width).max(120.0);
+        let pick_bounds = self.sheets.pick.get();
+        let has_bounds =
+            f32::from(pick_bounds.size.width) > 1.0 && f32::from(pick_bounds.size.height) > 1.0;
+        let from_w = if has_bounds {
+            f32::from(pick_bounds.size.width)
+        } else {
+            120.0
+        };
+        let pick_h = if has_bounds {
+            f32::from(pick_bounds.size.height)
+        } else {
+            PICK_H
+        };
         let (w, h) = (
             lerp(from_w, LIST_W, k),
-            lerp(PICK_H, PICK_H + list_h + 10.0, k).max(PICK_H),
+            lerp(pick_h, pick_h + list_h + 10.0, k).max(pick_h),
         );
-        let radius = lerp(PICK_H / 2.0, 26.0, k).clamp(0.0, h / 2.0);
-        let left = (f32::from(view.width) - w) / 2.0;
+        let radius = lerp(pick_h / 2.0, 26.0, k).clamp(0.0, h / 2.0);
+        // 閉じているボタンの実測位置を中心に広げることで、押した瞬間にテキストがずれないようにする。
+        let view_w = f32::from(view.width);
+        let from_center_x = if has_bounds {
+            f32::from(pick_bounds.origin.x) + from_w / 2.0
+        } else {
+            view_w / 2.0
+        };
+        let min_center = LIST_W / 2.0 + 8.0;
+        let max_center = (view_w - LIST_W / 2.0 - 8.0).max(min_center);
+        let center_x = lerp(
+            from_center_x,
+            from_center_x.clamp(min_center, max_center),
+            k,
+        );
+        let left = center_x - w / 2.0;
+        let top = if has_bounds {
+            f32::from(pick_bounds.origin.y)
+        } else {
+            LIST_TOP
+        };
         let shade = (k * 4.0).clamp(0.0, 1.0);
         let body = ((k - 0.35) / 0.65).clamp(0.0, 1.0);
 
@@ -407,7 +437,7 @@ impl AppView {
             .id("list-panel")
             .absolute()
             .left(px(left))
-            .top(px(LIST_TOP))
+            .top(px(top))
             .w(px(w))
             .h(px(h))
             .rounded(px(radius))
@@ -435,8 +465,11 @@ impl AppView {
                     .id("list-head")
                     .absolute()
                     .top_0()
+                    .left_0()
                     .w_full()
+                    .h(px(pick_h))
                     .flex()
+                    .items_center()
                     .justify_center()
                     .cursor_pointer()
                     .child(self.pick_label(k.clamp(0.0, 1.0)))
@@ -448,10 +481,10 @@ impl AppView {
             .child(
                 div()
                     .absolute()
-                    .top(px(PICK_H))
+                    .top(px(pick_h))
                     .left_0()
                     .w_full()
-                    .h(px((h - PICK_H - 8.0).max(0.0)))
+                    .h(px((h - pick_h - 8.0).max(0.0)))
                     .overflow_hidden()
                     .opacity(body)
                     .child(

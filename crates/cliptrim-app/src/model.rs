@@ -1,30 +1,13 @@
 //! 画面の状態と更新（design/mock/index.html v3 の `st` / `RECS` と操作関数に相当）。
-//!
-//! GPUI にも Backend にも依存しない純粋な構造体。描画は `ui` が、Backend との受け渡しは
-//! `controller` が行う。ここでは「何が起きるべきか」を [`Effect`] として積むだけにして、
-//! 状態遷移（確認前は保存不可・範囲の重なり禁止・吸着・削除ゲートなど）を単体試験できるようにする。
-//!
-//! 時刻はすべて録画先頭からの秒（f64）。保存範囲の端は安全境界（キーフレーム）に吸着させる。
-//! 境界の一覧は索引ができるまで空で、その間は枠を出さず「準備しています」とする
-//! （ui-spec v4 §13.1-6）。試験などで境界を与えないときは 1 秒刻みで代用する。
-//! 範囲の最短は安全境界 1 区間（§13.1-14）。範囲の編集は録画ごとに 50 段まで元に戻せる（§13.1-8）。
-
-use std::path::PathBuf;
-
+//! GPUI にも Backend にも依存しない純粋な構造体で、状態遷移を [`Effect`] として積む。
+//! 時刻は録画先頭からの秒（f64）、範囲の端は安全境界へ吸着、編集は最大 50 段 Undo。
 use crate::presentation::snap;
-use crate::recording;
-use crate::review::{self, Abort, Plan, Run, Step, Tolerance};
-
-/// タイムラインの寸法（`.tl` の中の座標。px）。
-pub use crate::tl;
-
-// ---- データ ----
-
-pub use crate::recording::{Attention, Range, Rec, RecStatus};
-
 pub use crate::presentation::state::*;
-
-pub use crate::recording::Effect;
+use crate::recording;
+pub use crate::recording::{Attention, Effect, Range, Rec, RecStatus};
+use crate::review::{self, Abort, Plan, Run, Step, Tolerance};
+pub use crate::tl;
+use std::path::PathBuf;
 
 /// 画面全体の状態（mock の `st`）。
 #[derive(Debug, Clone)]
@@ -113,6 +96,8 @@ pub struct Model {
     edit_base: Option<Snap>,
     /// 「再生後に保存」の予約。予約した時点の範囲を控え、違う範囲は保存しない。
     save_booked: Option<Vec<Range>>,
+    /// いま開いている録画を保存時に学習から外す（別録画で自動リセット）。
+    pub exclude_from_learning: bool,
     effects: Vec<Effect>,
     toast_serial: u64,
 }
@@ -182,11 +167,15 @@ impl Model {
             restoring: Vec::new(),
             edit_base: None,
             save_booked: None,
+            exclude_from_learning: false,
             effects: Vec::new(),
             toast_serial: 0,
         }
     }
 
+    pub fn toggle_exclude_from_learning(&mut self) {
+        self.exclude_from_learning = !self.exclude_from_learning;
+    }
     /// 積まれた作用を取り出す。
     pub fn take_effects(&mut self) -> Vec<Effect> {
         let mut pending = Vec::new();
@@ -319,6 +308,7 @@ impl Model {
         self.undo.clear();
         self.redo.clear();
         self.edit_base = None;
+        self.exclude_from_learning = false;
         let r = &self.recs[i];
         let saved = r.status.is_saved();
         let path = r.path.clone();

@@ -284,25 +284,39 @@ pub fn build(signals: &BaseSignals) -> RecordingFeatures {
     // 窓へ入れる信号は録画内順位にする。比率やピーク値は録画ごとに分布の裾が大きく違い、
     // 頑健 z 値で正規化しても「録画内でどのくらい突出しているか」の分布が素材間で
     // ずれる。順位は分布の形に依らず「上位何%か」を表すので、素材をまたいだ比較が安定する。
+    // マルチトラック録画（ゲーム音＋マイク音など）では、有効な全音声トラックの最大順位を
+    // 取ることで、トラック 0 以外で起きた盛り上がりも文脈窓へ反映する（1 トラック時は従来と同一）。
+    let active_audio_tracks: Vec<usize> = (0..signals.audio.len().min(TRACK_COUNT))
+        .filter(|&t| !signals.audio[t].frame_start_pts.is_empty())
+        .collect();
+    let merge_audio_ranks = |selector: fn(&AudioSignals) -> &[f64]| -> Vec<f64> {
+        let mut merged = robust_scale::ranks(selector(&audio[0]));
+        for &t in active_audio_tracks.iter().skip(1) {
+            let ranks = robust_scale::ranks(selector(&audio[t]));
+            for (dst, &src) in merged.iter_mut().zip(&ranks) {
+                if src > *dst {
+                    *dst = src;
+                }
+            }
+        }
+        merged
+    };
     let context_values = [
         video_rate_rank.clone(),
         video_max_rank,
-        audio_rms_rank[0].clone(),
-        robust_scale::ranks(&audio[0].peak),
-        robust_scale::ranks(&audio[0].flux),
-        robust_scale::ranks(&audio[0].band_low_ratio),
+        merge_audio_ranks(|a| &a.rms_db),
+        merge_audio_ranks(|a| &a.peak),
+        merge_audio_ranks(|a| &a.flux),
+        merge_audio_ranks(|a| &a.band_low_ratio),
     ];
 
+    let has_any_audio_frames = !active_audio_tracks.is_empty();
     let mut normalized_context: Vec<Vec<f64>> = Vec::with_capacity(CONTEXT_SIGNAL_COUNT);
     for signal in 0..CONTEXT_SIGNAL_COUNT {
         // 窓の 9 列（4 窓の mean/max ＋ 前後差 delta）は分布が異なるため、
         // フラット配列一括ではなく列ごとにセグメント方向へ独立正規化する。
-        // 音声トラック 0 が無い場合の音声系文脈信号（signal >= 2）は全ゼロのままにする。
-        let has_signal = signal < 2
-            || signals
-                .audio
-                .first()
-                .is_some_and(|track| !track.frame_start_pts.is_empty());
+        // 音声フレームが無い場合の音声系文脈信号（signal >= 2）は全ゼロのままにする。
+        let has_signal = signal < 2 || has_any_audio_frames;
         if !has_signal {
             normalized_context.push(vec![0.0; segment_count * CONTEXT_FEATURE_COUNT_PER_SIGNAL]);
             continue;

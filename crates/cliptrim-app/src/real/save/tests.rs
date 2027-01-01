@@ -522,6 +522,7 @@ fn export_success_with_failed_ledger_write_notifies_and_does_not_offer_cleanup()
             last_write_time: Timestamp::from_utc_ticks(record.last_write_utc_ticks),
             ranges: Vec::new(),
         },
+        exclude_from_learning: false,
     };
     let job = s.new_job(None);
 
@@ -615,6 +616,7 @@ fn restarted_verification_uses_the_clip_that_was_actually_exported() {
             last_write_time: Timestamp::from_utc_ticks(0),
             ranges: Vec::new(),
         },
+        exclude_from_learning: false,
     };
 
     remember(&s, &request, &plan, &run, plan.movie_time_base).unwrap();

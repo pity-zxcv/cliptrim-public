@@ -1531,6 +1531,7 @@ mod tests {
             approval: approval_for(&b, &path, &clips),
             clips,
             output_dir: PathBuf::from(r"D:\obs\Clips"),
+            exclude_from_learning: false,
         };
         let job = b.start_export(&req).unwrap();
         assert!(matches!(b.job_status(job), JobStatus::Completed));
@@ -1557,6 +1558,7 @@ mod tests {
                 source: path3,
                 clips,
                 output_dir: PathBuf::from(r"D:\obs\Clips"),
+                exclude_from_learning: false,
             }),
             Err(BackendError::ExportRejected(_))
         ));
@@ -1574,6 +1576,7 @@ mod tests {
                 source: path2,
                 clips,
                 output_dir: PathBuf::from(r"D:\obs\Clips"),
+                exclude_from_learning: false,
             }),
             Err(BackendError::ExportRejected(_))
         ));

@@ -185,8 +185,8 @@ impl BoostedTrees {
         &self.tree_weights
     }
 
-    /// 1 行分の確率。
-    pub fn probability(&self, row: &[f64]) -> f64 {
+    /// 1 行分の確率（先頭 `max_trees` 本の木だけを使う）。
+    pub fn probability_up_to(&self, row: &[f64], max_trees: usize) -> f64 {
         let mut logit = self.initial_logit;
         let dimension = self
             .column_count
@@ -194,7 +194,8 @@ impl BoostedTrees {
             .min(self.mean.len())
             .min(self.scale.len());
         let max_steps = self.tree_feature.len();
-        for (tree, &root) in self.root_per_tree.iter().enumerate() {
+        let limit = max_trees.min(self.root_per_tree.len());
+        for (tree, &root) in self.root_per_tree[..limit].iter().enumerate() {
             if root < 0 || (root as usize) >= self.tree_feature.len() {
                 continue;
             }
@@ -234,6 +235,82 @@ impl BoostedTrees {
             sigmoid(logit)
         } else {
             0.5
+        }
+    }
+
+    /// 1 行分の確率。
+    pub fn probability(&self, row: &[f64]) -> f64 {
+        self.probability_up_to(row, self.root_per_tree.len())
+    }
+
+    /// 指定本数までの木で全行の確率を計算する（OOF 最適木本数の適用に使う）。
+    pub(crate) fn score_up_to(&self, matrix: &SegmentMatrix, max_trees: usize) -> Vec<f64> {
+        let mut scores = Vec::with_capacity(matrix.row_count());
+        for row in 0..matrix.row_count() {
+            scores.push(self.probability_up_to(matrix.row(row), max_trees));
+        }
+        scores
+    }
+
+    /// 各木本数 `1..=tree_count()` ごとの録画均等重み付き対数損失を `loss_by_trees` に加算する。
+    pub(crate) fn accumulate_oof_tree_losses(
+        &self,
+        matrix: &SegmentMatrix,
+        labels: &[bool],
+        loss_by_trees: &mut [f64],
+    ) {
+        let rows = matrix.row_count().min(labels.len());
+        let trees = self.root_per_tree.len().min(loss_by_trees.len());
+        if rows == 0 || trees == 0 {
+            return;
+        }
+        let dimension = self.column_count.min(self.mean.len()).min(self.scale.len());
+        let max_steps = self.tree_feature.len();
+        let row_weight = 1.0 / rows as f64;
+        for row_idx in 0..rows {
+            let row = matrix.row(row_idx);
+            let dim = dimension.min(row.len());
+            let target = if labels[row_idx] { 1.0 } else { 0.0 };
+            let mut logit = self.initial_logit;
+            for (tree, &root) in self.root_per_tree[..trees].iter().enumerate() {
+                if root >= 0 && (root as usize) < self.tree_feature.len() {
+                    let mut node = root as usize;
+                    let mut steps = 0usize;
+                    while self.tree_feature[node] >= 0 && steps < max_steps {
+                        steps += 1;
+                        let feature = self.tree_feature[node] as usize;
+                        let next = if feature >= dim {
+                            self.right_child[node]
+                        } else {
+                            let scale = self.scale[feature];
+                            let value = if scale.is_finite() && scale > 0.0 {
+                                (row[feature] - self.mean[feature]) / scale
+                            } else {
+                                0.0
+                            };
+                            if value <= self.tree_threshold[node] {
+                                self.left_child[node]
+                            } else {
+                                self.right_child[node]
+                            }
+                        };
+                        if next < 0 || (next as usize) >= self.tree_feature.len() {
+                            break;
+                        }
+                        node = next as usize;
+                    }
+                    let contribution = self.tree_weights[tree] * self.leaf_value[node];
+                    if contribution.is_finite() {
+                        logit += contribution;
+                    }
+                }
+                let p = if logit.is_finite() {
+                    sigmoid(logit)
+                } else {
+                    0.5
+                };
+                loss_by_trees[tree] += row_weight * log_loss(target, p);
+            }
         }
     }
 
@@ -621,10 +698,16 @@ impl BoostedTrees {
             }
         }
 
-        // 早期打ち切り時に改善しなかった末尾の木を巻き戻す。
+        // 早期打ち切り時に改善しなかった末尾の木と未使用ノードを両方巻き戻す。
         if best_tree_count > 0 && best_tree_count < roots.len() {
+            let keep_nodes = roots[best_tree_count].max(0) as usize;
             roots.truncate(best_tree_count);
             tree_weights.truncate(best_tree_count);
+            tree_feature.truncate(keep_nodes);
+            tree_threshold.truncate(keep_nodes);
+            left_child.truncate(keep_nodes);
+            right_child.truncate(keep_nodes);
+            leaf_value.truncate(keep_nodes);
         }
 
         if roots.is_empty() {
@@ -876,17 +959,18 @@ impl<'a> TreeBuilder<'a> {
     }
 
     /// ノードの出力（葉の値＝L2 正則化付きニュートンステップ）。
+    /// 推論時（`standardized_threshold` 比較）と境界の判定を完全に一致させる。
     fn evaluate(&self, row: &[f64], mut node: i32) -> f64 {
         while self.feature[node as usize] >= 0 {
             let feature = self.feature[node as usize] as usize;
             let value = row[feature];
-            let bin = if self.feature_width[feature] > 0.0 {
-                (((value - self.feature_min[feature]) / self.feature_width[feature]) as i64)
-                    .clamp(0, self.bin_count as i64 - 1)
-            } else {
-                0
-            };
-            node = if bin <= self.threshold[node as usize] {
+            let threshold = standardized_threshold(
+                feature,
+                self.threshold[node as usize],
+                self.feature_min,
+                self.feature_width,
+            );
+            node = if value <= threshold {
                 self.left[node as usize]
             } else {
                 self.right[node as usize]

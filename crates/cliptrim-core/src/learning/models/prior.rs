@@ -19,6 +19,7 @@
 use crate::learning::base_signals::BaseSignals;
 use crate::learning::examples::LearningExample;
 use crate::learning::grid::SegmentGrid;
+use crate::learning::weighting::SegmentWeighting;
 
 use super::shape::ClipShapeStatistics;
 
@@ -138,42 +139,80 @@ impl PositionPrior {
 
     pub(crate) fn train_refs(examples: &[&LearningExample], signals: &[&BaseSignals]) -> Self {
         let length = examples.len().min(signals.len());
-        let mut from_end_keep: Vec<i64> = Vec::new();
-        let mut from_end_total: Vec<i64> = Vec::new();
-        let mut from_start_keep: Vec<i64> = Vec::new();
-        let mut from_start_total: Vec<i64> = Vec::new();
+        let mut usable: Vec<usize> = Vec::with_capacity(length);
+        for index in 0..length {
+            let example = &examples[index];
+            if !example.is_trainable() {
+                continue;
+            }
+            let grid = &signals[index].grid;
+            if grid.is_empty() {
+                continue;
+            }
+            let seconds_per_tick = signals[index].header.seconds_per_tick();
+            let duration_seconds = ((grid.end_pts_exclusive(grid.count() - 1) - grid.start_pts(0))
+                as f64)
+                * seconds_per_tick;
+            if !(duration_seconds > 0.0) {
+                continue;
+            }
+            usable.push(index);
+        }
+
+        // 層 B と同じく新しい録画ほど重く扱う（半減期 30 本）。
+        let mut order = usable.clone();
+        order.sort_by(|&a, &b| {
+            let ta = {
+                let c = signals[a].header.captured_at;
+                if c.utc_ticks() > 0 {
+                    c
+                } else {
+                    examples[a].updated_at
+                }
+            };
+            let tb = {
+                let c = signals[b].header.captured_at;
+                if c.utc_ticks() > 0 {
+                    c
+                } else {
+                    examples[b].updated_at
+                }
+            };
+            tb.cmp(&ta).then(a.cmp(&b))
+        });
+        let mut rank_of = std::collections::HashMap::with_capacity(order.len());
+        for (rank, &idx) in order.iter().enumerate() {
+            rank_of.insert(idx, rank);
+        }
+        let weighting = SegmentWeighting::default();
+
+        let mut from_end_keep: Vec<f64> = Vec::new();
+        let mut from_end_total: Vec<f64> = Vec::new();
+        let mut from_start_keep: Vec<f64> = Vec::new();
+        let mut from_start_total: Vec<f64> = Vec::new();
         let mut start_offset_from_end: Vec<f64> = Vec::new();
         let mut end_offset_from_end: Vec<f64> = Vec::new();
         let mut start_offset_from_start: Vec<f64> = Vec::new();
         let mut end_offset_from_start: Vec<f64> = Vec::new();
         let mut clip_lengths: Vec<f64> = Vec::new();
         let mut clip_counts: Vec<i32> = Vec::new();
-        let mut used = 0usize;
+        let used = usable.len();
 
-        for index in 0..length {
+        for &index in &usable {
             let example = &examples[index];
-            if !example.is_trainable() {
-                continue;
-            }
             let signals1 = &signals[index];
             let grid = &signals1.grid;
-            if grid.is_empty() {
-                continue;
-            }
-
             let seconds_per_tick = signals1.header.seconds_per_tick();
             let grid_start = grid.start_pts(0);
             let duration_seconds =
                 ((grid.end_pts_exclusive(grid.count() - 1) - grid_start) as f64) * seconds_per_tick;
-            if !(duration_seconds > 0.0) {
-                continue;
-            }
+            let rec_weight = weighting.newness_weight(rank_of[&index], used);
 
             let band_count = band_count_of_duration(duration_seconds);
-            ensure_size(&mut from_end_keep, band_count);
-            ensure_size(&mut from_end_total, band_count);
-            ensure_size(&mut from_start_keep, band_count);
-            ensure_size(&mut from_start_total, band_count);
+            ensure_size_f64(&mut from_end_keep, band_count);
+            ensure_size_f64(&mut from_end_total, band_count);
+            ensure_size_f64(&mut from_start_keep, band_count);
+            ensure_size_f64(&mut from_start_total, band_count);
 
             let ranges: Vec<(i64, i64)> = example
                 .kept_ranges
@@ -182,12 +221,12 @@ impl PositionPrior {
                 .collect();
             let keep_mask = grid.build_keep_mask(&ranges);
 
-            // 分母: 全セグメントの「端からの秒」を帯に数える。
+            // 分母: 全セグメントの「端からの秒」を新しさ重み付きで帯に数える。
             for segment in 0..grid.count() {
                 let start_seconds =
                     ((grid.start_pts(segment) - grid_start) as f64) * seconds_per_tick;
-                from_end_total[band_of(duration_seconds - start_seconds)] += 1;
-                from_start_total[band_of(start_seconds)] += 1;
+                from_end_total[band_of(duration_seconds - start_seconds)] += rec_weight;
+                from_start_total[band_of(start_seconds)] += rec_weight;
             }
 
             // 分子: 残されたセグメントだけを数える。
@@ -197,12 +236,11 @@ impl PositionPrior {
                 }
                 let start_seconds =
                     ((grid.start_pts(segment) - grid_start) as f64) * seconds_per_tick;
-                from_end_keep[band_of(duration_seconds - start_seconds)] += 1;
-                from_start_keep[band_of(start_seconds)] += 1;
+                from_end_keep[band_of(duration_seconds - start_seconds)] += rec_weight;
+                from_start_keep[band_of(start_seconds)] += rec_weight;
             }
 
             // 理由文用: クリップの端の分布。
-            used += 1;
             for range in &example.kept_ranges {
                 let start = ((range.start_pts - grid_start) as f64) * seconds_per_tick;
                 let end = ((range.end_pts - grid_start) as f64) * seconds_per_tick;
@@ -223,10 +261,10 @@ impl PositionPrior {
                 clip_lengths_seconds: clip_lengths,
                 clip_counts_per_recording: clip_counts,
             },
-            from_end_keep: to_double(&from_end_keep),
-            from_end_total: to_double(&from_end_total),
-            from_start_keep: to_double(&from_start_keep),
-            from_start_total: to_double(&from_start_total),
+            from_end_keep,
+            from_end_total,
+            from_start_keep,
+            from_start_total,
             start_offset_from_end,
             end_offset_from_end,
             start_offset_from_start,
@@ -295,8 +333,26 @@ impl PositionPrior {
             PositionAnchor::FromStart => start_seconds,
         })
         .min(keep.len() - 1);
+        // 隣接帯（±2 帯 = ±4 秒）をガウスカーネル（σ = 1 帯）で滑らかに集計し、
+        // 初期 3〜7 本でも境界がガタつかない事前確率にする。
+        const KERNEL: [(isize, f64); 5] = [
+            (-2, 0.1353352832366127),
+            (-1, 0.6065306597126334),
+            (0, 1.0),
+            (1, 0.6065306597126334),
+            (2, 0.1353352832366127),
+        ];
+        let mut smooth_keep = 0.0;
+        let mut smooth_total = 0.0;
+        for &(offset, kw) in &KERNEL {
+            let idx = band as isize + offset;
+            if idx >= 0 && (idx as usize) < keep.len() {
+                smooth_keep += kw * keep[idx as usize];
+                smooth_total += kw * total[idx as usize];
+            }
+        }
         let probability =
-            (keep[band] + SMOOTHING * prior_mean(keep, total)) / (total[band] + SMOOTHING);
+            (smooth_keep + SMOOTHING * prior_mean(keep, total)) / (smooth_total + SMOOTHING);
         probability.clamp(MINIMUM_PROBABILITY, 1.0 - MINIMUM_PROBABILITY)
     }
 
@@ -398,12 +454,8 @@ fn band_of(seconds: f64) -> usize {
     (seconds.max(0.0) / BAND_SECONDS).floor().max(0.0) as usize
 }
 
-fn ensure_size(values: &mut Vec<i64>, size: usize) {
-    values.resize(size.max(values.len()), 0);
-}
-
-fn to_double(values: &[i64]) -> Vec<f64> {
-    values.iter().map(|&v| v as f64).collect()
+fn ensure_size_f64(values: &mut Vec<f64>, size: usize) {
+    values.resize(size.max(values.len()), 0.0);
 }
 
 /// 平滑化の中心にする全体平均（観測が無ければ 0.5）。

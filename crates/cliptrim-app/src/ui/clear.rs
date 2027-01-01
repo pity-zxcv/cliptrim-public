@@ -197,24 +197,28 @@ impl AppView {
             .flex_shrink_0()
             .items_center()
             .text_size(theme::T14)
-            .child(side().pl(px(6.)).when(free, |d| {
+            .child(side().when(free, |d| {
                 d.child(
-                    self.pill(
-                        "look-free",
-                        "容量を空ける",
-                        h_flex()
-                            .gap(px(8.))
-                            .text_size(theme::T14)
-                            .text_color(p.label)
-                            .child("容量を空ける")
-                            .when(bytes > 0, |d| {
-                                d.child(div().text_color(p.label_2).child(fmt_bytes(bytes as f64)))
-                            }),
-                        cx,
-                        |this, _, cx| {
-                            this.open_sheet(Pop::Tidy);
-                            this.after(cx);
-                        },
+                    div().ml(px(6.)).child(
+                        self.pill(
+                            "look-free",
+                            "容量を空ける",
+                            h_flex()
+                                .gap(px(8.))
+                                .text_size(theme::T14)
+                                .text_color(p.label)
+                                .child("容量を空ける")
+                                .when(bytes > 0, |d| {
+                                    d.child(
+                                        div().text_color(p.label_2).child(fmt_bytes(bytes as f64)),
+                                    )
+                                }),
+                            cx,
+                            |this, _, cx| {
+                                this.open_sheet(Pop::Tidy);
+                                this.after(cx);
+                            },
+                        ),
                     ),
                 )
             }))
@@ -483,6 +487,21 @@ impl AppView {
             .when(can && one, |d| {
                 d.child(step(self, "len-more", "", Icon::Plus, 5, cx))
             });
+        let excluded = self.m.exclude_from_learning;
+        let learn_toggle = self
+            .cap(
+                "learn-exclude",
+                if excluded {
+                    "学習: OFF"
+                } else {
+                    "学習: ON"
+                },
+                Cap::Plain,
+                true,
+                cx,
+                |this| this.m.toggle_exclude_from_learning(),
+            )
+            .when(excluded, |d| d.text_color(self.pal.label_2));
         row.child(
             group()
                 .child(self.cap(
@@ -499,7 +518,7 @@ impl AppView {
         )
         .child(middle)
         .child(
-            group().justify_end().child(
+            group().justify_end().child(learn_toggle).child(
                 self.cap("save", "", Cap::Keep, can, cx, |this| this.m.key(Key::Save))
                     .w(save_w)
                     .px_0()

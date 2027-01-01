@@ -129,6 +129,7 @@ fn rejects_unconfirmed_export_and_unrecorded_delete() {
         approval: approval(&rec, &unconfirmed_clips),
         clips: unconfirmed_clips,
         output_dir: out.dir.clone(),
+        exclude_from_learning: false,
     };
     assert!(matches!(
         b.start_export(&unconfirmed),
@@ -346,6 +347,7 @@ fn export_rejects_recording_replaced_after_confirmation() {
             clips,
             output_dir: out.dir,
             approval: approved,
+            exclude_from_learning: false,
         })
         .expect_err("差し替えた録画は保存できない");
     assert!(
@@ -540,6 +542,7 @@ fn full_flow_on_synthetic_recordings() {
         clips: export_clips,
         output_dir: out_dir.clone(),
         approval: export_approval,
+        exclude_from_learning: false,
     };
     b.start_export(&request).unwrap();
     let mut finished = None;
@@ -698,6 +701,7 @@ fn resaving_one_range_as_two_ranges_excludes_learning_after_restart() {
             clips,
             output_dir: out_dir.clone(),
             approval: approved,
+            exclude_from_learning: false,
         };
         b.start_export(&request).unwrap();
         let mut finished = None;

@@ -171,14 +171,17 @@ pub fn decode_ranges(
     parameters: &DecoderParameters,
 ) -> Vec<DecodedRange> {
     let grid = &features.context.grid;
+    let tick_seconds = seconds_per_tick(features);
     let mask = decode(features, probabilities, parameters);
-    let runs = post_process(
-        grid,
-        &mask,
-        probabilities,
-        parameters,
-        Some(seconds_per_tick(features)),
-    );
+    let mut runs = post_process(grid, &mask, probabilities, parameters, Some(tick_seconds));
+
+    // Viterbi で分断されて最短長フィルタにより全滅した場合でも、
+    // 確率の総和がしきい値を満たす最良の単一区間（[s, e]）があれば救済する（O(N^2) 累積和）。
+    if runs.is_empty()
+        && let Some(best) = best_single_span(grid, probabilities, parameters, tick_seconds)
+    {
+        runs.push(best);
+    }
 
     runs.iter()
         .map(|&(start_segment, end_segment)| DecodedRange {
@@ -187,6 +190,63 @@ pub fn decode_ranges(
             confidence: confidence(probabilities, start_segment, end_segment),
         })
         .collect()
+}
+
+/// 累積和を用いて、最短長と平均確率しきい値を満たす最良の単一区間 `[start, end]` を探す。
+fn best_single_span(
+    grid: &SegmentGrid,
+    probabilities: &[f64],
+    parameters: &DecoderParameters,
+    tick_seconds: f64,
+) -> Option<(usize, usize)> {
+    let count = grid.count().min(probabilities.len());
+    if count == 0 {
+        return None;
+    }
+    let min_segs = if parameters.minimum_length_seconds > 0.0 {
+        minimum_segments(grid, parameters.minimum_length_seconds, Some(tick_seconds)).max(1)
+    } else {
+        1
+    };
+    if min_segs > count {
+        return None;
+    }
+    let threshold = parameters.keep_threshold.max(0.5);
+    let mut prefix_prob = vec![0.0; count + 1];
+    let mut prefix_gain = vec![0.0; count + 1];
+    for i in 0..count {
+        let p = probabilities[i].clamp(EPSILON, 1.0 - EPSILON);
+        prefix_prob[i + 1] = prefix_prob[i] + p;
+        // 残す対数尤度 - 捨てる対数尤度（w_keep 込み）の区間利得
+        let gain = (-p.ln()) - (-(1.0 - p).ln() * parameters.keep_weight);
+        // gain は負ほど「残す」側が有利なので、符号反転して最大化対象にする
+        prefix_gain[i + 1] = prefix_gain[i] - gain;
+    }
+
+    let mut best: Option<(usize, usize)> = None;
+    let mut best_score = 0.0f64;
+    for start in 0..=count - min_segs {
+        for end in (start + min_segs - 1)..count {
+            let len = (end - start + 1) as f64;
+            let mean_p = (prefix_prob[end + 1] - prefix_prob[start]) / len;
+            if mean_p < threshold {
+                continue;
+            }
+            let span_gain = prefix_gain[end + 1] - prefix_gain[start];
+            let penalty = parameters.on_penalty
+                + if end + 1 < count {
+                    parameters.off_penalty
+                } else {
+                    0.0
+                };
+            let net = span_gain - penalty;
+            if net > best_score + 1e-12 {
+                best_score = net;
+                best = Some((start, end));
+            }
+        }
+    }
+    best
 }
 
 /// 後処理: 最短長・隙間の結合・本数上限。戻り値は (開始セグメント, 終了セグメント)（両端含む）。

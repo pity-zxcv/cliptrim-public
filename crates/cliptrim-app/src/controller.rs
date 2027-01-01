@@ -740,6 +740,7 @@ impl Controller {
                 ),
                 ranges: approved_ranges,
             },
+            exclude_from_learning: model.exclude_from_learning,
         };
         self.exporting.insert(path.to_path_buf());
         if let Err(err) = self.backend.start_export(&req) {

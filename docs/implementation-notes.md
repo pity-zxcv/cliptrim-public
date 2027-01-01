@@ -5103,3 +5103,13 @@ MF まで届かなかった）。
 - **M-5　モデル更新時の提案控え保持と再計算**　現在画面に表示中の録画の提案と学習控えはモデル更新時も維持し、計算中に世代が進んだ提案は最新世代で 1 回再計算する。
 - **M-6　mpv 再接続の ABA 対策**　壊れた接続の識別を `Arc::as_ptr` の整数比較から `Weak::ptr_eq` へ変更。
 - **その他改善**　保存ワーカーの `export_gate` による直列化、元動画 SHA-256 計算のキャンセル対応（`compute_sha256_cancellable`）、`native_mux` の負の `media_time` 丸め往復一致許可、`export/process.rs` のバイト長上限と lossy 行読み取り、CLI 強検証エラー時の結果 JSON 出力、未使用 `.cliptrim-active-*.lock` の掃除（起動時・lease 検査時）、設定保存の世代管理による終了直前の保存漏れ防止、`with_media` のロック外 `file_key` 実行を反映。
+
+## 2027-01-01　モデル学習の重点監査・改善および学習除外スイッチの追加
+
+- **OOF 層 A スタッキング（H-1）**　`trainer::build_matrices` で全録画に当てた `PositionPrior` ではなくグループ単位の out-of-fold `PositionPrior` 対数オッズを層 B の入力列に使うよう修正し、学習時のターゲットリークを解消した。
+- **GBDT の OOF 最適木数・ノード切り詰め・境界一致（H-2・L-1）**　`BoostedTrees` の LOO-CV で木本数ごとの out-of-fold 対数損失を集計して最適本数を決定し、本学習へ引き継ぐ。早期打ち切り時に未使用ノード配列も同時に `truncate` する。学習中の `TreeBuilder::evaluate` も `standardized_threshold` 比較に統一した。
+- **チャンピオン比較・録画時刻・層 A 改善（M-1〜M-3）**　`compare_on_unseen_recordings` は未見録画が 5 本以上のときのみ適用し、1〜4 本の逐次追加時は同一分割の LOO-CV で比較する。`TrainingInput::from` は `header.captured_at` を優先。`PositionPrior` に半減期 30 本の新しさ減衰と隣接 ±2 帯のガウスカーネル平滑化（KDE）を導入した。
+- **ロジスティック回帰の L-BFGS 化（M-4）**　`LogisticModel::train_flat` を対角ヘッセ近似から決定的な L-BFGS（履歴 m=8 + バックトラッキング行探索）へ刷新し、99 次元相関特徴での収束精度を高めた。
+- **マルチトラック音声文脈・単一区間救済 DP**　`features::build` の音声文脈窓を有効な全音声トラックの最大順位で統合（1 トラック時は従来と同一）。`decoder::decode_ranges` で Viterbi 後処理が空になった場合、累積和 DP で条件を満たす最良の単一区間を救済する。
+- **保存前の学習除外スイッチ**　ガラス画面の確認パネル（`clear.rs`）の保存ボタン横に「学習: ON / OFF」トグルを追加。`Model::exclude_from_learning`（録画切替で自動リセット）と `ExportRequest::exclude_from_learning` を通じて、オフにした保存は学習例へ記録せず既存例があれば除外する（SHA 未確定の保存前に動作）。
+- **上部一覧ボタンのテキストずれ修正**　`look_top` の左右対称化と、`list-panel` を閉じているボタンの実測 `Bounds` 基準で展開する修正を反映。

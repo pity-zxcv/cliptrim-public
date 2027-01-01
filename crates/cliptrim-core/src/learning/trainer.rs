@@ -123,10 +123,20 @@ pub struct TrainingInput {
 }
 
 impl TrainingInput {
-    /// 学習例と基礎信号から作る（録画時刻は `example.updated_at` で代用）。
+    /// 学習例と基礎信号から作る（録画時刻は `signals.header.captured_at` を優先し、
+    /// 未設定のときだけ `example.updated_at` で代用する）。
     pub fn from(examples: Vec<LearningExample>, signals: Vec<BaseSignals>) -> Self {
         let count = examples.len().min(signals.len());
-        let recording_times = examples[..count].iter().map(|e| e.updated_at).collect();
+        let recording_times = (0..count)
+            .map(|i| {
+                let captured = signals[i].header.captured_at;
+                if captured.utc_ticks() > 0 {
+                    captured
+                } else {
+                    examples[i].updated_at
+                }
+            })
+            .collect();
         Self {
             examples,
             signals,
@@ -142,6 +152,7 @@ pub struct ModelEvaluation {
     pub decoder: DecoderParameters,
     pub calibration_a: f64,
     pub calibration_b: f64,
+    optimal_trees: Option<usize>,
     out_of_fold: Vec<Option<Vec<f64>>>,
 }
 
@@ -243,25 +254,29 @@ pub fn train(
     }
 
     if settings.enable_boosted_trees && matrices.len() >= trees::MINIMUM_EXAMPLES {
-        trees_model = BoostedTrees::train(
-            &matrices,
+        let evaluation = evaluate_kind(
+            TrainedModelKind::BoostedTrees,
+            &prepared,
+            &features,
             &labels,
-            &weights,
-            settings.learning_rate,
-            settings.maximum_trees,
-            trees::MAXIMUM_DEPTH,
+            anchor,
+            candidates,
+            settings,
         );
-        if trees_model.is_some() {
-            let evaluation = evaluate_kind(
-                TrainedModelKind::BoostedTrees,
-                &prepared,
-                &features,
+        if evaluation.metrics.recording_count > 0 {
+            let target_trees = evaluation
+                .optimal_trees
+                .unwrap_or(settings.maximum_trees)
+                .clamp(1, settings.maximum_trees);
+            trees_model = BoostedTrees::train(
+                &matrices,
                 &labels,
-                anchor,
-                candidates,
-                settings,
+                &weights,
+                settings.learning_rate,
+                target_trees,
+                trees::MAXIMUM_DEPTH,
             );
-            if evaluation.metrics.recording_count > 0 {
+            if trees_model.is_some() {
                 evaluated.push((TrainedModelKind::BoostedTrees, evaluation));
             }
         }
@@ -647,7 +662,14 @@ fn evaluate_kind(
     settings: &TrainerOptions,
 ) -> ModelEvaluation {
     let count = prepared.len().min(features.len());
-    let out_of_fold = fit_out_of_fold(kind, prepared, features, labels, anchor, count, settings);
+    let (out_of_fold, optimal_trees) = if kind == TrainedModelKind::BoostedTrees {
+        fit_out_of_fold_trees(prepared, features, labels, anchor, count, settings)
+    } else {
+        (
+            fit_out_of_fold(kind, prepared, features, labels, anchor, count, settings),
+            None,
+        )
+    };
     let (calibration_a, calibration_b) = if kind == TrainedModelKind::PositionPrior {
         (1.0, 0.0)
     } else {
@@ -707,8 +729,168 @@ fn evaluate_kind(
         decoder: best_parameters,
         calibration_a,
         calibration_b,
+        optimal_trees,
         out_of_fold: scaled_out_of_fold,
     }
+}
+
+/// 層 B-2 専用の LOO-CV。各折の out-of-fold 検証損失を木本数ごとに集計し、
+/// 訓練損失ではなく OOF 検証損失が最小になる木本数を選んで過学習を抑える。
+fn fit_out_of_fold_trees(
+    prepared: &[PreparedRecording],
+    features: &[RecordingFeatures],
+    labels: &[Vec<bool>],
+    anchor: PositionAnchor,
+    count: usize,
+    settings: &TrainerOptions,
+) -> (Vec<Option<Vec<f64>>>, Option<usize>) {
+    let groups = recording_groups(&prepared[..count]);
+    let group_count = groups.len();
+    let workers = if settings.parallelize_cross_validation {
+        std::thread::available_parallelism()
+            .map(|c| c.get())
+            .unwrap_or(1)
+            .min(group_count)
+    } else {
+        1
+    };
+
+    type FoldTreeResult = (usize, Option<(BoostedTrees, PositionPrior)>);
+    let fit_group = |group: &[usize], scratch: &mut FlatTrainingData| -> Vec<FoldTreeResult> {
+        let training = training_indices_excluding(count, group);
+        if training.is_empty() {
+            return Vec::new();
+        }
+        let local_prior = train_prior(prepared, &training, anchor);
+        let training_labels: Vec<&Vec<bool>> = training.iter().map(|&idx| &labels[idx]).collect();
+        let weights = build_weights(prepared, Some(&training), &training_labels);
+        fill_flat_training_rows(
+            &training,
+            features,
+            &local_prior,
+            anchor,
+            &training_labels,
+            &weights,
+            scratch,
+        );
+        let model = BoostedTrees::train_flat(
+            &mut scratch.design,
+            &scratch.targets,
+            &scratch.row_weights,
+            &mut scratch.bins,
+            settings.learning_rate,
+            settings.maximum_trees,
+            trees::MAXIMUM_DEPTH,
+            trees::MINIMUM_EXAMPLES - 1,
+            training.len(),
+        );
+        group
+            .iter()
+            .map(|&fold| {
+                (
+                    fold,
+                    model.as_ref().map(|m| (m.clone(), local_prior.clone())),
+                )
+            })
+            .collect()
+    };
+
+    let fold_models: Vec<Option<(BoostedTrees, PositionPrior)>> = if workers <= 1 {
+        let mut out = vec![None; count];
+        let mut scratch = FlatTrainingData::new();
+        for group in &groups {
+            for (fold, item) in fit_group(group, &mut scratch) {
+                out[fold] = item;
+            }
+        }
+        out
+    } else {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            let next = &next;
+            let groups_ref = &groups;
+            let mut handles = Vec::with_capacity(workers);
+            for _ in 0..workers {
+                handles.push(scope.spawn(move || {
+                    let mut local = Vec::new();
+                    let mut scratch = FlatTrainingData::new();
+                    loop {
+                        let gi = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if gi >= group_count {
+                            break;
+                        }
+                        local.extend(fit_group(&groups_ref[gi], &mut scratch));
+                    }
+                    local
+                }));
+            }
+            let mut out = vec![None; count];
+            for handle in handles {
+                for (fold, item) in handle.join().expect("交差検証の worker が panic") {
+                    out[fold] = item;
+                }
+            }
+            out
+        })
+    };
+
+    let max_trees = fold_models
+        .iter()
+        .flatten()
+        .map(|(m, _)| m.tree_count())
+        .min()
+        .unwrap_or(0);
+    if max_trees == 0 {
+        return (vec![None; count], None);
+    }
+
+    let mut loss_by_trees = vec![0.0f64; max_trees];
+    for (fold, item) in fold_models.iter().enumerate() {
+        let Some((model, local_prior)) = item else {
+            continue;
+        };
+        let eval_features = &features[fold];
+        let tick_seconds = seconds_per_tick(eval_features);
+        let matrix = SegmentMatrix::create(
+            eval_features,
+            Some(&PositionPrior::to_log_odds(&local_prior.scores(
+                &eval_features.context.grid,
+                tick_seconds,
+                Some(anchor),
+            ))),
+        );
+        model.accumulate_oof_tree_losses(&matrix, &labels[fold], &mut loss_by_trees);
+    }
+
+    let mut best_tree_idx = 0usize;
+    let mut best_loss = f64::INFINITY;
+    for (idx, &loss) in loss_by_trees.iter().enumerate() {
+        if loss < best_loss - 1e-12 {
+            best_loss = loss;
+            best_tree_idx = idx;
+        }
+    }
+    let optimal_trees = best_tree_idx + 1;
+
+    let mut out_of_fold = vec![None; count];
+    for (fold, item) in fold_models.iter().enumerate() {
+        let Some((model, local_prior)) = item else {
+            continue;
+        };
+        let eval_features = &features[fold];
+        let tick_seconds = seconds_per_tick(eval_features);
+        let matrix = SegmentMatrix::create(
+            eval_features,
+            Some(&PositionPrior::to_log_odds(&local_prior.scores(
+                &eval_features.context.grid,
+                tick_seconds,
+                Some(anchor),
+            ))),
+        );
+        out_of_fold[fold] = Some(model.score_up_to(&matrix, optimal_trees));
+    }
+
+    (out_of_fold, Some(optimal_trees))
 }
 
 fn fit_out_of_fold(
@@ -1013,25 +1195,40 @@ fn fill_flat_training_rows(
     }
 }
 
-/// 録画ごとの入力行列を作る（層 A は学習済みの prior を使う）。
+/// 録画ごとの入力行列を作る。
+/// 層 A の対数オッズ列は out-of-fold（その録画グループを除いた `PositionPrior`）で作り、
+/// 本学習時に自分自身のラベルが層 A 列へ漏れる target leakage を防ぐ。
 fn build_matrices<'a>(
     prepared: &[PreparedRecording],
     features: &'a [RecordingFeatures],
     anchor: PositionAnchor,
 ) -> Vec<SegmentMatrix<'a>> {
-    let mut matrices = Vec::with_capacity(prepared.len());
-    let all: Vec<usize> = (0..prepared.len()).collect();
-    let prior = train_prior(prepared, &all, anchor);
-    for feature in features {
-        // 層 A の列は「対数オッズ」で渡す（SegmentMatrix の契約）。
-        matrices.push(SegmentMatrix::create(
-            feature,
-            Some(&PositionPrior::to_log_odds(&prior.scores(
+    let count = prepared.len().min(features.len());
+    let groups = recording_groups(&prepared[..count]);
+    let all: Vec<usize> = (0..count).collect();
+    let fallback_prior = train_prior(prepared, &all, anchor);
+
+    let mut oof_priors: Vec<Option<Vec<f64>>> = vec![None; count];
+    for group in &groups {
+        let training = training_indices_excluding(count, group);
+        let prior = if training.is_empty() {
+            &fallback_prior
+        } else {
+            &train_prior(prepared, &training, anchor)
+        };
+        for &fold in group {
+            let feature = &features[fold];
+            oof_priors[fold] = Some(PositionPrior::to_log_odds(&prior.scores(
                 &feature.context.grid,
                 seconds_per_tick(feature),
                 Some(anchor),
-            ))),
-        ));
+            )));
+        }
+    }
+
+    let mut matrices = Vec::with_capacity(count);
+    for (i, feature) in features.iter().take(count).enumerate() {
+        matrices.push(SegmentMatrix::create(feature, oof_priors[i].as_deref()));
     }
 
     matrices
@@ -1126,10 +1323,11 @@ fn compare_on_unseen_recordings(
         return None;
     }
 
+    const MIN_UNSEEN_FOR_COMPARISON: usize = 5;
     let unseen: Vec<usize> = (0..prepared.len().min(features.len()))
         .filter(|&i| !seen.contains(prepared[i].example.source_sha256.as_str()))
         .collect();
-    if unseen.is_empty() {
+    if unseen.len() < MIN_UNSEEN_FOR_COMPARISON {
         return None;
     }
 

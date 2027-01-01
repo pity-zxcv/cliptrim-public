@@ -383,16 +383,29 @@ fn finish_export(s: &Arc<Shared>, req: &ExportRequest, outcome: ExportOutcomeRes
                 }
             };
             // 学習の記録（範囲数の判定は記録係が行う。fail-open）。
+            // 利用者が「学習しない」をオンにした保存は学習例へ入れず、既存例があれば除外する。
             if let Some(l) = s.learning.get() {
-                let recorder = l.recorder.clone();
-                let (plan, run) = (plan.clone(), run.clone());
-                let _ = std::thread::Builder::new()
-                    .name("record-commit".into())
-                    .spawn(move || {
-                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            recorder.record_commit_with_time_base(&plan, &run, Some(video_tb))
-                        }));
-                    });
+                if req.exclude_from_learning {
+                    let service = l.service.clone();
+                    let sha = plan.source.sha256.clone();
+                    let _ = std::thread::Builder::new()
+                        .name("exclude-learning".into())
+                        .spawn(move || {
+                            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                service.exclude_from_training(&sha)
+                            }));
+                        });
+                } else {
+                    let recorder = l.recorder.clone();
+                    let (plan, run) = (plan.clone(), run.clone());
+                    let _ = std::thread::Builder::new()
+                        .name("record-commit".into())
+                        .spawn(move || {
+                            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                recorder.record_commit_with_time_base(&plan, &run, Some(video_tb))
+                            }));
+                        });
+                }
             }
             let mut st = s.st.lock().unwrap();
             st.output_problem = None;

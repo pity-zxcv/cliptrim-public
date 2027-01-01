@@ -321,6 +321,8 @@ pub struct ExportRequest {
     pub output_dir: PathBuf,
     /// 確認画面で確かめた録画の実体と正規化済み範囲。
     pub approval: ExportApproval,
+    /// 利用者が「今回は学習に使わない」をオンにして保存したか。
+    pub exclude_from_learning: bool,
 }
 
 /// 保存実行の状態（`export_state` の戻り値）。
