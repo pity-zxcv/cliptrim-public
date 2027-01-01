@@ -184,44 +184,53 @@ impl AppView {
         let listed = self.m.screen != Screen::Empty && self.m.has_recordings();
         // 一覧が開いている間は、広がった一覧の見出しが代わりに見える。
         let covered = self.m.pop == Some(Pop::List);
-        let side = || {
-            h_flex()
+        // WindowControlArea::Drag を親に付けると GPUI の先頭優先ヒットテストで
+        // 子の最小化・最大化・閉じる（Min/Max/Close）を覆ってしまうため、
+        // ドラッグ領域は空きスペースの兄弟要素として配置する。
+        let drag_gap = || {
+            div()
                 .flex_1()
                 .h_full()
                 .min_w_0()
-                .items_center()
                 .window_control_area(WindowControlArea::Drag)
         };
+        let side = || h_flex().flex_1().h_full().min_w_0().items_center();
         h_flex()
             .h(px(TOOLBAR_H))
             .flex_shrink_0()
             .items_center()
             .text_size(theme::T14)
-            .child(side().when(free, |d| {
-                d.child(
-                    div().ml(px(6.)).child(
-                        self.pill(
-                            "look-free",
-                            "容量を空ける",
-                            h_flex()
-                                .gap(px(8.))
-                                .text_size(theme::T14)
-                                .text_color(p.label)
-                                .child("容量を空ける")
-                                .when(bytes > 0, |d| {
-                                    d.child(
-                                        div().text_color(p.label_2).child(fmt_bytes(bytes as f64)),
-                                    )
-                                }),
-                            cx,
-                            |this, _, cx| {
-                                this.open_sheet(Pop::Tidy);
-                                this.after(cx);
-                            },
-                        ),
-                    ),
-                )
-            }))
+            .child(
+                side()
+                    .when(free, |d| {
+                        d.child(
+                            div().ml(px(6.)).child(
+                                self.pill(
+                                    "look-free",
+                                    "容量を空ける",
+                                    h_flex()
+                                        .gap(px(8.))
+                                        .text_size(theme::T14)
+                                        .text_color(p.label)
+                                        .child("容量を空ける")
+                                        .when(bytes > 0, |d| {
+                                            d.child(
+                                                div()
+                                                    .text_color(p.label_2)
+                                                    .child(fmt_bytes(bytes as f64)),
+                                            )
+                                        }),
+                                    cx,
+                                    |this, _, cx| {
+                                        this.open_sheet(Pop::Tidy);
+                                        this.after(cx);
+                                    },
+                                ),
+                            ),
+                        )
+                    })
+                    .child(drag_gap()),
+            )
             .when(listed, |d| {
                 d.child(
                     div()
@@ -231,7 +240,7 @@ impl AppView {
             })
             .child(
                 side()
-                    .justify_end()
+                    .child(drag_gap())
                     .when(self.m.screen != Screen::Empty, |d| {
                         d.child(self.pill(
                             "look-set",
