@@ -5113,3 +5113,8 @@ MF まで届かなかった）。
 - **マルチトラック音声文脈・単一区間救済 DP**　`features::build` の音声文脈窓を有効な全音声トラックの最大順位で統合（1 トラック時は従来と同一）。`decoder::decode_ranges` で Viterbi 後処理が空になった場合、累積和 DP で条件を満たす最良の単一区間を救済する。
 - **保存前の学習除外スイッチ**　ガラス画面の確認パネル（`clear.rs`）の保存ボタン横に「学習: ON / OFF」トグルを追加。`Model::exclude_from_learning`（録画切替で自動リセット）と `ExportRequest::exclude_from_learning` を通じて、オフにした保存は学習例へ記録せず既存例があれば除外する（SHA 未確定の保存前に動作）。
 - **上部一覧ボタンのテキストずれ修正**　`look_top` の左右対称化と、`list-panel` を閉じているボタンの実測 `Bounds` 基準で展開する修正を反映。
+
+## 2027-01-02　アプリアイコンの追加
+
+- **絵**　録画の帯の末尾だけを黄色いトリム枠で残す図。色は `theme.rs` の `trim` / `trim_fg`。正本は `tools/make-icon.py`（要 Pillow）で、`crates/cliptrim-app/resources/` の ico（16〜256）と png を生成する。16〜32 px は線の太さをサイズごとに決めて描く。
+- **埋め込み**　`crates/cliptrim-app/build.rs` が `embed-resource` で exe に入れる。GPUI の `load_icon` が番号 1 のアイコンをウィンドウに使うため、番号は 1 から変えない。

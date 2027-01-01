@@ -1057,7 +1057,7 @@ checksum = "4bfbf56724aa9eca8afa4fcfadeb479e722935bb2a0900c2d37e0cc477af0688"
 
 [[package]]
 name = "cliptrim-app"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "alhazen-core",
  "anyhow",
@@ -1068,6 +1068,7 @@ dependencies = [
  "cliptrim-pipeline",
  "cliptrim-storage",
  "cliptrim-test-support",
+ "embed-resource",
  "gpui-kit",
  "hl-analysis",
  "image",
@@ -1083,7 +1084,7 @@ dependencies = [
 
 [[package]]
 name = "cliptrim-cli"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "cliptrim-core",
  "cliptrim-learn",
@@ -1097,7 +1098,7 @@ dependencies = [
 
 [[package]]
 name = "cliptrim-core"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "bitflags 2.13.2",
  "num-bigint",
@@ -1113,7 +1114,7 @@ dependencies = [
 
 [[package]]
 name = "cliptrim-learn"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "cliptrim-core",
  "cliptrim-storage",
@@ -1126,7 +1127,7 @@ dependencies = [
 
 [[package]]
 name = "cliptrim-media"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "cliptrim-core",
  "cliptrim-test-support",
@@ -1144,7 +1145,7 @@ dependencies = [
 
 [[package]]
 name = "cliptrim-pipeline"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "cliptrim-core",
  "cliptrim-media",
@@ -1157,7 +1158,7 @@ dependencies = [
 
 [[package]]
 name = "cliptrim-storage"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "cliptrim-core",
  "cliptrim-test-support",
@@ -1172,7 +1173,7 @@ dependencies = [
 
 [[package]]
 name = "cliptrim-test-support"
-version = "0.2.5"
+version = "0.2.6"
 
 [[package]]
 name = "cocoa"
@@ -2957,7 +2958,7 @@ dependencies = [
 
 [[package]]
 name = "hl-analysis"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "anyhow",
  "cliptrim-media",
@@ -2976,7 +2977,7 @@ dependencies = [
 
 [[package]]
 name = "hl-app"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -2998,7 +2999,7 @@ dependencies = [
 
 [[package]]
 name = "hl-editlist"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "schemars",
  "serde",
@@ -3009,7 +3010,7 @@ dependencies = [
 
 [[package]]
 name = "hl-mcp"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "anyhow",
  "cliptrim-storage",
@@ -3027,7 +3028,7 @@ dependencies = [
 
 [[package]]
 name = "hl-phase0"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "anyhow",
  "clap",
@@ -3042,7 +3043,7 @@ dependencies = [
 
 [[package]]
 name = "hl-render"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "amffi",
  "anyhow",
