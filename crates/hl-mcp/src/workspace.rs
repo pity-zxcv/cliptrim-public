@@ -115,6 +115,26 @@ impl HlMcpServer {
             Some(path) => self.artifact_write_path(path)?,
             None => self.default_analysis_output(&media),
         };
+        let media_text =
+            hl_editlist::editlist_path_text(&canonical_or_lexical(&media)).to_ascii_lowercase();
+        let output_text =
+            hl_editlist::editlist_path_text(&canonical_or_lexical(&output)).to_ascii_lowercase();
+        if output_text == media_text {
+            bail!("outputPath must not overwrite the input media");
+        }
+        if output.exists() {
+            let prior_analysis = atomic_json::read::<Value>(&analysis_cache_metadata_path(&output))
+                .ok()
+                .flatten()
+                .and_then(|metadata| metadata.get("cacheKey").and_then(Value::as_str).map(|_| ()))
+                .is_some();
+            if !prior_analysis {
+                bail!(
+                    "outputPath already exists and is not a previous analysis output: {}",
+                    output.display()
+                );
+            }
+        }
         Ok(AnalysisWorkItem {
             input_path: input_path.into(),
             media,

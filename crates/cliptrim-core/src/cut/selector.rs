@@ -21,6 +21,9 @@ pub fn select<'a>(planner: &CutPlanner, clips: &'a ClipSet) -> Vec<&'a CutRange>
         if clip.is_awaiting_review() {
             continue;
         }
+        if kept.iter().any(|other| other.id == clip.id) {
+            continue;
+        }
         let (Some(start), Some(end)) = (clip.start_pts, clip.end_pts) else {
             continue;
         };

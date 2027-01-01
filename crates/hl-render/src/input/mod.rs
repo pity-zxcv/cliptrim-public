@@ -401,6 +401,7 @@ fn sample_entry_nclx(entry: &SampleEntry) -> Option<NclxColor> {
         SampleEntry::Avc1(b) => &b.unknown_boxes,
         SampleEntry::Hev1(b) => &b.unknown_boxes,
         SampleEntry::Hvc1(b) => &b.unknown_boxes,
+        SampleEntry::Av01(b) => &b.unknown_boxes,
         _ => return None,
     };
     for unknown in unknowns {

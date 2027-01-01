@@ -237,13 +237,14 @@ impl EditorModel {
         style: &HighlightStyle,
         target: StyleTarget,
     ) -> Result<StyleApplication> {
-        self.record_undo();
+        let before = self.edit.clone();
         match self.apply_style_no_record(style, target) {
-            Ok(application) => Ok(application),
-            Err(error) => {
-                self.undo.pop();
-                Err(error)
+            Ok(application) => {
+                self.undo.push(before);
+                self.redo.clear();
+                Ok(application)
             }
+            Err(error) => Err(error),
         }
     }
 

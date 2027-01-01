@@ -11,6 +11,7 @@ pub(crate) enum PendingProjectAction {
 impl HlAppView {
     fn new_project(&mut self) {
         self.model = EditorModel::new();
+        self.auto_draft = None;
         self.media_keys.clear();
         self.reset_project_bin();
         self.stop_playback();

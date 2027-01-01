@@ -45,6 +45,11 @@ pub struct ClipFrameStream<'a> {
     packet: Vec<u8>,
     next_decode: usize,
     timestamp_to_decode: BTreeMap<i64, usize>,
+    /// Presentation frames whose packets were fed to the decoder but whose
+    /// output sample has not been received yet. A decoder returns one output
+    /// per input in presentation order, so this also identifies the frame when
+    /// the hardware decoder corrupts the sample timestamp.
+    pending_presentations: BTreeSet<usize>,
     cache: BTreeMap<usize, u32>,
     cache_filter: Option<BTreeSet<usize>>,
     drop_before: usize,
@@ -93,6 +98,7 @@ fn create_stream<'a>(
         packet: Vec::new(),
         next_decode: key_decode,
         timestamp_to_decode: BTreeMap::new(),
+        pending_presentations: BTreeSet::new(),
         cache: BTreeMap::new(),
         cache_filter,
         // Frames decoded while walking forward from a keyframe to the clip
@@ -279,7 +285,7 @@ impl<'a> ClipFrameStream<'a> {
         )?;
         let pts_100ns = self.input.time_to_100ns(pts);
         let duration_100ns = self.input.time_to_100ns(duration).max(1);
-        self.timestamp_to_decode.insert(pts_100ns, decode);
+        let presentation = self.input.decode_to_presentation(decode);
         let sample = self
             .decoder
             .make_sample(&self.packet, pts_100ns, duration_100ns)?;
@@ -308,6 +314,10 @@ impl<'a> ClipFrameStream<'a> {
                     bail!("decoder stopped accepting input without decoder-pinned frames");
                 }
             }
+        }
+        self.timestamp_to_decode.insert(pts_100ns, decode);
+        if presentation != usize::MAX {
+            self.pending_presentations.insert(presentation);
         }
         self.next_decode += 1;
         self.receive_available(gpu, store, needed_presentation)?;
@@ -388,17 +398,6 @@ impl<'a> ClipFrameStream<'a> {
         if let Some(decode) = self.timestamp_to_decode.get(&timestamp) {
             return Some(*decode);
         }
-        // The AMD hardware decoder sometimes reports the first output after a
-        // nonzero-timestamp seek as time zero even though every fed packet has
-        // a positive timestamp. That zero cannot be a real frame here because
-        // the stream is forward-only; pair it with the earliest outstanding
-        // input instead of failing the render.
-        if timestamp == 0
-            && !self.timestamp_to_decode.contains_key(&0)
-            && let Some((_, decode)) = self.timestamp_to_decode.iter().next()
-        {
-            return Some(*decode);
-        }
         // Hardware decoders occasionally move an output timestamp by a few
         // 100 ns units while propagating it. Treat that as clock jitter, but
         // never pair frames across a real presentation-time distance.
@@ -420,13 +419,35 @@ impl<'a> ClipFrameStream<'a> {
     ) -> Result<()> {
         let timestamp = unsafe { sample.GetSampleTime() }
             .map_err(|e| anyhow!("decoded frame has no sample time: {e}"))?;
-        let decode = self.decode_for_timestamp(timestamp).ok_or_else(|| {
-            anyhow!("decoded frame timestamp {timestamp} does not match an input packet")
-        })?;
-        let presentation = self.input.decode_to_presentation(decode);
-        if presentation == usize::MAX {
-            return Ok(());
-        }
+        // A matching timestamp is only usable while that frame is still
+        // outstanding. The driver can corrupt a timestamp into an already
+        // consumed one; in that case use the next presentation-order output.
+        let matched = self.decode_for_timestamp(timestamp).and_then(|decode| {
+            let presentation = self.input.decode_to_presentation(decode);
+            (presentation != usize::MAX && self.pending_presentations.contains(&presentation))
+                .then_some(presentation)
+        });
+        let presentation = match matched {
+            Some(presentation) => {
+                // Output order is presentation order, so any earlier
+                // outstanding frame was dropped by the decoder and must not
+                // linger at the head of the fallback set.
+                self.pending_presentations
+                    .retain(|&pending| pending > presentation);
+                presentation
+            }
+            None => {
+                // Output order is still presentation order, so consume the
+                // earliest outstanding input rather than failing or pairing
+                // pixels with the wrong source frame.
+                let Some(presentation) = self.pending_presentations.pop_first() else {
+                    return Err(anyhow!(
+                        "decoded frame timestamp {timestamp} does not match any outstanding input packet"
+                    ));
+                };
+                presentation
+            }
+        };
         if presentation < self.drop_before {
             return Ok(());
         }

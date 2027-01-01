@@ -207,11 +207,10 @@ impl ExportPlanBuilder {
         // 保存できるクリップだけを対象にする（安全境界の外・空・逆転・完全重複は除外）。
         // 判定は UI の保存前検査と同じ規則を使う（ExportableClipSelector）。
         let exportable = selector::select(&self.planner, clips);
-        let exportable_ids: std::collections::HashSet<Uuid> =
-            exportable.iter().map(|c| c.id).collect();
 
-        for clip in clips.ordered_clips() {
-            if !exportable_ids.contains(&clip.id) {
+        for clip in exportable {
+            // 壊れたセッションで同じ ID が重複しても、同じ range_id の計画を2つ作らない。
+            if planned.iter().any(|item| item.range_id == clip.id) {
                 continue;
             }
             let (Some(start), Some(end)) = (clip.start_pts, clip.end_pts) else {

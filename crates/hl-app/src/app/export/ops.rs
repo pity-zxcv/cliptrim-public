@@ -111,7 +111,9 @@ impl HlAppView {
         if export.running || export.retry_jobs.is_empty() {
             return;
         }
-        if export.project_generation != self.project_generation {
+        if export.project_generation != self.project_generation
+            || export.edit_revision != self.model.revision()
+        {
             // 別プロジェクトへ切り替わっている。基準はジョブに固定済みだが、
             // 前の編集の再試行を新しいプロジェクトへ紛れ込ませない（監査 hl#6）。
             if let Some(export) = &mut self.export {
@@ -136,6 +138,7 @@ impl HlAppView {
         let job_count = jobs.len();
         self.export = Some(ExportState {
             project_generation: self.project_generation,
+            edit_revision: self.model.revision(),
             done: 0,
             total,
             frame_counts,

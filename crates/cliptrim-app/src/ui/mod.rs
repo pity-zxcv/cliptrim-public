@@ -294,11 +294,6 @@ impl AppView {
         if look_clear {
             this.m.end_with_summary();
             window.set_background_appearance(WindowBackgroundAppearance::Blurred);
-            this._subs
-                .push(cx.observe_window_activation(window, |this, _, cx| {
-                    this.release_look();
-                    cx.notify();
-                }));
         } else if opts.dark.is_none() {
             this._subs
                 .push(cx.observe_window_appearance(window, |this, window, cx| {
@@ -308,6 +303,17 @@ impl AppView {
                     }
                 }));
         }
+        this._subs
+            .push(cx.observe_window_activation(window, |this, _, cx| {
+                this.release_look();
+                this.vol_drag = false;
+                if this.m.dragging() {
+                    this.m.pointer_up();
+                }
+                this.flush();
+                this.after(cx);
+                cx.notify();
+            }));
         let view = cx.entity().downgrade();
         window.on_window_should_close(cx, move |_, cx| {
             view.update(cx, |v, cx| v.may_close(cx)).unwrap_or(true)
@@ -452,12 +458,18 @@ impl AppView {
             });
         }
         let had_toast = self.m.has_toast();
+        let was_armed = self.m.trash_is_armed();
         let now = self.now();
-        if had_toast && !self.m.is_animating() {
+        if !self.m.is_animating() {
             self.m.tick(now, self.player.time());
         }
         self.flush();
-        if changed || had_toast != self.m.has_toast() {
+        self.sync_focus_validity();
+        if changed
+            || had_toast != self.m.has_toast()
+            || was_armed != self.m.trash_is_armed()
+            || had_toast
+        {
             cx.notify();
         }
         self.schedule_wake(cx);
@@ -484,6 +496,7 @@ impl AppView {
     /// 入力で Model を変えたあと。
     pub(crate) fn after(&mut self, cx: &mut Context<Self>) {
         self.sync_focus_screen();
+        self.sync_focus_validity();
         self.flush();
         cx.notify();
         self.schedule_wake(cx);
@@ -501,6 +514,16 @@ impl AppView {
                 Screen::Review => Some("tl"),
                 Screen::Tidy => Some("tidy-back"),
             };
+        }
+    }
+
+    /// 画面・録画・状態の変化で見えなくなった部品にフォーカスを残さない。
+    /// 残ると Enter / Space が隠れた部品を操作してしまう。
+    fn sync_focus_validity(&mut self) {
+        if let Some(focus) = self.kbd_focus
+            && !self.focus_order().contains(&focus)
+        {
+            self.kbd_focus = None;
         }
     }
 
@@ -529,7 +552,9 @@ impl AppView {
             Screen::Tidy => {
                 let mut v = Vec::new();
                 for (n, &i) in self.m.tidy_rows().iter().enumerate() {
-                    if self.m.recording(i).blocking_attention().is_some() {
+                    if self.m.recording(i).verified
+                        && self.m.recording(i).blocking_attention().is_some()
+                    {
                         if let Some(id) = tidy::LOOK_IDS.get(n) {
                             v.push(*id);
                         }
@@ -573,6 +598,10 @@ impl AppView {
         let Some(f) = self.kbd_focus else {
             return false;
         };
+        if !self.focus_order().contains(&f) {
+            self.kbd_focus = None;
+            return false;
+        }
         if self.look.is_some() && self.m.has_popup() {
             return self.activate_sheet(f, cx);
         }
@@ -699,20 +728,34 @@ impl AppView {
         }
         // Enter / Space: 部品にフォーカスがあればその部品の動作を優先する。
         // 長押し（オートリピート）では進めない — 削除の 2 段階を 1 回の押下で通さない。
-        if matches!(key, Key::Enter | Key::Space)
-            && self.kbd_focus.is_some_and(|f| f != "tl")
-            && !self.m.has_popup()
-        {
-            if !ev.is_held {
-                self.activate_focus(cx);
+        if matches!(key, Key::Enter | Key::Space) && !self.m.has_popup() {
+            if let Some(f) = self.kbd_focus
+                && f != "tl"
+                && self.focus_order().contains(&f)
+            {
+                if !ev.is_held {
+                    self.activate_focus(cx);
+                }
+                cx.stop_propagation();
+                self.after(cx);
+                return;
             }
+            if self.kbd_focus.is_some_and(|f| f != "tl") {
+                self.kbd_focus = None;
+            }
+        }
+        // Esc: ポップオーバーが開いていなければ、タイムラインのフォーカスを抜ける。
+        if matches!(key, Key::Escape) && !self.m.has_popup() && self.kbd_focus == Some("tl") {
+            self.m.key(Key::Escape);
+            self.kbd_focus = None;
             cx.stop_propagation();
             self.after(cx);
             return;
         }
-        // Esc: ポップオーバーが開いていなければ、タイムラインのフォーカスを抜ける。
-        if matches!(key, Key::Escape) && !self.m.has_popup() && self.kbd_focus == Some("tl") {
-            self.kbd_focus = None;
+        // ガラスの画面では、ヘルプ（?）はシートの表示状態を通して開く。
+        // Model のポップだけを開くと、描画・フォーカス・暗幕が食い違う。
+        if matches!(key, Key::Question) && self.look.is_some() && !self.m.has_popup() {
+            self.open_sheet(Pop::Keys);
             cx.stop_propagation();
             self.after(cx);
             return;

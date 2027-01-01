@@ -618,7 +618,7 @@ impl HlMcpServer {
                     json!({"outputWidth": output_width, "outputHeight": output_height, "outputFps": output_fps}),
                     validation_json(&validation),
                 )
-                .map_err(err)?;
+                .map_err(|error|new_editlist_error("path",error))?;
             response["written"] = json!(true);
             response["path"] = json!(path.to_string_lossy());
             response["transactionId"] = json!(transaction_id);
@@ -1075,7 +1075,7 @@ impl HlMcpServer {
 
     #[tool(
         name = "set_editlist",
-        description = "Validate and atomically replace an EditList; returns a transaction id and write receipt"
+        description = "Validate and atomically save an EditList to a new .json file or replace an existing EditList"
     )]
     fn set_editlist(
         &self,
@@ -1100,7 +1100,7 @@ impl HlMcpServer {
             std::fs::create_dir_all(parent).map_err(|e| err(e.into()))?;
         }
         let hash = hash_json(&edit).map_err(err)?;
-        atomic_json::write(&path, &edit).map_err(|e| err(e.into()))?;
+        save_editlist_json(&path, &edit)?;
         let readback: EditList = atomic_json::read(&path)
             .map_err(|e| err(e.into()))?
             .ok_or_else(|| {
@@ -1382,17 +1382,27 @@ impl HlMcpServer {
         let edit_hash = hash_json(&edit).map_err(err)?;
         let details_path = match requested_details_path.as_deref() {
             Some(path) => self.artifact_write_path(path).map_err(err)?,
-            None => self
-                .workspace
-                .join("validation-details")
-                .join(format!("validation-{}.json", &edit_hash[..16])),
+            None => self.workspace.join("validation-details").join(format!(
+                "validation-{}-{}.json",
+                &edit_hash[..16],
+                uuid::Uuid::new_v4()
+            )),
         };
         result.as_object_mut().unwrap().insert(
             "path".into(),
             path.map(|p| Value::from(p.to_string_lossy().to_string()))
                 .unwrap_or(Value::Null),
         );
-        atomic_json::write(&details_path, &result).map_err(|e| err(e.into()))?;
+        // 検証結果は新規作成のみ。入力や既存の成果物と競合しても置換しない。
+        atomic_json::create_bytes(&details_path, atomic_json::serialize(&result).as_bytes())
+            .map_err(|error| {
+                invalid_input(
+                    "detailsPath",
+                    error.to_string(),
+                    "Choose an unused .json file for validation details",
+                    Some(json!({"code":"invalid_output_path"})),
+                )
+            })?;
         let object = result.as_object_mut().unwrap();
         if !include_details {
             object.remove("audioAlignment");

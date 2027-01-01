@@ -400,3 +400,33 @@ fn probe_cache_with_utf8_bom_still_reads() {
     let (document, reason) = cache.try_read_probe(&identity, &tool);
     assert!(document.is_some(), "reason={reason:?}");
 }
+
+#[test]
+fn format_seconds_preserves_sign() {
+    use cliptrim_core::TimeBase;
+    use cliptrim_media::export::format_seconds;
+
+    let time_base = TimeBase::new(1, 1000).unwrap();
+    assert_eq!("-0.5", format_seconds(-500, time_base, false));
+    assert_eq!("-1", format_seconds(-1000, time_base, false));
+    assert_eq!("-0.5", format_seconds(-500, time_base, true));
+    assert_eq!("0.5", format_seconds(500, time_base, false));
+    assert_eq!("0.5", format_seconds(500, time_base, true));
+
+    // 割り切れない負数: round_up=true は +∞ 方向（切り上げ）、false は -∞ 方向（切り下げ）。
+    let thirds = TimeBase::new(1, 3).unwrap();
+    assert_eq!("-0.3333333334", format_seconds(-1, thirds, false));
+    assert_eq!("-0.3333333333", format_seconds(-1, thirds, true));
+    assert_eq!("0.3333333333", format_seconds(1, thirds, false));
+    assert_eq!("0.3333333334", format_seconds(1, thirds, true));
+}
+
+#[test]
+fn ffprobe_json_skip_samples_reads_side_data_list() {
+    use cliptrim_media::export::packets::parse_packets;
+
+    let json = r#"{"packets":[{"stream_index":1,"pts":-1024,"dts":-1024,"duration":1024,"pos":100,"size":50,"flags":"K_","side_data_list":[{"side_data_type":"Skip Samples","skip_samples":1024}]}]}"#;
+    let packets = parse_packets(json);
+    assert_eq!(1, packets.len());
+    assert_eq!(1024, packets[0].skip_samples);
+}

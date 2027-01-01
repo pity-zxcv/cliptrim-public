@@ -130,6 +130,7 @@ pub fn signals(seed: i32) -> BaseSignals {
 pub fn example(sha: &str, seed: i32) -> LearningExample {
     let recorded_at = recorded_at();
     LearningExample {
+        seconds_per_tick: None,
         source_sha256: sha.to_string(),
         file_name: "Replay 2026-11-07 15-13-25.mp4".to_string(),
         directory: r"D:\obs".to_string(),

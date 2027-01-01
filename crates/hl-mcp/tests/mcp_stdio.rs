@@ -782,6 +782,18 @@ async fn analysis_batch_scaffold_kill_clip_beats_and_structured_errors() -> Resu
         )
         .await?;
     assert_eq!(scaffold["written"], true, "{scaffold}");
+    let destination = workspace.join("kill-edit.json");
+    let original = std::fs::read(&destination)?;
+    let rejected = mcp
+        .call_tool_failure(
+            "scaffold_editlist",
+            json!({
+                "analyses": [{"analysisPath": &first_output}], "path": "kill-edit.json"
+            }),
+        )
+        .await?;
+    assert_tool_error_shape(&rejected, "output_exists");
+    assert_eq!(std::fs::read(destination)?, original);
     assert_eq!(
         scaffold["editlist"]["sources"][0]["width"], 320,
         "{scaffold}"
@@ -1085,6 +1097,7 @@ async fn analysis_batch_scaffold_kill_clip_beats_and_structured_errors() -> Resu
 async fn draft_edit_requires_preview_token_then_adopts_atomically() -> Result<()> {
     let workspace = workspace();
     let video = workspace.join("draft-source.mp4");
+    std::fs::write(&video, b"original video")?;
     let video_text = video.to_string_lossy().replace('\\', "/");
     let markers = (0..=80)
         .map(|index| {
@@ -1138,11 +1151,45 @@ async fn draft_edit_requires_preview_token_then_adopts_atomically() -> Result<()
     )
     .await?;
     mcp.notify("notifications/initialized").await?;
+    for path in ["draft-source.mp4", "draft.analysis.json"] {
+        let before = std::fs::read(workspace.join(path))?;
+        mcp.call_tool_failure("set_editlist", json!({"path":path,"editlist":edit}))
+            .await?;
+        assert_eq!(std::fs::read(workspace.join(path))?, before);
+    }
     mcp.call_tool(
         "set_editlist",
         json!({"path": "editlist.json", "editlist": edit}),
     )
     .await?;
+
+    for path in ["draft-source.mp4", "editlist.json", "draft.analysis.json"] {
+        let before = std::fs::read(workspace.join(path))?;
+        mcp.call_tool_failure(
+            "validate_editlist",
+            json!({
+                "path":"editlist.json","detailsPath":path,"includeDetails":false
+            }),
+        )
+        .await?;
+        assert_eq!(std::fs::read(workspace.join(path))?, before);
+    }
+    let previous = workspace.join("previous.mp4");
+    std::fs::write(&previous, b"keep")?;
+    for second in [
+        json!({"name":"a","outputPath":"other.mp4"}),
+        json!({"name":"b","outputPath":"PREVIOUS.mp4"}),
+    ] {
+        mcp.call_tool_failure(
+            "render_export",
+            json!({
+                "editlistPath":"editlist.json","overwrite":true,
+                "variants":[{"name":"a","outputPath":"previous.mp4"},second]
+            }),
+        )
+        .await?;
+        assert_eq!(std::fs::read(&previous)?, b"keep");
+    }
 
     let mut early_analysis = analysis.clone();
     early_analysis["events"] =
@@ -1212,6 +1259,31 @@ async fn draft_edit_requires_preview_token_then_adopts_atomically() -> Result<()
         .await?;
     assert_eq!(draft["applied"], false);
     assert_eq!(draft["draftWritten"], true);
+    for path in [
+        "draft-source.mp4",
+        "draft.editlist.json",
+        "draft.analysis.json",
+    ] {
+        let before = std::fs::read(workspace.join(path))?;
+        let rejected = mcp
+            .call_tool_failure(
+                "draft_edit",
+                json!({
+                    "editlistPath":"editlist.json", "analysisPaths":["draft.analysis.json"],
+                    "draftPath":path, "write":false
+                }),
+            )
+            .await?;
+        assert_tool_error_shape(
+            &rejected,
+            if path.ends_with(".mp4") {
+                "invalid_output_path"
+            } else {
+                "output_exists"
+            },
+        );
+        assert_eq!(std::fs::read(workspace.join(path))?, before);
+    }
     assert!(workspace.join("draft.editlist.json").exists());
     assert_eq!(draft["draft"]["clips"].as_array().unwrap().len(), 2);
     assert_eq!(draft["draft"]["clips"][0]["clusterSize"], 2);

@@ -38,6 +38,12 @@ pub struct WaveformPeaks {
 
 impl WaveformPeaks {
     pub fn new(duration_seconds: f64) -> Self {
+        const MAX_WAVEFORM_DURATION_SECONDS: f64 = 7.0 * 24.0 * 3600.0;
+        let duration_seconds = if duration_seconds.is_finite() && duration_seconds > 0.0 {
+            duration_seconds.min(MAX_WAVEFORM_DURATION_SECONDS)
+        } else {
+            0.0
+        };
         let chunks = (duration_seconds / WAVEFORM_CHUNK_SECONDS).ceil().max(1.0) as usize;
         Self {
             inner: Arc::new(WaveformPeaksInner {

@@ -210,6 +210,22 @@ fn 保存成功で学習例が残る() {
 }
 
 #[test]
+fn 保存時の映像時間基準を特徴量なしでも読み戻せる() {
+    let (_root, paths) = make_paths();
+    let source = source(&"a".repeat(64));
+    let plan = plan(&source, vec![clip(90_000, 270_000, "clip01.mp4")]);
+    let recorder = recorder_no_index(&paths);
+    recorder.record_commit_with_time_base(
+        &plan,
+        &run(&plan, true),
+        Some(cliptrim_core::TimeBase::new(1, 90_000).unwrap()),
+    );
+    let reloaded = recorder_no_index(&paths);
+    let row = reloaded.examples().try_load(&source.sha256).unwrap();
+    assert!((row.kept_seconds() - 2.0).abs() < 1e-9);
+}
+
+#[test]
 fn 取消や別の範囲の成功は学習例にしない() {
     let (_root, paths) = make_paths();
     let source = source(&"b".repeat(64));
@@ -727,6 +743,7 @@ fn 旧形式の複数範囲例は学習入力に入らない() {
     let store = LearningExampleStore::new(paths).unwrap();
     let sha = "3".repeat(64);
     let mut example = cliptrim_storage::learning_domain::LearningExample {
+        seconds_per_tick: None,
         source_sha256: sha,
         file_name: "Replay.mp4".into(),
         directory: r"D:\obs".into(),

@@ -133,7 +133,7 @@ pub fn run(
             scope.spawn(|| {
                 pump_lines(stream, |line| {
                     if let Some(captured) = stdout_captured.as_mut()
-                        && captured.chars().count() < MAX_CAPTURED_CHARACTERS
+                        && captured.len() < MAX_CAPTURED_CHARACTERS
                     {
                         captured.push_str(line);
                         captured.push('\n');
@@ -177,13 +177,14 @@ pub fn run(
 
 fn pump_lines(stream: impl Read, mut on_line: impl FnMut(&str)) {
     let mut reader = BufReader::new(stream);
-    let mut buffer = String::new();
+    let mut buffer = Vec::new();
     loop {
         buffer.clear();
-        match reader.read_line(&mut buffer) {
+        match reader.read_until(b'\n', &mut buffer) {
             Ok(0) | Err(_) => return,
             Ok(_) => {
-                let line = buffer.trim_end_matches(['\r', '\n']);
+                let text = String::from_utf8_lossy(&buffer);
+                let line = text.trim_end_matches(['\r', '\n']);
                 on_line(line);
             }
         }

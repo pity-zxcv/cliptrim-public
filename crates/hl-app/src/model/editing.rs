@@ -296,22 +296,48 @@ impl EditorModel {
                         rational(clip.time_map.output_offset.seconds() + cut_output);
                     clip.effects = trim_effects_head(&clip.effects, cut_output);
                 }
-                TrimStart::Extend { prepend } => {
-                    let offset = clip.time_map.output_offset.seconds();
-                    let rollback = prepend.min(offset);
-                    if rollback > 0.0 {
-                        clip.time_map.output_offset = rational(offset - rollback);
+                TrimStart::Extend { prepend: requested } => {
+                    let available = source_start;
+                    if available <= 1e-9 {
+                        // すでに素材の先頭。カーブや演出だけ動かさない。
+                        return false;
                     }
-                    let beyond = prepend - rollback;
-                    if beyond > 0.0
-                        && let Some(map) = clip.time_map.prepend_fill(beyond)
-                    {
-                        clip.time_map = map;
+                    let old_map = clip.time_map.clone();
+                    let build = |prepend: f64| -> Option<(hl_editlist::TimeMap, f64)> {
+                        let mut map = old_map.clone();
+                        let offset = map.output_offset.seconds();
+                        let rollback = prepend.min(offset);
+                        if rollback > 0.0 {
+                            map.output_offset = rational(offset - rollback);
+                        }
+                        let beyond = prepend - rollback;
+                        if beyond > 0.0 {
+                            map = map.prepend_fill(beyond)?;
+                        }
+                        let consumed = map.map_output_time(prepend);
+                        consumed.is_finite().then_some((map, consumed))
+                    };
+                    let Some((mut chosen_map, mut consumed)) = build(requested) else {
+                        return false;
+                    };
+                    let mut prepend = requested;
+                    if consumed > available + 1e-9 {
+                        // 素材の先頭で止まる分だけ延ばす。chosen_map は t=0 が延長後先頭、
+                        // t=requested が元のクリップ先頭なので、後ろ向きに available 秒戻る
+                        // 位置は invert(consumed - available) になる。
+                        let capped = requested - chosen_map.invert((consumed - available).max(0.0));
+                        if !capped.is_finite() || capped <= 1e-6 {
+                            return false;
+                        }
+                        let Some((capped_map, capped_consumed)) = build(capped) else {
+                            return false;
+                        };
+                        chosen_map = capped_map;
+                        consumed = capped_consumed;
+                        prepend = capped;
                     }
-                    // 延ばした分の消費量は変換後のカーブの積分で求め、
-                    // 素材の先頭までで止める。
-                    let consumed = clip.time_map.map_output_time(prepend);
-                    let start = (new_start - consumed).max(0.0);
+                    let start = (source_start - consumed).clamp(0.0, source_start);
+                    clip.time_map = chosen_map;
                     clip.source_range.start = rational(start);
                     clip.source_range.duration = rational(source_end - start);
                     clip.effects = shift_effects(&clip.effects, prepend);

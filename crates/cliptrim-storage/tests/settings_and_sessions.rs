@@ -689,14 +689,17 @@ fn load_recent_orders_by_saved_at() {
 #[test]
 fn load_corrupt_session_does_not_hide_healthy_history() {
     let root = TempRoot::new("session");
-    for json in [
+    for (index, json) in [
         "{",
         "{}",
         "{\"SchemaVersion\":1,\"Source\":null,\"Clips\":[]}",
         "{\"SchemaVersion\":1,\"Source\":{\"CanonicalPath\":\"source.mp4\"},\"Clips\":null}",
         "{\"SchemaVersion\":1,\"Source\":{\"CanonicalPath\":\"source.mp4\"},\"Clips\":[null]}",
-    ] {
-        let store_paths = create_paths(&root, &format!("sess-{}", cliptrim_storage::guid_n()));
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let store_paths = create_paths(&root, &format!("s{index}"));
         let store = SessionStore::new(store_paths.clone()).unwrap();
         let broken_source = root.join("broken.mp4").to_string_lossy().into_owned();
         store.save_now(&session_state(&broken_source, 1)).unwrap();

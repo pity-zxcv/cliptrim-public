@@ -54,6 +54,14 @@ impl StrongVerificationService {
         self.state.lock().unwrap().state.clone()
     }
 
+    /// 実行中の強検証を中止する（ごみ箱移動・再保存などで元動画ハンドルを解放したいとき）。
+    pub fn cancel(&self) {
+        let active = self.state.lock().unwrap().active_cancel.clone();
+        if let Some(cancel) = active {
+            cancel.cancel();
+        }
+    }
+
     /// 強検証を開始する。前の実行が残っていれば中止し、現在の状態を返す。
     /// 検証は呼び出し側が渡した `spawn` で走らせる（UI スレッドを止めない）。
     pub fn start(
@@ -133,6 +141,7 @@ impl StrongVerificationService {
         let targets: Vec<_> = result.clips.iter().filter(|c| c.succeeded).collect();
         let mut verified = Vec::with_capacity(targets.len());
 
+        let verification = self.verifier.for_plan(plan);
         for target in &targets {
             if cancel.is_cancelled() {
                 break;
@@ -156,13 +165,8 @@ impl StrongVerificationService {
                 return;
             };
             let clip = target.effective_clip.as_ref().unwrap_or(plan_clip);
-            match self.verifier.verify(
-                plan,
-                clip,
-                &target.output_path,
-                VerificationLevel::Strong,
-                cancel,
-            ) {
+            match verification.verify(clip, &target.output_path, VerificationLevel::Strong, cancel)
+            {
                 Ok(report) => {
                     let mut item = (*target).clone();
                     item.succeeded = report.passed;

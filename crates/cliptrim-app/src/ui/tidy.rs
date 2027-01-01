@@ -125,7 +125,8 @@ impl AppView {
         .w(px(200.))
         .h(px(24.));
 
-        let miss: AnyElement = match r.blocking_attention() {
+        let attention = r.verified.then(|| r.blocking_attention()).flatten();
+        let miss: AnyElement = match attention {
             Some(att) => {
                 let look = LOOK_IDS.get(n).copied().unwrap_or("look-x");
                 let ok = OK_IDS.get(n).copied().unwrap_or("ok-x");

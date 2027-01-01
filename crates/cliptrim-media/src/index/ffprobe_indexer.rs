@@ -10,7 +10,7 @@
 //!   `head_frame_boundary_fallback` を立てる（適格性判定で Blocking）
 
 use std::collections::{HashMap, HashSet};
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -23,6 +23,8 @@ use crate::index::PacketIndexBuildResult;
 use crate::index::csv_reader::PacketCsvStreamReader;
 use crate::index::json_reader::parse_packets_json;
 use crate::index::packet::{PacketDraft, PacketIndexFormat};
+use crate::native::indexer::keyframe_is_random_access;
+use crate::native::mp4::{first_sample_entry, handler_type, read_header};
 use crate::probe::ProbeOutcome;
 use crate::probe::document::FfprobeDocument;
 use crate::probe::ffprobe::{FfprobeProbe, map_stream, resolve_input_path};
@@ -891,27 +893,110 @@ impl<'a> PacketAccumulator<'a> {
             ));
         };
 
-        if document
-            .streams
-            .iter()
-            .any(|s| s.is_video() && s.codec_name.eq_ignore_ascii_case("h264"))
-        {
-            return Err(MediaError::input("H.264 の IDR を確認できません。"));
-        }
         // 安全境界の候補: 映像の K フラグ付きパケット。PTS 昇順・重複なしで持つ。
+        // 適格な MP4 の HEVC / H.264 は ffprobe の K 印だけでは許可せず、サンプル実体の
+        // NAL が IRAP / IDR であることを確認できたものだけを境界にする。
+        // 非 MP4 や未対応タグなど既に probe で不適格な素材はハードエラーにせず、
+        // 元の適格性理由（未対応コンテナー等）を上位へ伝えられるようにする。
+        let checked_codec = probe
+            .result
+            .eligibility
+            .is_supported
+            .then(|| {
+                tracks
+                    .iter()
+                    .find(|track| track.descriptor().is_video())
+                    .and_then(|track| {
+                        let codec = track.descriptor().codec_name.to_ascii_lowercase();
+                        (codec == "hevc" || codec == "h264").then_some(codec)
+                    })
+            })
+            .flatten();
         let mut boundaries = Vec::new();
         let mut seen = HashSet::new();
-        for packet in video_track.packets() {
-            if !packet.is_key() {
-                continue;
+        let mut checked_first_key = None;
+        if let Some(codec) = checked_codec {
+            let path = std::path::Path::new(&probe.result.identity.canonical_path);
+            let header = read_header(path).map_err(|error| {
+                MediaError::input(format!("キーフレームの NAL を確認できません: {error}"))
+            })?;
+            let trak = header
+                .moov
+                .trak_boxes
+                .iter()
+                .find(|trak| {
+                    handler_type(trak) == *b"vide"
+                        && matches!(
+                            first_sample_entry(trak),
+                            Some(shiguredo_mp4::boxes::SampleEntry::Avc1(_)) if codec == "h264"
+                        )
+                        || handler_type(trak) == *b"vide"
+                            && matches!(
+                                first_sample_entry(trak),
+                                Some(
+                                    shiguredo_mp4::boxes::SampleEntry::Hev1(_)
+                                        | shiguredo_mp4::boxes::SampleEntry::Hvc1(_)
+                                ) if codec == "hevc"
+                            )
+                })
+                .ok_or_else(|| MediaError::input("映像トラックのサンプル記述を確認できません。"))?;
+            let mut file = std::fs::File::open(path).map_err(MediaError::Io)?;
+            let mut first_is_random_access = false;
+            for (index, packet) in video_track.packets().iter().enumerate() {
+                if !packet.is_key() {
+                    continue;
+                }
+                if packet.file_offset < 0 || packet.size < 0 {
+                    return Err(MediaError::input(
+                        "キーフレームの位置を取得できませんでした。",
+                    ));
+                }
+                let offset = packet.file_offset as u64;
+                let size = packet.size as u64;
+                if offset
+                    .checked_add(size)
+                    .is_none_or(|end| end > header.file_size)
+                {
+                    return Err(MediaError::input(
+                        "キーフレームの位置またはサイズがファイル範囲外です。",
+                    ));
+                }
+                let mut data = vec![0u8; packet.size as usize];
+                file.seek(SeekFrom::Start(offset)).map_err(MediaError::Io)?;
+                file.read_exact(&mut data).map_err(|error| {
+                    MediaError::input(format!(
+                        "キーフレームの読み取りに失敗しました（書き込み中か切り詰め）: {error}"
+                    ))
+                })?;
+                if keyframe_is_random_access(trak, &data)? {
+                    if index == 0 {
+                        first_is_random_access = true;
+                    }
+                    if seen.insert(packet.pts) {
+                        boundaries.push(packet.pts);
+                    }
+                } else {
+                    self.diagnostics.push(format!(
+                        "PTS {} は ffprobe で K とされていますが、先頭の VCL NAL が IRAP / IDR ではありませんでした。境界から除外しました。",
+                        packet.pts
+                    ));
+                }
             }
-            if seen.insert(packet.pts) {
-                boundaries.push(packet.pts);
+            checked_first_key = Some(first_is_random_access);
+        } else {
+            for packet in video_track.packets() {
+                if !packet.is_key() {
+                    continue;
+                }
+                if seen.insert(packet.pts) {
+                    boundaries.push(packet.pts);
+                }
             }
         }
         boundaries.sort();
 
-        let first_video_packet_is_key = video_track.packets()[0].is_key();
+        let first_video_packet_is_key =
+            checked_first_key.unwrap_or_else(|| video_track.packets()[0].is_key());
         let mut head_fallback = false;
         if !first_video_packet_is_key {
             self.diagnostics.push(format!(

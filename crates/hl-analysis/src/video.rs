@@ -355,6 +355,7 @@ impl FrameTargetContext<'_> {
         let mut read_buffer = Vec::new();
         let mut packet = Vec::new();
         let mut timestamp_to_decode = BTreeMap::new();
+        let mut pending_presentations = BTreeSet::new();
         let decoded_before_segment = decoded.len();
         let mut next_decode = segment.start_decode;
         let mut drain_started = false;
@@ -370,15 +371,20 @@ impl FrameTargetContext<'_> {
                         .read_annexb_packet(file, decode, &mut read_buffer, &mut packet)?;
                 let pts_100ns = self.input.time_to_100ns(pts);
                 let duration_100ns = self.input.time_to_100ns(duration).max(1);
-                timestamp_to_decode.insert(pts_100ns, decode);
+                let presentation = self.input.decode_to_presentation(decode);
                 let sample = decoder.make_sample(&packet, pts_100ns, duration_100ns)?;
                 self.process_input_with_backpressure(
                     &decoder,
                     &sample,
                     &timestamp_to_decode,
+                    &mut pending_presentations,
                     decoded,
                     cancel,
                 )?;
+                timestamp_to_decode.insert(pts_100ns, decode);
+                if presentation != usize::MAX {
+                    pending_presentations.insert(presentation);
+                }
                 next_decode += 1;
                 made_progress = true;
             } else if !drained {
@@ -391,7 +397,13 @@ impl FrameTargetContext<'_> {
                     check_cancel(cancel)?;
                     match decoder.receive()? {
                         Some(frame) => {
-                            insert_if_target(self, &timestamp_to_decode, decoded, frame)?;
+                            insert_if_target(
+                                self,
+                                &timestamp_to_decode,
+                                &mut pending_presentations,
+                                decoded,
+                                frame,
+                            )?;
                         }
                         None => {
                             drained = true;
@@ -403,7 +415,13 @@ impl FrameTargetContext<'_> {
             } else {
                 break;
             }
-            made_progress |= receive_available(self, &decoder, &timestamp_to_decode, decoded)?;
+            made_progress |= receive_available(
+                self,
+                &decoder,
+                &timestamp_to_decode,
+                &mut pending_presentations,
+                decoded,
+            )?;
             report_progress(
                 progress,
                 last_reported,
@@ -433,6 +451,7 @@ impl FrameTargetContext<'_> {
         decoder: &Decoder,
         sample: &windows::Win32::Media::MediaFoundation::IMFSample,
         timestamp_to_decode: &BTreeMap<i64, usize>,
+        pending_presentations: &mut BTreeSet<usize>,
         decoded: &mut BTreeMap<usize, TimedRgbFrame>,
         cancel: &CancelToken,
     ) -> Result<()> {
@@ -441,7 +460,13 @@ impl FrameTargetContext<'_> {
             if decoder.process_input(sample)? {
                 return Ok(());
             }
-            receive_available(self, decoder, timestamp_to_decode, decoded)?;
+            receive_available(
+                self,
+                decoder,
+                timestamp_to_decode,
+                pending_presentations,
+                decoded,
+            )?;
         }
         bail!("decoder did not accept input after {NOT_ACCEPTING_LIMIT} attempts");
     }
@@ -465,13 +490,20 @@ fn receive_available(
     context: &FrameTargetContext<'_>,
     decoder: &Decoder,
     timestamp_to_decode: &BTreeMap<i64, usize>,
+    pending_presentations: &mut BTreeSet<usize>,
     decoded: &mut BTreeMap<usize, TimedRgbFrame>,
 ) -> Result<bool> {
     let mut made_progress = false;
     for _ in 0..64 {
         match decoder.receive()? {
             Some(frame) => {
-                made_progress |= insert_if_target(context, timestamp_to_decode, decoded, frame)?;
+                made_progress |= insert_if_target(
+                    context,
+                    timestamp_to_decode,
+                    pending_presentations,
+                    decoded,
+                    frame,
+                )?;
             }
             None => return Ok(made_progress),
         }
@@ -482,19 +514,32 @@ fn receive_available(
 fn insert_if_target(
     context: &FrameTargetContext<'_>,
     timestamp_to_decode: &BTreeMap<i64, usize>,
+    pending_presentations: &mut BTreeSet<usize>,
     decoded: &mut BTreeMap<usize, TimedRgbFrame>,
     frame: hl_render::decoder::DecodedFrame,
 ) -> Result<bool> {
     let timestamp = unsafe { frame.sample.GetSampleTime() }
         .map_err(|e| anyhow!("decoded frame has no sample time: {e}"))?;
-    let Some(decode) = decode_for_timestamp(timestamp_to_decode, timestamp) else {
-        return Ok(false);
+    let matched = decode_for_timestamp(timestamp_to_decode, timestamp).and_then(|decode| {
+        let presentation = context.input.decode_to_presentation(decode);
+        (presentation != usize::MAX && pending_presentations.contains(&presentation))
+            .then_some(presentation)
+    });
+    let presentation = match matched {
+        Some(presentation) => {
+            pending_presentations.retain(|&pending| pending > presentation);
+            presentation
+        }
+        None => {
+            // AMD のハードウェアデコーダーが出力サンプルの時刻を壊すことが
+            // ある。出力順は提示順のままなので、未回収の先頭フレームへ割り当てる。
+            let Some(presentation) = pending_presentations.pop_first() else {
+                return Ok(false);
+            };
+            presentation
+        }
     };
-    let presentation = context.input.decode_to_presentation(decode);
-    if presentation == usize::MAX
-        || !context.target_indices.contains(&presentation)
-        || decoded.contains_key(&presentation)
-    {
+    if !context.target_indices.contains(&presentation) || decoded.contains_key(&presentation) {
         return Ok(false);
     }
     let scaled = context.scaler.scale_frames(context.gpu, &frame)?;

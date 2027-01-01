@@ -184,6 +184,43 @@ pub fn write<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
 /// JSON の表現は呼び出し側に残し、ここはバイト列だけを扱う。
 /// 解析キャッシュ・確認メタ・編集の保存もこの経路を使う。
 pub fn write_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    publish_bytes(path, bytes, move_with_retry)
+}
+
+/// 利用者が指定した新規 JSON の出力先。公開時も上書きなしで確定する。
+pub fn check_new_path(path: &Path) -> io::Result<()> {
+    if !path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+        || path
+            .file_name()
+            .is_none_or(|s| s.to_string_lossy().contains(':'))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "新しい .json ファイルを指定してください",
+        ));
+    }
+    match fs::symlink_metadata(path) {
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "出力先にファイルが存在します",
+        )),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+pub fn create_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    check_new_path(path)?;
+    publish_bytes(path, bytes, win32::move_file_no_overwrite)
+}
+
+fn publish_bytes(
+    path: &Path,
+    bytes: &[u8],
+    publish: fn(&Path, &Path) -> io::Result<()>,
+) -> io::Result<()> {
     if let Some(directory) = path.parent()
         && !directory.as_os_str().is_empty()
     {
@@ -205,7 +242,7 @@ pub fn write_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
 
         let gate = gate_for(path);
         let _lock = gate.lock().unwrap();
-        move_with_retry(&temp_path, path)
+        publish(&temp_path, path)
     })();
 
     if temp_path.exists() {

@@ -640,7 +640,8 @@ pub fn decode_audio_peaks_range(
 pub fn probe_audio_duration_seconds(path: &Path) -> Result<f64> {
     let _media_foundation = MediaFoundationLease::acquire()?;
     unsafe {
-        let wide: Vec<u16> = path
+        let open_path = media_foundation_path(path);
+        let wide: Vec<u16> = open_path
             .to_string_lossy()
             .encode_utf16()
             .chain(std::iter::once(0))

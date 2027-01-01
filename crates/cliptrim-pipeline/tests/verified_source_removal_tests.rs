@@ -187,6 +187,39 @@ fn strong_receipts_delete_source_only_after_identity_matches() {
 }
 
 #[test]
+fn backup_or_unknown_schema_cannot_authorize_removal() {
+    let workspace = TestWorkspace::new();
+    let plan = create_synthetic_plan(&workspace, "backup");
+    let store = OutputReceiptStore::new(workspace.paths.clone()).unwrap();
+    let receipt = strong_receipt(&plan, &plan.clips[0]);
+    store.save(&receipt).unwrap();
+    let path = store.get_path(&plan.plan_id, receipt.range_id);
+    let backup = path.with_file_name("backup.json");
+    std::fs::copy(&path, &backup).unwrap();
+    assert_eq!(store.load_all().len(), 1);
+    std::fs::remove_file(&path).unwrap();
+    let refused = || {
+        assert!(store.load_all().is_empty());
+        assert!(store.try_load(&plan.plan_id, receipt.range_id).is_none());
+        let removal = create_service(&workspace).remove_source(
+            &cliptrim_pipeline::to_domain_plan(&plan),
+            &cliptrim_pipeline::to_domain_run(&result(&plan)),
+            true,
+            true,
+            None,
+        );
+        assert_eq!(removal.error_code.as_deref(), Some("receipt-missing"));
+        assert!(Path::new(&plan.source.canonical_path).is_file());
+    };
+    refused();
+    let mut value: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(backup).unwrap()).unwrap();
+    value["SchemaVersion"] = 999.into();
+    std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+    refused();
+}
+
+#[test]
 fn corrupt_source_fingerprint_never_bypasses_the_content_check() {
     for bad in [String::new(), "short".to_owned(), "0".repeat(64)] {
         let workspace = TestWorkspace::new();

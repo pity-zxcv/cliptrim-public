@@ -40,6 +40,48 @@ pub struct ExportServices {
 }
 
 impl ExportServices {
+    /// 同じ計画を並行して実行しても、別の出力に同じ保存記録を使わない。
+    /// 戻り値は保存完了まで保持する。前回の記録がある場合も新しい ID で保存する。
+    pub fn reserve_plan_id(&self, plan: &mut ExportPlan) -> io::Result<std::fs::File> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let directory = self.paths.receipts_directory();
+        std::fs::create_dir_all(directory)?;
+        for _ in 0..4 {
+            let id = uuid::Uuid::parse_str(&plan.plan_id)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+            let lease = std::fs::File::options()
+                .write(true)
+                .create_new(true)
+                .share_mode(0)
+                .custom_flags(cliptrim_storage::win32::FILE_FLAG_DELETE_ON_CLOSE)
+                .open(directory.join(format!(".{id}.lock")));
+            match lease {
+                Ok(file) => {
+                    let mut used = false;
+                    for clip in &plan.clips {
+                        if self
+                            .receipts
+                            .get_path(&plan.plan_id, clip.range_id)
+                            .try_exists()?
+                        {
+                            used = true;
+                            break;
+                        }
+                    }
+                    if !used {
+                        return Ok(file);
+                    }
+                }
+                Err(e)
+                    if e.kind() == io::ErrorKind::AlreadyExists
+                        || cliptrim_storage::win32::is_sharing_violation(&e) => {}
+                Err(e) => return Err(e),
+            }
+            plan.plan_id = uuid::Uuid::new_v4().to_string();
+        }
+        Err(io::Error::other("保存計画の ID を確保できません"))
+    }
+
     pub fn run_export(
         &self,
         plan: &cliptrim_core::ExportPlan,

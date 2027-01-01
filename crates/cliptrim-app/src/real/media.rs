@@ -125,6 +125,9 @@ impl WatchControl {
 /// フォルダーを読む（録画中の判定つき）。読めなかったときは Err（監査 ux#7:
 /// 「フォルダーを開けません」と本当に空なときを区別する）。
 fn read_dir(dir: &Path) -> Result<Vec<Listed>, ()> {
+    if !dir.is_dir() || std::fs::read_dir(dir).is_err() {
+        return Err(());
+    }
     let service = RecordingFolderService::default();
     // list は「このファイルと同じフォルダー」を読む口なので、フォルダーの中の名前を渡す。
     let probe = dir.join("__cliptrim__.mp4");
@@ -145,7 +148,7 @@ fn read_dir(dir: &Path) -> Result<Vec<Listed>, ()> {
 
 /// フォルダーの軽い指紋（名前・大きさ・更新時刻）。録画中かどうかの判定（ファイルを開く）は
 /// これが変わったとき・録画中のものがあるときだけにする（待機中の負荷を下げる）。
-fn quick_signature(dir: &Path) -> u64 {
+pub(super) fn quick_signature(dir: &Path) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     if let Ok(entries) = std::fs::read_dir(dir) {
@@ -383,12 +386,12 @@ pub(super) fn items(s: &Arc<Shared>) -> Vec<RecordingItem> {
             RecordingState::Exporting
         } else if record.as_ref().is_some_and(|r| r.deleted) {
             RecordingState::Deleted
-        } else if saved {
-            RecordingState::Saved
         } else if st.skipped.get(&l.path) == Some(&key) {
             RecordingState::Skipped
         } else if st.failed.get(&l.path) == Some(&key) {
             RecordingState::Failed
+        } else if saved {
+            RecordingState::Saved
         } else if st.current.as_deref() == Some(l.path.as_path()) {
             RecordingState::Editing
         } else if media.is_some_and(|m| m.sug_running || m.index_running) {
@@ -630,6 +633,9 @@ fn ensure_index_with_join(
                 m.index = Some(i.clone());
                 m.index_eligibility = Some(e);
                 m.index_failed = None;
+                // 以前は索引が無くて帯を作れなかった。索引ができたら帯を再試行できるようにする。
+                m.strip_failed = false;
+                m.strip_done = false;
                 Some(i)
             }
             Err(e) => {
@@ -720,12 +726,13 @@ pub(super) fn start_thumbnails(s: &Arc<Shared>, path: &Path) -> JobId {
         return s.done_job();
     }
     s.with_media(path, |m| m.strip_running = true);
+    let key = super::file_key(path);
     let cancel = CancelToken::new();
     let job = s.new_job(Some(cancel.clone()));
     let (s2, p) = (s.clone(), path.to_path_buf());
     std::thread::spawn(move || {
         let Some(index) = ensure_index(&s2, &p) else {
-            s2.with_media(&p, |m| {
+            s2.with_media_if_key(&p, key, |m| {
                 m.strip_running = false;
                 m.strip_failed = true;
             });
@@ -759,7 +766,7 @@ pub(super) fn start_thumbnails(s: &Arc<Shared>, path: &Path) -> JobId {
         {
             // 画像化は 1 枚につき 1 回だけ: 帯とホバーで同じ Arc を使う
             //（thumbnail_image_of は画素をコピーするので、2 回呼ぶと倍になる）。
-            s2.with_media(&p, |m| {
+            let applied = s2.with_media_if_key(&p, key, |m| {
                 let mut strip: Vec<TimelineThumbnail> = Vec::with_capacity(items.len());
                 for it in &items {
                     if let Some(img) = thumbnail_image_of(&it.result) {
@@ -773,14 +780,20 @@ pub(super) fn start_thumbnails(s: &Arc<Shared>, path: &Path) -> JobId {
                 m.strip = strip;
                 m.strip_done = true;
             });
-            s2.emit(BackendEvent::ThumbnailsChanged { path: p.clone() });
+            if applied.is_some() {
+                s2.emit(BackendEvent::ThumbnailsChanged { path: p.clone() });
+            }
         } else {
             // 復号に失敗した: 可視のたびにスレッドを起こさないよう失敗を記録する。
-            s2.with_media(&p, |m| m.strip_failed = true);
+            s2.with_media_if_key(&p, key, |m| m.strip_failed = true);
         }
         s2.set_job(job, JobStatus::Completed);
-        s2.with_media(&p, |m| m.strip_running = false);
-        maybe_start_hover(&s2, &p);
+        if s2
+            .with_media_if_key(&p, key, |m| m.strip_running = false)
+            .is_some()
+        {
+            maybe_start_hover(&s2, &p);
+        }
     });
     job
 }
@@ -829,6 +842,7 @@ fn insert_hover_capped(
 }
 
 fn maybe_start_hover(s: &Arc<Shared>, path: &Path) {
+    let key = super::file_key(path);
     let start = s.with_media(path, |m| {
         if m.hover_focus.is_none() || m.strip_running || m.hover_running {
             false
@@ -845,17 +859,19 @@ fn maybe_start_hover(s: &Arc<Shared>, path: &Path) {
         while let Some(index) = s2.index_of(&p) {
             let tb = index.video().time_base();
             let bounds = index.safe_boundary_pts().to_vec();
-            let Some(focus) = s2.with_media(&p, |m| m.hover_focus) else {
+            let Some(Some(focus)) = s2.with_media_if_key(&p, key, |m| m.hover_focus) else {
                 break;
             };
             let wanted = hover_neighborhood(&bounds, focus);
-            let missing: Vec<i64> = s2.with_media(&p, |m| {
+            let Some(missing) = s2.with_media_if_key(&p, key, |m| {
                 wanted
                     .iter()
                     .copied()
                     .filter(|b| !m.hover.contains_key(b))
-                    .collect()
-            });
+                    .collect::<Vec<_>>()
+            }) else {
+                break;
+            };
             if !missing.is_empty() {
                 if let Ok(items) = s2.thumbs.batch(
                     &requests(&p, tb, &missing, STRIP_WIDTH),
@@ -863,7 +879,7 @@ fn maybe_start_hover(s: &Arc<Shared>, path: &Path) {
                     CancelToken::none(),
                 ) {
                     let mut inserted = false;
-                    s2.with_media(&p, |m| {
+                    let applied = s2.with_media_if_key(&p, key, |m| {
                         for it in &items {
                             if let Some(img) = thumbnail_image_of(&it.result) {
                                 insert_hover_capped(m, focus, it.request.video_pts, img);
@@ -872,17 +888,17 @@ fn maybe_start_hover(s: &Arc<Shared>, path: &Path) {
                         }
                         m.hover_center = Some(focus);
                     });
-                    if inserted {
+                    if inserted && applied.is_some() {
                         note_image_use(&s2, &p);
+                        s2.emit(BackendEvent::ThumbnailsChanged { path: p.clone() });
                     }
-                    s2.emit(BackendEvent::ThumbnailsChanged { path: p.clone() });
                 } else {
-                    s2.with_media(&p, |m| m.hover_center = Some(focus));
+                    s2.with_media_if_key(&p, key, |m| m.hover_center = Some(focus));
                 }
             } else {
-                s2.with_media(&p, |m| m.hover_center = Some(focus));
+                s2.with_media_if_key(&p, key, |m| m.hover_center = Some(focus));
             }
-            let done = s2.with_media(&p, |m| {
+            let Some(done) = s2.with_media_if_key(&p, key, |m| {
                 let covered = m
                     .hover_focus
                     .zip(m.hover_center)
@@ -891,7 +907,9 @@ fn maybe_start_hover(s: &Arc<Shared>, path: &Path) {
                     m.hover_running = false;
                 }
                 covered
-            });
+            }) else {
+                break;
+            };
             if done {
                 note_image_use(&s2, &p);
                 return;
@@ -900,7 +918,7 @@ fn maybe_start_hover(s: &Arc<Shared>, path: &Path) {
                 break;
             }
         }
-        s2.with_media(&p, |m| m.hover_running = false);
+        s2.with_media_if_key(&p, key, |m| m.hover_running = false);
     });
 }
 
@@ -938,6 +956,7 @@ pub(super) fn start_waveform(s: &Arc<Shared>, path: &Path) -> JobId {
         return s.done_job();
     }
     s.with_media(path, |m| m.wave_running = true);
+    let key = super::file_key(path);
     let cancel = CancelToken::new();
     let job = s.new_job(Some(cancel.clone()));
     let (s2, p) = (s.clone(), path.to_path_buf());
@@ -952,12 +971,16 @@ pub(super) fn start_waveform(s: &Arc<Shared>, path: &Path) -> JobId {
                 .ok()
                 .flatten(),
         };
-        s2.with_media(&p, |m| {
+        let applied = s2.with_media_if_key(&p, key, |m| {
             m.wave_running = false;
             m.wave = wave.as_ref().map(|w| WaveformData {
                 peaks: w.peaks.clone().into(),
             });
         });
+        if applied.is_none() {
+            s2.set_job(job, JobStatus::Completed);
+            return;
+        }
         match wave {
             Some(_) => {
                 s2.emit(BackendEvent::WaveformReady { path: p.clone() });
@@ -986,105 +1009,153 @@ fn chip_label(len_s: f64, typical: Option<(u32, u32)>) -> String {
     }
 }
 
+// モデル更新と同じロック内で世代を照合し、画面と学習の控えをまとめて反映する。
+fn apply_suggestion_if_current(
+    s: &Shared,
+    path: &Path,
+    key: (i64, i64),
+    epoch: u64,
+    apply: impl FnOnce(&mut super::MediaEntry),
+) -> bool {
+    s.with_media_if_key(path, key, |m| {
+        if s.suggestion_epoch.load(std::sync::atomic::Ordering::SeqCst) != epoch {
+            return false;
+        }
+        apply(m);
+        true
+    })
+    .unwrap_or(false)
+}
+
 /// 提案を計算する（索引を待ってから。学習は fail-open: 失敗・時間切れは「提案なし」）。
-fn compute_suggestion(s: &Arc<Shared>, path: &Path, cancel: &CancelToken) {
-    let key = super::file_key(path);
-    let Some(learning) = s.learning.get() else {
-        s.with_media_if_key(path, key, |m| m.sug_done = true);
-        return;
-    };
-    let Some(index) = ensure_index(s, path) else {
-        s.with_media_if_key(path, key, |m| m.sug_done = true);
-        return;
-    };
-    // 典型秒数は集計キャッシュを使う（提案ごとの全件読みをやめる）。
-    // まだ無ければこのスレッドは裏なので、その場で読んでしまう。
-    let typical = {
-        let cached = s
-            .learning_info
-            .lock()
-            .unwrap()
-            .snapshot
-            .as_ref()
-            .and_then(|i| i.typical_keep_seconds);
-        cached.or_else(|| {
-            cliptrim_learn::status::learning_summary(
-                &learning.service,
-                &learning.examples.load_all(),
-            )
-            .typical_keep_seconds
-        })
-    };
-    let c = cancel.clone();
-    let task = learning
-        .service
-        .suggest(&index, Arc::new(move || c.is_cancelled()));
-    let t0 = Instant::now();
-    let c = cancel.clone();
-    let outcome = task.wait_cancel(&move || c.is_cancelled() || t0.elapsed() > SUGGESTION_TIMEOUT);
-    let set = match outcome {
-        WaitOutcome::Done(Ok(SuggestionOutcome::Done(Some(set)))) => Some(set),
-        WaitOutcome::Done(Ok(SuggestionOutcome::Done(None))) | WaitOutcome::Done(Err(_)) => None,
-        // 中断・時間切れ時は完了扱いにせず、再訪時に再計算できるようにする。
-        _ => return,
-    };
-    let view = set.as_ref().map(|set| {
-        let tb = index.video().time_base();
-        SuggestionView {
-            ranges: set
-                .ranges
-                .iter()
-                .map(|r| {
-                    let len = tb.to_seconds(r.end_pts - r.start_pts);
-                    SuggestedRangeView {
-                        suggestion_id: r.suggestion_id,
-                        range: TimeRange {
-                            start: MediaTime::new(r.start_pts, tb),
-                            end: MediaTime::new(r.end_pts, tb),
-                        },
-                        confidence: r.confidence,
-                        label: chip_label(len, typical),
-                    }
-                })
-                .collect(),
-            level: set.level,
-            model_id: (!set.model_id.is_empty()).then(|| set.model_id.clone()),
-            segment_scores: set.segment_scores.clone(),
+fn compute_suggestion(s: &Arc<Shared>, path: &Path, key: (i64, i64), cancel: &CancelToken) {
+    for retry in 0..2 {
+        let epoch = s.suggestion_epoch.load(std::sync::atomic::Ordering::SeqCst);
+        let Some(learning) = s.learning.get() else {
+            apply_suggestion_if_current(s, path, key, epoch, |m| m.sug_done = true);
+            return;
+        };
+        let Some(index) = ensure_index(s, path) else {
+            apply_suggestion_if_current(s, path, key, epoch, |m| m.sug_done = true);
+            return;
+        };
+        // 典型秒数は集計キャッシュを使う（提案ごとの全件読みをやめる）。
+        // まだ無ければこのスレッドは裏なので、その場で読んでしまう。
+        let typical = {
+            let cached = s
+                .learning_info
+                .lock()
+                .unwrap()
+                .snapshot
+                .as_ref()
+                .and_then(|i| i.typical_keep_seconds);
+            cached.or_else(|| {
+                cliptrim_learn::status::learning_summary(
+                    &learning.service,
+                    &learning.examples.load_all(),
+                )
+                .typical_keep_seconds
+            })
+        };
+        let c = cancel.clone();
+        let task = learning
+            .service
+            .suggest(&index, Arc::new(move || c.is_cancelled()));
+        let t0 = Instant::now();
+        let c = cancel.clone();
+        let outcome =
+            task.wait_cancel(&move || c.is_cancelled() || t0.elapsed() > SUGGESTION_TIMEOUT);
+        let set = match outcome {
+            WaitOutcome::Done(Ok(SuggestionOutcome::Done(Some(set)))) => Some(set),
+            WaitOutcome::Done(Ok(SuggestionOutcome::Done(None))) | WaitOutcome::Done(Err(_)) => {
+                None
+            }
+            // 中断・時間切れ時は完了扱いにせず、再訪時に再計算できるようにする。
+            _ => return,
+        };
+        let view = set.as_ref().map(|set| {
+            let tb = index.video().time_base();
+            SuggestionView {
+                ranges: set
+                    .ranges
+                    .iter()
+                    .map(|r| {
+                        let len = tb.to_seconds(r.end_pts - r.start_pts);
+                        SuggestedRangeView {
+                            suggestion_id: r.suggestion_id,
+                            range: TimeRange {
+                                start: MediaTime::new(r.start_pts, tb),
+                                end: MediaTime::new(r.end_pts, tb),
+                            },
+                            confidence: r.confidence,
+                            label: chip_label(len, typical),
+                        }
+                    })
+                    .collect(),
+                level: set.level,
+                model_id: (!set.model_id.is_empty()).then(|| set.model_id.clone()),
+                segment_scores: set.segment_scores.clone(),
+            }
+        });
+        let view = view.filter(|v| !v.ranges.is_empty());
+        let got = view.is_some();
+        if apply_suggestion_if_current(s, path, key, epoch, |m| {
+            m.suggestion = view;
+            m.sug_done = true;
+            if let Some(set) = set.as_ref().filter(|_| got) {
+                learning
+                    .recorder
+                    .note_index_suggestion(&index, pending_suggestion_of(set));
+            } else {
+                learning.recorder.clear_index_suggestion(&index);
+            }
+        }) {
+            if got {
+                s.emit(BackendEvent::SuggestionChanged {
+                    path: path.to_path_buf(),
+                });
+            }
+            s.emit(BackendEvent::RecordingsChanged);
+            return;
         }
-    });
-    if let Some(set) = &set {
-        // 保存のときに「提案をそのまま保存した」かを数えるための控え（学習の記録係）。
-        learning
-            .recorder
-            .note_index_suggestion(&index, pending_suggestion_of(set));
+        // 計算中にモデル更新で世代が進んだ場合は、最新世代で 1 回だけ計算し直す。
+        if retry == 0
+            && !cancel.is_cancelled()
+            && !s.shutdown.load(std::sync::atomic::Ordering::SeqCst)
+            && s.suggestion_epoch.load(std::sync::atomic::Ordering::SeqCst) != epoch
+        {
+            continue;
+        }
+        return;
     }
-    let view = view.filter(|v| !v.ranges.is_empty());
-    let got = view.is_some();
-    let applied = s.with_media_if_key(path, key, |m| {
-        m.suggestion = view;
-        m.sug_done = true;
-    });
-    if applied.is_some() {
-        if got {
-            s.emit(BackendEvent::SuggestionChanged {
-                path: path.to_path_buf(),
-            });
-        }
-        s.emit(BackendEvent::RecordingsChanged);
+}
+
+#[derive(Debug, PartialEq)]
+enum SuggestionWork {
+    Done,
+    Wait,
+    Run((i64, i64)),
+}
+
+fn claim_suggestion(m: &mut super::MediaEntry) -> SuggestionWork {
+    if m.sug_done {
+        SuggestionWork::Done
+    } else if m.sug_running {
+        SuggestionWork::Wait
+    } else {
+        m.sug_running = true;
+        SuggestionWork::Run(m.key)
     }
 }
 
 pub(super) fn start_suggestion(s: &Arc<Shared>, path: &Path) -> JobId {
-    let (done, running) = s.with_media(path, |m| (m.sug_done, m.sug_running));
-    if done {
+    let mut work = s.with_media(path, claim_suggestion);
+    if work == SuggestionWork::Done {
         return s.done_job();
     }
     let cancel = CancelToken::new();
     let job = s.new_job(Some(cancel.clone()));
     let (s2, p) = (s.clone(), path.to_path_buf());
-    if !running {
-        s.with_media(path, |m| m.sug_running = true);
-    }
     std::thread::spawn(move || {
         s2.set_job(
             job,
@@ -1093,17 +1164,24 @@ pub(super) fn start_suggestion(s: &Arc<Shared>, path: &Path) -> JobId {
                 message: None,
             },
         );
-        if running {
-            // 先回りが計算中: 終わるのを待つ。
-            while !s2.with_media(&p, |m| m.sug_done) {
-                if cancel.is_cancelled() || s2.shutdown.load(std::sync::atomic::Ordering::SeqCst) {
+        loop {
+            match work {
+                SuggestionWork::Done => break,
+                SuggestionWork::Run(key) => {
+                    compute_suggestion(&s2, &p, key, &cancel);
+                    s2.with_media_if_key(&p, key, |m| m.sug_running = false);
                     break;
                 }
-                std::thread::sleep(Duration::from_millis(50));
+                SuggestionWork::Wait => {
+                    if cancel.is_cancelled()
+                        || s2.shutdown.load(std::sync::atomic::Ordering::SeqCst)
+                    {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                    work = s2.with_media(&p, claim_suggestion);
+                }
             }
-        } else {
-            compute_suggestion(&s2, &p, &cancel);
-            s2.with_media(&p, |m| m.sug_running = false);
         }
         s2.set_job(job, JobStatus::Completed);
     });
@@ -1422,9 +1500,10 @@ pub(super) fn request_row_thumb(s: &Arc<Shared>, path: &Path) {
     if !start {
         return;
     }
+    let key = super::file_key(path);
     let (s2, p) = (s.clone(), path.to_path_buf());
     std::thread::spawn(move || {
-        let probe = s2.with_media(&p, |m| m.probe.clone());
+        let probe = s2.with_media_if_key(&p, key, |m| m.probe.clone()).flatten();
         if let Some(probe) = probe {
             let at = (probe.duration_ticks - probe.time_base.from_seconds(3.0)).max(0);
             let req = ThumbnailRequest {
@@ -1435,12 +1514,16 @@ pub(super) fn request_row_thumb(s: &Arc<Shared>, path: &Path) {
             };
             if let Ok(r) = s2.thumbs.get(&req, CancelToken::none()) {
                 let img = thumbnail_image_of(&r);
-                s2.with_media(&p, |m| m.row_thumb = img);
-                note_image_use(&s2, &p);
-                s2.emit(BackendEvent::RecordingsChanged);
+                if s2
+                    .with_media_if_key(&p, key, |m| m.row_thumb = img)
+                    .is_some()
+                {
+                    note_image_use(&s2, &p);
+                    s2.emit(BackendEvent::RecordingsChanged);
+                }
             }
         }
-        s2.with_media(&p, |m| m.row_thumb_running = false);
+        s2.with_media_if_key(&p, key, |m| m.row_thumb_running = false);
     });
 }
 
@@ -1554,445 +1637,15 @@ fn prefetch(s: &Arc<Shared>, listing: &[Listed]) {
             .unwrap()
             .prefetched
             .insert((p.clone(), size, mtime));
-        if s.with_media(&p, |m| m.sug_done || m.sug_running) {
+        let SuggestionWork::Run(key) = s.with_media(&p, claim_suggestion) else {
             continue;
-        }
-        s.with_media(&p, |m| m.sug_running = true);
+        };
         s.emit(BackendEvent::RecordingsChanged);
-        compute_suggestion(s, &p, CancelToken::none());
-        s.with_media(&p, |m| m.sug_running = false);
+        compute_suggestion(s, &p, key, CancelToken::none());
+        s.with_media_if_key(&p, key, |m| m.sug_running = false);
         s.emit(BackendEvent::RecordingsChanged);
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::collections::VecDeque;
-    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-    use std::sync::{Condvar, Mutex, mpsc};
-    use std::time::SystemTime;
-
-    use super::super::{MediaEntry, Shared, ledger::Ledger};
-    use cliptrim_media::imaging::FfmpegThumbnailService;
-    use cliptrim_storage::paths::ClipTrimPaths;
-    use cliptrim_storage::settings::AppSettingsStore;
-
-    struct TestDir(PathBuf);
-
-    impl TestDir {
-        fn new(name: &str) -> Self {
-            static NEXT: AtomicU64 = AtomicU64::new(0);
-            let path = std::env::temp_dir().join(format!(
-                "cliptrim-media-{name}-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::SeqCst)
-            ));
-            std::fs::create_dir_all(&path).unwrap();
-            Self(path)
-        }
-    }
-
-    impl Drop for TestDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    fn shared_for_test(root: &Path, index_builder: IndexBuilder) -> Arc<Shared> {
-        let paths = ClipTrimPaths::from_root(root.join("data"));
-        paths.ensure_directories().unwrap();
-        let settings = Arc::new(AppSettingsStore::new(paths.clone()));
-        let locator = Arc::new(MediaToolLocator::create_default());
-        let thumbs = FfmpegThumbnailService::with(
-            Some(locator.clone()),
-            Some(paths.cache_directory().join("thumb")),
-            None,
-        );
-        Arc::new(Shared {
-            paths: paths.clone(),
-            settings,
-            locator,
-            services: None,
-            thumbs,
-            learning: std::sync::OnceLock::new(),
-            learning_info: Mutex::new(crate::real::LearningInfoState::default()),
-            ledger: Ledger::open(&paths),
-            index_builder,
-            watch_control: Arc::new(WatchControl::new()),
-            st: Mutex::new(Default::default()),
-            events: Mutex::new(VecDeque::new()),
-            waker: Mutex::new(None),
-            next_job: AtomicU64::new(0),
-            shutdown: AtomicBool::new(false),
-            wake: (Mutex::new(false), Condvar::new()),
-            verify_queue: (Mutex::new(VecDeque::new()), Condvar::new()),
-            preanalysis: crate::real::preanalysis::HighlightPreanalysis::disabled(),
-            settings_dirty: AtomicBool::new(false),
-        })
-    }
-
-    #[test]
-    fn chip_label_follows_typical_band() {
-        assert_eq!(chip_label(48.0, Some((40, 55))), "いつもの切り方に近い");
-        assert_eq!(chip_label(80.0, Some((40, 55))), "少し長めの提案");
-        assert_eq!(chip_label(20.0, Some((40, 55))), "少し短めの提案");
-        assert_eq!(chip_label(20.0, None), "いつもの切り方に近い");
-        assert_eq!(frame_rate_label("240/1"), "240fps");
-        assert_eq!(frame_rate_label("60000/1001"), "60fps");
-        assert_eq!(frame_rate_label("0/0"), "");
-    }
-
-    #[test]
-    fn concurrent_index_calls_join_one_build() {
-        let dir = TestDir::new("index-join");
-        let recording = dir.0.join("a.mp4");
-        std::fs::write(&recording, b"video").unwrap();
-        let count = Arc::new(AtomicUsize::new(0));
-        let (started_tx, started_rx) = mpsc::channel();
-        let (release_tx, release_rx) = mpsc::channel();
-        let release_rx = Mutex::new(release_rx);
-        let builder_count = count.clone();
-        let builder: IndexBuilder = Arc::new(move |_| {
-            builder_count.fetch_add(1, Ordering::SeqCst);
-            let _ = started_tx.send(());
-            // 負荷で joiner が間に合わずビルドが 2 回走ったときでも、2 回目は
-            // 解除を待ち続けてテスト全体をハングさせないよう期限つきで待つ。
-            let _ = release_rx
-                .lock()
-                .unwrap()
-                .recv_timeout(Duration::from_secs(10));
-            Err("test index".to_string())
-        });
-        let s = shared_for_test(&dir.0, builder);
-        let (s_first, path_first) = (s.clone(), recording.clone());
-        let first = std::thread::spawn(move || {
-            ensure_index(&s_first, &path_first);
-        });
-        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        let mut handles = Vec::new();
-        let (join_tx, join_rx) = std::sync::mpsc::channel();
-        for _ in 0..2 {
-            let (s, path, tx) = (s.clone(), recording.clone(), join_tx.clone());
-            handles.push(std::thread::spawn(move || {
-                ensure_index_with_join(&s, &path, || tx.send(()).unwrap());
-            }));
-        }
-        for _ in 0..2 {
-            join_rx.recv_timeout(Duration::from_secs(3)).unwrap();
-        }
-        release_tx.send(()).unwrap();
-        first.join().unwrap();
-        for handle in handles {
-            handle.join().unwrap();
-        }
-        assert_eq!(count.load(Ordering::SeqCst), 1);
-    }
-
-    #[test]
-    fn stale_index_result_is_not_written_after_file_replacement() {
-        let dir = TestDir::new("index-stale");
-        let recording = dir.0.join("a.mp4");
-        std::fs::write(&recording, b"video").unwrap();
-        let count = Arc::new(AtomicUsize::new(0));
-        let builder_count = count.clone();
-        let (started, ready) = std::sync::mpsc::channel();
-        let (release, proceed) = std::sync::mpsc::channel();
-        let proceed = Mutex::new(proceed);
-        let builder: IndexBuilder = Arc::new(move |_| {
-            if builder_count.fetch_add(1, Ordering::SeqCst) == 0 {
-                started.send(()).unwrap();
-                proceed
-                    .lock()
-                    .unwrap()
-                    .recv_timeout(Duration::from_secs(3))
-                    .unwrap();
-            }
-            Err("test index".to_string())
-        });
-        let s = shared_for_test(&dir.0, builder);
-        let (s2, path) = (s.clone(), recording.clone());
-        let handle = std::thread::spawn(move || {
-            ensure_index(&s2, &path);
-        });
-        ready.recv_timeout(Duration::from_secs(3)).unwrap();
-        std::fs::write(&recording, b"video-with-more-bytes").unwrap();
-        release.send(()).unwrap();
-        handle.join().unwrap();
-        let st = s.st.lock().unwrap();
-        let entry = st.media.get(&recording).unwrap();
-        assert!(entry.index.is_none());
-        assert!(entry.index_failed.is_none());
-        drop(st);
-        assert_eq!(count.load(Ordering::SeqCst), 1);
-    }
-
-    #[test]
-    fn hover_neighborhood_is_capped_around_focus() {
-        let bounds: Vec<i64> = (0..1000).map(|i| i * 10).collect();
-        let middle = hover_neighborhood(&bounds, 5000);
-        assert_eq!(middle.len(), HOVER_NEIGHBORHOOD);
-        assert!(middle.contains(&5000));
-        assert!(middle.first().copied().unwrap() <= 5000);
-        assert!(middle.last().copied().unwrap() >= 5000);
-        let edge = hover_neighborhood(&bounds, 0);
-        assert_eq!(edge.len(), HOVER_NEIGHBORHOOD);
-        assert_eq!(edge.first().copied(), Some(0));
-    }
-
-    #[test]
-    fn background_order_puts_current_next_and_visible_rows_first() {
-        let listed = |index: usize, writing: bool| Listed {
-            path: PathBuf::from(format!("r{index}.mp4")),
-            file_name: format!("r{index}.mp4"),
-            size: 1,
-            last_write: cliptrim_core::Timestamp::from_system_time(SystemTime::UNIX_EPOCH),
-            is_writing: writing,
-        };
-        let mut rows: Vec<Listed> = (0..20).map(|i| listed(i, false)).collect();
-        rows[8].is_writing = true;
-        let current = rows[7].path.clone();
-        let order = background_order(&rows, Some(&current));
-        assert_eq!(order[0], 7);
-        assert_eq!(order[1], 9);
-        let pos = |index: usize| order.iter().position(|i| *i == index).unwrap();
-        assert!(pos(10) < pos(0));
-        assert!(pos(18) < pos(6));
-        assert_eq!(order.len(), rows.len());
-        assert!(
-            order
-                .iter()
-                .all(|index| rows[*index].is_writing || *index != 8)
-        );
-    }
-
-    #[test]
-    fn completed_priority_rows_do_not_starve_later_row_work() {
-        let listed = |index: usize| Listed {
-            path: PathBuf::from(format!("r{index}.mp4")),
-            file_name: format!("r{index}.mp4"),
-            size: 1,
-            last_write: cliptrim_core::Timestamp::from_system_time(SystemTime::UNIX_EPOCH),
-            is_writing: false,
-        };
-        let rows: Vec<Listed> = (0..20).map(listed).collect();
-        let current = rows[7].path.clone();
-        let work = background_work_indices(&rows, Some(&current), |l| l.path == rows[18].path);
-        assert_eq!(work, vec![18]);
-    }
-
-    #[test]
-    fn row_work_remaining_uses_cached_listing_key() {
-        let dir = TestDir::new("row-work-cache");
-        let s = shared_for_test(&dir.0, default_index_builder());
-        let path = dir.0.join("missing.mp4");
-        let row = Listed {
-            path: path.clone(),
-            file_name: "missing.mp4".into(),
-            size: 123,
-            last_write: cliptrim_core::Timestamp::from_system_time(SystemTime::UNIX_EPOCH),
-            is_writing: false,
-        };
-        let key = (row.size, row.last_write.utc_ticks());
-        s.st.lock().unwrap().media.insert(
-            path,
-            MediaEntry {
-                key,
-                probe_failed: true,
-                ..Default::default()
-            },
-        );
-        assert!(!row_work_remaining(&s, std::slice::from_ref(&row)));
-    }
-
-    fn packet_index_for_test(packets: usize) -> PacketIndex {
-        use cliptrim_core::{
-            PacketEntry, PacketFlags, PacketTrack, SourceIdentity, StreamDescriptor, StreamKind,
-        };
-        let descriptor = StreamDescriptor {
-            index: 0,
-            kind: StreamKind::Video,
-            codec_name: "h264".to_string(),
-            codec_tag: "avc1".to_string(),
-            time_base: TimeBase::SECONDS,
-            duration_ticks: Some(packets as i64),
-            codec_config_hash: "test".to_string(),
-            video: None,
-            audio: None,
-            language: None,
-            handler_name: None,
-            is_default: true,
-        };
-        let entries = (0..packets)
-            .map(|ordinal| PacketEntry {
-                ordinal: ordinal as i32,
-                pts: ordinal as i64,
-                dts: ordinal as i64,
-                duration: 1,
-                file_offset: ordinal as i64,
-                size: 1,
-                flags: PacketFlags::KEY.raw(),
-            })
-            .collect();
-        PacketIndex::new(
-            SourceIdentity {
-                canonical_path: "test.mp4".to_string(),
-                volume_serial: String::new(),
-                file_id: String::new(),
-                size: packets as i64,
-                last_write_utc_ticks: 0,
-                captured_at_utc_ticks: 0,
-                sha256: String::new(),
-            },
-            vec![PacketTrack::new(descriptor, entries)],
-            vec![0],
-            TimeBase::SECONDS,
-        )
-        .unwrap()
-    }
-
-    #[test]
-    fn quick_signature_tracks_file_creation_and_growth() {
-        let dir = TestDir::new("quick-signature");
-        let empty = quick_signature(&dir.0);
-        let file = dir.0.join("new.mp4");
-        std::fs::write(&file, [1]).unwrap();
-        let created = quick_signature(&dir.0);
-        std::fs::write(&file, [1, 2]).unwrap();
-        let grown = quick_signature(&dir.0);
-        assert_ne!(empty, created);
-        assert_ne!(created, grown);
-    }
-
-    #[test]
-    fn index_cache_evicts_old_entries_but_keeps_current_and_latest() {
-        let dir = TestDir::new("index-cache");
-        let s = shared_for_test(&dir.0, default_index_builder());
-        let paths: Vec<PathBuf> = (0..3).map(|i| dir.0.join(format!("r{i}.mp4"))).collect();
-        {
-            let mut st = s.st.lock().unwrap();
-            for path in &paths {
-                st.media.insert(
-                    path.clone(),
-                    MediaEntry {
-                        index: Some(Arc::new(packet_index_for_test(100))),
-                        ..Default::default()
-                    },
-                );
-            }
-            st.current = Some(paths[0].clone());
-            st.index_recent = paths.iter().cloned().collect();
-        }
-        let packet_size = std::mem::size_of::<cliptrim_core::PacketEntry>();
-        let limit = 100 * packet_size * 2 + 1;
-        {
-            let mut st = s.st.lock().unwrap();
-            enforce_index_cache_limit(&mut st, limit);
-        }
-        let st = s.st.lock().unwrap();
-        assert!(st.media[&paths[0]].index.is_some());
-        assert!(st.media[&paths[1]].index.is_none());
-        assert!(st.media[&paths[2]].index.is_some());
-    }
-
-    #[test]
-    fn image_cache_evicts_old_entries_but_keeps_current_and_latest() {
-        let dir = TestDir::new("image-cache");
-        let s = shared_for_test(&dir.0, default_index_builder());
-        let image = || ThumbnailImage {
-            width: 16,
-            height: 16,
-            bgra: vec![0u8; 16 * 16 * 4].into(),
-        };
-        let paths: Vec<PathBuf> = (0..3).map(|i| dir.0.join(format!("r{i}.mp4"))).collect();
-        {
-            let mut st = s.st.lock().unwrap();
-            for path in &paths {
-                st.media.insert(
-                    path.clone(),
-                    MediaEntry {
-                        row_thumb: Some(image()),
-                        row_thumb_tried: true,
-                        ..Default::default()
-                    },
-                );
-            }
-            st.current = Some(paths[0].clone());
-            st.image_recent = paths.iter().cloned().collect();
-        }
-        let limit = 16 * 16 * 4 * 2 + 1;
-        {
-            let mut st = s.st.lock().unwrap();
-            enforce_image_cache_limit(&mut st, limit);
-        }
-        let st = s.st.lock().unwrap();
-        assert!(st.media[&paths[0]].row_thumb.is_some());
-        assert!(st.media[&paths[1]].row_thumb.is_none());
-        // 退避で tried は戻らない: 戻すと裏処理が再生成して別の行を退避させる
-        // 巡回が起きる。取り直しは可視時の request_row_thumb だけが行う。
-        assert!(st.media[&paths[1]].row_thumb_tried);
-        assert!(st.media[&paths[2]].row_thumb.is_some());
-    }
-
-    #[test]
-    fn eviction_resets_strip_done_but_not_row_thumb_tried() {
-        let dir = TestDir::new("evict-flags");
-        let s = shared_for_test(&dir.0, default_index_builder());
-        let image = || ThumbnailImage {
-            width: 16,
-            height: 16,
-            bgra: vec![0u8; 16 * 16 * 4].into(),
-        };
-        let path = dir.0.join("r0.mp4");
-        {
-            let mut st = s.st.lock().unwrap();
-            st.media.insert(
-                path.clone(),
-                MediaEntry {
-                    row_thumb: Some(image()),
-                    row_thumb_tried: true,
-                    strip: vec![TimelineThumbnail {
-                        at: MediaTime::new(0, cliptrim_core::TimeBase::SECONDS),
-                        image: image(),
-                    }],
-                    strip_done: true,
-                    ..Default::default()
-                },
-            );
-        }
-        {
-            let mut st = s.st.lock().unwrap();
-            enforce_image_cache_limit(&mut st, 1);
-        }
-        let st = s.st.lock().unwrap();
-        let m = &st.media[&path];
-        assert!(m.row_thumb.is_none() && m.strip.is_empty());
-        assert!(m.row_thumb_tried, "行の絵は裏処理で再生成しない");
-        assert!(
-            !m.strip_done,
-            "帯は可視トリガーで取り直せるよう未完了に戻す"
-        );
-    }
-
-    #[test]
-    fn shared_strip_and_hover_pixels_are_counted_once() {
-        let dir = TestDir::new("dedupe-bytes");
-        let s = shared_for_test(&dir.0, default_index_builder());
-        let img = ThumbnailImage {
-            width: 16,
-            height: 16,
-            bgra: vec![0u8; 16 * 16 * 4].into(),
-        };
-        let mut entry = MediaEntry::default();
-        // 帯とホバーで同じ Arc を共有する配置（perf#9 の運用どおり）。
-        entry.strip.push(TimelineThumbnail {
-            at: MediaTime::new(0, cliptrim_core::TimeBase::SECONDS),
-            image: img.clone(),
-        });
-        entry.hover.insert(0, img.clone());
-        entry.hover.insert(100, img);
-        // 実体は 1 枚分だけ数える（3 か所に入っていても 16*16*4 の 1 回）。
-        assert_eq!(entry_image_bytes(&entry), 16 * 16 * 4);
-        let _ = s;
-    }
-}
+mod tests;

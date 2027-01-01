@@ -185,7 +185,9 @@ impl CutRange {
 
     /// 提案由来で、まだ確認されていない。保存対象から外し保存も止める。
     pub fn is_awaiting_review(&self) -> bool {
+        // Pending 状態、または提案由来で明示的に承認済みになっていない場合は未確認扱い（fail-closed）。
         self.review == ReviewState::Pending
+            || (self.origin == ClipOrigin::Suggested && self.review != ReviewState::Approved)
     }
 }
 

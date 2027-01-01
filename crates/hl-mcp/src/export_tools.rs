@@ -118,6 +118,7 @@ pub(crate) type RenderExportJobs = Arc<Mutex<HashMap<String, Arc<RenderExportJob
 struct PlannedVariant {
     name: String,
     output_path: PathBuf,
+    replace_existing: bool,
     edit: EditList,
 }
 
@@ -269,14 +270,35 @@ fn render_one_variant(
         ..RenderOptions::default()
     };
     options.amf_queue_depth = options.amf_queue_depth.max(1);
+    // 既存の完成品はレンダー完了まで保持する。失敗時の一時出力は
+    // レンダラーが管理し、成功時にだけ同じディレクトリで置換する。
+    let staging = variant.replace_existing.then(|| {
+        variant
+            .output_path
+            .with_file_name(format!(".hl-{}.mp4", Uuid::new_v4()))
+    });
     let result = render_typed_editlist_with_progress(
         &edit,
         &base_dir,
-        &variant.output_path,
+        staging.as_deref().unwrap_or(&variant.output_path),
         &options,
         Some(progress),
         Some(stage),
-    );
+    )
+    .and_then(|mut report| {
+        if let Some(temp) = staging {
+            if job.cancel.load(Ordering::Relaxed) {
+                let _ = std::fs::remove_file(temp);
+                return Err(anyhow!("export cancelled"));
+            }
+            if let Err(error) = std::fs::rename(&temp, &variant.output_path) {
+                let _ = std::fs::remove_file(temp);
+                return Err(error.into());
+            }
+            report.output_path = variant.output_path.to_string_lossy().into_owned();
+        }
+        Ok(report)
+    });
     match result {
         Ok(report) => {
             let value = serde_json::to_value(&report).unwrap_or(Value::Null);
@@ -334,7 +356,7 @@ fn validate_variant_inputs(input: &RenderExportInput) -> std::result::Result<(),
     Ok(())
 }
 
-fn normalized_compare_path(path: &Path) -> String {
+pub(crate) fn normalized_compare_path(path: &Path) -> String {
     let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     let text = path.to_string_lossy().replace('\\', "/");
     text.strip_prefix("//?/")
@@ -508,7 +530,23 @@ pub(crate) async fn start_render_export(
                 ),
             ));
         }
-        if !output_paths.insert(output_path.clone()) {
+        if let Some(track) = edit.audio_tracks.iter().find(|track| {
+            normalized_compare_path(&resolve_editlist_path(editlist_base, &track.path))
+                == output_key
+        }) {
+            return Err(invalid_input(
+                "outputPath",
+                format!(
+                    "outputPath would overwrite audio track media '{}'",
+                    track.path
+                ),
+                "Choose a separate .mp4 artifact path; source audio is never overwritten",
+                Some(
+                    json!({"code": "output_would_overwrite_input", "inputKind": "audioTrack", "trackId": track.id}),
+                ),
+            ));
+        }
+        if !output_paths.insert(output_key) {
             return Err(invalid_input(
                 "outputPath",
                 format!(
@@ -519,23 +557,14 @@ pub(crate) async fn start_render_export(
                 Some(json!({"code": "duplicate_output_path"})),
             ));
         }
-        if output_path.exists() {
-            if !overwrite {
-                return Err(invalid_input(
-                    "outputPath",
-                    format!("output '{}' already exists", output_path.display()),
-                    "Choose a new exact outputPath, or pass overwrite=true when replacing a previously rendered artifact is intended",
-                    Some(json!({"code": "output_exists", "retryable": false})),
-                ));
-            }
-            std::fs::remove_file(&output_path).map_err(|error| {
-                internal_error_with_context(
-                    anyhow!(error),
-                    "output_overwrite_failed",
-                    Some("outputPath"),
-                    "Check that the old rendered artifact is not open in another program",
-                )
-            })?;
+        let replace_existing = output_path.exists();
+        if replace_existing && !overwrite {
+            return Err(invalid_input(
+                "outputPath",
+                format!("output '{}' already exists", output_path.display()),
+                "Choose a new exact outputPath, or pass overwrite=true when replacing a previously rendered artifact is intended",
+                Some(json!({"code": "output_exists", "retryable": false})),
+            ));
         }
         if let Some(parent) = output_path.parent() {
             std::fs::create_dir_all(parent).map_err(|error| {
@@ -583,6 +612,7 @@ pub(crate) async fn start_render_export(
         planned.push(PlannedVariant {
             name: name.clone(),
             output_path: output_path.clone(),
+            replace_existing,
             edit: variant_edit,
         });
     }

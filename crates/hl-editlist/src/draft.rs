@@ -761,6 +761,15 @@ pub fn build_auto_draft(
             if !event.time.is_finite() || event.time < 0.0 {
                 continue;
             }
+            if event.time > source.duration.seconds() + 1e-6 {
+                warnings.push(format!(
+                    "event at {:.3}s is beyond source '{}' duration {:.3}s; skipped",
+                    event.time,
+                    source.id,
+                    source.duration.seconds()
+                ));
+                continue;
+            }
             let key = event
                 .key
                 .clone()
@@ -996,9 +1005,17 @@ pub fn build_auto_draft(
             KillGrade::Normal
         };
         let hero = &cluster.events[cluster.hero_index];
-        let base_start = (cluster.first - options.pre_seconds).clamp(0.0, hero.time.max(0.0));
-        let base_end = (cluster.last + options.post_seconds)
-            .clamp(hero.time.max(0.0), source.duration.seconds());
+        let source_end = source.duration.seconds();
+        if !source_end.is_finite() || source_end <= 0.0 {
+            warnings.push(format!(
+                "source '{}' has no usable duration; cluster {} was skipped",
+                source.id, cluster.key
+            ));
+            continue;
+        }
+        let hero_time = hero.time.clamp(0.0, source_end);
+        let base_start = (cluster.first - options.pre_seconds).clamp(0.0, hero_time);
+        let base_end = (cluster.last + options.post_seconds).clamp(hero_time, source_end);
         if base_end - base_start < 0.35 {
             warnings.push(format!(
                 "cluster {} is too close to the source boundary and was skipped",

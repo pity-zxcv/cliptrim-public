@@ -682,6 +682,13 @@ impl Model {
     /// これに従う（Model は自分で時間を進めない。合成の映像でも実再生でも同じ流れになる）。
     pub fn tick(&mut self, now_ms: f64, player_t: Option<f64>) {
         self.now_ms = now_ms;
+        if self
+            .trash_armed
+            .as_ref()
+            .is_some_and(|(_, deadline)| now_ms >= *deadline)
+        {
+            self.trash_armed = None;
+        }
         let waiting_sug = self.sug_pending && now_ms < self.ready_ms + SUGGESTION_WAIT_MS;
         if let Some(at) = self.preview_at
             && now_ms >= at

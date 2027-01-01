@@ -76,7 +76,7 @@ fn parse_verification_level(text: Option<&str>) -> Result<VerificationLevel, Str
 // C# `PlanFile` と同じ JSON。実装は cliptrim-pipeline（画面の Backend と共有する）。
 
 fn plan_file_save(path: &str, plan: &ExportPlan) -> Result<(), String> {
-    cliptrim_pipeline::plan_file::save(path, plan)
+    cliptrim_pipeline::plan_file::save_new(path, plan)
 }
 
 fn plan_file_load(path: &str) -> Result<ExportPlan, String> {
@@ -87,11 +87,15 @@ fn plan_file_load(path: &str) -> Result<ExportPlan, String> {
 
 /// C# `ExportCommand.RunAsync`。
 pub fn export_command(line: &CommandLine) -> Result<u8, String> {
+    if let Some(path) = line.value("plan-out") {
+        cliptrim_storage::atomic_json::check_new_path(Path::new(path))
+            .map_err(|e| format!("--plan-out: {e}"))?;
+    }
     let verify_level = parse_verification_level(line.value("verify"))?;
     let paths = ClipTrimPaths::from_base(line.value("data-dir"));
     let locator = Arc::new(MediaToolLocator::create_default());
 
-    let plan = if let Some(plan_path) = line.value("plan") {
+    let (mut plan, video_time_base) = if let Some(plan_path) = line.value("plan") {
         let full = full_path(plan_path);
         let plan = plan_file_load(&full)?;
         if let Some(explicit_source) = line.value("source")
@@ -107,14 +111,19 @@ pub fn export_command(line: &CommandLine) -> Result<u8, String> {
         } else {
             plan
         };
+        validate_plan_output_names(&plan)?;
         eprintln!(
             "plan を読み込みました: {} クリップ planId={}",
             plan.clips.len(),
             plan.plan_id
         );
-        plan
+        let time_base = crate::tooling::probe_document(&plan.source.canonical_path)
+            .ok()
+            .and_then(|probe| probe.result.video().map(|v| v.time_base));
+        (plan, time_base)
     } else {
-        build_plan(line)?
+        let (plan, time_base) = build_plan(line)?;
+        (plan, Some(time_base))
     };
 
     // 既定は priming を物理保持する（technical-spec §7-2）。
@@ -172,7 +181,10 @@ pub fn export_command(line: &CommandLine) -> Result<u8, String> {
         return Ok(EXIT_ERROR);
     }
 
-    print_plan(&plan);
+    let _plan_lease = services
+        .reserve_plan_id(&mut plan)
+        .map_err(|e| format!("保存記録を確保できません: {e}"))?;
+    print_plan(&plan, video_time_base);
     if include_priming {
         eprintln!(
             "AAC の直前 access unit（priming）を物理保存します。音声のみの MP4 を一時作成して 2 入力で保存し、保持できない素材では自動で単一入力へ戻します（--no-include-priming で無効化）。"
@@ -186,7 +198,8 @@ pub fn export_command(line: &CommandLine) -> Result<u8, String> {
     let exported = run.plan_as_exported(&plan);
 
     let mut strong_reports: HashMap<Uuid, VerificationReport> = HashMap::new();
-    if verify_level == VerificationLevel::Strong {
+    if verify_level == VerificationLevel::Strong && run.clips.iter().any(|c| c.succeeded) {
+        let verification = services.verifier().for_plan(&exported);
         for clip_result in run.clips.iter().filter(|clip| clip.succeeded) {
             let Some(clip) = exported
                 .clips
@@ -196,8 +209,7 @@ pub fn export_command(line: &CommandLine) -> Result<u8, String> {
                 continue;
             };
             eprintln!("[強検証] {}", clip.output_file_name);
-            match services.verifier().verify(
-                &exported,
+            match verification.verify(
                 clip,
                 &clip_result.output_path,
                 VerificationLevel::Strong,
@@ -206,12 +218,35 @@ pub fn export_command(line: &CommandLine) -> Result<u8, String> {
                 Ok(report) => {
                     strong_reports.insert(clip.range_id, report);
                 }
-                Err(error) => return Err(error.to_string()),
+                Err(error) => {
+                    eprintln!("[強検証エラー] {}: {error}", clip.output_file_name);
+                    strong_reports.insert(
+                        clip.range_id,
+                        VerificationReport {
+                            completed_at: cliptrim_core::Timestamp::from_system_time(
+                                std::time::SystemTime::now(),
+                            ),
+                            level: VerificationLevel::Strong,
+                            passed: false,
+                            checks: vec![cliptrim_core::VerificationCheck::new(
+                                cliptrim_core::VerificationCheckCode::FullDecode,
+                                false,
+                                error.to_string(),
+                            )],
+                            tool_name: "cliptrim-cli".to_string(),
+                            tool_version: env!("CARGO_PKG_VERSION").to_string(),
+                        },
+                    );
+                }
             }
         }
     }
 
-    if let Some(plan_out) = line.value("plan-out") {
+    let exit = compute_exit_code(&run, verify_level, &strong_reports);
+    if exit == EXIT_SUCCESS
+        && run.completed_plan(&plan)
+        && let Some(plan_out) = line.value("plan-out")
+    {
         plan_file_save(plan_out, &exported)?;
         eprintln!("plan を保存しました: {}", full_path(plan_out));
     }
@@ -227,7 +262,7 @@ pub fn export_command(line: &CommandLine) -> Result<u8, String> {
                 Value::from(clip_result.range_id.to_string()),
             );
             // null のキーは C# と同じく省略する（WhenWritingNull）。
-            if let Some(name) = plan
+            if let Some(name) = exported
                 .clips
                 .iter()
                 .find(|clip| clip.range_id == clip_result.range_id)
@@ -278,8 +313,6 @@ pub fn export_command(line: &CommandLine) -> Result<u8, String> {
         })
         .collect();
 
-    let exit = compute_exit_code(&run, verify_level, &strong_reports);
-
     let mut object = Map::new();
     object.insert("command".to_string(), Value::from("export"));
     object.insert("ok".to_string(), Value::from(exit == EXIT_SUCCESS));
@@ -315,7 +348,7 @@ pub fn export_command(line: &CommandLine) -> Result<u8, String> {
     write_json(object);
 
     for clip_result in &run.clips {
-        let name = plan
+        let name = exported
             .clips
             .iter()
             .find(|clip| clip.range_id == clip_result.range_id)
@@ -382,7 +415,7 @@ fn compute_exit_code(
 }
 
 /// C# `ExportCommand.BuildPlanAsync`。
-fn build_plan(line: &CommandLine) -> Result<ExportPlan, String> {
+fn build_plan(line: &CommandLine) -> Result<(ExportPlan, TimeBase), String> {
     let source_option = line
         .value("source")
         .ok_or_else(|| "export には --source <元動画> が必要です。".to_string())?;
@@ -494,7 +527,7 @@ fn build_plan(line: &CommandLine) -> Result<ExportPlan, String> {
                 .to_string(),
         );
     }
-    Ok(plan)
+    Ok((plan, video_time_base))
 }
 
 /// C# `ExportCommand.ParseRange`。
@@ -522,15 +555,19 @@ fn seconds_to_ticks(text: &str, time_base: TimeBase) -> Result<i64, String> {
     let seconds: f64 = text
         .parse()
         .map_err(|_| format!("秒として読めません: {text}"))?;
-    if seconds < 0.0 {
+    if !seconds.is_finite() || seconds < 0.0 {
         return Err(format!("秒として読めません: {text}"));
     }
     let ticks = seconds * time_base.denominator() as f64 / time_base.numerator() as f64;
-    Ok(ticks.round() as i64)
+    let rounded = ticks.round();
+    if !rounded.is_finite() || rounded < 0.0 || rounded >= i64::MAX as f64 {
+        return Err(format!("秒として読めません: {text}"));
+    }
+    Ok(rounded as i64)
 }
 
 /// C# `PrintPlan`。
-fn print_plan(plan: &ExportPlan) {
+fn print_plan(plan: &ExportPlan, video_time_base: Option<TimeBase>) {
     eprintln!(
         "保存計画: {} クリップ / 見積 {} bytes / 元動画 {}",
         plan.clips.len(),
@@ -538,8 +575,12 @@ fn print_plan(plan: &ExportPlan) {
         plan.source.canonical_path
     );
     for clip in &plan.clips {
-        let length =
-            format_clock((clip.video_out_pts_exclusive - clip.video_in_pts) as f64 / 15360.0);
+        let length = clip
+            .video_out_pts_exclusive
+            .checked_sub(clip.video_in_pts)
+            .zip(video_time_base)
+            .map(|(ticks, base)| format_clock(base.to_seconds(ticks)))
+            .unwrap_or_else(|| "不明".to_string());
         let audio = clip
             .audio
             .iter()
@@ -548,7 +589,7 @@ fn print_plan(plan: &ExportPlan) {
                     "stream{} ord{}..{} ({}件){}",
                     selection.stream_index,
                     selection.first_ordinal,
-                    selection.first_ordinal + selection.count - 1,
+                    i64::from(selection.first_ordinal) + i64::from(selection.count) - 1,
                     selection.count,
                     if selection.priming_ordinal >= 0 {
                         format!("+priming{}", selection.priming_ordinal)
@@ -620,18 +661,20 @@ pub fn verify_command(line: &CommandLine) -> Result<u8, String> {
             .unwrap_or(false)
     {
         let plan = plan_file_load(&full_path(target))?;
+        validate_plan_output_names(&plan)?;
         if base_output_directory.is_none() {
             base_output_directory = Some(plan.output_directory.clone());
         }
         let base = base_output_directory.clone().unwrap();
+        let verification = verifier.for_plan(&plan);
         for clip in &plan.clips {
             let output_path = Path::new(&base)
                 .join(&clip.output_file_name)
                 .to_string_lossy()
                 .into_owned();
             eprintln!("[検証] {}", clip.output_file_name);
-            let report = verifier
-                .verify(&plan, clip, &output_path, level, &cancel)
+            let report = verification
+                .verify(clip, &output_path, level, &cancel)
                 .map_err(|e| e.to_string())?;
             passed &= report.passed;
             clips.push(verify_clip_json(
@@ -647,8 +690,9 @@ pub fn verify_command(line: &CommandLine) -> Result<u8, String> {
             base_output_directory = Some(directory.clone());
         }
         let base = base_output_directory.clone().unwrap();
-        let plan_file = find_first(&directory, ".cliptrim-plan.json");
+        let plan_file = single_plan(&directory)?;
         if let Some(plan_file) = plan_file {
+            eprintln!("検証対象は次の計画に記録された出力のみです: {plan_file}");
             return verify_plan_file(&verifier, &plan_file, level, &base, &cancel);
         }
 
@@ -725,6 +769,27 @@ fn verify_clip_json(
     Value::Object(object)
 }
 
+/// 計画ファイルから読む出力名は、出力フォルダー内の単一ファイル名に限る。
+/// `..\\` や絶対パスで `--out` の外へ書かない。
+fn validate_plan_output_names(plan: &ExportPlan) -> Result<(), String> {
+    use std::path::Component;
+    let mut seen = std::collections::HashSet::new();
+    for clip in &plan.clips {
+        let name = &clip.output_file_name;
+        let plain = !name.trim().is_empty() && !name.contains(['/', '\\', ':', '\0']) && {
+            let mut components = Path::new(name).components();
+            matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none()
+        };
+        if !plain {
+            return Err(format!("plan の出力ファイル名が不正です: {name}"));
+        }
+        if !seen.insert(name.to_ascii_lowercase()) {
+            return Err(format!("plan に重複した出力ファイル名があります: {name}"));
+        }
+    }
+    Ok(())
+}
+
 /// C# `VerifyPlanFileAsync`。
 fn verify_plan_file(
     verifier: &OutputVerifier,
@@ -734,16 +799,18 @@ fn verify_plan_file(
     cancel: &CancelToken,
 ) -> Result<u8, String> {
     let plan = plan_file_load(plan_file)?;
+    validate_plan_output_names(&plan)?;
     let mut clips = Vec::new();
     let mut passed = true;
+    let verification = verifier.for_plan(&plan);
     for clip in &plan.clips {
         let output_path = Path::new(base_output_directory)
             .join(&clip.output_file_name)
             .to_string_lossy()
             .into_owned();
         eprintln!("[検証] {}", clip.output_file_name);
-        let report = verifier
-            .verify(&plan, clip, &output_path, level, cancel)
+        let report = verification
+            .verify(clip, &output_path, level, cancel)
             .map_err(|e| e.to_string())?;
         passed &= report.passed;
         clips.push(verify_clip_json(
@@ -777,16 +844,25 @@ fn verify_plan_file(
     })
 }
 
-/// 指定拡張子で終わる最初のファイル（`*.<suffix>` の C# EnumerateFiles 相当）。
-fn find_first(directory: &str, suffix: &str) -> Option<String> {
-    let entries = std::fs::read_dir(directory).ok()?;
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name.to_lowercase().ends_with(&suffix.to_lowercase()) {
-            return Some(entry.path().to_string_lossy().into_owned());
+fn single_plan(directory: &str) -> Result<Option<String>, String> {
+    let mut found = None;
+    for entry in std::fs::read_dir(directory).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let name = entry.file_name();
+        if name
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .ends_with(".cliptrim-plan.json")
+        {
+            if found.is_some() {
+                return Err(
+                    "保存計画が複数あります。検証する計画ファイルを指定してください。".into(),
+                );
+            }
+            found = Some(entry.path().to_string_lossy().into_owned());
         }
     }
-    None
+    Ok(found)
 }
 
 fn find_mp4_files(directory: &str) -> Vec<String> {

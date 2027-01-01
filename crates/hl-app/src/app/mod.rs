@@ -508,6 +508,7 @@ struct ExportState {
     /// 開始時点のプロジェクト世代。再試行は同じ世代でのみ有効にする
     /// （監査 hl#6。別プロジェクトを開いたあとの再試行を切り離す）。
     project_generation: u64,
+    edit_revision: u64,
     done: usize,
     total: usize,
     frame_counts: Vec<usize>,
@@ -789,9 +790,7 @@ fn resolve_path(base: &Path, path: &str) -> PathBuf {
 }
 
 fn same_path(a: &Path, b: &Path) -> bool {
-    a.to_string_lossy()
-        .replace('\\', "/")
-        .eq_ignore_ascii_case(&b.to_string_lossy().replace('\\', "/"))
+    normalized_path_text(a) == normalized_path_text(b)
 }
 
 #[cfg(test)]

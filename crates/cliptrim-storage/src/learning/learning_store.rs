@@ -287,6 +287,7 @@ impl LearningExampleStore {
             }),
             profile_key: Some(example.profile_key.clone()),
             feature_schema_version: example.feature_schema_version,
+            seconds_per_tick: example.seconds_per_tick,
             kept_ranges: Some(
                 example
                     .kept_ranges
@@ -435,6 +436,7 @@ impl LearningExampleStore {
             directory: source.directory.unwrap_or_default(),
             profile_key: file.profile_key.unwrap_or_default(),
             feature_schema_version: file.feature_schema_version,
+            seconds_per_tick: file.seconds_per_tick.filter(|v| v.is_finite() && *v > 0.0),
             kept_ranges: kept,
             commits,
             excluded_from_training: file.excluded_from_training,
@@ -586,6 +588,8 @@ struct LearningExampleFile {
     profile_key: Option<String>,
     #[serde(default)]
     feature_schema_version: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    seconds_per_tick: Option<f64>,
     #[serde(default)]
     kept_ranges: Option<Vec<Option<RangeFile>>>,
     #[serde(default)]

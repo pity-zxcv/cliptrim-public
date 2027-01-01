@@ -419,6 +419,86 @@ fn 保存の前に元動画を消されてもウォームアップ済みなら�
 }
 
 #[test]
+fn 抽出中に学習データを消しても提案が終了する() {
+    let fixture = Fixture::new();
+    fixture.train_model();
+    let gate = Gate::new();
+    let cache = Arc::new(LearningSignalCache::new(gated_extractor(&gate, || {
+        signals(1)
+    })));
+    let service = fixture.service(cache.clone());
+    let index = index("Replay.mp4", 1000);
+    let pending = service.suggest(&index, Arc::new(|| false));
+    assert!(
+        cliptrim_test_support::attempts(LIMIT).any(|()| cache.try_get(index.source()).is_some())
+    );
+    service.forget_all();
+    gate.open();
+    assert!(matches!(
+        pending.wait_timeout(LIMIT),
+        cliptrim_learn::shared_task::WaitOutcome::Done(Ok(SuggestionOutcome::Done(None)))
+    ));
+    let _ = service.current();
+}
+
+#[test]
+fn 推論用モデル取得後の世代変更は提案を中止してロックを解放する() {
+    use cliptrim_learn::suggestion::{AutomationLevelSettings, AutomationLevelSettingsSource};
+    // 推論用モデルが決まった直後の設定取得で世代を消す。
+    struct RemoveModel(Arc<ModelStore>);
+    impl AutomationLevelSettingsSource for RemoveModel {
+        fn current(&self) -> AutomationLevelSettings {
+            self.0.forget_all();
+            let mut settings = AutomationLevelSettings::default();
+            settings.thresholds.suggest_examples = 1;
+            settings.thresholds.suggest_recall = 0.0;
+            settings
+        }
+    }
+    let fixture = Fixture::new();
+    fixture.train_model();
+    let service = LearningSuggestionService::new(
+        fixture.examples.clone(),
+        fixture.features.clone(),
+        fixture.models.clone(),
+        Some(Arc::new(RemoveModel(fixture.models.clone()))),
+        Arc::new(LearningSignalCache::new(Arc::new(|_| Ok(signals(1))))),
+    );
+    let task = service.suggest(&index("Replay.mp4", 1000), Arc::new(|| false));
+    let result = task.wait_timeout(LIMIT);
+    assert!(
+        matches!(
+            result,
+            cliptrim_learn::shared_task::WaitOutcome::Done(Ok(SuggestionOutcome::Cancelled))
+        ),
+        "{result:?}"
+    );
+    let _ = service.current();
+}
+
+#[test]
+fn 差し替え後に再取得した索引を保存済み録画に使わない() {
+    let fixture = Fixture::new();
+    let cache = Arc::new(LearningSignalCache::new(Arc::new(|_| Ok(signals(1)))));
+    let recorder = LearningRecorder::new(
+        fixture.paths.clone(),
+        Some(Arc::new(|_| Some(index("same.mp4", 1000)))),
+        cache.clone(),
+    )
+    .unwrap();
+    let mut source = index("same.mp4", 1000).source().clone();
+    source.sha256 = hex_sha(31);
+    source.last_write_utc_ticks += 1;
+    recorder.ensure_features_persisted(&source);
+    assert!(!recorder.features().exists(&source.sha256));
+    let mut resized = index("same.mp4", 2000).source().clone();
+    resized.sha256 = hex_sha(32);
+    recorder.ensure_features_persisted(&resized);
+    assert!(!recorder.features().exists(&resized.sha256));
+    assert_eq!(cache.count(), 0);
+}
+
+#[test]
 fn 抽出キャッシュの件数には上限がある() {
     let cache = LearningSignalCache::new(Arc::new(|_| Ok(signals(0))));
 
@@ -454,4 +534,93 @@ fn 失敗した抽出はキャッシュに残らず次の要求でやり直す()
         other => panic!("retry failed: {other:?}"),
     }
     assert_eq!(2, calls.load(Ordering::SeqCst));
+}
+
+#[test]
+fn pending_training_includes_features_added_after_a_miss() {
+    let f = Fixture::new();
+    for i in 0..3 {
+        let sha = hex_sha(i);
+        f.examples.save(&example(&sha, i)).unwrap();
+        if i != 2 {
+            f.features.save(&sha, &signals(i)).unwrap();
+        }
+    }
+    let trainer = Arc::new(LearningTrainer::new(
+        f.examples.clone(),
+        f.features.clone(),
+        f.models.clone(),
+        None,
+    ));
+    let weak = Arc::downgrade(&trainer);
+    let features = f.features.clone();
+    trainer.set_log(Box::new(move |msg| {
+        if msg.contains("特徴が無いので除外") {
+            features.save(&hex_sha(2), &signals(2)).unwrap();
+            let running = weak.upgrade().unwrap();
+            assert!(!running.train_once(&|| false));
+        }
+    }));
+    assert!(trainer.train_once(&|| false));
+    assert!(trainer.wait_for_idle(LIMIT));
+    assert!(f.models.current_model_id().is_some());
+}
+
+#[test]
+fn trainer_releases_only_its_own_run_after_cancellation_and_panic() {
+    let f = Fixture::new();
+    for i in 0..3 {
+        let sha = hex_sha(i);
+        f.examples.save(&example(&sha, i)).unwrap();
+        f.features.save(&sha, &signals(i)).unwrap();
+    }
+    let trainer = LearningTrainer::new(
+        f.examples.clone(),
+        f.features.clone(),
+        f.models.clone(),
+        None,
+    );
+    assert!(!trainer.train_once(&|| true));
+    assert!(!trainer.train_once(&|| panic!("cancel callback")));
+    assert!(trainer.wait_for_idle(LIMIT));
+    assert!(trainer.train_once(&|| false));
+    assert!(!trainer.is_running());
+}
+
+#[test]
+fn failure_after_clear_keeps_the_new_task_for_the_same_key() {
+    let (resume, wait) = std::sync::mpsc::channel();
+    let (entered, start) = std::sync::mpsc::channel();
+    let wait = Mutex::new(wait);
+    let count = AtomicI32::new(0);
+    let cache = LearningSignalCache::new(Arc::new(move |_| {
+        if count.fetch_add(1, Ordering::SeqCst) == 0 {
+            entered.send(()).unwrap();
+            wait.lock().unwrap().recv_timeout(LIMIT).unwrap();
+            return Err(TaskFailure::new("stale"));
+        }
+        Ok(signals(0))
+    }));
+    let idx = index("same.mp4", 1000);
+    let old = cache.get_or_start(&idx);
+    start.recv_timeout(LIMIT).unwrap();
+    cache.clear();
+    let second = cache.get_or_start(&idx);
+    resume.send(()).unwrap();
+    assert!(old.wait().is_err());
+    assert!(second.wait().is_ok());
+    assert!(cache.try_get(idx.source()).is_some());
+}
+
+#[test]
+fn extractor_panic_does_not_disable_later_recordings() {
+    let count = AtomicI32::new(0);
+    let cache = LearningSignalCache::new(Arc::new(move |_| {
+        assert_ne!(count.fetch_add(1, Ordering::SeqCst), 0, "first call only");
+        Ok(signals(0))
+    }));
+    for i in 0..3 {
+        let idx = index(&format!("movie{i}.mp4"), 1000 + i);
+        assert_eq!(cache.get_or_start(&idx).wait().is_ok(), i != 0);
+    }
 }

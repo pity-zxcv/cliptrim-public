@@ -195,7 +195,7 @@ pub fn parse_packets(json: &str) -> Vec<ExportPacket> {
         return packets;
     };
     for element in array {
-        packets.push(ExportPacket::new(
+        let mut packet = ExportPacket::new(
             read_i64(element, "stream_index") as i32,
             read_i64(element, "pts"),
             read_i64(element, "dts"),
@@ -204,7 +204,25 @@ pub fn parse_packets(json: &str) -> Vec<ExportPacket> {
             read_i64(element, "size") as i32,
             read_string(element, "flags"),
             read_string_option(element, "data_hash"),
-        ));
+        );
+        // ffprobe の JSON では AAC priming の skip_samples が
+        // `side_data_list[].skip_samples` に入る（compact 側と同じ意味）。
+        let mut skip_samples = read_i64(element, "skip_samples");
+        if skip_samples <= 0
+            && let Some(side_data) = element.get("side_data_list").and_then(|v| v.as_array())
+        {
+            for data in side_data {
+                let value = read_i64(data, "skip_samples");
+                if value > 0 {
+                    skip_samples = value;
+                    break;
+                }
+            }
+        }
+        if skip_samples > 0 && skip_samples <= i64::from(i32::MAX) {
+            packet.skip_samples = skip_samples as i32;
+        }
+        packets.push(packet);
     }
     packets
 }

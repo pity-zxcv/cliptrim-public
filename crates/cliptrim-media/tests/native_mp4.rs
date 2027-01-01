@@ -83,6 +83,78 @@ fn sample_tableの壊れたサンプル数はfail_closed() {
 }
 
 #[test]
+fn 巨大なボックスサイズのヘッダーは確保せず拒否する() {
+    let dir = common::TempDir::new("huge-box");
+    let path = dir.combine("huge.mp4");
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(&0xFFFF_FFF0u32.to_be_bytes());
+    bytes.extend_from_slice(b"ftyp");
+    bytes.extend_from_slice(&[0u8; 16]);
+    std::fs::write(&path, &bytes).expect("write");
+    let error = read_header(&path)
+        .err()
+        .expect("ファイル末尾を超える ftyp は拒否する");
+    assert!(
+        error.to_string().contains("ファイル末尾"),
+        "unexpected error: {error}"
+    );
+}
+
+#[test]
+fn stscの欠落と先頭チャンクの不一致を拒否する() {
+    if common::skip_ci("ffmpeg/ffprobe") {
+        return;
+    }
+    let Some(fixture) = common::media_fixture() else {
+        return;
+    };
+    let mut header = read_header(fixture).unwrap();
+    let scale = u64::from(header.moov.mvhd_box.timescale.get());
+    let track = &mut header.moov.trak_boxes[0];
+    expand_samples(track, header.file_size, scale).unwrap();
+    track.mdia_box.minf_box.stbl_box.stsc_box.entries[0].first_chunk =
+        std::num::NonZeroU32::new(2).unwrap();
+    assert!(expand_samples(track, header.file_size, scale).is_err());
+    track.mdia_box.minf_box.stbl_box.stsc_box.entries.clear();
+    assert!(expand_samples(track, header.file_size, scale).is_err());
+}
+
+#[test]
+fn sttsの巨大なサンプル数で確保や無限ループをしない() {
+    if common::skip_ci("ffmpeg/ffprobe") {
+        return;
+    }
+    let Some(fixture) = common::media_fixture() else {
+        eprintln!("SKIP: 合成素材を作れません");
+        return;
+    };
+    let dir = common::TempDir::new("huge-stts");
+    let path = dir.combine("huge-stts.mp4");
+    std::fs::copy(fixture, &path).expect("copy");
+    let mut data = std::fs::read(&path).expect("read");
+    let marker = data
+        .windows(4)
+        .position(|window| window == b"stts")
+        .expect("stts ボックス");
+    // stts: type(4) + version/flags(4) + entry_count(4) + sample_count(4) + delta(4)。
+    data[marker + 12..marker + 16].copy_from_slice(&u32::MAX.to_be_bytes());
+    std::fs::write(&path, &data).expect("write");
+
+    let header = read_header(&path).expect("read_header");
+    let movie_timescale = u64::from(header.moov.mvhd_box.timescale.get());
+    let error = header
+        .moov
+        .trak_boxes
+        .iter()
+        .find_map(|trak| expand_samples(trak, header.file_size, movie_timescale).err())
+        .expect("stts の巨大なサンプル数は拒否する");
+    assert!(
+        error.to_string().contains("stts"),
+        "unexpected error: {error}"
+    );
+}
+
+#[test]
 fn sample_tableの正常なファイルは読める() {
     if common::skip_ci("ffmpeg/ffprobe") {
         return;
@@ -106,6 +178,93 @@ fn sample_tableの正常なファイルは読める() {
     }
     assert!(video_samples > 0);
     assert!(audio_samples > 0);
+}
+
+#[test]
+fn 先頭キーが非irapのhevcは先頭キーとして扱わず保存を許可しない() {
+    if common::skip_ci("ffmpeg/ffprobe") {
+        return;
+    }
+    let Some(fixture) = common::media_fixture() else {
+        eprintln!("SKIP: 合成素材を作れません");
+        return;
+    };
+    let dir = common::TempDir::new("non-irap");
+    let path = dir.combine("non-irap.mp4");
+    std::fs::copy(fixture, &path).expect("copy");
+
+    let header = read_header(&path).expect("read_header");
+    let movie_timescale = u64::from(header.moov.mvhd_box.timescale.get());
+    let trak = header
+        .moov
+        .trak_boxes
+        .iter()
+        .find(|trak| handler_type(trak) == *b"vide")
+        .expect("video trak");
+    let length_size = match first_sample_entry(trak) {
+        Some(SampleEntry::Hev1(entry)) => {
+            usize::from(entry.hvcc_box.length_size_minus_one.get()) + 1
+        }
+        Some(SampleEntry::Hvc1(entry)) => {
+            usize::from(entry.hvcc_box.length_size_minus_one.get()) + 1
+        }
+        other => panic!("unexpected video sample entry: {other:?}"),
+    };
+    let samples = expand_samples(trak, header.file_size, movie_timescale).expect("expand");
+    let first = samples[0];
+    assert!(first.is_key, "fixture's first sample is a keyframe");
+    let mut data = std::fs::read(&path).expect("read");
+    let start = first.offset as usize;
+    let end = start + first.size as usize;
+    let mut position = start;
+    let mut changed = false;
+    while position + length_size <= end {
+        let mut length_bytes = [0u8; 4];
+        length_bytes[4 - length_size..].copy_from_slice(&data[position..position + length_size]);
+        let nal_length = u32::from_be_bytes(length_bytes) as usize;
+        let header_position = position + length_size;
+        if nal_length == 0 || header_position + nal_length > end {
+            break;
+        }
+        let nal_type = (data[header_position] >> 1) & 0x3f;
+        if nal_type < 32 {
+            assert!(
+                (16..=23).contains(&nal_type),
+                "fixture's first VCL NAL is an IRAP ({nal_type})"
+            );
+            // TRAIL_R（1）に変えて、stss はキーでも実体が IRAP でない状態にする。
+            data[header_position] = (data[header_position] & 0x81) | (1 << 1);
+            changed = true;
+            break;
+        }
+        position = header_position + nal_length;
+    }
+    assert!(changed, "first VCL NAL not found");
+    std::fs::write(&path, &data).expect("write");
+
+    let path_text = path.to_string_lossy().into_owned();
+    let native = NativePacketIndexer::new()
+        .build_detailed(&path_text, None)
+        .expect("native index");
+    assert!(!native.first_video_packet_is_key);
+    assert!(
+        !native.eligibility().is_supported,
+        "{:?}",
+        native.eligibility()
+    );
+
+    let mut ffprobe = FfprobePacketIndexer::create_default();
+    ffprobe.enable_disk_cache = false;
+    ffprobe.enable_in_memory_reuse = false;
+    let ffprobe = ffprobe
+        .build_detailed(&path_text, None)
+        .expect("ffprobe index");
+    assert!(!ffprobe.first_video_packet_is_key);
+    assert!(
+        !ffprobe.eligibility().is_supported,
+        "{:?}",
+        ffprobe.eligibility()
+    );
 }
 
 /// stsz ボックスの sampleCount を書き換える。

@@ -129,6 +129,7 @@ impl AppView {
             (self.m.playing || self.m.confirmation_playback_active())
                 && !self.m.save_state().booked
                 && !self.m.dragging()
+                && self.kbd_focus.is_none()
                 && !look.over_dock
                 && now - look.moved_ms > QUIET_MS
         })

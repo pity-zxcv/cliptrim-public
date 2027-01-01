@@ -539,10 +539,10 @@ fn suggest_core(
             let mut gate = inner.gate.lock().unwrap_or_else(|e| e.into_inner());
             current_model(inner, &mut gate)
         };
-        let Some(model) = model.filter(|m| m.is_valid()) else {
+        if model.filter(|m| m.is_valid()).is_none() {
             write_log(inner, "suggestion: モデルが無いので提案しません");
             return SuggestionOutcome::Done(None);
-        };
+        }
 
         let source = index.source().clone();
         // 抽出は共有の Task。取り消されるのは「待つこと」だけで、抽出は続けて次回に使い回す。
@@ -557,10 +557,16 @@ fn suggest_core(
             }
         };
 
-        let level = {
+        // 信号の抽出待ちの間にモデルが差し替わることがある。待った後に
+        // モデルとレベルを同じスナップショットから取り直す。
+        let (model, level) = {
             let mut gate = inner.gate.lock().unwrap_or_else(|e| e.into_inner());
-            let model_now = current_model(inner, &mut gate);
-            build_snapshot(inner, &mut gate, model_now.as_ref()).level
+            let Some(model_now) = current_model(inner, &mut gate).filter(|m| m.is_valid()) else {
+                write_log_locked(&mut gate, "suggestion: モデルが無いので提案しません");
+                return SuggestionOutcome::Done(None);
+            };
+            let level = build_snapshot(inner, &mut gate, Some(&model_now)).level;
+            (model_now, level)
         };
         // 収集中なら特徴量構築・推論・復号を省いて早期終了する（信号キャッシュのウォームアップは完了済み）。
         if level == AutomationLevel::Collecting {
@@ -588,14 +594,21 @@ fn suggest_core(
         // 画面に出す 1 件にそろえる（監査 learn#1。全候補を控えに入れると
         // 採用判定の件数一致が実態とずれる）。
         let ranges: Vec<_> = learning::select_primary(&decoded).into_iter().collect();
-        if ranges.is_empty() {
-            write_log(inner, "suggestion: 復号結果が空でした");
-            return SuggestionOutcome::Done(None);
-        }
-
         let level = {
             let mut gate = inner.gate.lock().unwrap();
             let model_now = current_model(inner, &mut gate);
+            if model_now.as_ref().map(|m| m.model_id.as_str()) != Some(model.model_id.as_str()) {
+                write_log_locked(
+                    &mut gate,
+                    "suggestion: 計算中にモデルが更新されたため中止します",
+                );
+                return SuggestionOutcome::Cancelled;
+            }
+            // 空の結果も画面の控えを消すので、同じ世代のときだけ返す。
+            if ranges.is_empty() {
+                write_log_locked(&mut gate, "suggestion: 復号結果が空でした");
+                return SuggestionOutcome::Done(None);
+            }
             build_snapshot(inner, &mut gate, model_now.as_ref()).level
         };
         // 収集中（件数・再現率が昇格に足りない、または上限設定）なら提案を出さない

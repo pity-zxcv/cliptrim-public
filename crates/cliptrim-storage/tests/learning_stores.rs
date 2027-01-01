@@ -72,6 +72,7 @@ fn signals(segments: i32, audio_tracks: usize) -> BaseSignals {
 
 fn example(sha256: &str, name: &str) -> LearningExample {
     LearningExample {
+        seconds_per_tick: None,
         source_sha256: sha256.into(),
         file_name: name.into(),
         directory: "D:\\obs".into(),

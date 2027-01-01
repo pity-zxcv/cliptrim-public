@@ -91,6 +91,7 @@ fn sha(index: usize) -> String {
 
 fn example(index: usize) -> LearningExample {
     LearningExample {
+        seconds_per_tick: None,
         source_sha256: sha(index),
         file_name: format!("Replay 2026-11-25 12-{index:02}-00.mp4"),
         directory: "D:\\obs".into(),

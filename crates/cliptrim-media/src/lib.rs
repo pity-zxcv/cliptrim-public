@@ -46,3 +46,23 @@ pub use traits::{MediaProbe, PacketIndexer, RecordingFolder, ValidatedPacketInde
 pub mod error;
 mod runtime;
 pub use runtime::{cancel, datetime, process, tools, win32};
+
+impl traits::PacketIndexer for native::indexer::NativePacketIndexer {
+    fn build(
+        &self,
+        path: &str,
+        progress: Option<&(dyn Fn(cliptrim_core::IndexProgress) + Sync)>,
+    ) -> MediaResult<cliptrim_core::PacketIndex> {
+        self.build(path, progress)
+    }
+
+    fn build_detailed(
+        &self,
+        path: &str,
+        progress: Option<&(dyn Fn(cliptrim_core::IndexProgress) + Sync)>,
+    ) -> MediaResult<index::PacketIndexBuildResult> {
+        self.build_detailed(path, progress)
+    }
+}
+
+impl traits::ValidatedPacketIndexer for native::indexer::NativePacketIndexer {}

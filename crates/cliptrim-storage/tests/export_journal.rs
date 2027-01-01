@@ -179,13 +179,36 @@ fn begin_removes_stale_partial_of_the_same_range() {
         cliptrim_storage::guid_n()
     ));
     fs::write(&stale, [9u8, 9, 9]).unwrap();
-    assert!(stale.exists());
+    let (mut entry, placeholder) = entry_for_new_partial(&out);
+    fs::remove_file(placeholder).unwrap();
+    let id = win32::read_file_identity(&stale).unwrap();
+    entry.volume_serial = id.volume_serial;
+    entry.file_id = id.file_id;
+    entry.range_id = range_id.to_string();
+    entry.desired_file_name = "clip01.mp4".into();
+    entry.partial_path = Some(stale.to_string_lossy().into_owned());
+    journal.add(entry).unwrap();
+    let tag = range_id.simple();
+    let keep = [
+        out.join(format!("keep-{tag}-cliptrim-partial-finished.mp4")),
+        out.join(format!("notes-cliptrim-partial-{tag}.txt")),
+        out.join(format!(
+            ".clip01.{tag}.{}.cliptrim-partial.mp4",
+            cliptrim_storage::guid_n()
+        )),
+    ];
+    for path in &keep {
+        fs::write(path, b"keep").unwrap();
+    }
 
     let transaction = factory
         .begin(&out.to_string_lossy(), "plan-1", range_id, "clip01.mp4")
         .unwrap();
 
     assert!(!stale.exists());
+    for path in &keep {
+        assert_eq!(fs::read(path).unwrap(), b"keep");
+    }
     assert!(Path::new(transaction.partial_path()).exists());
     assert_eq!(1, journal.load().len());
 }

@@ -155,6 +155,35 @@ fn ready_is_published_only_after_receipt_is_persisted() {
 }
 
 #[test]
+fn receipt_rewritten_while_verifying_is_not_promoted() {
+    let workspace = TestWorkspace::new();
+    let store = receipts(&workspace);
+    let inner = Arc::new(ControlledVerification::new());
+    let service = ReceiptVerificationService::new(inner.clone(), store.clone());
+    let plan = create_plan(&workspace, "current");
+    let id = Uuid::new_v4();
+    let original = receipt(&plan);
+    store.save(&original).unwrap();
+    service.start(&result_for(&plan), &plan, Some(id));
+
+    // 強検証の開始後に、同じ計画・範囲・出力名で別の出力が保存された状況。
+    let mut replaced = original.clone();
+    replaced.file_id = "new-output".to_string();
+    replaced.sha256 = "c".repeat(64);
+    store.save(&replaced).unwrap();
+
+    let state = emit_and_wait(&service, &inner, complete(&plan, id));
+    assert!(!state.ready);
+    assert!(!state.running);
+    let loaded = store
+        .try_load(&plan.plan_id, plan.clips[0].range_id)
+        .unwrap();
+    assert_eq!(domain::VerificationLevel::Standard, loaded.verified_level);
+    assert_eq!("new-output", loaded.file_id);
+    assert_eq!("c".repeat(64), loaded.sha256);
+}
+
+#[test]
 fn missing_receipt_leaves_deletion_disabled() {
     let workspace = TestWorkspace::new();
     let inner = Arc::new(ControlledVerification::new());

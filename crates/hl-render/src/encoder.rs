@@ -288,6 +288,13 @@ impl Nv12Converter {
         let output = surface.texture.clone();
         let y_uav = surface.y_uav;
         let uv_uav = surface.uv_uav;
+        // MF encoders never return input surfaces, so their views would
+        // otherwise accumulate for the whole render. Bound the map; losing a
+        // view only means that surface is not recycled (a fresh one is made).
+        const SURFACE_VIEW_LIMIT: usize = 32;
+        if self.surface_views.len() >= SURFACE_VIEW_LIMIT {
+            self.surface_views.clear();
+        }
         self.surface_views
             .insert(output.as_raw() as usize, (y_uav.clone(), uv_uav.clone()));
         let bit_depth = if self.format == YuvPixelFormat::P010 {

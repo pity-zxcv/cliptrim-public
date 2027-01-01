@@ -56,10 +56,8 @@ impl SourceRemovalService {
         }
 
         let mut ranges = std::collections::HashSet::new();
-        let mut outputs = std::collections::HashSet::new();
-        // ハッシュ後から削除確定まで出力を開いたままにし、
-        // 別プロセスによる書き換え・削除を防ぐ。
-        let mut output_guards: Vec<File> = Vec::new();
+        let mut verified_clips: Vec<(&OutputReceipt, String)> =
+            Vec::with_capacity(plan.clips.len());
         for clip in &plan.clips {
             let Some(saved) = run_result
                 .clips
@@ -100,7 +98,83 @@ impl SourceRemovalService {
                     format!("出力が見つかりません: {output_path}"),
                 );
             }
+            verified_clips.push((receipt, output_path));
+        }
 
+        let source_path = plan.source.canonical_path.clone();
+        if !Path::new(&source_path).is_file() {
+            return result("source-missing", "元動画が見つかりません。");
+        }
+
+        // 欠損・破損した記録で元動画の内容照合を省略してはいけない。
+        let expected_sha = &plan.source.sha256;
+        if expected_sha.len() != 64
+            || !expected_sha.bytes().all(|b| b.is_ascii_hexdigit())
+            || receipts
+                .iter()
+                .any(|r| !r.source_sha256.eq_ignore_ascii_case(expected_sha))
+        {
+            return result(
+                "source-fingerprint-mismatch",
+                "元動画の保存記録が一致しません。",
+            );
+        }
+
+        // 出力の重い SHA-256 計算より先に元動画を開いて実体照合する。
+        // 使用中（sharing violation）のとき、再試行ごとに出力全件を読み直さない。
+        let mut handle = match win32::create_file(
+            Path::new(&source_path),
+            win32::GENERIC_READ | win32::DELETE_ACCESS,
+            0x00000001, // FILE_SHARE_READ
+            0,
+        ) {
+            Ok(h) => h,
+            Err(e) => {
+                let code = win32::error_code(&e);
+                if win32::is_sharing_violation(&e) || matches!(code, Some(32) | Some(33)) {
+                    return result(
+                        "in-use",
+                        "元動画が他のアプリで開かれているため削除できません。利用中のアプリを閉じてください。",
+                    );
+                }
+                return result(
+                    "io-error",
+                    format!(
+                        "元動画を開けませんでした（Win32 エラー {}）。",
+                        code.unwrap_or(0)
+                    ),
+                );
+            }
+        };
+
+        let before = match unsafe { win32::identity_of_handle(win32::raw_handle(&handle)) } {
+            Ok(i) => i,
+            Err(e) => {
+                return result(
+                    "io-error",
+                    format!(
+                        "元動画の実体情報を取得できません（Win32 エラー {}）",
+                        win32::error_code(&e).unwrap_or(0)
+                    ),
+                );
+            }
+        };
+
+        if !crate::pathutil::eq_ignore_case(&before.volume_serial, &plan.source.volume_serial)
+            || !crate::pathutil::eq_ignore_case(&before.file_id, &plan.source.file_id)
+            || before.size != plan.source.size
+        {
+            return result(
+                "source-changed",
+                "元動画の実体が保存計画の作成時と変わっています。削除しません。",
+            );
+        }
+
+        let mut outputs = std::collections::HashSet::new();
+        // ハッシュ後から削除確定まで出力を開いたままにし、
+        // 別プロセスによる書き換え・削除を防ぐ。
+        let mut output_guards: Vec<File> = Vec::with_capacity(verified_clips.len());
+        for (receipt, output_path) in verified_clips {
             // FileShare.Read で開いて保持する。
             use std::os::windows::fs::OpenOptionsExt;
             let mut guard = match std::fs::OpenOptions::new()
@@ -158,72 +232,6 @@ impl SourceRemovalService {
             if !outputs.insert((identity.volume_serial, identity.file_id)) {
                 return result("duplicate-output", "複数の範囲が同じ出力を参照しています。");
             }
-        }
-
-        let source_path = plan.source.canonical_path.clone();
-        if !Path::new(&source_path).is_file() {
-            return result("source-missing", "元動画が見つかりません。");
-        }
-
-        // 欠損・破損した記録で元動画の内容照合を省略してはいけない。
-        let expected_sha = &plan.source.sha256;
-        if expected_sha.len() != 64
-            || !expected_sha.bytes().all(|b| b.is_ascii_hexdigit())
-            || receipts
-                .iter()
-                .any(|r| !r.source_sha256.eq_ignore_ascii_case(expected_sha))
-        {
-            return result(
-                "source-fingerprint-mismatch",
-                "元動画の保存記録が一致しません。",
-            );
-        }
-
-        // 同じハンドルで内容指紋を読み取ってから削除するため、両方の権限が必要。
-        let mut handle = match win32::create_file(
-            Path::new(&source_path),
-            win32::GENERIC_READ | win32::DELETE_ACCESS,
-            0x00000001, // FILE_SHARE_READ
-            0,
-        ) {
-            Ok(h) => h,
-            Err(e) => {
-                let message = if win32::is_sharing_violation(&e)
-                    || win32::error_code(&e) == Some(32)
-                {
-                    "元動画が他のアプリで開かれているため削除できません。利用中のアプリを閉じてください。"
-                        .to_string()
-                } else {
-                    format!(
-                        "元動画を開けませんでした（Win32 エラー {}）。",
-                        win32::error_code(&e).unwrap_or(0)
-                    )
-                };
-                return result("in-use", message);
-            }
-        };
-
-        let before = match unsafe { win32::identity_of_handle(win32::raw_handle(&handle)) } {
-            Ok(i) => i,
-            Err(e) => {
-                return result(
-                    "io-error",
-                    format!(
-                        "元動画の実体情報を取得できません（Win32 エラー {}）",
-                        win32::error_code(&e).unwrap_or(0)
-                    ),
-                );
-            }
-        };
-
-        if !crate::pathutil::eq_ignore_case(&before.volume_serial, &plan.source.volume_serial)
-            || !crate::pathutil::eq_ignore_case(&before.file_id, &plan.source.file_id)
-            || before.size != plan.source.size
-        {
-            return result(
-                "source-changed",
-                "元動画の実体が保存計画の作成時と変わっています。削除しません。",
-            );
         }
 
         match win32::compute_sha256_of_file(&mut handle) {

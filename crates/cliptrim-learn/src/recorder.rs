@@ -225,6 +225,23 @@ impl LearningRecorder {
     ) {
         self.note_for_key(index.recording_key(), Some(suggestion))
     }
+    /// 画面に提案を出さない結論になったとき、以前の控えを実体キーで消す。
+    pub fn clear_index_suggestion(&self, index: &cliptrim_core::PacketIndex) {
+        self.note_for_key(index.recording_key(), None)
+    }
+    /// モデル更新などで全録画の提案控えを無効にする。
+    pub fn clear_pending_suggestions(&self) {
+        self.clear_pending_suggestions_except(None);
+    }
+
+    /// モデル更新などで提案控えを無効にする。現在表示中の録画キーだけは残せる。
+    pub fn clear_pending_suggestions_except(&self, keep_key: Option<&str>) {
+        let mut map = self.suggestions.lock().unwrap_or_else(|e| e.into_inner());
+        match keep_key {
+            Some(keep) => map.retain(|k, _| k == keep),
+            None => map.clear(),
+        }
+    }
     fn note_for_key(&self, key: String, suggestion: Option<PendingSuggestion>) {
         const MAX_PENDING_SUGGESTIONS: usize = 256;
         let mut map = self.suggestions.lock().unwrap_or_else(|e| e.into_inner());
@@ -300,6 +317,16 @@ impl LearningRecorder {
     /// 保存が全成功したときに呼ぶ。保存範囲を学習例へ足し、提案との差分を残す。
     /// 失敗しても例外を投げない（I5）。
     pub fn record_commit(&self, plan: &ExportPlan, run: &ExportRunResult) {
+        self.record_commit_with_time_base(plan, run, None);
+    }
+
+    /// 保存結果に対応する映像の時間基準を、特徴抽出の成否によらず残す。
+    pub fn record_commit_with_time_base(
+        &self,
+        plan: &ExportPlan,
+        run: &ExportRunResult,
+        video_tb: Option<cliptrim_core::TimeBase>,
+    ) {
         if !run.completed_plan(plan) {
             // 1 件でも失敗したら「保存できた範囲」を確定できない。学習例にしない（計画書 §4.3）。
             return;
@@ -375,7 +402,8 @@ impl LearningRecorder {
                 return;
             }
 
-            self.record_example(plan, &ranges, commit);
+            let tick = video_tb.map(|tb| tb.numerator() as f64 / tb.denominator() as f64);
+            self.record_example(plan, &ranges, commit, tick);
             self.write_owned(&format!(
                 "record commit: plan={} ranges={} suggestion={}",
                 plan.plan_id,
@@ -546,6 +574,7 @@ impl LearningRecorder {
         self.index_factory
             .as_ref()
             .and_then(|factory| factory(&source.canonical_path))
+            .filter(|index| index.recording_key() == source.key_of())
             .map(|index| {
                 let time_base = index.video().time_base();
                 (
@@ -556,7 +585,13 @@ impl LearningRecorder {
             .unwrap_or((None, None))
     }
 
-    fn record_example(&self, plan: &ExportPlan, ranges: &[LearningRange], commit: LearningCommit) {
+    fn record_example(
+        &self,
+        plan: &ExportPlan,
+        ranges: &[LearningRange],
+        commit: LearningCommit,
+        seconds_per_tick: Option<f64>,
+    ) {
         let source = &plan.source;
         let file_name = Path::new(&source.canonical_path)
             .file_name()
@@ -577,6 +612,7 @@ impl LearningRecorder {
                     directory: directory.clone(),
                     profile_key: profile_key.clone(),
                     feature_schema_version: FEATURE_SCHEMA_VERSION,
+                    seconds_per_tick,
                     kept_ranges: ranges_owned.clone(),
                     commits: vec![commit.clone()],
                     excluded_from_training: false,
@@ -608,6 +644,7 @@ impl LearningRecorder {
                     commits.push(commit.clone());
                     let became_multiple = merged.len() >= 2;
                     let mut next = current.clone();
+                    next.seconds_per_tick = seconds_per_tick.or(current.seconds_per_tick);
                     next.kept_ranges = merged;
                     next.commits = commits;
                     if became_multiple {
@@ -694,6 +731,10 @@ impl LearningRecorder {
                         return Ok(());
                     };
 
+                    if index.recording_key() != source.key_of() {
+                        write_log(&log, "features: 録画が差し替わったため抽出しません");
+                        return Ok(());
+                    }
                     match signal_cache.get_or_start(&index).wait() {
                         Ok(value) => signals = Some((*value).clone()),
                         Err(error) => return Err(error),
@@ -701,7 +742,7 @@ impl LearningRecorder {
                 }
 
                 let signals = signals.unwrap();
-                if !features.exists(&source.sha256) {
+                if features.try_load(&source.sha256).is_none() {
                     features.save(&source.sha256, &signals).map_err(|error| {
                         TaskFailure::new(format!("features save failed: {error}"))
                     })?;
@@ -720,7 +761,13 @@ impl LearningRecorder {
                 // 通常経路では抽出タスクの完了（削除前の待機）までにずれも入るようにする。
                 // 既に完了した抽出を共有する連続保存では、再学習待ち側でもう一度冪等に埋め直す。
                 let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                    refine_outcome_shifts(&examples, &source.sha256, &signals.grid, &log);
+                    refine_outcome_shifts(
+                        &examples,
+                        &source.sha256,
+                        &signals.grid,
+                        signals.header.seconds_per_tick(),
+                        &log,
+                    );
                 }));
                 Ok(())
             },
@@ -768,15 +815,22 @@ impl LearningRecorder {
             .name("cliptrim-learn-retrain".to_string())
             .spawn(move || {
                 let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                    if task.wait().is_err() || !features.exists(&source.sha256) {
+                    if task.wait().is_err() {
                         return;
                     }
-                    if let Some(signals) = features.try_load(&source.sha256) {
-                        // ずれの埋め直しは学習の付属情報なので、失敗しても再学習自体は進める。
-                        let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                            refine_outcome_shifts(&examples, &source.sha256, &signals.grid, &log);
-                        }));
-                    }
+                    let Some(signals) = features.try_load(&source.sha256) else {
+                        return;
+                    };
+                    // ずれの埋め直しは学習の付属情報なので、失敗しても再学習自体は進める。
+                    let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                        refine_outcome_shifts(
+                            &examples,
+                            &source.sha256,
+                            &signals.grid,
+                            signals.header.seconds_per_tick(),
+                            &log,
+                        );
+                    }));
                     let listeners = listeners.lock().unwrap();
                     for listener in listeners.iter() {
                         let _ = std::panic::catch_unwind(AssertUnwindSafe(listener));
@@ -890,6 +944,7 @@ fn refine_outcome_shifts(
     examples: &LearningExampleStore,
     source_sha256: &str,
     grid: &cliptrim_core::learning::SegmentGrid,
+    seconds_per_tick: f64,
     log: &Log,
 ) {
     let result = examples.update(source_sha256, &|current| {
@@ -974,10 +1029,16 @@ fn refine_outcome_shifts(
             commits.push(next_commit);
         }
 
-        if !changed {
+        let fill_tick = current.seconds_per_tick.is_none()
+            && seconds_per_tick.is_finite()
+            && seconds_per_tick > 0.0;
+        if !changed && !fill_tick {
             return None;
         }
         let mut next = current.clone();
+        if fill_tick {
+            next.seconds_per_tick = Some(seconds_per_tick);
+        }
         next.commits = commits;
         Some(next)
     });

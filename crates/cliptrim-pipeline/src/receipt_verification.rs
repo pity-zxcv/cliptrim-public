@@ -97,6 +97,8 @@ struct VerificationContext {
     plan: ExportPlan,
     result: ExportRunResult,
     run_id: Uuid,
+    /// 開始時点の receipt の写し。書ける直前に同じロック内で照合する。
+    receipt_snapshots: HashMap<Uuid, Option<domain::OutputReceipt>>,
 }
 
 struct Shared {
@@ -166,10 +168,21 @@ impl ReceiptVerificationService {
             result.plan_id, plan.plan_id,
             "保存結果と保存計画が一致しません。"
         );
+        let receipt_snapshots = plan
+            .clips
+            .iter()
+            .map(|clip| {
+                (
+                    clip.range_id,
+                    self.receipts.try_load(&plan.plan_id, clip.range_id),
+                )
+            })
+            .collect();
         let context = Arc::new(VerificationContext {
             plan: plan.clone(),
             result: result.clone(),
             run_id: verification_run_id.unwrap_or_else(Uuid::new_v4),
+            receipt_snapshots,
         });
         {
             let _gate = self.transition_gate.lock().unwrap();
@@ -275,8 +288,7 @@ impl ReceiptVerificationService {
                 return Err("保存結果と強検証の対象が一致しません。".to_string());
             }
 
-            let receipt = self.receipts.try_load(&plan.plan_id, clip.range_id);
-            let Some(receipt) = receipt else {
+            let Some(Some(receipt)) = context.receipt_snapshots.get(&clip.range_id) else {
                 return Err("保存記録と強検証の対象が一致しません。".to_string());
             };
             if receipt.edit_revision != plan.edit_revision
@@ -290,13 +302,8 @@ impl ReceiptVerificationService {
                 return Err("保存記録と強検証の対象が一致しません。".to_string());
             }
 
-            let upgraded = domain::OutputReceipt {
-                verified_level: domain::VerificationLevel::Strong,
-                verified: true,
-                ..receipt
-            };
             self.receipts
-                .save_with_source(&upgraded, Some(&plan.source.canonical_path))
+                .promote_to_strong(receipt, Some(&plan.source.canonical_path))
                 .map_err(|e| e.to_string())?;
         }
         Ok(())

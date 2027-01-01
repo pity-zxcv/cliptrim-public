@@ -209,9 +209,10 @@ impl NativePacketIndexer {
         // 境界にしない（C# 版より厳しい fail-closed）。
         let mut boundaries = Vec::new();
         let mut seen = HashSet::new();
+        let mut first_nal_is_random_access = false;
         if is_hevc || avc {
             let length_size = nal_length_size(video_trak.expect("checked"))?;
-            for packet in video_track.packets() {
+            for (index, packet) in video_track.packets().iter().enumerate() {
                 if !packet.is_key() {
                     continue;
                 }
@@ -228,6 +229,9 @@ impl NativePacketIndexer {
                     fail_closed(format!("キーフレームの NAL 解析に失敗しました: {message}"))
                 })?;
                 if is_irap {
+                    if index == 0 {
+                        first_nal_is_random_access = true;
+                    }
                     if seen.insert(packet.pts) {
                         boundaries.push(packet.pts);
                     }
@@ -247,8 +251,12 @@ impl NativePacketIndexer {
         }
         boundaries.sort();
 
-        let first_video_packet_is_key = video_track.packets()[0].is_key()
-            && (!avc || boundaries.first() == Some(&video_track.packets()[0].pts));
+        let checked_nal = is_hevc || avc;
+        let first_video_packet_is_key = if checked_nal {
+            first_nal_is_random_access
+        } else {
+            video_track.packets()[0].is_key()
+        };
         let mut head_fallback = false;
         if !first_video_packet_is_key {
             diagnostics.push(format!(
@@ -366,4 +374,16 @@ fn is_hevc_irap(data: &[u8], length_size: LengthSize) -> Result<bool, String> {
         }
     }
     Ok(false)
+}
+
+/// キーフレームのペイロードがランダムアクセス開始点（IRAP / IDR）かを
+/// サンプル記述の形式に合わせて NAL 解析で確認する。ffprobe 経路でも使う。
+pub(crate) fn keyframe_is_random_access(trak: &TrakBox, data: &[u8]) -> MediaResult<bool> {
+    let length_size = nal_length_size(trak)?;
+    let checked = match first_sample_entry(trak) {
+        Some(SampleEntry::Avc1(_)) => is_avc_idr(data, length_size),
+        Some(SampleEntry::Hev1(_)) | Some(SampleEntry::Hvc1(_)) => is_hevc_irap(data, length_size),
+        _ => return Err(fail_closed("映像サンプル記述の形式を確認できません")),
+    };
+    checked.map_err(|message| fail_closed(format!("先頭 VCL NAL の解析に失敗しました: {message}")))
 }

@@ -303,6 +303,7 @@ impl HlAppView {
         match EditorModel::open(&path) {
             Ok(model) => {
                 self.model = model;
+                self.auto_draft = None;
                 self.media_keys.clear();
                 self.reset_project_bin();
                 for i in 0..self.model.source_count() {

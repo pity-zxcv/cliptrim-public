@@ -103,7 +103,7 @@ fn status(line: &CommandLine) -> Result<u8, String> {
     let trainable: Vec<&LearningExample> = all.iter().filter(|e| e.is_training_input()).collect();
     let with_features = trainable
         .iter()
-        .filter(|e| features.exists(&e.source_sha256))
+        .filter(|e| features.try_load(&e.source_sha256).is_some())
         .count();
     let total_kept_seconds: f64 = trainable.iter().map(|e| e.kept_seconds()).sum();
     let latest = all.iter().max_by(|a, b| a.updated_at.cmp(&b.updated_at));
@@ -325,6 +325,8 @@ fn import(line: &CommandLine) -> Result<u8, String> {
             let now = DateTimeOffset::utc_now();
             let (name, dir) = (file_name.clone(), directory.clone());
             let profile_key = LearningProfile::create_key(Some(&dir), Some(&name));
+            let cached = features.try_load(&sha256);
+            let seconds_per_tick = cached.as_ref().map(|s| s.header.seconds_per_tick());
             let merged_for_update = merged.clone();
             let sha_for_update = sha256.clone();
             examples
@@ -338,6 +340,7 @@ fn import(line: &CommandLine) -> Result<u8, String> {
                             profile_key: profile_key.clone(),
                             feature_schema_version:
                                 cliptrim_core::learning::BaseSignals::FEATURE_SCHEMA_VERSION,
+                            seconds_per_tick,
                             kept_ranges: merged_for_update.clone(),
                             commits: Vec::new(),
                             excluded_from_training: merged_for_update.len() >= 2,
@@ -351,6 +354,8 @@ fn import(line: &CommandLine) -> Result<u8, String> {
                             }
                             let mut updated = current.clone();
                             let became_multiple = union.len() >= 2;
+                            updated.seconds_per_tick =
+                                seconds_per_tick.or(current.seconds_per_tick);
                             updated.kept_ranges = union;
                             if became_multiple {
                                 updated.excluded_from_training = true;
@@ -361,19 +366,28 @@ fn import(line: &CommandLine) -> Result<u8, String> {
                     },
                 )
                 .map_err(|e| e.to_string())?;
-
-            if !features.exists(&sha256) {
+            // 特徴抽出が失敗しても、検証済みの範囲は取り込み済みにしておく。
+            if cached.is_none() {
                 let index = crate::tooling::build_index(&source_path).map_err(|e| e.to_string())?;
-                let signals = extractor
+                let tb = index.video().time_base();
+                let tick = tb.numerator() as f64 / tb.denominator() as f64;
+                examples
+                    .update(&sha256, &|current| {
+                        let mut row = current?.clone();
+                        row.seconds_per_tick = Some(tick);
+                        Some(row)
+                    })
+                    .map_err(|e| e.to_string())?;
+                let extracted = extractor
                     .extract(&index, None, CancelToken::none())
                     .map_err(|e| e.to_string())?;
                 features
-                    .save(&sha256, &signals)
+                    .save(&sha256, &extracted)
                     .map_err(|e| e.to_string())?;
                 eprintln!(
                     "  特徴量: {} セグメント / 音声 {} トラック",
-                    signals.grid.count(),
-                    signals.audio.len()
+                    extracted.grid.count(),
+                    extracted.audio.len()
                 );
             }
             Ok(())

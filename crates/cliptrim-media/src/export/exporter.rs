@@ -198,16 +198,17 @@ impl FfmpegExportService {
         let total = plan.clips.len();
         let mut cancelled = false;
 
-        let source_probe = match (|| -> Result<FfprobeDocument, ClipStepError> {
+        let (_source_guard, source_probe) = match (|| -> Result<_, ClipStepError> {
             if let Some(progress) = progress {
                 progress(ExportProgress::preparing(Some(
                     "元動画の同一性と入力仕様を確認しています".to_string(),
                 )));
             }
+            let guard = super::verifier::lock_source(plan).map_err(source_changed)?;
             let source_probe = self.validate_source(plan, cancel)?;
             std::fs::create_dir_all(&plan.output_directory)
                 .map_err(|e| ClipStepError::Io(e.to_string()))?;
-            Ok(source_probe)
+            Ok((guard, source_probe))
         })() {
             Ok(pair) => pair,
             Err(ClipStepError::Cancelled) => {
@@ -596,10 +597,14 @@ impl FfmpegExportService {
             true,
         )
         .map_err(ClipStepError::from)?;
+        if run.timed_out {
+            try_delete(&path, progress);
+            return Ok(None);
+        }
         if run.canceled {
             return Err(ClipStepError::Cancelled);
         }
-        if !run.succeeded() || run.timed_out {
+        if !run.succeeded() {
             try_delete(&path, progress);
             return Ok(None);
         }
@@ -684,15 +689,15 @@ impl FfmpegExportService {
             true,
         )
         .map_err(ClipStepError::from)?;
-        if run.canceled {
-            return Err(ClipStepError::Cancelled);
-        }
         if run.timed_out {
             try_delete(&path, progress);
             return Err(ClipStepError::Other(format!(
                 "音声のみの複製が {} 分以内に終わりませんでした",
                 DEFAULT_SAVE_TIMEOUT.as_secs() / 60
             )));
+        }
+        if run.canceled {
+            return Err(ClipStepError::Cancelled);
         }
         if !run.succeeded() {
             try_delete(&path, progress);
@@ -769,47 +774,6 @@ impl FfmpegExportService {
         cancel: &CancelToken,
     ) -> Result<FfprobeDocument, ClipStepError> {
         let source_path = &plan.source.canonical_path;
-        if !std::path::Path::new(source_path).is_file() {
-            return Err(source_changed(format!(
-                "元動画が見つかりません: {source_path}"
-            )));
-        }
-
-        let identity = win32::read(source_path).map_err(|e| ClipStepError::Io(e.to_string()))?;
-        if !plan.source.volume_serial.is_empty()
-            && (!identity
-                .volume_serial
-                .eq_ignore_ascii_case(&plan.source.volume_serial)
-                || !identity.file_id.eq_ignore_ascii_case(&plan.source.file_id))
-        {
-            return Err(source_changed(
-                "元動画のファイル実体が保存計画の作成時と変わっています。再読み込みしてください。",
-            ));
-        }
-
-        if identity.size != plan.source.size {
-            return Err(source_changed(format!(
-                "元動画のサイズが保存計画の作成時と変わっています（計画 {}、現在 {}）。",
-                plan.source.size, identity.size
-            )));
-        }
-
-        if plan.source.sha256.len() == 64 {
-            let sha256 =
-                fingerprint::compute_sha256(source_path, None).map_err(ClipStepError::from)?;
-            if !sha256.eq_ignore_ascii_case(&plan.source.sha256) {
-                return Err(source_changed(
-                    "元動画の内容指紋が保存計画の作成時と変わっています。再読み込みしてください。",
-                ));
-            }
-        } else if plan.source.last_write_utc_ticks != 0
-            && (identity.last_write_utc_ticks - plan.source.last_write_utc_ticks).abs() > 10_000
-        {
-            return Err(source_changed(
-                "元動画の更新時刻が保存計画の作成時と変わっています。再読み込みしてください。",
-            ));
-        }
-
         let probe = self
             .read_document(source_path, cancel)
             .map_err(ClipStepError::from)?;
@@ -849,8 +813,14 @@ impl FfmpegExportService {
             .primary_video()
             .expect("video stream required")
             .time_base;
-        let duration_seconds =
-            video_time_base.to_seconds(clip.video_out_pts_exclusive - clip.video_in_pts);
+        let Some(duration) = clip
+            .video_out_pts_exclusive
+            .checked_sub(clip.video_in_pts)
+            .filter(|d| *d > 0)
+        else {
+            return failed(clip, error_codes::VERIFICATION_FAILED, "映像区間が不正です");
+        };
+        let duration_seconds = video_time_base.to_seconds(duration);
         if let Some(progress) = progress {
             progress(clip_progress(
                 ExportStage::Preparing,
@@ -1064,12 +1034,6 @@ impl FfmpegExportService {
                 }
             };
 
-            if run.canceled {
-                return abort_and_return(
-                    transaction,
-                    failed(clip, error_codes::CANCELLED, "キャンセルされました"),
-                );
-            }
             if run.timed_out {
                 return abort_and_return(
                     transaction,
@@ -1081,6 +1045,12 @@ impl FfmpegExportService {
                             DEFAULT_SAVE_TIMEOUT.as_secs() / 60
                         )),
                     ),
+                );
+            }
+            if run.canceled {
+                return abort_and_return(
+                    transaction,
+                    failed(clip, error_codes::CANCELLED, "キャンセルされました"),
                 );
             }
             if !run.succeeded() {
@@ -1108,7 +1078,7 @@ impl FfmpegExportService {
                 None,
             ));
         }
-        let report = match self.verifier.verify(
+        let report = match self.verifier.verify_locked(
             plan,
             clip,
             transaction.partial_path(),
@@ -1520,24 +1490,26 @@ fn describe_failure(run: &ExportProcessResult, stderr: &str) -> String {
 /// C# は BigInteger で計算する。i128 で十分に収まる（scale=1e10 × ticks）。
 pub fn format_seconds(ticks: i64, time_base: TimeBase, round_up: bool) -> String {
     const SCALE: i128 = 10_000_000_000;
-    let numerator = ticks as i128 * time_base.numerator() as i128 * SCALE;
+    let numerator = (ticks as i128) * time_base.numerator() as i128 * SCALE;
     let denominator = time_base.denominator() as i128;
-    let mut scaled = if round_up {
-        (numerator + denominator - 1) / denominator
+    // round_up=true は +∞ 方向（切り上げ）、round_up=false は -∞ 方向（切り下げ）。
+    let q = numerator.div_euclid(denominator);
+    let scaled = if round_up && numerator.rem_euclid(denominator) != 0 {
+        q + 1
     } else {
-        numerator / denominator
+        q
     };
-    if scaled < 0 {
-        scaled = -scaled;
-    }
-    let whole = scaled / SCALE;
-    let fraction = (scaled % SCALE) as i64;
+    let sign = if scaled < 0 { "-" } else { "" };
+    let abs_scaled = scaled.unsigned_abs();
+    let scale_u128 = SCALE as u128;
+    let whole = abs_scaled / scale_u128;
+    let fraction = (abs_scaled % scale_u128) as u64;
     if fraction == 0 {
-        return whole.to_string();
+        return format!("{sign}{whole}");
     }
     let fraction_text = format!("{fraction:010}");
     let fraction_text = fraction_text.trim_end_matches('0');
-    format!("{whole}.{fraction_text}")
+    format!("{sign}{whole}.{fraction_text}")
 }
 
 fn report_write_progress(

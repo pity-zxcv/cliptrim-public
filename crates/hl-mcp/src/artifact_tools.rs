@@ -7,7 +7,40 @@ use rmcp::handler::server::wrapper::Json;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::export_tools::normalized_compare_path;
 use crate::tool_support::{ToolError, invalid_input};
+
+fn copy_file_atomically(
+    source: &Path,
+    destination: &Path,
+    overwrite: bool,
+) -> std::io::Result<u64> {
+    let temp_path = PathBuf::from(format!(
+        "{}.tmp-{}",
+        destination.to_string_lossy(),
+        cliptrim_storage::guid_n()
+    ));
+    let result = (|| {
+        let bytes = std::fs::copy(source, &temp_path)?;
+        if let Ok(file) = std::fs::OpenOptions::new().read(true).open(&temp_path) {
+            let _ = file.sync_all();
+        }
+        if overwrite {
+            if destination.exists() {
+                cliptrim_storage::win32::replace_file(&temp_path, destination)?;
+            } else {
+                cliptrim_storage::win32::move_file(&temp_path, destination)?;
+            }
+        } else {
+            cliptrim_storage::win32::move_file_no_overwrite(&temp_path, destination)?;
+        }
+        Ok(bytes)
+    })();
+    if temp_path.exists() {
+        let _ = std::fs::remove_file(&temp_path);
+    }
+    result
+}
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -159,6 +192,36 @@ pub(crate) fn copy_artifacts_response(
             Some(json!({"code": "copy_destination_exists", "atomic": true, "written": false})),
         ));
     }
+    let mut seen_destinations = std::collections::HashSet::new();
+    for (source, destination) in &planned {
+        let src_key = normalized_compare_path(source);
+        let dst_key = normalized_compare_path(destination);
+        if src_key == dst_key {
+            return Err(invalid_input(
+                "outputDir",
+                format!(
+                    "destination '{}' is the same file as source '{}'",
+                    destination.display(),
+                    source.display()
+                ),
+                "Choose a different outputDir; source artifacts are not copied onto themselves",
+                Some(
+                    json!({"code": "copy_source_equals_destination", "atomic": true, "written": false}),
+                ),
+            ));
+        }
+        if !seen_destinations.insert(dst_key) {
+            return Err(invalid_input(
+                "sources",
+                format!(
+                    "multiple sources would copy to the same destination: '{}'",
+                    destination.display()
+                ),
+                "Pass distinct artifact names or copy them in separate calls; no copy was started",
+                Some(json!({"code": "copy_destination_exists", "atomic": true, "written": false})),
+            ));
+        }
+    }
     std::fs::create_dir_all(&output_dir).map_err(|error| {
         invalid_input(
             "outputDir",
@@ -186,7 +249,7 @@ pub(crate) fn copy_artifacts_response(
                 )
             })?;
         }
-        let bytes = std::fs::copy(source, destination).map_err(|error| {
+        let bytes = copy_file_atomically(source, destination, overwrite).map_err(|error| {
             invalid_input(
                 "outputDir",
                 format!("copy '{}' to '{}' failed: {error}", source.display(), destination.display()),

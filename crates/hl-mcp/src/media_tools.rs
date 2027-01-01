@@ -128,7 +128,7 @@ pub(crate) fn synthesize_bgm_file(
     bytes.extend_from_slice(b"data");
     push_u32(&mut bytes, data_size);
     bytes.extend_from_slice(&samples);
-    std::fs::write(path, bytes).map_err(|error| error.to_string())?;
+    cliptrim_storage::atomic_json::write_bytes(path, &bytes).map_err(|error| error.to_string())?;
     Ok(json!({
         "outputPath": path.to_string_lossy(),
         "format": {"container": "wav", "codec": "pcm_s16le", "sampleRate": sample_rate, "channels": 2},
@@ -275,17 +275,48 @@ pub(crate) fn inspect_media_file(path: &Path, sample_count: usize) -> Value {
     }
 }
 
+fn is_wav_file(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut header = [0u8; 12];
+    file.read_exact(&mut header).is_ok() && &header[0..4] == b"RIFF" && &header[8..12] == b"WAVE"
+}
+
 pub(crate) fn synthesize_bgm_response(
     path: &Path,
     input: &SynthesizeBgmInput,
 ) -> std::result::Result<Json<Value>, ToolError> {
-    if path.exists() && !input.overwrite.unwrap_or(false) {
+    if path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_none_or(|ext| !ext.eq_ignore_ascii_case("wav"))
+    {
         return Err(invalid_input(
             "outputPath",
-            format!("output '{}' already exists", path.display()),
-            "Choose a new outputPath or pass overwrite=true for this generated artifact",
-            Some(json!({"code": "output_exists", "retryable": false})),
+            "synthesize_bgm outputPath must end in .wav",
+            "Choose a .wav artifact path; synthesize_bgm writes WAV files only",
+            Some(json!({"code": "invalid_output_extension"})),
         ));
+    }
+    if path.exists() {
+        if !input.overwrite.unwrap_or(false) {
+            return Err(invalid_input(
+                "outputPath",
+                format!("output '{}' already exists", path.display()),
+                "Choose a new outputPath or pass overwrite=true for this generated artifact",
+                Some(json!({"code": "output_exists", "retryable": false})),
+            ));
+        }
+        if !is_wav_file(path) {
+            return Err(invalid_input(
+                "outputPath",
+                format!("refusing to overwrite non-WAV file '{}'", path.display()),
+                "Choose a new .wav outputPath; overwrite=true only replaces existing WAV files",
+                Some(json!({"code": "output_would_overwrite_non_wav", "retryable": false})),
+            ));
+        }
     }
     let value = synthesize_bgm_file(
         path,

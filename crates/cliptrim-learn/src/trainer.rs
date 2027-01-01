@@ -114,6 +114,7 @@ impl LearningTrainer {
         // 内部の shutdown 指示と呼び出し側の中断の両方で止まる（linked token 相当）。
         let is_cancelled = move || self.shutdown.load(Ordering::Acquire) || is_cancelled();
 
+        let mut released = false;
         let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
             let mut signature = match self.train_core(&is_cancelled) {
                 Ok(signature) => signature,
@@ -127,6 +128,7 @@ impl LearningTrainer {
                     let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
                     if !state.retrain_requested {
                         state.running = false;
+                        released = true;
                         self.done.notify_all();
                         return true;
                     }
@@ -150,8 +152,8 @@ impl LearningTrainer {
             }
         }));
 
-        // 早期リターンやパニック時にも必ず running=false にして待機者を起こす。
-        {
+        // 正常終了では既に次の学習が始まっている可能性がある。自分の分だけ解除する。
+        if !released {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if state.running {
                 state.running = false;
@@ -221,9 +223,10 @@ impl LearningTrainer {
                 examples.len(),
                 MINIMUM_EXAMPLES
             ));
-            return Ok(self.data_signature(&all));
+            return Ok(self.data_signature(&all, None));
         }
 
+        let mut available = std::collections::HashSet::new();
         let mut signals: Vec<BaseSignals> = Vec::with_capacity(examples.len());
         let mut used: Vec<&LearningExample> = Vec::with_capacity(examples.len());
         for example in examples {
@@ -240,6 +243,7 @@ impl LearningTrainer {
                     continue;
                 }
                 Some(signal) => {
+                    available.insert(example.source_sha256.as_str());
                     used.push(example);
                     signals.push(signal);
                 }
@@ -252,7 +256,7 @@ impl LearningTrainer {
                 used.len(),
                 MINIMUM_EXAMPLES
             ));
-            return Ok(self.data_signature(&all));
+            return Ok(self.data_signature(&all, Some(&available)));
         }
 
         if is_cancelled() {
@@ -274,16 +278,16 @@ impl LearningTrainer {
         );
         let Some(result) = result else {
             self.write("train: 学習結果が空でした（データ不足）");
-            return Ok(self.data_signature(&all));
+            return Ok(self.data_signature(&all, Some(&available)));
         };
 
-        let model = convert::to_storage_model(&result.model);
+        let mut model = convert::to_storage_model(&result.model);
         if !model.is_valid() {
             self.write(&format!(
                 "train: モデルが不正なので採用しません: {}",
                 model.model_id
             ));
-            return Ok(self.data_signature(&all));
+            return Ok(self.data_signature(&all, Some(&available)));
         }
 
         self.write(&format!(
@@ -294,11 +298,25 @@ impl LearningTrainer {
         if !result.accepted {
             // 現行より悪いモデルは据え置く（計画書 §5.5）。保存はしない。
             self.write("train: 据え置き（現行モデルを維持）");
-            return Ok(self.data_signature(&all));
+            return Ok(self.data_signature(&all, Some(&available)));
         }
 
         if is_cancelled() {
             return Err(false);
+        }
+        // 同じ秒に 2 回採用されると ID が衝突し、前のモデルファイルを
+        // 上書きして世代を遡れなくなる。既存 ID なら連番を足す。
+        let generations = self.models.generations();
+        if self.models.try_load(&model.model_id).is_some() || generations.contains(&model.model_id)
+        {
+            let base = model.model_id.clone();
+            for suffix in 2..=10_000u32 {
+                let candidate = format!("{base}-{suffix}");
+                if !generations.contains(&candidate) && self.models.try_load(&candidate).is_none() {
+                    model.model_id = candidate;
+                    break;
+                }
+            }
         }
         if let Err(error) = self.models.save(&model) {
             self.write(&format!("train failed: {error}"));
@@ -317,17 +335,21 @@ impl LearningTrainer {
             model.model_id,
             used.len()
         ));
-        Ok(self.data_signature(&all))
+        Ok(self.data_signature(&all, Some(&available)))
     }
 
     /// 学習の入力を識別する印。同じ印なら再学習しても結果は変わらない
     /// （学習例の内容・特徴の有無・比較相手の現行モデルを含める）。
     fn data_signature_current(&self) -> String {
         let all = self.examples.load_all();
-        self.data_signature(&all)
+        self.data_signature(&all, None)
     }
 
-    fn data_signature(&self, examples: &[LearningExample]) -> String {
+    fn data_signature(
+        &self,
+        examples: &[LearningExample],
+        available: Option<&std::collections::HashSet<&str>>,
+    ) -> String {
         let mut builder = String::new();
         let mut sorted: Vec<&LearningExample> = examples.iter().collect();
         sorted.sort_by(|a, b| a.source_sha256.cmp(&b.source_sha256));
@@ -335,11 +357,13 @@ impl LearningTrainer {
             // C# は JsonSerializer.Serialize(example)。フィールドが同じ形なので
             // Debug 表現でも「変わったかどうか」の判定には十分安定する。
             write!(builder, "{example:?}").expect("String への書き込みは失敗しない");
-            builder.push(if self.features.exists(&example.source_sha256) {
-                '1'
-            } else {
-                '0'
-            });
+            // 学習終了後に届いた特徴を、既に使用したものとして数えない。
+            let has_signal = example.is_training_input()
+                && available.map_or_else(
+                    || self.features.try_load(&example.source_sha256).is_some(),
+                    |loaded| loaded.contains(example.source_sha256.as_str()),
+                );
+            builder.push(if has_signal { '1' } else { '0' });
             builder.push(';');
         }
         if let Some(id) = self.models.current_model_id() {

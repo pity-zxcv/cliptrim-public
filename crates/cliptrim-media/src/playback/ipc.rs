@@ -96,6 +96,7 @@ struct Inner {
     event_handler: Mutex<Option<EventHandler>>,
     closed_handler: Mutex<Option<ClosedHandler>>,
     stop: AtomicBool,
+    stop_event: StopEvent,
     next_request_id: AtomicI64,
     read_thread: Mutex<Option<JoinHandle<()>>>,
 }
@@ -170,6 +171,8 @@ impl MpvIpcClient {
             }
         };
 
+        let stop_event = StopEvent::new()
+            .map_err(|e| MediaError::tool(format!("IPC 終了イベントの作成に失敗しました: {e}")))?;
         let inner = Arc::new(Inner {
             pipe,
             pending: Mutex::new(PendingMap {
@@ -181,6 +184,7 @@ impl MpvIpcClient {
             event_handler: Mutex::new(None),
             closed_handler: Mutex::new(None),
             stop: AtomicBool::new(false),
+            stop_event,
             next_request_id: AtomicI64::new(0),
             read_thread: Mutex::new(None),
         });
@@ -423,6 +427,8 @@ impl MpvIpcClient {
 impl Drop for MpvIpcClient {
     fn drop(&mut self) {
         self.inner.stop.store(true, Ordering::SeqCst);
+        // 読み取りスレッドが ReadFile 発行前後どちらにいても確実に起こす。
+        self.inner.stop_event.signal();
         // 読み取りスレッドの保留中 I/O を取り消して即座に終わらせる。
         cancel_pending_io(&self.inner.pipe);
         if let Some(thread) = self.inner.read_thread.lock().unwrap().take() {
@@ -430,6 +436,64 @@ impl Drop for MpvIpcClient {
         }
         self.fail_all_pending(MediaError::tool("mpv の IPC を閉じました。"));
     }
+}
+
+#[cfg(windows)]
+struct StopEvent(windows_sys::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+unsafe impl Send for StopEvent {}
+#[cfg(windows)]
+unsafe impl Sync for StopEvent {}
+
+#[cfg(windows)]
+impl StopEvent {
+    fn new() -> std::io::Result<Self> {
+        let handle = unsafe {
+            windows_sys::Win32::System::Threading::CreateEventW(
+                std::ptr::null(),
+                1,
+                0,
+                std::ptr::null(),
+            )
+        };
+        if handle.is_null() {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(Self(handle))
+        }
+    }
+
+    fn signal(&self) {
+        unsafe {
+            windows_sys::Win32::System::Threading::SetEvent(self.0);
+        }
+    }
+
+    fn raw(&self) -> windows_sys::Win32::Foundation::HANDLE {
+        self.0
+    }
+}
+
+#[cfg(windows)]
+impl Drop for StopEvent {
+    fn drop(&mut self) {
+        unsafe {
+            windows_sys::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+struct StopEvent;
+
+#[cfg(not(windows))]
+impl StopEvent {
+    fn new() -> std::io::Result<Self> {
+        Ok(Self)
+    }
+
+    fn signal(&self) {}
 }
 
 enum WriteOutcome {
@@ -515,7 +579,12 @@ fn write_with_timeout(pipe: &File, bytes: &[u8], timeout: Duration) -> WriteOutc
                             CancelIoEx(handle, &overlapped);
                             let grace =
                                 WRITE_CANCEL_GRACE.as_millis().clamp(1, u32::MAX as u128) as u32;
-                            WaitForSingleObject(event, grace);
+                            if WaitForSingleObject(event, grace) != WAIT_OBJECT_0 {
+                                // 取消がまだ完了していない。スタック上の overlapped/bytes を
+                                // 解放する前にカーネルの完了を確実に待つ。
+                                let mut written = 0u32;
+                                let _ = GetOverlappedResult(handle, &overlapped, &mut written, 1);
+                            }
                             WriteOutcome::TimedOut
                         }
                     }
@@ -536,16 +605,17 @@ fn write_with_timeout(mut pipe: &File, bytes: &[u8], _timeout: Duration) -> Writ
 }
 
 /// 1 回分の読み取り。データ・EOF・エラー・（Drop による取消）のどれかで戻る。
-/// Windows はオーバーラップ ReadFile をイベントで待つ。
+/// Windows はオーバーラップ ReadFile を io_event と stop_event で同時に待ち、
+/// Drop の CancelIoEx が ReadFile 発行より先に走ってもデッドロックしないようにする。
 #[cfg(windows)]
-fn read_some(pipe: &File, buf: &mut [u8]) -> std::io::Result<usize> {
+fn read_some(pipe: &File, stop_event: &StopEvent, buf: &mut [u8]) -> std::io::Result<usize> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Foundation::{
-        CloseHandle, ERROR_HANDLE_EOF, ERROR_IO_PENDING, GetLastError, HANDLE,
+        CloseHandle, ERROR_HANDLE_EOF, ERROR_IO_PENDING, GetLastError, HANDLE, WAIT_OBJECT_0,
     };
     use windows_sys::Win32::Storage::FileSystem::ReadFile;
-    use windows_sys::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
-    use windows_sys::Win32::System::Threading::CreateEventW;
+    use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+    use windows_sys::Win32::System::Threading::{CreateEventW, INFINITE, WaitForMultipleObjects};
 
     unsafe {
         let event = CreateEventW(std::ptr::null(), 1, 0, std::ptr::null());
@@ -572,17 +642,26 @@ fn read_some(pipe: &File, buf: &mut [u8]) -> std::io::Result<usize> {
         } else {
             match GetLastError() {
                 ERROR_IO_PENDING => {
+                    let handles = [event, stop_event.raw()];
+                    let wait = WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE);
                     let mut read = 0u32;
-                    // Drop からの CancelIoEx、相手の切断、データ到着のどれかで戻る。
-                    if GetOverlappedResult(handle, &overlapped, &mut read, 1) != 0 {
-                        Ok(read as usize)
-                    } else {
-                        let error = std::io::Error::last_os_error();
-                        if error.raw_os_error() == Some(ERROR_HANDLE_EOF as i32) {
-                            Ok(0)
+                    if wait == WAIT_OBJECT_0 {
+                        if GetOverlappedResult(handle, &overlapped, &mut read, 0) != 0 {
+                            Ok(read as usize)
                         } else {
-                            Err(error)
+                            let error = std::io::Error::last_os_error();
+                            if error.raw_os_error() == Some(ERROR_HANDLE_EOF as i32) {
+                                Ok(0)
+                            } else {
+                                Err(error)
+                            }
                         }
+                    } else {
+                        // Drop からの stop_event シグナル（または待機失敗）。
+                        // スタック上の overlapped/buf を解放する前に必ず I/O の取消完了を待つ。
+                        CancelIoEx(handle, &overlapped);
+                        let _ = GetOverlappedResult(handle, &overlapped, &mut read, 1);
+                        Ok(0)
                     }
                 }
                 ERROR_HANDLE_EOF => Ok(0),
@@ -595,7 +674,7 @@ fn read_some(pipe: &File, buf: &mut [u8]) -> std::io::Result<usize> {
 }
 
 #[cfg(not(windows))]
-fn read_some(pipe: &File, buf: &mut [u8]) -> std::io::Result<usize> {
+fn read_some(pipe: &File, _stop_event: &StopEvent, buf: &mut [u8]) -> std::io::Result<usize> {
     use std::io::Read;
     (&mut &*pipe).read(buf)
 }
@@ -611,7 +690,7 @@ fn read_loop(inner: Arc<Inner>) {
         if inner.stop.load(Ordering::SeqCst) {
             break;
         }
-        match read_some(&inner.pipe, &mut chunk) {
+        match read_some(&inner.pipe, &inner.stop_event, &mut chunk) {
             Ok(0) => break, // EOF: パイプが閉じられた。
             Ok(read) => {
                 pending_bytes.extend_from_slice(&chunk[..read]);

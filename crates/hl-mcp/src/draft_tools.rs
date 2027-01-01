@@ -43,10 +43,11 @@ impl HlMcpServer {
         let mut preview_expires_at = None::<u64>;
         let mut preview_token_expired = false;
         let stored = input.preview_token.as_ref().and_then(|token| {
-            if let Some(stored) = self.drafts.lock().unwrap().get(token).cloned() {
+            let cached = self.drafts.lock().unwrap().get(token).cloned();
+            if let Some(stored) = cached {
                 // メモリに残っていても記録の期限・存否は保存側で確かめる
-                // （監査 hl#24）。稼働中と再起動後で採否が変わらないようにし、
-                // 期限切れ・記録削除では再確認を促す。
+                // （監査 hl#24）。ロックは照合の前に離す（同じ Mutex の再取得で
+                // 停止しないように）。
                 return match load_preview_draft(self.workspace_path(), token) {
                     PreviewDraftLookup::Found {
                         expires_at_unix_seconds,
@@ -91,11 +92,7 @@ impl HlMcpServer {
                 PreviewDraftLookup::Missing => None,
             }
         });
-        if wants_write
-            && input.preview_token.is_some()
-            && stored.is_none()
-            && (input.editlist_path.is_empty() || input.analysis_paths.is_empty())
-        {
+        if wants_write && input.preview_token.is_some() && stored.is_none() {
             return Err(invalid_input(
                 "previewToken",
                 if preview_token_expired {
@@ -140,7 +137,34 @@ impl HlMcpServer {
                     Some(json!({"code": "preview_base_hash_mismatch", "retryable": false})),
                 ));
             }
-            let (_, transaction_id, receipt) = self
+            let draft_hash = hash_json(&stored.plan.edit).map_err(err)?;
+            let expected_token = hash_json(&json!({
+                "workspace": self.workspace_path().to_string_lossy(),
+                "editlistPath": editlist_path.to_string_lossy(),
+                "baseHash": stored.base_hash,
+                "draftHash": draft_hash,
+            }))
+            .map_err(err)?;
+            if draft_hash != stored.draft_hash
+                || input.preview_token.as_deref() != Some(expected_token.as_str())
+            {
+                return Err(invalid_input(
+                    "previewToken",
+                    "the persisted preview draft was modified after it was generated",
+                    "Generate a fresh draft_edit preview and adopt that new previewToken",
+                    Some(json!({"code": "preview_token_mismatch", "retryable": false})),
+                ));
+            }
+            let report = validate_editlist(&stored.plan.edit);
+            if !report.errors.is_empty() {
+                return Err(invalid_input(
+                    "previewToken",
+                    "the persisted preview draft is not a valid EditList",
+                    "Generate a fresh draft_edit preview and adopt that new previewToken",
+                    Some(json!({"code": "preview_token_mismatch", "retryable": false})),
+                ));
+            }
+            let (written_hash, transaction_id, receipt) = self
                     .write_editlist_transaction(
                         &editlist_path,
                         &stored.plan.edit,
@@ -163,7 +187,7 @@ impl HlMcpServer {
                 "written": true,
                 "transactionId": transaction_id,
                 "path": editlist_path.to_string_lossy(),
-                "editlistHash": stored.draft_hash.clone(),
+                "editlistHash": written_hash,
                 "receiptPath": receipt.to_string_lossy(),
                 "previewToken": input.preview_token,
                 "previewRecordPath": details_path.to_string_lossy(),
@@ -368,7 +392,13 @@ impl HlMcpServer {
         let mut draft_path_json = Value::Null;
         if let Some(path) = &input.draft_path {
             let draft_path = self.write_path(path).map_err(err)?;
-            if draft_path == editlist_path {
+            let draft_cmp = draft_path
+                .canonicalize()
+                .unwrap_or_else(|_| draft_path.clone());
+            let same_as_editlist = draft_cmp == editlist_path
+                || hl_editlist::editlist_path_text(&draft_cmp)
+                    .eq_ignore_ascii_case(&hl_editlist::editlist_path_text(&editlist_path));
+            if same_as_editlist {
                 return Err(invalid_input(
                     "draftPath",
                     "draftPath must be different from editlistPath",
@@ -395,7 +425,7 @@ impl HlMcpServer {
                         json!({"previewToken": preview_token}),
                         validation,
                     )
-                    .map_err(err)?;
+                    .map_err(|error|new_editlist_error("draftPath",error))?;
             draft_written = true;
             draft_path_json = json!(draft_path.to_string_lossy());
         }
@@ -410,9 +440,7 @@ impl HlMcpServer {
                     "previewToken",
                     "previewToken does not match the draft generated from the current EditList",
                     "Call draft_edit without write, inspect or render the returned draft, then pass its previewToken with write=true before changing the base EditList",
-                    Some(
-                        json!({"code": "preview_token_mismatch", "expectedPreviewToken": preview_token}),
-                    ),
+                    Some(json!({"code": "preview_token_mismatch", "retryable": false})),
                 ));
             }
             let (hash, id, receipt) = self

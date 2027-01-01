@@ -851,6 +851,40 @@ pub(crate) fn segment_editlist(edit: &EditList, start: f64, end: f64) -> Result<
     Ok((out, segment_start_seconds))
 }
 
+pub(crate) fn save_editlist_json(
+    path: &Path,
+    edit: &EditList,
+) -> std::result::Result<(), ToolError> {
+    match atomic_json::check_new_path(path) {
+        Ok(()) => atomic_json::create_bytes(path, atomic_json::serialize(edit).as_bytes())
+            .map_err(|e| new_editlist_error("path", e.into())),
+        Err(error)
+            if error.kind() == std::io::ErrorKind::AlreadyExists
+                && atomic_json::read::<EditList>(path)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|current| current.schema_version == edit.schema_version) =>
+        {
+            atomic_json::write(path, edit).map_err(|e| err(e.into()))
+        }
+        Err(error) => Err(new_editlist_error("path", error.into())),
+    }
+}
+
+pub(crate) fn new_editlist_error(field: &str, error: anyhow::Error) -> ToolError {
+    let code = match error.downcast_ref::<std::io::Error>().map(|e| e.kind()) {
+        Some(std::io::ErrorKind::AlreadyExists) => "output_exists",
+        Some(std::io::ErrorKind::InvalidInput) => "invalid_output_path",
+        _ => return err(error),
+    };
+    invalid_input(
+        field,
+        error.to_string(),
+        "Choose a new .json file inside the workspace",
+        Some(json!({"code":code,"retryable":false})),
+    )
+}
+
 pub(crate) fn write_editlist_transaction(
     path: &Path,
     edit: &EditList,
@@ -863,7 +897,11 @@ pub(crate) fn write_editlist_transaction(
         std::fs::create_dir_all(parent)?;
     }
     let hash = hash_json(edit)?;
-    atomic_json::write(path, edit)?;
+    if matches!(operation, "draft_edit_preview" | "scaffold_editlist") {
+        atomic_json::create_bytes(path, atomic_json::serialize(edit).as_bytes())?;
+    } else {
+        atomic_json::write(path, edit)?;
+    }
     let readback: EditList =
         atomic_json::read(path)?.ok_or_else(|| anyhow!("EditList readback missing"))?;
     // Phase 5 で厳密等値を外した typed readback をここでも維持する。
@@ -1146,7 +1184,7 @@ pub struct ScaffoldAnalysisInput {
 #[serde(rename_all = "camelCase")]
 pub struct ScaffoldEditlistInput {
     pub analyses: Vec<ScaffoldAnalysisInput>,
-    /// Optional destination inside the workspace. When present the scaffold is atomically written.
+    /// Optional new .json file inside the workspace. Existing files are never replaced.
     pub path: Option<String>,
     pub output_width: Option<u32>,
     pub output_height: Option<u32>,
@@ -1370,7 +1408,7 @@ pub struct DraftEditInput {
     pub music_analysis_path: Option<String>,
     /// Target audioTrackId for the music bed when the same song is placed multiple times.
     pub music_audio_track_id: Option<String>,
-    /// Optional draft destination. The draft is written here for proxy rendering even before adoption.
+    /// Optional new .json file for proxy rendering before adoption. Existing files are never replaced.
     pub draft_path: Option<String>,
     /// Adopt the draft into editlistPath. Requires previewToken from a draft response.
     pub write: Option<bool>,

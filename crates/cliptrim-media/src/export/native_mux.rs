@@ -391,15 +391,12 @@ fn build_audio_track(
     let origin = rescale(clip.video_in_pts, video_time_base, audio_time_base)
         .map_err(|e| precondition(format!("共通原点を計算できません: {e}")))?;
     let media_time = origin - first_source_pts;
-    if media_time < 0
-        && (i128::from(media_time) * i128::from(MOVIE_TIMESCALE)) % i128::from(track.time_scale)
-            != 0
-    {
+    let timescale = u32::try_from(track.time_scale)
+        .map_err(|_| precondition("音声 timescale が u32 に収まりません"))?;
+    if media_time < 0 && rounded_delay_movie_ticks(media_time, timescale).is_none() {
         return Err(precondition("音声の遅延を正確に表現できません"));
     }
 
-    let timescale = u32::try_from(track.time_scale)
-        .map_err(|_| precondition("音声 timescale が u32 に収まりません"))?;
     Ok(TrackOut {
         trak_index,
         timescale,
@@ -634,6 +631,24 @@ fn write_file(
 /// movie timescale（mvhd）は ffmpeg に合わせて 1000 固定。
 const MOVIE_TIMESCALE: u32 = 1000;
 
+/// 負の `media_time`（先頭の空編集による遅延）を `MOVIE_TIMESCALE` へ丸め、
+/// 元のトラック timescale へ戻したときに元値と一致するならその値を返す。
+fn rounded_delay_movie_ticks(media_time: i64, timescale: u32) -> Option<u64> {
+    if media_time >= 0 || timescale == 0 {
+        return None;
+    }
+    let abs = i128::from(media_time).unsigned_abs();
+    let ts = u128::from(timescale);
+    let movie = u128::from(MOVIE_TIMESCALE);
+    let gap = (abs * movie + ts / 2) / ts;
+    let roundtrip = (gap * ts + movie / 2) / movie;
+    if roundtrip == abs {
+        u64::try_from(gap).ok()
+    } else {
+        None
+    }
+}
+
 /// moov ボックスを組み立てる。
 fn build_moov(
     header: &mp4::Mp4Header,
@@ -728,11 +743,8 @@ fn build_trak(
     let mut entries = Vec::new();
     let mut duration = presented;
     if track.media_time < 0 {
-        let gap = u64::try_from(
-            -i128::from(track.media_time) * i128::from(MOVIE_TIMESCALE)
-                / i128::from(track.timescale),
-        )
-        .map_err(|_| precondition("音声遅延が大きすぎます"))?;
+        let gap = rounded_delay_movie_ticks(track.media_time, track.timescale)
+            .ok_or_else(|| precondition("音声遅延が大きすぎます"))?;
         duration = duration
             .checked_sub(gap)
             .ok_or_else(|| precondition("音声遅延が提示長を超えます"))?;

@@ -265,12 +265,19 @@ impl ExportJournal {
                 changed = true;
                 return false;
             }
-            if !Path::new(partial).exists() {
-                changed = true;
-                return false;
-            }
             if !Self::is_in_directory(&entry.output_directory, &full_directory) {
+                // 他のディレクトリの記録は、そのドライブが一時的に見えなくても
+                // ここでは存在確認しない（記録を恒久に失わない）。
                 return true;
+            }
+            match std::fs::metadata(partial) {
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    changed = true;
+                    return false;
+                }
+                // 権限・共有違反・一時切断などで確認できないときは記録を残す。
+                Err(_) => return true,
             }
             let keep = match win32::try_read_file_identity(Path::new(partial)) {
                 Some(identity) => {
@@ -324,8 +331,11 @@ impl ExportJournal {
                 let Some(partial) = entry.partial_path.as_deref() else {
                     return false;
                 };
-                if !Path::new(partial).exists() {
-                    return false;
+                match std::fs::metadata(partial) {
+                    Ok(_) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => return false,
+                    // 一時的にアクセスできない場合でも、下の max_age_ms による期限切れは適用する。
+                    Err(_) => {}
                 }
                 match dotnet_time::parse_o(Some(&entry.created_at)) {
                     Some(created) => created >= threshold,

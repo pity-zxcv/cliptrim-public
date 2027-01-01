@@ -183,7 +183,7 @@ impl Model {
     /// いま削除できる元の録画の大きさの合計。
     pub(crate) fn clear_bytes(&self) -> i64 {
         let clear = self.recs.iter().filter(|r| r.is_clear());
-        clear.map(|r| r.size).sum()
+        clear.map(|r| r.freed_bytes()).sum::<f64>().round() as i64
     }
 
     pub(crate) fn can_trim(&self) -> bool {

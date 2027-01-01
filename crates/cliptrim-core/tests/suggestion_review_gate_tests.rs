@@ -234,6 +234,50 @@ fn 未確認の提案クリップは重複判定の先勝ちを奪わない() {
 // ---- 境界が変わったら未確認へ戻る ----
 
 #[test]
+fn 提案クリップの確認状態が欠落や未知値でも保存させない() {
+    let planner = CutPlanner::new(small());
+    for review in [None, Some("NotRequired"), Some("Future")] {
+        let clip = CutRange::new(
+            uuid::Uuid::new_v4(),
+            None,
+            None,
+            None,
+            Some(16000),
+            Some(32000),
+            video_time_base(),
+        );
+        let mut snapshot = ClipRangeSnapshot::from_cut_range(&clip);
+        snapshot.origin = Some("Suggested".to_string());
+        snapshot.review = review.map(str::to_string);
+        let restored = snapshot.to_cut_range(video_time_base());
+        assert_eq!(ClipOrigin::Suggested, restored.origin);
+        assert!(
+            restored.is_awaiting_review(),
+            "review={review:?} must stay awaiting review"
+        );
+        let clips = ClipSet::new(vec![restored], None, 1);
+        assert!(selector::select(&planner, &clips).is_empty());
+        let issues = selector::blocking_issues(&planner, &clips);
+        assert_eq!(1, issues.len(), "review={review:?}");
+        assert_eq!(EditNotificationCode::SuggestionNotReviewed, issues[0].code);
+        let editor = ClipListEditor::new(planner.clone(), Some(clips));
+        assert!(editor.exportable_clips().is_empty());
+        assert!(
+            editor
+                .blocking_export_issues()
+                .iter()
+                .any(|issue| { issue.code == EditNotificationCode::SuggestionNotReviewed })
+        );
+        assert!(
+            editor
+                .validate_before_export()
+                .iter()
+                .any(|issue| { issue.code == EditNotificationCode::SuggestionNotReviewed })
+        );
+    }
+}
+
+#[test]
 fn 開始を変えると未確認へ戻る() {
     let mut editor = editor_with_approved_suggestion();
     let id = approved_id(&editor);

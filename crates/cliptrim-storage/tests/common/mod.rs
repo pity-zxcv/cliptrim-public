@@ -101,6 +101,7 @@ pub fn sha(fill: char) -> String {
 
 pub fn learning_example(sha256: &str, ranges: Vec<LearningRange>) -> LearningExample {
     LearningExample {
+        seconds_per_tick: None,
         source_sha256: sha256.into(),
         file_name: "Replay.mp4".into(),
         directory: "D:\\obs".into(),

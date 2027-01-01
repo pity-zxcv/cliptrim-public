@@ -359,6 +359,7 @@ fn render_serial_inner(
     }
     let smart_evaluation = if edit.smart_render == Some(hl_editlist::SmartRender::Auto)
         && !output_needs_full_color_render
+        && edit.project.output.codec != hl_editlist::Codec::Av1
     {
         let probe_dir = crate::pipeline::jobtemp::ExclusiveTempDir::create(
             temp_output_path.parent().unwrap_or_else(|| Path::new(".")),

@@ -31,7 +31,7 @@ type SignalTask = SharedTask<Arc<BaseSignals>>;
 
 struct State {
     // 先頭が最も古く使われたもの（LRU）、末尾が直近（MRU）。追い出しは先頭から。
-    entries: Vec<(String, SignalTask)>,
+    entries: Vec<(String, SignalTask, Arc<()>)>,
 }
 
 /// 基礎信号の抽出キャッシュ。
@@ -79,10 +79,13 @@ impl LearningSignalCache {
         let slot = self.slot.clone();
         let state_weak = Arc::downgrade(&self.state);
         let key_for_cleanup = key.clone();
+        let generation = Arc::new(());
+        let owner = generation.clone();
         let task: SignalTask = SharedTask::spawn(
             move || {
                 // 抽出は 1 本ずつ直列（ffmpeg の同時起動を避ける）。
-                let _serial = slot.lock().unwrap();
+                // データを持たない直列化用ロック。抽出器の panic 後も次を走らせる。
+                let _serial = slot.lock().unwrap_or_else(|e| e.into_inner());
                 extract(&index_clone).map(Arc::new)
             },
             move |outcome| {
@@ -91,17 +94,15 @@ impl LearningSignalCache {
                     && let Some(state) = state_weak.upgrade()
                 {
                     let mut state = state.lock().unwrap();
-                    if let Some(position) = state
-                        .entries
-                        .iter()
-                        .position(|(k, _)| *k == key_for_cleanup)
-                    {
+                    if let Some(position) = state.entries.iter().position(|(k, _, token)| {
+                        *k == key_for_cleanup && Arc::ptr_eq(token, &owner)
+                    }) {
                         state.entries.remove(position);
                     }
                 }
             },
         );
-        state.entries.push((key, task.clone()));
+        state.entries.push((key, task.clone(), generation));
         while state.entries.len() > MAXIMUM_ENTRIES {
             state.entries.remove(0);
         }
@@ -122,7 +123,7 @@ impl LearningSignalCache {
 
     /// キーで探す。見つかれば末尾（MRU）へ移してから返す。
     fn find(state: &mut State, key: &str) -> Option<SignalTask> {
-        let position = state.entries.iter().position(|(k, _)| *k == key)?;
+        let position = state.entries.iter().position(|(k, _, _)| *k == key)?;
         let entry = state.entries.remove(position);
         state.entries.push(entry.clone());
         Some(entry.1)

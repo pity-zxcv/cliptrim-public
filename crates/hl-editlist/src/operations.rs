@@ -492,6 +492,41 @@ pub fn align_clip_event_to_output_time(
             "event is still {after_deviation_ms:+.1}ms from the beat"
         )));
     }
+    // 速度を変えるとクリップの出力尺も変わる。前後に掛かるトランジションが
+    // 収まらなくなるなら、不正な EditList を作らずにこの試行を拒否する。
+    let prev_clip_duration = clip_index
+        .checked_sub(1)
+        .and_then(|index| track.clips.get(index))
+        .map(clip_output_duration);
+    let prev_clip_id = clip_index
+        .checked_sub(1)
+        .and_then(|index| track.clips.get(index))
+        .map(|previous| previous.id.as_str());
+    let next_clip_duration = track.clips.get(clip_index + 1).map(clip_output_duration);
+    for transition in &edit.transitions {
+        let transition_seconds = transition.duration.seconds();
+        if transition.after_clip_id == clip.id {
+            let Some(next_duration) = next_clip_duration else {
+                return Err(EditOperationError::Alignment(
+                    "a transition cannot follow the last clip".into(),
+                ));
+            };
+            if transition_seconds > output_duration.min(next_duration) + 1e-9 {
+                return Err(EditOperationError::Alignment(
+                    "transition duration would exceed the resized clip".into(),
+                ));
+            }
+        } else if prev_clip_id == Some(transition.after_clip_id.as_str()) {
+            let Some(previous_duration) = prev_clip_duration else {
+                continue;
+            };
+            if transition_seconds > previous_duration.min(output_duration) + 1e-9 {
+                return Err(EditOperationError::Alignment(
+                    "transition duration would exceed the resized clip".into(),
+                ));
+            }
+        }
+    }
     video_track_mut(edit)?.clips[clip_index] = clip;
     Ok(EventAlignmentResult {
         before_deviation_ms: before_ms,

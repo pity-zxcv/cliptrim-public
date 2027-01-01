@@ -938,6 +938,35 @@ fn ui報告の再現_iからoで作る途中の完全重複は拒否される() 
 }
 
 #[test]
+fn 吸着すると非空になる空や逆転の追加要求は拒否する() {
+    let mut editor = create_editor();
+
+    let empty = editor.add_clip(47000, 47000);
+    assert!(!empty.changed);
+    assert_eq!(
+        EditNotificationCode::RangeEmptyOrReversed,
+        empty.notification.code
+    );
+    assert!(editor.state().clips.is_empty());
+
+    let reversed = editor.add_clip(47000, 41000);
+    assert!(!reversed.changed);
+    assert_eq!(
+        EditNotificationCode::RangeEmptyOrReversed,
+        reversed.notification.code
+    );
+    assert!(editor.state().clips.is_empty());
+
+    let suggestion = editor.add_suggested_clip(47000, 47000, uuid::Uuid::new_v4());
+    assert!(!suggestion.changed);
+    assert_eq!(
+        EditNotificationCode::RangeEmptyOrReversed,
+        suggestion.notification.code
+    );
+    assert!(editor.state().clips.is_empty());
+}
+
+#[test]
 fn 実素材の希望10_20から20_10秒をiとoで作ると9_375から20_833333秒の2750フレームになる() {
     let mut editor = ClipListEditor::new(CutPlanner::new(real()), None);
 

@@ -6,6 +6,24 @@ use uuid::Uuid;
 use crate::dotnet_time::DateTimeOffset;
 use crate::pathutil;
 
+/// 映像 time_base が分からない古い記録・復元データに使う固定換算（1/15360）。
+/// 新しい記録では実際の映像 time_base を使い、これは後方互換のための既定値に留める。
+pub const METRICS_TIME_BASE_DENOMINATOR: f64 = 15360.0;
+
+/// PTS の差を秒へ直す（time_base が分からない場合の後方互換経路）。
+pub fn pts_delta_seconds(delta_pts: i64) -> f64 {
+    delta_pts as f64 / METRICS_TIME_BASE_DENOMINATOR
+}
+
+/// PTS の差を実際の映像 time_base（1 tick の秒）で秒へ直す。
+/// 不正・不明な値のときだけ 1/15360 の後方互換既定へ倒す。
+pub fn pts_delta_seconds_with_tick(delta_pts: i64, seconds_per_tick: Option<f64>) -> f64 {
+    match seconds_per_tick {
+        Some(tick) if tick.is_finite() && tick > 0.0 => delta_pts as f64 * tick,
+        _ => pts_delta_seconds(delta_pts),
+    }
+}
+
 /// 録画1本分の学習例（C# `LearningExample`）。保存に成功した範囲が正解ラベルになる。
 #[derive(Debug, Clone, PartialEq)]
 pub struct LearningExample {
@@ -14,6 +32,8 @@ pub struct LearningExample {
     pub directory: String,
     pub profile_key: String,
     pub feature_schema_version: i32,
+    /// 映像 PTS の1 tick あたり秒数。旧記録では未設定。
+    pub seconds_per_tick: Option<f64>,
     pub kept_ranges: Vec<LearningRange>,
     pub commits: Vec<LearningCommit>,
     pub excluded_from_training: bool,
@@ -43,11 +63,16 @@ impl LearningExample {
         self.is_trainable() && !self.has_multiple_ranges()
     }
 
-    /// 保存できた範囲の合計秒（映像 time_base 15360 固定換算、C# `KeptSeconds`）。
+    /// 保存できた範囲の合計秒。時間基準のない旧記録だけ従来の近似値を使う。
     pub fn kept_seconds(&self) -> f64 {
         self.kept_ranges
             .iter()
-            .map(|r| (r.end_pts - r.start_pts) as f64 / 15360.0)
+            .map(|r| {
+                pts_delta_seconds_with_tick(
+                    r.end_pts.saturating_sub(r.start_pts),
+                    self.seconds_per_tick,
+                )
+            })
             .sum()
     }
 

@@ -113,7 +113,7 @@ fn parse_timestamp_field(text: &str, field: &str) -> Result<Timestamp, String> {
 /// .NET epoch からの 100ns tick に直す。オフセットは UTC に換算する。
 fn parse_round_trip_utc(text: &str) -> Option<i64> {
     let body = text.trim();
-    if body.len() < 19 {
+    if body.len() < 19 || !body.is_ascii() {
         return None;
     }
     let (main, offset_minutes) = if body.ends_with('Z') || body.ends_with('z') {
@@ -133,6 +133,9 @@ fn parse_round_trip_utc(text: &str) -> Option<i64> {
         // オフセットなしはローカル時刻扱いになるが、plan は常に "O" で書くので拒否。
         return None;
     };
+    if main.len() < 19 {
+        return None;
+    }
 
     let year: i64 = main[0..4].parse().ok()?;
     let month: i64 = main[5..7].parse().ok()?;
@@ -169,6 +172,17 @@ fn parse_round_trip_utc(text: &str) -> Option<i64> {
 
 /// C# `PlanFile.Save`。
 pub fn save(path: &str, plan: &ExportPlan) -> Result<(), String> {
+    cliptrim_storage::atomic_json::write_bytes(Path::new(path), serialize_plan(plan)?.as_bytes())
+        .map_err(|e| e.to_string())
+}
+
+/// CLI の計画出力は既存ファイルを置換しない。
+pub fn save_new(path: &str, plan: &ExportPlan) -> Result<(), String> {
+    cliptrim_storage::atomic_json::create_bytes(Path::new(path), serialize_plan(plan)?.as_bytes())
+        .map_err(|e| e.to_string())
+}
+
+fn serialize_plan(plan: &ExportPlan) -> Result<String, String> {
     let dto = PlanDto {
         schema_version: PLAN_SCHEMA_VERSION,
         plan_id: plan.plan_id.clone(),
@@ -223,13 +237,7 @@ pub fn save(path: &str, plan: &ExportPlan) -> Result<(), String> {
             })
             .collect(),
     };
-    let json = serde_json::to_string_pretty(&dto).map_err(|e| e.to_string())?;
-    if let Some(directory) = Path::new(path).parent()
-        && !directory.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(directory).map_err(|e| e.to_string())?;
-    }
-    std::fs::write(path, json).map_err(|e| e.to_string())
+    serde_json::to_string_pretty(&dto).map_err(|e| e.to_string())
 }
 
 /// C# `PlanFile.Load`。
@@ -250,6 +258,7 @@ pub fn load(path: &str) -> Result<ExportPlan, String> {
     if dto.clips.is_empty() {
         return Err("plan にクリップがありません。".to_string());
     }
+    Uuid::parse_str(&dto.plan_id).map_err(|_| "plan の planId が不正です".to_string())?;
 
     let source = SourceIdentity::new(
         dto.source.canonical_path,
@@ -261,13 +270,18 @@ pub fn load(path: &str) -> Result<ExportPlan, String> {
         dto.source.sha256,
     );
 
+    let mut ids = std::collections::HashSet::new();
     let clips = dto
         .clips
         .iter()
         .map(|clip| {
+            let range_id = Uuid::parse_str(&clip.range_id)
+                .map_err(|e| format!("plan の rangeId が不正です: {e}"))?;
+            if !ids.insert(range_id) {
+                return Err(format!("plan の rangeId が重複しています: {range_id}"));
+            }
             Ok(cliptrim_core::ExportClip {
-                range_id: Uuid::parse_str(&clip.range_id)
-                    .map_err(|e| format!("plan の rangeId が不正です: {e}"))?,
+                range_id,
                 output_file_name: clip.output_file_name.clone(),
                 display_name: clip.display_name.clone(),
                 ordinal_in_list: clip.ordinal_in_list,
@@ -315,6 +329,8 @@ pub fn load(path: &str) -> Result<ExportPlan, String> {
         })
         .collect::<Result<Vec<_>, String>>()?;
 
+    validate_selections(&clips)?;
+
     Ok(ExportPlan {
         plan_id: dto.plan_id,
         source,
@@ -325,4 +341,46 @@ pub fn load(path: &str) -> Result<ExportPlan, String> {
         clips,
         created_at: parse_timestamp_field(&dto.created_at, "createdAt")?,
     })
+}
+
+fn validate_selections(clips: &[cliptrim_core::ExportClip]) -> Result<(), String> {
+    fn valid_span(start: i64, end: i64) -> bool {
+        end.checked_sub(start).is_some_and(|duration| duration > 0)
+    }
+    fn valid_packets(first: i32, count: i32) -> bool {
+        first >= 0 && count > 0 && first.checked_add(count).is_some()
+    }
+    let (mut samples, mut estimate) = (0_i64, 0_i64);
+    for clip in clips {
+        let video = &clip.video;
+        if video.stream_index < 0
+            || video.count != clip.video_frame_count
+            || !valid_packets(video.first_ordinal, video.count)
+            || !valid_span(video.first_pts, video.last_end_pts)
+            || !valid_span(clip.video_in_pts, clip.video_out_pts_exclusive)
+        {
+            return Err("plan の映像区間またはパケット番号が不正です".into());
+        }
+        for audio in &clip.audio {
+            if audio.stream_index < 0
+                || !valid_packets(audio.first_ordinal, audio.count)
+                || !valid_span(audio.first_pts, audio.last_end_pts)
+                || (audio.priming_ordinal != -1 && audio.priming_ordinal != audio.first_ordinal - 1)
+                || (audio.priming_ordinal >= 0
+                    && !valid_span(audio.priming_pts, audio.last_end_pts))
+            {
+                return Err("plan の音声区間またはパケット番号が不正です".into());
+            }
+        }
+        if clip.sample_bytes < 0 || clip.estimated_bytes < clip.sample_bytes {
+            return Err("plan の容量が不正です".into());
+        }
+        samples = samples
+            .checked_add(clip.sample_bytes)
+            .ok_or("plan の合計サイズが大きすぎます")?;
+        estimate = estimate
+            .checked_add(clip.estimated_bytes)
+            .ok_or("plan の合計見積もりが大きすぎます")?;
+    }
+    Ok(())
 }

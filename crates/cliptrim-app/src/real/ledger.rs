@@ -61,6 +61,9 @@ pub struct SavedRecord {
     pub attention: Vec<SavedAttention>,
     /// 照合の世代。保存し直し・強検証の完了で進む。
     pub generation: u64,
+    /// 再保存開始から新しい控えの確定まで、以前の計画を削除・検証に使わせない。
+    #[serde(default)]
+    pub pending_resave: bool,
     #[serde(default)]
     pub deleted: bool,
 }
@@ -221,6 +224,16 @@ impl Ledger {
 
     /// その録画の控え（元の録画が同じ大きさ・更新時刻のものだけ）。
     pub fn get(&self, path: &Path, size: i64, last_write_utc_ticks: i64) -> Option<SavedRecord> {
+        self.get_including_pending(path, size, last_write_utc_ticks)
+            .filter(|r| !r.pending_resave)
+    }
+
+    pub(super) fn get_including_pending(
+        &self,
+        path: &Path,
+        size: i64,
+        last_write_utc_ticks: i64,
+    ) -> Option<SavedRecord> {
         let state = self.records.lock().unwrap();
         let record = state
             .by_path
@@ -237,7 +250,27 @@ impl Ledger {
             .by_path
             .get(&path_key(path))
             .and_then(|index| state.records.get(*index))
+            .filter(|r| !r.pending_resave)
             .cloned()
+    }
+
+    /// 古い強検証を先に無効化する。出力後の容量不足・異常終了でも復活させない。
+    pub(super) fn begin_resave(&self, path: &Path, size: i64, mtime: i64) -> io::Result<()> {
+        self.with_path_lock(path, |held| {
+            let Some(record) = self.get_including_pending(path, size, mtime) else {
+                return Ok(());
+            };
+            if record.deleted {
+                return Err(io::Error::other("元の録画を削除済みです"));
+            }
+            if !record.pending_resave {
+                self.update_while_locked(held, |r| {
+                    r.pending_resave = true;
+                    r.generation += 1;
+                })?;
+            }
+            Ok(())
+        })
     }
 
     #[cfg(test)]
@@ -333,6 +366,9 @@ impl Ledger {
 }
 
 #[cfg(test)]
+pub(super) static TEST_STREAM_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -355,6 +391,7 @@ mod tests {
                 dismissed: false,
             }],
             generation: 0,
+            pending_resave: false,
             deleted: false,
         }
     }
@@ -476,6 +513,7 @@ mod tests {
 
     #[test]
     fn failed_write_does_not_change_memory_or_existing_file() {
+        let _exclusive = TEST_STREAM_LOCK.lock().unwrap();
         let (dir, paths) = temp_paths("write-fail");
         let ledger = Ledger::open(&paths);
         ledger.upsert(record(r"D:\obs\a.mp4")).unwrap();

@@ -47,6 +47,10 @@ fn run(args: &[String]) -> u8 {
             return EXIT_ERROR;
         }
     };
+    if line.flag("help") {
+        print_help();
+        return EXIT_SUCCESS;
+    }
 
     match command {
         "probe" => match probe_command(&line) {
@@ -117,6 +121,7 @@ impl CommandLine {
         "no-sha256",
         "sha256",
         "include-priming",
+        "no-include-priming",
         "help",
         "force",
         "nested",
@@ -127,6 +132,7 @@ impl CommandLine {
         let mut values: HashMap<String, Vec<String>> = HashMap::new();
         let mut flags = HashSet::new();
         let mut pending_value_option: Option<&str> = None;
+        let mut literal_positionals = false;
 
         for argument in arguments {
             if let Some(pending) = pending_value_option {
@@ -138,7 +144,13 @@ impl CommandLine {
                 continue;
             }
 
+            if literal_positionals {
+                positionals.push(argument.clone());
+                continue;
+            }
+
             if argument == "--" {
+                literal_positionals = true;
                 continue;
             }
 
@@ -549,7 +561,7 @@ fn print_help() {
         "  cliptrim export --source <元動画> --out <保存先> --range <開始秒>-<終了秒> [--range ...]"
     );
     eprintln!(
-        "                   [--name <名前> ...] [--verify strong] [--plan-out <plan.json>] [--data-dir <dir>]"
+        "                   [--name <名前> ...] [--verify strong] [--plan-out <新規のplan.json>] [--data-dir <dir>]"
     );
     eprintln!("      区間を1本ずつ無劣化保存し、全パケット照合・時刻・境界復号を検証します。");
     eprintln!(

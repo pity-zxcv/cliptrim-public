@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::model::{Codec, ColorSpace, EditList, FrameSynthesis, SmartRender};
+use crate::model::{Codec, ColorSpace, EditList, FrameSynthesis, OutputTransfer, SmartRender};
 
 /// Probed media facts needed for packet-copy decisions. This type is input to
 /// the pure evaluator so GUI, MCP, and renderer make the same decision without
@@ -156,11 +156,12 @@ pub fn evaluate_smart_render(
             || !edit.audio_tracks.is_empty()
             || !edit.transitions.is_empty()
             || edit.delivery.is_some()
+            || !edit.sfx_events.is_empty()
         {
             push_block(
                 &mut blocks,
                 SmartRenderBlockReason::ProcessedClip,
-                "clip/project uses effects, interpolation, a LUT, or additional audio tracks",
+                "clip/project uses effects, interpolation, a LUT, additional audio tracks, or SFX",
             );
         }
         if !clip.time_map.keyframes.is_empty()
@@ -217,6 +218,13 @@ pub fn evaluate_smart_render(
                 "AV1 compressed packet copy is not implemented; AV1 output uses full re-encode",
             );
         }
+        if output.bit_depth != 8 || output.transfer != OutputTransfer::Sdr {
+            push_block(
+                &mut blocks,
+                SmartRenderBlockReason::ColorSpaceMismatch,
+                "10-bit or HDR output cannot be produced by compressed packet copy",
+            );
+        }
         // Profile and SPS/PPS differences between copied and re-encoded
         // portions are representable with multiple sample descriptions in the
         // packet mux. They are not a hard copy/bridge block anymore; keeping
@@ -231,8 +239,9 @@ pub fn evaluate_smart_render(
             );
         }
         let fps = probe.fps;
-        let start = exact_frame(clip.source_range.start.seconds() * fps);
-        let duration = exact_frame(clip.source_range.duration.seconds() * fps);
+        let frame_tolerance = 1.0e-6 * fps + 1.0e-9;
+        let start = exact_frame(clip.source_range.start.seconds() * fps, frame_tolerance);
+        let duration = exact_frame(clip.source_range.duration.seconds() * fps, frame_tolerance);
         let copy_start_keyframes = probe
             .copy_start_keyframes
             .clone()
@@ -250,7 +259,16 @@ pub fn evaluate_smart_render(
                     format!("source frame {start} at the cut start is not a copy-safe keyframe"),
                 );
             }
-            if end < probe.frame_count && !copy_end_boundaries.contains(&end) {
+            if end > probe.frame_count {
+                push_block(
+                    &mut blocks,
+                    SmartRenderBlockReason::EndNotKeyframe,
+                    format!(
+                        "source range ends at frame {end}, beyond probed frame count {}",
+                        probe.frame_count
+                    ),
+                );
+            } else if end < probe.frame_count && !copy_end_boundaries.contains(&end) {
                 push_block(
                     &mut blocks,
                     SmartRenderBlockReason::EndNotKeyframe,
@@ -415,12 +433,12 @@ fn push_block(
     });
 }
 
-fn exact_frame(position: f64) -> Option<u64> {
+fn exact_frame(position: f64, tolerance: f64) -> Option<u64> {
     if !position.is_finite() || position < 0.0 {
         return None;
     }
     let rounded = position.round();
-    if (position - rounded).abs() <= 1e-6 {
+    if (position - rounded).abs() <= tolerance {
         Some(rounded as u64)
     } else {
         None

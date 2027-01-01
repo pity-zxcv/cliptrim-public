@@ -90,13 +90,55 @@ impl OutputReceiptStore {
         self.save_core(receipt, source_path)
     }
 
+    /// 記録が `expected` と同一のままなら Strong へ引き上げる（比較と書き込みを
+    /// 同じロック内で行う）。強検証の開始後に同じ計画・範囲で保存し直された
+    /// 別出力の receipt を、古い検証結果で Strong にしてしまう競合を防ぐ。
+    pub fn promote_to_strong(
+        &self,
+        expected: &OutputReceipt,
+        source_path: Option<&str>,
+    ) -> io::Result<()> {
+        let _lock = self.gate.lock().unwrap();
+        let path = self.get_path(&expected.plan_id, expected.range_id);
+        let record: OutputReceiptFile = atomic_json::read(&path)?.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "strong verification target receipt is missing",
+            )
+        })?;
+        if !Self::record_matches_key(&record, &expected.plan_id, expected.range_id) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "receipt key does not match its file name",
+            ));
+        }
+        let current = Self::to_receipt(&record);
+        if !same_receipt_snapshot(&current, expected) {
+            return Err(io::Error::other(
+                "receipt changed after strong verification started",
+            ));
+        }
+        let upgraded = OutputReceipt {
+            verified_level: VerificationLevel::Strong,
+            verified: true,
+            ..current
+        };
+        let resolved_source = match source_path {
+            Some(p) if !p.trim().is_empty() => {
+                Some(pathutil::full_path(p).to_string_lossy().into_owned())
+            }
+            _ => Self::read_existing_source_path(&path),
+        };
+        atomic_json::write(&path, &Self::to_file(&upgraded, resolved_source))
+    }
+
     /// receipt を読む。読めない記録は「無いもの」として扱う（ファイルは消さない。
     /// 削除判定側は記録不足として拒否する fail-closed）。
     pub fn try_load(&self, plan_id: &str, range_id: Uuid) -> Option<OutputReceipt> {
         let _lock = self.gate.lock().unwrap();
         let path = self.get_path(plan_id, range_id);
         let record: OutputReceiptFile = atomic_json::read(&path).ok()??;
-        Some(Self::to_receipt(&record))
+        Self::record_matches_key(&record, plan_id, range_id).then(|| Self::to_receipt(&record))
     }
 
     /// 記録に残した元動画のパスを返す（記録が無い・旧形式のときは None）。
@@ -104,6 +146,9 @@ impl OutputReceiptStore {
         let _lock = self.gate.lock().unwrap();
         let path = self.get_path(plan_id, range_id);
         let record: OutputReceiptFile = atomic_json::read(&path).ok()??;
+        if !Self::record_matches_key(&record, plan_id, range_id) {
+            return None;
+        }
         record.source_path.filter(|p| !p.trim().is_empty())
     }
 
@@ -120,6 +165,7 @@ impl OutputReceiptStore {
                 let path = entry.path();
                 if path.extension().map(|e| e == "json").unwrap_or(false)
                     && let Ok(Some(record)) = atomic_json::read::<OutputReceiptFile>(&path)
+                    && self.matches_path(&record, &path)
                 {
                     receipts.push(Self::to_receipt(&record));
                 }
@@ -178,7 +224,7 @@ impl OutputReceiptStore {
                     }
                 };
 
-                let Some(record) = record else {
+                let Some(record) = record.filter(|r| self.matches_path(r, &path)) else {
                     kept_unreadable += 1;
                     continue;
                 };
@@ -254,6 +300,32 @@ impl OutputReceiptStore {
         record.source_path.filter(|p| !p.trim().is_empty())
     }
 
+    fn matches_path(&self, record: &OutputReceiptFile, path: &Path) -> bool {
+        let Some(plan_id) = record.plan_id.as_deref() else {
+            return false;
+        };
+        let Some(range_id) = record
+            .range_id
+            .as_deref()
+            .and_then(|id| Uuid::parse_str(id).ok())
+        else {
+            return false;
+        };
+        Self::record_matches_key(record, plan_id, range_id)
+            && self.get_path(plan_id, range_id) == path
+    }
+
+    fn record_matches_key(record: &OutputReceiptFile, plan_id: &str, range_id: Uuid) -> bool {
+        record.schema_version == SCHEMA_VERSION
+            && !plan_id.trim().is_empty()
+            && record.plan_id.as_deref() == Some(plan_id)
+            && record
+                .range_id
+                .as_deref()
+                .and_then(|value| Uuid::parse_str(value).ok())
+                == Some(range_id)
+    }
+
     fn to_file(receipt: &OutputReceipt, source_path: Option<String>) -> OutputReceiptFile {
         OutputReceiptFile {
             schema_version: SCHEMA_VERSION,
@@ -294,6 +366,19 @@ impl OutputReceiptStore {
             source_sha256: file.source_sha256.clone().unwrap_or_default(),
         }
     }
+}
+
+fn same_receipt_snapshot(current: &OutputReceipt, expected: &OutputReceipt) -> bool {
+    current.plan_id == expected.plan_id
+        && current.range_id == expected.range_id
+        && current.output_path == expected.output_path
+        && current.volume_serial == expected.volume_serial
+        && current.file_id == expected.file_id
+        && current.sha256 == expected.sha256
+        && current.size == expected.size
+        && current.edit_revision == expected.edit_revision
+        && current.committed_at == expected.committed_at
+        && current.source_sha256 == expected.source_sha256
 }
 
 fn format_uuid_d_local(id: Uuid) -> String {

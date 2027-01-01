@@ -234,12 +234,13 @@ impl Controller {
 
     /// 一覧（と片付けの盛り上がり）を取り直して Model へ。
     pub fn refresh_recs(&mut self, model: &mut Model) {
-        if self.backend.listing_failed() {
-            model.note_listing_failed();
-        }
+        let listing_failed = self.backend.listing_failed();
         let items = match self.backend.list_recordings() {
             Ok(items) => items,
-            Err(_) => return,
+            Err(_) => {
+                model.note_listing_failed();
+                return;
+            }
         };
         let deletable = self.backend.deletable_recordings();
         let recs = items
@@ -323,6 +324,9 @@ impl Controller {
             })
             .collect();
         model.set_recs(recs);
+        if listing_failed {
+            model.note_listing_failed();
+        }
         // 行の絵の取り込みでも上限を適用する（現行の録画は残す）。
         let current = model.rec().map(|r| r.path.clone());
         self.assets.cap_images(current.as_deref());

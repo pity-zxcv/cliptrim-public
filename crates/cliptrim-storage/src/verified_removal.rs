@@ -76,11 +76,9 @@ impl VerifiedSourceRemovalService {
         // receipt の正本は保存領域。UI から渡された値は一切使わない。
         let wanted: std::collections::HashSet<_> =
             plan.clips.iter().map(|clip| clip.range_id).collect();
-        let stored: Vec<_> = self
-            .receipts
-            .load_all()
-            .into_iter()
-            .filter(|receipt| receipt.plan_id == plan.plan_id && wanted.contains(&receipt.range_id))
+        let stored: Vec<_> = wanted
+            .iter()
+            .filter_map(|&id| self.receipts.try_load(&plan.plan_id, id))
             .collect();
 
         if stored.len() != plan.clips.len() {

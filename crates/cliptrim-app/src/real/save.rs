@@ -4,7 +4,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::Duration;
 
 use uuid::Uuid;
@@ -137,11 +137,7 @@ pub(super) fn start_export(s: &Arc<Shared>, req: &ExportRequest) -> BackendResul
     }
     {
         let mut st = s.st.lock().unwrap();
-        if st.exporting.get(&req.source).is_some_and(|e| e.running) {
-            return Err(BackendError::ExportRejected(
-                "この録画は保存しています".to_string(),
-            ));
-        }
+        ensure_export_available(&st, &req.source)?;
         st.failed.remove(&req.source);
         st.skipped.remove(&req.source);
         st.export_keys.insert(
@@ -169,7 +165,13 @@ pub(super) fn start_export(s: &Arc<Shared>, req: &ExportRequest) -> BackendResul
     match std::thread::Builder::new()
         .name("cliptrim-export".into())
         .spawn(move || {
-            let outcome = run_export(&s2, &req, &cancel, job);
+            // 保存は 1 本ずつ直列化して空き容量チェックと診断値の競合を防ぐ。
+            let _export_guard = s2.export_gate.lock().unwrap_or_else(|e| e.into_inner());
+            cancel_verification_for(&s2, &req.source);
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                run_export(&s2, &req, &cancel, job)
+            }))
+            .unwrap_or_else(|_| Err("保存処理中に予期しないエラーが発生しました".to_string()));
             finish_export(&s2, &req, outcome, job);
         }) {
         Ok(_) => Ok(job),
@@ -210,8 +212,8 @@ fn export_spawn_failed(
     BackendError::Io(error)
 }
 
-/// 保存の結果（成功なら計画と実行結果）。
-type ExportOutcomeResult = Result<(ExportPlan, ExportRunResult), String>;
+/// 保存の結果（成功なら計画・実行結果・映像の time_base）。
+type ExportOutcomeResult = Result<(ExportPlan, ExportRunResult, TimeBase), String>;
 
 fn run_export(
     s: &Arc<Shared>,
@@ -255,8 +257,8 @@ fn run_export(
         return Err(crate::backend::REASON_SOURCE_CHANGED.to_string());
     }
     set_stage("元の録画の指紋を計算しています");
-    let sha256 =
-        fingerprint::compute_sha256(&path.to_string_lossy(), None).map_err(|e| e.to_string())?;
+    let sha256 = fingerprint::compute_sha256_cancellable(&path.to_string_lossy(), cancel, None)
+        .map_err(|e| e.to_string())?;
     cancel.check().map_err(|e| e.to_string())?;
     let identity = SourceIdentity { sha256, ..src };
     let index = PacketIndex::new(
@@ -309,7 +311,7 @@ fn run_export(
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     let clip_set = ClipSet::new(clips.clone(), None, 1);
-    let plan = ExportPlanBuilder::build(
+    let mut plan = ExportPlanBuilder::build(
         index,
         &clip_set,
         &file_name,
@@ -323,6 +325,9 @@ fn run_export(
     if plan.clips.len() != clips.len() {
         return Err("保存できない範囲があります".to_string());
     }
+    let _plan_lease = services
+        .reserve_plan_id(&mut plan)
+        .map_err(|e| format!("保存記録を確保できません: {e}"))?;
     // 空きの確認（cli export と同じ: 見積もり + 作業余裕）。足りなければ保存を止める。
     let working =
         WORKING_MINIMUM.max((plan.total_estimated_bytes() as f64 * WORKING_RATIO).ceil() as i64);
@@ -351,8 +356,16 @@ fn run_export(
             path: src_path.clone(),
         });
     };
+    s.ledger
+        .begin_resave(path, plan.source.size, plan.source.last_write_utc_ticks)
+        .map_err(|error| format!("再保存前に履歴を更新できませんでした: {error}"))?;
+    {
+        let mut st = s.st.lock().unwrap();
+        st.verify.remove(path);
+        st.runs.remove(path);
+    }
     let run = services.run_export(&plan, Some(&progress), cancel);
-    Ok((plan, run))
+    Ok((plan, run, tb))
 }
 
 fn finish_export(s: &Arc<Shared>, req: &ExportRequest, outcome: ExportOutcomeResult, job: JobId) {
@@ -360,8 +373,8 @@ fn finish_export(s: &Arc<Shared>, req: &ExportRequest, outcome: ExportOutcomeRes
     let key = (req.approval.size, req.approval.last_write_time.utc_ticks());
     let mut ledger_write_failed = false;
     let (succeeded, message) = match outcome {
-        Ok((plan, run)) if run.completed_plan(&plan) => {
-            let record = match remember(s, req, &plan, &run) {
+        Ok((plan, run, video_tb)) if run.completed_plan(&plan) => {
+            let record = match remember(s, req, &plan, &run, video_tb) {
                 Ok(record) => Some(record),
                 Err(error) => {
                     ledger_write_failed = true;
@@ -377,14 +390,14 @@ fn finish_export(s: &Arc<Shared>, req: &ExportRequest, outcome: ExportOutcomeRes
                     .name("record-commit".into())
                     .spawn(move || {
                         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            recorder.record_commit(&plan, &run)
+                            recorder.record_commit_with_time_base(&plan, &run, Some(video_tb))
                         }));
                     });
             }
             let mut st = s.st.lock().unwrap();
             st.output_problem = None;
-            st.runs.insert(path.clone(), run.clone());
             if let Some(record) = record {
+                st.runs.insert(path.clone(), run.clone());
                 st.verify.insert(
                     path.clone(),
                     VerifyEntry {
@@ -396,6 +409,8 @@ fn finish_export(s: &Arc<Shared>, req: &ExportRequest, outcome: ExportOutcomeRes
             } else {
                 // 履歴を書けなかった保存は片付けの材料にしない（再起動後と食い違わないように）。
                 st.verify.remove(path);
+                st.runs.remove(path);
+                st.failed.insert(path.clone(), key);
             }
             if let Some(e) = st.exporting.get_mut(path) {
                 e.running = false;
@@ -412,7 +427,7 @@ fn finish_export(s: &Arc<Shared>, req: &ExportRequest, outcome: ExportOutcomeRes
             }
             (true, None)
         }
-        Ok((_, run)) => {
+        Ok((_, run, _)) => {
             let message = run
                 .clips
                 .iter()
@@ -494,21 +509,12 @@ fn remember(
     req: &ExportRequest,
     plan: &ExportPlan,
     run: &ExportRunResult,
+    video_tb: TimeBase,
 ) -> Result<SavedRecord, String> {
     let plan_path = s.ledger.plan_path(&plan.plan_id);
     if let Err(e) = plan_file::save(&plan_path.to_string_lossy(), &run.plan_as_exported(plan)) {
         return Err(format!("保存計画を控えられませんでした: {e}"));
     }
-    let tb = plan.movie_time_base;
-    let video_tb = plan
-        .clips
-        .first()
-        .map(|_| {
-            s.index_of(&req.source)
-                .map(|i| i.video().time_base())
-                .unwrap_or(tb)
-        })
-        .unwrap_or(tb);
     let ranges: Vec<(i64, i64)> = plan
         .clips
         .iter()
@@ -579,6 +585,7 @@ fn remember(
             })
             .collect(),
         generation: 0,
+        pending_resave: false,
         deleted: false,
     };
     s.ledger
@@ -634,18 +641,51 @@ fn plan_and_run(
 
 // ───────────────────────── 強検証 ─────────────────────────
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct VerificationTarget {
+    path: PathBuf,
+    plan_id: String,
+    generation: u64,
+}
+
+impl VerificationTarget {
+    fn new(path: &Path, record: &SavedRecord) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            plan_id: record.plan_id.clone(),
+            generation: record.generation,
+        }
+    }
+    fn matches(&self, record: &SavedRecord) -> bool {
+        !record.deleted
+            && !record.pending_resave
+            && record.plan_id == self.plan_id
+            && record.generation == self.generation
+    }
+}
+
+impl VerifyEntry {
+    fn matches(&self, record: &SavedRecord) -> bool {
+        self.plan_id.as_deref() == Some(&record.plan_id)
+            && self.generation == Some(record.generation)
+    }
+}
+
 /// 照合の状態（receipt が全部 Strong なら Ready。保存領域が正本）。
 pub(super) fn verification_of(s: &Arc<Shared>, path: &Path) -> VerificationState {
-    if let Some(v) = s.st.lock().unwrap().verify.get(path) {
+    let Some(record) = s.ledger.get_by_path(path).filter(|r| !r.deleted) else {
+        return VerificationState::None;
+    };
+    if let Some(v) =
+        s.st.lock()
+            .unwrap()
+            .verify
+            .get(path)
+            .filter(|v| v.matches(&record))
+    {
         return v.state.clone();
     }
-    // receipt は保存の記録と範囲があるときだけ読む（録画だけが並ぶ起動時はディスクを見ない）。
-    let has_saved_clip = s.ledger.get_by_path(path).is_some_and(|record| {
-        record
-            .clips
-            .iter()
-            .any(|c| Uuid::parse_str(&c.range_id).is_ok())
-    });
+    let has_saved_clip = !record.clips.is_empty();
     let receipts = if has_saved_clip {
         s.services
             .as_ref()
@@ -654,17 +694,13 @@ pub(super) fn verification_of(s: &Arc<Shared>, path: &Path) -> VerificationState
     } else {
         Vec::new()
     };
-    verification_of_uncached(s, path, &receipts)
+    verification_of_uncached(s, path, &record, &receipts)
 }
 
 fn receipts_ready(
-    s: &Arc<Shared>,
-    path: &Path,
+    record: &SavedRecord,
     receipts: &[cliptrim_storage::domain::OutputReceipt],
 ) -> VerificationState {
-    let Some(record) = s.ledger.get_by_path(path) else {
-        return VerificationState::None;
-    };
     let wanted: Vec<Uuid> = record
         .clips
         .iter()
@@ -691,58 +727,83 @@ fn receipts_ready(
 fn verification_of_uncached(
     s: &Arc<Shared>,
     path: &Path,
+    record: &SavedRecord,
     receipts: &[cliptrim_storage::domain::OutputReceipt],
 ) -> VerificationState {
     if s.services.is_none() {
         return VerificationState::None;
     }
-    let state = receipts_ready(s, path, receipts);
-    let (plan_id, generation) = s
+    let state = receipts_ready(record, receipts);
+    let mut st = s.st.lock().unwrap();
+    let target = VerificationTarget::new(path, record);
+    if !s
         .ledger
         .get_by_path(path)
-        .map(|r| (Some(r.plan_id), Some(r.generation)))
-        .unwrap_or((None, None));
-    s.st.lock().unwrap().verify.insert(
+        .is_some_and(|r| target.matches(&r))
+    {
+        return VerificationState::None;
+    }
+    // receipt の読み取り中に始まった検証を消さない。
+    if let Some(v) = st.verify.get(path).filter(|v| v.matches(record)) {
+        return v.state.clone();
+    }
+    st.verify.insert(
         path.to_path_buf(),
         VerifyEntry {
             state: state.clone(),
-            plan_id,
-            generation,
+            plan_id: Some(record.plan_id.clone()),
+            generation: Some(record.generation),
         },
     );
     state
 }
 
 pub(super) fn enqueue_verification(s: &Arc<Shared>, path: &Path) {
-    let Some(record) = s.ledger.get_by_path(path) else {
+    let Some(record) = s.ledger.get_by_path(path).filter(|r| !r.deleted) else {
         return;
     };
-    if record.deleted {
+    let target = VerificationTarget::new(path, &record);
+    if matches!(
+        verification_of(s, path),
+        VerificationState::Ready | VerificationState::Running { .. }
+    ) {
         return;
     }
-    match verification_of(s, path) {
-        VerificationState::Ready | VerificationState::Running { .. } => return,
-        _ => {}
-    }
     let (lock, cv) = &s.verify_queue;
-    let mut q = lock.lock().unwrap();
-    if !q.iter().any(|p| p == path) {
-        q.push_back(path.to_path_buf());
-        s.st.lock().unwrap().verify.insert(
+    {
+        let mut q = lock.lock().unwrap();
+        let mut st = s.st.lock().unwrap();
+        if !s
+            .ledger
+            .get_by_path(path)
+            .is_some_and(|r| target.matches(&r))
+            || st.verify.get(path).is_some_and(|v| {
+                v.matches(&record)
+                    && matches!(
+                        v.state,
+                        VerificationState::Ready | VerificationState::Running { .. }
+                    )
+            })
+            || q.contains(&target)
+        {
+            return;
+        }
+        q.push_back(target);
+        st.verify.insert(
             path.to_path_buf(),
             VerifyEntry {
                 state: VerificationState::Running {
                     fraction: Some(0.0),
                 },
-                plan_id: Some(record.plan_id.clone()),
+                plan_id: Some(record.plan_id),
                 generation: Some(record.generation),
             },
         );
-        s.emit(BackendEvent::VerificationChanged {
-            path: path.to_path_buf(),
-        });
     }
     cv.notify_all();
+    s.emit(BackendEvent::VerificationChanged {
+        path: path.to_path_buf(),
+    });
 }
 
 /// 強検証のスレッド（一度に 1 本。`ReceiptVerificationService` は実行中の 1 件だけを見る）。
@@ -767,39 +828,87 @@ pub(super) fn spawn_verifier(s: &Arc<Shared>) {
                     }
                     q.pop_front()
                 };
-                let Some(path) = next else { continue };
+                let Some(target) = next else { continue };
                 let Some(s) = weak.upgrade() else { return };
-                verify_one(&s, &path);
+                verify_one(&s, &target);
             }
         })
         .expect("強検証のスレッドを作れません");
 }
 
-fn set_verify(s: &Arc<Shared>, path: &Path, state: VerificationState) {
+// 進捗・失敗も成功と同じく、起動した計画と世代だけに反映する。
+fn set_verify(
+    s: &Shared,
+    target: &VerificationTarget,
+    state: VerificationState,
+    generation: u64,
+) -> bool {
     let mut st = s.st.lock().unwrap();
-    let mut entry = st.verify.get(path).cloned().unwrap_or(VerifyEntry {
-        state: VerificationState::None,
-        plan_id: None,
-        generation: None,
-    });
+    let Some(entry) = st.verify.get_mut(&target.path) else {
+        return false;
+    };
+    if entry.plan_id.as_deref() != Some(&target.plan_id)
+        || entry.generation != Some(target.generation)
+        || !matches!(entry.state, VerificationState::Running { .. })
+        || !s.ledger.get_by_path(&target.path).is_some_and(|r| {
+            !r.deleted && r.plan_id == target.plan_id && r.generation == generation
+        })
+    {
+        return false;
+    }
     entry.state = state;
-    st.verify.insert(path.to_path_buf(), entry);
+    entry.generation = Some(generation);
+    true
 }
 
-fn set_verify_ready(s: &Arc<Shared>, path: &Path, plan_id: String, generation: u64) {
-    s.st.lock().unwrap().verify.insert(
-        path.to_path_buf(),
-        VerifyEntry {
-            state: VerificationState::Ready,
-            plan_id: Some(plan_id),
-            generation: Some(generation),
-        },
-    );
+pub(crate) struct ActiveVerify {
+    path: PathBuf,
+    service: Arc<StrongVerificationService>,
+    done: Arc<(Mutex<bool>, Condvar)>,
 }
 
-fn verify_one(s: &Arc<Shared>, path: &Path) {
+/// 指定した録画が待機中・実行中の強検証にあれば中止し、元動画ハンドルの解放を待つ。
+pub(super) fn cancel_verification_for(s: &Shared, path: &Path) {
+    {
+        let mut queue = s.verify_queue.0.lock().unwrap();
+        queue.retain(|t| t.path != path);
+    }
+    let waiter = {
+        let active = s.active_verify.lock().unwrap();
+        active.as_ref().and_then(|v| {
+            if v.path == path {
+                v.service.cancel();
+                Some(v.done.clone())
+            } else {
+                None
+            }
+        })
+    };
+    if let Some(done) = waiter {
+        let (lock, cv) = &*done;
+        let guard = lock.lock().unwrap();
+        let _ = cv.wait_timeout_while(guard, Duration::from_secs(5), |finished| !*finished);
+    }
+}
+
+fn verify_one(s: &Arc<Shared>, target: &VerificationTarget) {
+    let path = target.path.as_path();
+    if !s
+        .ledger
+        .get_by_path(path)
+        .is_some_and(|r| target.matches(&r))
+    {
+        return;
+    }
     let fail = |message: String| {
-        set_verify(s, path, VerificationState::Failed { message });
+        if !set_verify(
+            s,
+            target,
+            VerificationState::Failed { message },
+            target.generation,
+        ) {
+            return;
+        }
         s.emit(BackendEvent::VerificationChanged {
             path: path.to_path_buf(),
         });
@@ -811,10 +920,37 @@ fn verify_one(s: &Arc<Shared>, path: &Path) {
     let Some((record, plan, run)) = plan_and_run(s, path) else {
         return fail("保存の記録を読めませんでした".into());
     };
-    let verified_plan_id = record.plan_id.clone();
-    let verified_from_generation = record.generation;
+    if !target.matches(&record) {
+        return;
+    }
     let (exit_tx, exit_rx) = mpsc::channel::<bool>();
     let inner = Arc::new(StrongVerificationService::new(services.verifier().clone()));
+    let done_signal = Arc::new((Mutex::new(false), Condvar::new()));
+    *s.active_verify.lock().unwrap() = Some(ActiveVerify {
+        path: path.to_path_buf(),
+        service: inner.clone(),
+        done: done_signal.clone(),
+    });
+    struct ActiveVerifyGuard {
+        s: Arc<Shared>,
+        done: Arc<(Mutex<bool>, Condvar)>,
+    }
+    impl Drop for ActiveVerifyGuard {
+        fn drop(&mut self) {
+            *self
+                .s
+                .active_verify
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+            let (lock, cv) = &*self.done;
+            *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            cv.notify_all();
+        }
+    }
+    let _active_guard = ActiveVerifyGuard {
+        s: s.clone(),
+        done: done_signal,
+    };
     let driver = SpawnStrongVerification::with_spawn(inner, {
         let exit_tx = exit_tx.clone();
         move |work| {
@@ -835,18 +971,21 @@ fn verify_one(s: &Arc<Shared>, path: &Path) {
     let service = ReceiptVerificationService::new(Arc::new(driver), services.receipts().clone());
     let (tx, rx) = mpsc::channel::<cliptrim_core::StrongVerificationState>();
     let s2 = s.clone();
-    let p2 = path.to_path_buf();
+    let progress_target = target.clone();
     service.set_on_state_changed(Some(Arc::new(move |state| {
         if state.running {
-            set_verify(
+            if !set_verify(
                 &s2,
-                &p2,
+                &progress_target,
                 VerificationState::Running {
                     fraction: state.fraction,
                 },
-            );
+                progress_target.generation,
+            ) {
+                return;
+            }
             s2.emit(BackendEvent::VerificationProgress {
-                path: p2.clone(),
+                path: progress_target.path.clone(),
                 fraction: state.fraction,
             });
         } else {
@@ -872,6 +1011,10 @@ fn verify_one(s: &Arc<Shared>, path: &Path) {
                 }
                 match exit_rx.try_recv() {
                     Ok(_) | Err(mpsc::TryRecvError::Disconnected) => {
+                        // 終了検知と完了通知がちょうど重なった場合を取りこぼさない。
+                        if let Ok(state) = rx.try_recv() {
+                            break Some(state);
+                        }
                         worker_ended_without_terminal = true;
                         break None;
                     }
@@ -887,10 +1030,7 @@ fn verify_one(s: &Arc<Shared>, path: &Path) {
             // 保存し直されていたら、この古い結果は新しい保存へ適用しない。
             let mut generation = None;
             let updated = s.ledger.update(path, |r| {
-                if r.plan_id == verified_plan_id
-                    && r.generation == verified_from_generation
-                    && !r.deleted
-                {
+                if target.matches(r) {
                     r.generation += 1;
                     generation = Some(r.generation);
                 }
@@ -903,7 +1043,9 @@ fn verify_one(s: &Arc<Shared>, path: &Path) {
             let Some(generation) = generation else {
                 return;
             };
-            set_verify_ready(s, path, verified_plan_id.clone(), generation);
+            if !set_verify(s, target, VerificationState::Ready, generation) {
+                return;
+            }
             s.emit(BackendEvent::VerificationChanged {
                 path: path.to_path_buf(),
             });
@@ -955,6 +1097,7 @@ pub(super) fn deletable(s: &Arc<Shared>) -> Vec<DeletableRecording> {
                 .unwrap()
                 .verify
                 .get(&l.path)
+                .filter(|v| v.matches(&r))
                 .map(|v| v.state.clone());
         let verification = match cached {
             Some(state) => state,
@@ -965,7 +1108,7 @@ pub(super) fn deletable(s: &Arc<Shared>) -> Vec<DeletableRecording> {
                         .map(|services| services.load_receipts())
                         .unwrap_or_default()
                 });
-                verification_of_uncached(s, &l.path, receipts)
+                verification_of_uncached(s, &l.path, &r, receipts)
             }
         };
         out.push(DeletableRecording {
@@ -1049,13 +1192,43 @@ fn load_removal_target(
 
 const REASON_EXPORTING: &str = "この録画は保存しています";
 
-/// 保存の途中で元の録画を動かさない（書き出しの読み元が無くなる）。
-fn is_exporting(s: &Shared, path: &Path) -> bool {
-    s.st.lock()
-        .unwrap()
-        .exporting
-        .get(path)
-        .is_some_and(|e| e.running)
+const REASON_REMOVING: &str = "この録画を片付けています";
+
+fn ensure_export_available(st: &super::State, path: &Path) -> BackendResult<()> {
+    if st.removing.contains(path) {
+        return Err(BackendError::ExportRejected(REASON_REMOVING.into()));
+    }
+    if st.exporting.get(path).is_some_and(|e| e.running) {
+        return Err(BackendError::ExportRejected(REASON_EXPORTING.into()));
+    }
+    Ok(())
+}
+
+/// 受付から移動・削除の完了まで保持する。起動失敗や中断時も予約を解除する。
+struct RemovalReservation(Arc<Shared>, PathBuf);
+
+impl RemovalReservation {
+    fn acquire(s: &Arc<Shared>, path: &Path) -> BackendResult<Self> {
+        let mut state = s.st.lock().unwrap();
+        if state.exporting.get(path).is_some_and(|e| e.running) {
+            return Err(BackendError::RemovalRejected(REASON_EXPORTING.into()));
+        }
+        if !state.removing.insert(path.to_owned()) {
+            return Err(BackendError::RemovalRejected(REASON_REMOVING.into()));
+        }
+        Ok(Self(s.clone(), path.to_owned()))
+    }
+}
+
+impl Drop for RemovalReservation {
+    fn drop(&mut self) {
+        self.0
+            .st
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .removing
+            .remove(&self.1);
+    }
 }
 
 fn matches_trash_target(path: &Path, expected: (i64, i64)) -> bool {
@@ -1090,9 +1263,7 @@ pub(super) fn trash_source(s: &Arc<Shared>, source: &SourceIdentity) -> BackendR
     if listed.is_writing {
         return reject("録画を書き込み中です");
     }
-    if is_exporting(s, path) {
-        return reject(REASON_EXPORTING);
-    }
+    let reservation = RemovalReservation::acquire(s, path)?;
     if (listed.size, listed.last_write.utc_ticks()) != expected
         || !matches_trash_target(path, expected)
     {
@@ -1104,17 +1275,30 @@ pub(super) fn trash_source(s: &Arc<Shared>, source: &SourceIdentity) -> BackendR
     let source = source.clone();
     std::thread::Builder::new()
         .spawn(move || {
-            // 保存済み録画をごみ箱へ移す前に、学習の特徴量永続化が終わるのを待つ（fail-open）。
-            // 索引キャッシュはこの後に破棄することで再索引を避ける。
-            if let Some(l) = s2.learning.get()
-                && s2.ledger.get(&p, expected.0, expected.1).is_some()
-            {
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    l.recorder.ensure_features_persisted(&source)
-                }));
-            }
-            s2.st.lock().unwrap().media.remove(&p);
-            let moved = super::recycle::move_recording(&source);
+            let pending_dir = s2
+                .paths
+                .base_directory()
+                .join("app")
+                .join("recycle-pending");
+            let moved = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                // 同じ録画の強検証が元動画を読み取り保持している場合は中止して解放を待つ。
+                cancel_verification_for(&s2, &p);
+                // 保存済み録画をごみ箱へ移す前に、学習の特徴量永続化が終わるのを待つ（fail-open）。
+                // 索引キャッシュはこの後に破棄することで再索引を避ける。
+                if let Some(l) = s2.learning.get()
+                    && s2
+                        .ledger
+                        .get_including_pending(&p, expected.0, expected.1)
+                        .is_some()
+                {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        l.recorder.ensure_features_persisted(&source)
+                    }));
+                }
+                s2.st.lock().unwrap().media.remove(&p);
+                super::recycle::move_recording(&source, &pending_dir)
+            }))
+            .unwrap_or_else(|_| Err("ごみ箱へ移す処理中に予期しないエラーが発生しました".into()));
             let trashed = moved.is_ok();
             let message = moved
                 .map(|item| {
@@ -1122,9 +1306,14 @@ pub(super) fn trash_source(s: &Arc<Shared>, source: &SourceIdentity) -> BackendR
                     // フォルダーの見張りを待たずに外す。待つ間に「これから」へ戻って見える。
                     st.listing
                         .retain(|l| l.path != p || (l.size, l.last_write.utc_ticks()) != expected);
+                    // 指紋を無効化しておくことで、直後に元へ戻したときも
+                    // refresh_listing が確実に再読込する（ロック保持中の I/O や
+                    // 新規ファイル取りこぼしを避ける）。
+                    st.listing_sig = 0;
                     st.trashed.insert(p.clone(), item);
                 })
                 .err();
+            drop(reservation);
             s2.set_job(
                 job,
                 if trashed {
@@ -1164,7 +1353,11 @@ pub(super) fn restore_trashed(s: &Arc<Shared>, path: &Path) -> BackendResult<()>
     let (s2, p) = (s.clone(), path.to_path_buf());
     std::thread::Builder::new()
         .spawn(move || {
-            let message = item.restore().err();
+            let message =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| item.restore().err()))
+                    .unwrap_or_else(|_| {
+                        Some("元に戻す処理中に予期しないエラーが発生しました".into())
+                    });
             if message.is_none() {
                 s2.st.lock().unwrap().trashed.remove(&p);
                 super::media::refresh_listing(&s2);
@@ -1192,9 +1385,7 @@ pub(super) fn delete_source(
     if record.deleted {
         return reject("削除済みです");
     }
-    if is_exporting(s, path) {
-        return reject(REASON_EXPORTING);
-    }
+    let reservation = RemovalReservation::acquire(s, path)?;
     if record.generation != confirmation.verification_generation {
         return reject("確かめた内容が変わりました");
     }
@@ -1222,30 +1413,43 @@ pub(super) fn delete_source(
     };
     let job = s.new_job(None);
     let (s2, p) = (s.clone(), path.to_path_buf());
-    std::thread::spawn(move || {
-        let result = remove(&s2, &p, &ticket);
-        let (removed, freed, message) = match result {
-            Ok(freed) => (true, freed, None),
-            Err(m) => (false, 0, Some(m)),
-        };
-        s2.set_job(
-            job,
-            if removed {
-                JobStatus::Completed
-            } else {
+    std::thread::Builder::new()
+        .spawn(move || {
+            let result =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| remove(&s2, &p, &ticket)))
+                    .unwrap_or_else(|_| Err("削除処理中に予期しないエラーが発生しました".into()));
+            drop(reservation);
+            let (removed, freed, message) = match result {
+                Ok(freed) => (true, freed, None),
+                Err(m) => (false, 0, Some(m)),
+            };
+            s2.set_job(
+                job,
+                if removed {
+                    JobStatus::Completed
+                } else {
+                    JobStatus::Failed {
+                        message: message.clone().unwrap_or_default(),
+                    }
+                },
+            );
+            s2.emit(BackendEvent::SourceRemoved {
+                path: p.clone(),
+                removed,
+                freed_bytes: freed,
+                message,
+            });
+            s2.emit(BackendEvent::RecordingsChanged);
+        })
+        .map_err(|error| {
+            s.set_job(
+                job,
                 JobStatus::Failed {
-                    message: message.clone().unwrap_or_default(),
-                }
-            },
-        );
-        s2.emit(BackendEvent::SourceRemoved {
-            path: p.clone(),
-            removed,
-            freed_bytes: freed,
-            message,
-        });
-        s2.emit(BackendEvent::RecordingsChanged);
-    });
+                    message: error.to_string(),
+                },
+            );
+            BackendError::Io(error)
+        })?;
     Ok(job)
 }
 
@@ -1316,531 +1520,11 @@ fn remove_inner(
         st.current = None;
     }
     st.listing.retain(|l| l.path != path);
-    Ok(if result.freed_bytes > 0 {
-        result.freed_bytes
-    } else {
-        fallback_freed
-    })
+    // 空いた容量は「元動画の大きさ - 保存したクリップの大きさ」の正味。
+    // removal の freed_bytes は元動画の大きさそのものなので使わない。
+    let _ = result.freed_bytes;
+    Ok(fallback_freed)
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    use cliptrim_core::VideoSelection;
-    use cliptrim_storage::domain;
-    use cliptrim_storage::dotnet_time::DateTimeOffset;
-    use cliptrim_storage::paths::ClipTrimPaths;
-    use cliptrim_storage::win32;
-
-    use crate::real::RealBackend;
-
-    struct TempRoot(PathBuf);
-
-    impl TempRoot {
-        fn new(tag: &str) -> Self {
-            let root = std::env::temp_dir().join(format!(
-                "ct-s-{tag}-{}",
-                &Uuid::new_v4().simple().to_string()[..12]
-            ));
-            std::fs::create_dir_all(&root).unwrap();
-            Self(root)
-        }
-    }
-
-    impl Drop for TempRoot {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    struct RemovalFixture {
-        backend: RealBackend,
-        _root: TempRoot,
-        source: PathBuf,
-        ticket: RemovalTicket,
-        receipt_path: PathBuf,
-    }
-
-    fn removal_fixture(tag: &str) -> RemovalFixture {
-        let root = TempRoot::new(tag);
-        let paths = ClipTrimPaths::from_root(root.0.join("appdata"));
-        let backend = RealBackend::open(paths);
-        let s = backend.s.clone();
-        let source = root.0.join("source.mp4");
-        let output = root.0.join("clip.mp4");
-        std::fs::write(&source, vec![7u8; 128]).unwrap();
-        std::fs::write(&output, vec![9u8; 64]).unwrap();
-
-        let source_identity = win32::read_file_identity(&source).unwrap();
-        let source_sha = fingerprint::compute_sha256(&source.to_string_lossy(), None).unwrap();
-        let source_identity = SourceIdentity::new(
-            source.to_string_lossy().into_owned(),
-            source_identity.volume_serial,
-            source_identity.file_id,
-            source_identity.size,
-            Timestamp::from_utc_ticks(source_identity.last_write_utc_ticks),
-            Timestamp::now(),
-            source_sha,
-        );
-        let range_id = Uuid::new_v4();
-        let source_name = source.to_string_lossy().into_owned();
-        let output_name = output.to_string_lossy().into_owned();
-        let clip = cliptrim_core::ExportClip {
-            range_id,
-            output_file_name: output_name.clone(),
-            display_name: "clip01".to_string(),
-            ordinal_in_list: 1,
-            video_in_pts: 0,
-            video_out_pts_exclusive: 1,
-            video_frame_count: 1,
-            video: VideoSelection {
-                stream_index: 0,
-                first_ordinal: 0,
-                count: 1,
-                first_pts: 0,
-                last_end_pts: 1,
-            },
-            audio: Vec::new(),
-            sample_bytes: 64,
-            estimated_bytes: 64,
-        };
-        let plan_id = format!("plan-{}", Uuid::new_v4().simple());
-        let plan = ExportPlan {
-            plan_id: plan_id.clone(),
-            source: source_identity.clone(),
-            index_version: 1,
-            edit_revision: 1,
-            movie_time_base: TimeBase::new_unchecked(1, 240),
-            output_directory: root.0.to_string_lossy().into_owned(),
-            clips: vec![clip],
-            created_at: Timestamp::now(),
-        };
-        let plan_path = s.ledger.plan_path(&plan_id);
-        std::fs::create_dir_all(plan_path.parent().unwrap()).unwrap();
-        plan_file::save(&plan_path.to_string_lossy(), &plan).unwrap();
-
-        let output_identity = win32::read_file_identity(&output).unwrap();
-        let output_sha = fingerprint::compute_sha256(&output_name, None).unwrap();
-        let receipt = domain::OutputReceipt {
-            range_id,
-            output_path: output_name,
-            volume_serial: output_identity.volume_serial,
-            file_id: output_identity.file_id,
-            sha256: output_sha,
-            size: output_identity.size,
-            plan_id: plan_id.clone(),
-            edit_revision: 1,
-            committed_at: DateTimeOffset::utc_now(),
-            verified_level: domain::VerificationLevel::Strong,
-            verified: true,
-            source_sha256: source_identity.sha256.clone(),
-        };
-        let services = s.services.as_ref().expect("保存サービス");
-        services
-            .receipts()
-            .save_with_source(&receipt, Some(source_name.as_str()))
-            .unwrap();
-        let receipt_path = services.receipts().get_path(&plan_id, range_id);
-
-        let record = SavedRecord {
-            source_path: source.to_string_lossy().into_owned(),
-            size: source_identity.size,
-            last_write_utc_ticks: source_identity.last_write_utc_ticks,
-            time_base: (1, 240),
-            duration_ticks: 1,
-            ranges: vec![(0, 1)],
-            plan_id: plan_id.clone(),
-            plan_file: plan_path.to_string_lossy().into_owned(),
-            clips: vec![SavedClip {
-                range_id: range_id.to_string(),
-                output_path: output.to_string_lossy().into_owned(),
-                size: output_identity.size,
-            }],
-            completed_at_utc_ticks: Timestamp::now().utc_ticks(),
-            kept_bytes: output_identity.size,
-            attention: Vec::new(),
-            generation: 1,
-            deleted: false,
-        };
-        s.ledger.upsert(record).unwrap();
-        s.st.lock().unwrap().verify.insert(
-            source.clone(),
-            VerifyEntry {
-                state: VerificationState::Ready,
-                plan_id: Some(plan_id.clone()),
-                generation: Some(1),
-            },
-        );
-        RemovalFixture {
-            backend,
-            _root: root,
-            source,
-            ticket: RemovalTicket {
-                plan_id,
-                verification_generation: 1,
-            },
-            receipt_path,
-        }
-    }
-
-    fn mutate_after_validation(
-        fixture: &RemovalFixture,
-        mutate: impl Fn() + Send + 'static,
-    ) -> Result<i64, String> {
-        let s = fixture.backend.s.clone();
-        let source = fixture.source.clone();
-        let ticket = fixture.ticket.clone();
-        std::thread::spawn(move || remove_inner(&s, &source, &ticket, Some(&mutate)))
-            .join()
-            .unwrap()
-    }
-
-    #[test]
-    fn hold_overrides_failure_only_for_the_same_recording() {
-        let root = TempRoot::new("hold-failed");
-        let backend = RealBackend::open(ClipTrimPaths::from_root(root.0.join("appdata")));
-        let path = root.0.join("replay.mp4");
-        {
-            let mut st = backend.s.st.lock().unwrap();
-            st.listing.push(crate::real::Listed {
-                path: path.clone(),
-                file_name: "replay.mp4".into(),
-                size: 42,
-                last_write: Timestamp::from_utc_ticks(123),
-                is_writing: false,
-            });
-            st.failed.insert(path.clone(), (42, 123));
-        }
-        let state = || crate::real::media::items(&backend.s)[0].state;
-        assert_eq!(state(), RecordingState::Failed);
-        backend.skip_recording(&path);
-        assert_eq!(state(), RecordingState::Skipped);
-        backend.unskip_recording(&path);
-        assert_eq!(state(), RecordingState::Failed);
-        backend.skip_recording(&path);
-        backend.s.st.lock().unwrap().listing[0].last_write = Timestamp::from_utc_ticks(124);
-        assert_eq!(state(), RecordingState::Unprocessed);
-        {
-            let mut st = backend.s.st.lock().unwrap();
-            st.export_keys.insert(path.clone(), (42, 123));
-            st.exporting.insert(
-                path.clone(),
-                ExportState {
-                    running: true,
-                    progress: ExportProgress::preparing(None),
-                    result: None,
-                },
-            );
-        }
-        assert_eq!(state(), RecordingState::Unprocessed);
-        backend.s.st.lock().unwrap().listing[0].last_write = Timestamp::from_utc_ticks(123);
-        assert_eq!(state(), RecordingState::Exporting);
-    }
-
-    #[test]
-    fn export_spawn_failure_is_terminal() {
-        let root = TempRoot::new("spawn-fail");
-        let paths = ClipTrimPaths::from_root(root.0.join("appdata"));
-        let backend = RealBackend::open(paths);
-        let source = root.0.join("source.mp4");
-        std::fs::write(&source, b"source").unwrap();
-        let job = backend.s.new_job(None);
-        backend.s.st.lock().unwrap().exporting.insert(
-            source.clone(),
-            ExportState {
-                running: true,
-                progress: ExportProgress::preparing(None),
-                result: None,
-            },
-        );
-
-        let error = export_spawn_failed(
-            &backend.s,
-            source.clone(),
-            file_key(&source),
-            job,
-            std::io::Error::new(std::io::ErrorKind::ResourceBusy, "spawn refused"),
-        );
-        assert!(matches!(error, BackendError::Io(_)));
-        {
-            let st = backend.s.st.lock().unwrap();
-            assert!(!st.exporting[&source].running, "保存中で残さない");
-            assert_eq!(st.failed[&source], file_key(&source));
-            assert!(matches!(st.jobs[&job.0].status, JobStatus::Failed { .. }));
-        }
-        let events = backend.drain_events();
-        assert!(events.iter().any(|e| matches!(
-            e,
-            BackendEvent::ExportFinished {
-                path,
-                succeeded: false,
-                ..
-            } if path == &source
-        )));
-    }
-
-    #[test]
-    fn removal_refuses_plan_redirected_to_another_path() {
-        let fixture = removal_fixture("redirect");
-        let s = &fixture.backend.s;
-        let record = s.ledger.get_by_path(&fixture.source).unwrap();
-        let mut plan = plan_file::load(&record.plan_file).unwrap();
-        plan.source.canonical_path.push_str(".other");
-        plan_file::save(&record.plan_file, &plan).unwrap();
-        assert!(load_removal_target(s, &fixture.source, &fixture.ticket).is_err());
-        assert!(fixture.source.is_file());
-    }
-
-    #[test]
-    fn source_is_not_moved_or_deleted_while_exporting() {
-        let fixture = removal_fixture("exporting");
-        let s = &fixture.backend.s;
-        fixture
-            .backend
-            .set_recordings_dir(fixture._root.0.clone())
-            .unwrap();
-        let record = s.ledger.get_by_path(&fixture.source).unwrap();
-        let source = plan_file::load(&record.plan_file).unwrap().source;
-        s.st.lock()
-            .unwrap()
-            .listing
-            .iter_mut()
-            .for_each(|l| l.is_writing = false);
-        s.st.lock().unwrap().exporting.insert(
-            fixture.source.clone(),
-            ExportState {
-                running: true,
-                progress: ExportProgress::preparing(None),
-                result: None,
-            },
-        );
-        let confirmation = RemovalConfirmation {
-            user_confirmed: true,
-            verification_generation: 1,
-        };
-        for result in [
-            trash_source(s, &source),
-            delete_source(s, &fixture.source, &confirmation),
-        ] {
-            assert!(
-                matches!(&result, Err(BackendError::RemovalRejected(m)) if m == REASON_EXPORTING),
-                "{result:?}"
-            );
-        }
-        assert!(fixture.source.is_file());
-    }
-
-    #[test]
-    fn stale_trash_target_is_rejected_even_if_listing_has_not_refreshed() {
-        let root = TempRoot::new("stale-trash");
-        let path = root.0.join("source.mp4");
-        std::fs::write(&path, b"first").unwrap();
-        let key = file_key(&path);
-        assert!(matches_trash_target(&path, key));
-        std::fs::write(&path, b"replacement").unwrap();
-        assert!(!matches_trash_target(&path, key));
-    }
-
-    #[test]
-    fn deletion_retry_refuses_resave_of_same_source() {
-        let fixture = removal_fixture("resave");
-        let s = fixture.backend.s.clone();
-        let source = fixture.source.clone();
-        let result = mutate_after_validation(&fixture, move || {
-            s.ledger
-                .update(&source, |r| {
-                    r.plan_id = "resaved-plan".to_string();
-                    r.generation += 1;
-                })
-                .unwrap();
-        });
-        assert_eq!(result.unwrap_err(), "確かめた内容が変わりました");
-        assert!(fixture.source.is_file(), "再保存後の元動画は消さない");
-    }
-
-    #[test]
-    fn deletion_retry_refuses_source_file_swap() {
-        let fixture = removal_fixture("swap");
-        let source = fixture.source.clone();
-        let result = mutate_after_validation(&fixture, move || {
-            // 同じパスの内容を別の録画へ書き換える。
-            std::fs::write(&source, vec![3u8; 256]).unwrap();
-        });
-        let err = result.unwrap_err();
-        assert_eq!(err, "確かめた内容が変わりました");
-        assert!(fixture.source.is_file(), "差し替えた実体を消さない");
-    }
-
-    #[test]
-    fn deletion_retry_refuses_receipt_swap() {
-        let fixture = removal_fixture("receipt");
-        let receipt_path = fixture.receipt_path.clone();
-        let result = mutate_after_validation(&fixture, move || {
-            std::fs::write(&receipt_path, br#"{"schemaVersion":1}"#).unwrap();
-        });
-        let err = result.unwrap_err();
-        assert!(err.contains("保存記録") || err.contains("削除"), "{err}");
-        assert!(fixture.source.is_file(), "receipt が変われば消さない");
-    }
-
-    use crate::backend::ExportApproval;
-    use cliptrim_core::{ExportClipResult, ExportRunResult};
-    use cliptrim_storage::atomic_json;
-
-    struct FactoryReset;
-
-    impl Drop for FactoryReset {
-        fn drop(&mut self) {
-            atomic_json::set_temp_stream_factory(None);
-        }
-    }
-
-    #[test]
-    fn export_success_with_failed_ledger_write_notifies_and_does_not_offer_cleanup() {
-        let fixture = removal_fixture("ledger-write-fail");
-        let s = fixture.backend.s.clone();
-        let record = s.ledger.get_by_path(&fixture.source).unwrap();
-        let plan = plan_file::load(&record.plan_file).unwrap();
-        let ledger_file = Path::new(&record.plan_file)
-            .parent()
-            .and_then(Path::parent)
-            .unwrap()
-            .join("saved.json");
-        let before = std::fs::read(&ledger_file).unwrap();
-        let app_dir = ledger_file.parent().unwrap().to_path_buf();
-
-        let _reset = FactoryReset;
-        atomic_json::set_temp_stream_factory(Some(std::sync::Arc::new(move |path: &Path| {
-            if path.starts_with(&app_dir) {
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::StorageFull,
-                    "simulated full disk",
-                ))
-            } else {
-                atomic_json::open_exclusive_write(path)
-                    .map(|file| Box::new(file) as Box<dyn atomic_json::TempWrite>)
-            }
-        })));
-
-        let run = ExportRunResult {
-            plan_id: plan.plan_id.clone(),
-            clips: record
-                .clips
-                .iter()
-                .map(|clip| ExportClipResult {
-                    range_id: Uuid::parse_str(&clip.range_id).unwrap(),
-                    output_path: clip.output_path.clone(),
-                    succeeded: true,
-                    size: clip.size,
-                    verification: None,
-                    error_code: None,
-                    error_message: None,
-                    audio_priming_mode: None,
-                    effective_clip: plan
-                        .clips
-                        .iter()
-                        .find(|planned| planned.range_id.to_string() == clip.range_id)
-                        .cloned(),
-                })
-                .collect(),
-            cancelled: false,
-            completed_at: Timestamp::now(),
-        };
-        let request = ExportRequest {
-            source: fixture.source.clone(),
-            clips: Vec::new(),
-            output_dir: fixture._root.0.clone(),
-            approval: ExportApproval {
-                path: fixture.source.clone(),
-                size: 0,
-                last_write_time: Timestamp::from_utc_ticks(0),
-                ranges: Vec::new(),
-            },
-        };
-        let job = s.new_job(None);
-
-        finish_export(&s, &request, Ok((plan, run)), job);
-
-        let events = fixture.backend.drain_events();
-        assert!(
-            events.iter().any(|event| matches!(
-                event,
-                BackendEvent::Notice { message }
-                    if message.contains("保存履歴を書けませんでした")
-            )),
-            "書き込み失敗を利用者へ通知する: {events:?}"
-        );
-        assert!(
-            events.iter().any(|event| matches!(
-                event,
-                BackendEvent::ExportFinished {
-                    succeeded: true,
-                    ..
-                }
-            )),
-            "動画の保存成功と履歴の失敗は分ける"
-        );
-        assert!(
-            !s.st.lock().unwrap().verify.contains_key(&fixture.source),
-            "履歴に残らなかった保存を片付け対象にしない"
-        );
-        assert_eq!(std::fs::read(&ledger_file).unwrap(), before);
-        assert_eq!(s.ledger.all().len(), 1, "メモリだけ新しい履歴にしない");
-    }
-
-    #[test]
-    fn restarted_verification_uses_the_clip_that_was_actually_exported() {
-        let fixture = removal_fixture("effective-clip");
-        let s = fixture.backend.s.clone();
-        let record = s.ledger.get_by_path(&fixture.source).unwrap();
-        let mut plan = plan_file::load(&record.plan_file).unwrap();
-        let audio = |priming_ordinal| cliptrim_core::AudioTrackSelection {
-            stream_index: 1,
-            first_ordinal: 733,
-            count: 1417,
-            priming_ordinal,
-            priming_pts: 748_080,
-            first_pts: 749_104,
-            last_end_pts: 2_200_112,
-            priming_is_presented: false,
-        };
-        plan.clips[0].audio = vec![audio(732)];
-        let mut effective = plan.clips[0].clone();
-        effective.audio = vec![audio(-1)];
-        let run = ExportRunResult {
-            plan_id: plan.plan_id.clone(),
-            clips: vec![ExportClipResult {
-                range_id: plan.clips[0].range_id,
-                output_path: record.clips[0].output_path.clone(),
-                succeeded: true,
-                size: record.clips[0].size,
-                verification: None,
-                error_code: None,
-                error_message: None,
-                audio_priming_mode: Some("fallback-single-input".into()),
-                effective_clip: Some(effective.clone()),
-            }],
-            cancelled: false,
-            completed_at: Timestamp::now(),
-        };
-        let request = ExportRequest {
-            source: fixture.source.clone(),
-            clips: Vec::new(),
-            output_dir: fixture._root.0.clone(),
-            approval: ExportApproval {
-                path: fixture.source.clone(),
-                size: 0,
-                last_write_time: Timestamp::from_utc_ticks(0),
-                ranges: Vec::new(),
-            },
-        };
-
-        remember(&s, &request, &plan, &run).unwrap();
-
-        // runs に無い = 再起動後。検証は控えた計画だけを頼りにする。
-        s.st.lock().unwrap().runs.clear();
-        let (_, restored, _) = plan_and_run(&s, &fixture.source).unwrap();
-        assert_eq!(restored.clips[0].audio, effective.audio);
-    }
-}
+mod tests;

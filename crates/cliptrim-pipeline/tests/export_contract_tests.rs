@@ -212,6 +212,47 @@ fn pre_cancelled_token_leaves_no_committed_output() {
 }
 
 #[test]
+fn source_is_locked_until_commit_and_strong_checks_plan_identity() {
+    if !media_tests_enabled() {
+        return;
+    }
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let workspace = TestWorkspace::new();
+    let mut plan = build_plan_with_copy(&workspace);
+    let service = make_exporter(Some(&journal(&workspace)), &receipts(&workspace), None);
+    let observed = AtomicBool::new(false);
+    let source = Path::new(&plan.source.canonical_path);
+    let progress = |p: cliptrim_core::ExportProgress| {
+        if p.clip.is_some() {
+            assert!(std::fs::File::options().write(true).open(source).is_err());
+            assert!(std::fs::rename(source, source.with_extension("moved")).is_err());
+            observed.store(true, Ordering::Relaxed);
+        }
+    };
+    let run = service.run(&plan, Some(&progress), &CancelToken::new());
+    assert!(run.all_succeeded(), "{}", failure_text(&run));
+    assert!(observed.load(Ordering::Relaxed));
+    assert!(std::fs::File::options().write(true).open(source).is_ok());
+    plan.source.sha256 = "0".repeat(64);
+    let report = OutputVerifier::new(MediaToolLocator::create_default())
+        .verify(
+            &plan,
+            &plan.clips[0],
+            &run.clips[0].output_path,
+            cliptrim_core::VerificationLevel::Strong,
+            &CancelToken::new(),
+        )
+        .unwrap();
+    assert!(!report.passed);
+    assert!(
+        report
+            .checks
+            .iter()
+            .any(|c| !c.passed && c.detail.contains("内容指紋"))
+    );
+}
+
+#[test]
 fn source_fingerprint_mismatch_fails_without_writing_output() {
     if !media_tests_enabled() {
         return;

@@ -46,11 +46,7 @@ pub fn learning_summary_of(
     let mut lengths: Vec<f64> = examples
         .iter()
         .filter(|e| e.is_training_input())
-        .flat_map(|e| {
-            e.kept_ranges
-                .iter()
-                .map(|r| (r.end_pts - r.start_pts) as f64 / 15360.0)
-        })
+        .map(LearningExample::kept_seconds)
         .filter(|s| s.is_finite() && *s > 0.0)
         .collect();
     lengths.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
@@ -126,6 +122,7 @@ mod tests {
             directory: String::new(),
             profile_key: String::new(),
             feature_schema_version: 2,
+            seconds_per_tick: None,
             kept_ranges: vec![LearningRange::new(0, (seconds * 15360.0) as i64)],
             commits: Vec::new(),
             excluded_from_training: excluded,
@@ -162,6 +159,20 @@ mod tests {
             "除外は数えない"
         );
         assert!(s.typical_keep_seconds.is_some());
+    }
+
+    #[test]
+    fn histogram_uses_the_video_time_base_for_each_recording() {
+        let recordings = [1000_i64, 15360, 90000].map(|rate| {
+            let mut item = example(2.0, false);
+            item.seconds_per_tick = Some(1.0 / rate as f64);
+            item.kept_ranges = vec![LearningRange::new(rate, rate * 3)];
+            assert!((item.kept_seconds() - 2.0).abs() < 1e-9);
+            item
+        });
+        let summary = learning_summary_of(&status(), &recordings);
+        let (lo, hi) = summary.histogram_bounds_seconds.unwrap();
+        assert!((lo - 2.0).abs() < 1e-9 && (hi - 2.0).abs() < 1e-9);
     }
 
     #[test]

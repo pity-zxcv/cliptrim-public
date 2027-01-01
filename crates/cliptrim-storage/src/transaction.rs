@@ -67,8 +67,8 @@ impl ExportTransactionFactory {
         let active_lease = create_delete_on_close_lease(&active_lease_path)?;
 
         let result = (|| {
-            // 前回の保存が中断して残った、同じ範囲の partial を先に片付ける。
-            self.remove_stale_partials(output_directory, &range_tag, &active_lease_path);
+            // 作成記録のないものは、名前が似ていても消さない。
+            self.remove_stale_partials(output_directory, range_id, &active_lease_path);
 
             // 排他的作成: 既存ファイルがあれば失敗する（上書きしない）。
             {
@@ -111,53 +111,75 @@ impl ExportTransactionFactory {
         })
     }
 
-    /// 同じ範囲（rangeId を含む名前）の残った partial を片付ける。
-    /// 別プロセスが書き込んでいる可能性があるので、排他で開けるものだけ消す。
-    fn remove_stale_partials(
-        &self,
-        output_directory: &str,
-        range_tag: &str,
-        own_active_lease_path: &Path,
-    ) {
+    fn remove_stale_partials(&self, directory: &str, range_id: Uuid, own: &Path) {
+        let Some(journal) = &self.journal else { return };
+        let tag = range_id.simple().to_string();
+        let (entries, error) = journal.try_load();
+        if error.is_some() || Self::has_active_lease(directory, &tag, Some(own)) {
+            return;
+        }
+        let directory = pathutil::full_path(directory);
+        for entry in entries {
+            let Some(partial) = entry.partial_path.as_deref() else {
+                continue;
+            };
+            let path = Path::new(partial);
+            if entry.range_id != range_id.to_string()
+                || Path::new(&entry.output_directory) != directory
+                || path.parent() != Some(directory.as_path())
+            {
+                continue;
+            }
+            let stem = pathutil::file_name_without_extension(&entry.desired_file_name);
+            let prefix = format!(".{}.{tag}.", Self::sanitize_file_name(&stem));
+            let name = pathutil::file_name(path);
+            let Some(nonce) = name
+                .strip_prefix(&prefix)
+                .and_then(|s| s.strip_suffix(".cliptrim-partial.mp4"))
+            else {
+                continue;
+            };
+            if nonce.len() != 32 || Uuid::parse_str(nonce).is_err() {
+                continue;
+            }
+            if delete_matching_partial(path, &entry.volume_serial, &entry.file_id).is_ok() {
+                let _ = journal.remove(partial);
+            }
+        }
+    }
+
+    /// 停電等で残った未使用の `.cliptrim-active-*.lock` ファイルを掃除する。
+    /// 排他オープンできたものだけを削除するため、実行中の lease は絶対に消さない。
+    pub fn cleanup_stale_leases(output_directory: &str) {
         let Ok(entries) = fs::read_dir(output_directory) else {
             return;
         };
         for entry in entries.flatten() {
-            let candidate = entry.path();
-            if !candidate.is_file() {
+            let path = entry.path();
+            let name = pathutil::file_name(&path);
+            if !name.starts_with(".cliptrim-active-") || !name.ends_with(".lock") {
                 continue;
             }
-            let name = pathutil::file_name(&candidate);
-            if !name.to_lowercase().contains("cliptrim-partial") {
-                continue;
-            }
-            if !name.to_lowercase().contains(&range_tag.to_lowercase()) {
-                continue;
-            }
-            if Self::has_active_lease(output_directory, range_tag, Some(own_active_lease_path)) {
-                continue;
-            }
-            if !try_delete_if_unused(&candidate) {
-                continue;
-            }
-            try_delete(&candidate);
-            if let Some(journal) = &self.journal {
-                let _ = journal.remove(&candidate.to_string_lossy());
+            if let Ok(file) = open_exclusive_existing(&path) {
+                drop(file);
+                try_delete(&path);
             }
         }
     }
 
     /// 実行中 lease が残っているか（自分の lease は除く）。
+    /// 排他オープンできた古い lease（停電等の残骸）はその場で掃除する。
     fn has_active_lease(
         output_directory: &str,
         range_tag: &str,
         ignore_lease_path: Option<&Path>,
     ) -> bool {
         let Ok(entries) = fs::read_dir(output_directory) else {
-            return false;
+            return true;
         };
         let prefix = format!(".cliptrim-active-{range_tag}-");
-        for entry in entries.flatten() {
+        for entry in entries {
+            let Ok(entry) = entry else { return true };
             let path = entry.path();
             let name = pathutil::file_name(&path);
             if !name.starts_with(&prefix) || !name.ends_with(".lock") {
@@ -168,9 +190,9 @@ impl ExportTransactionFactory {
             {
                 continue;
             }
-            // 排他で開ける lease は残っていない（前のプロセスの残骸）ので消す。
             match open_exclusive_existing(&path) {
-                Ok(_) => {
+                Ok(file) => {
+                    drop(file);
                     try_delete(&path);
                 }
                 Err(_) => return true,
@@ -202,9 +224,24 @@ fn open_exclusive_existing(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
-/// 他のプロセスが使っていない（排他で開ける）ときだけ true。
-fn try_delete_if_unused(path: &Path) -> bool {
-    open_exclusive_existing(path).is_ok()
+// 照合したハンドルで削除する。リンク先への追従と照合後の差し替えを防ぐ。
+fn delete_matching_partial(path: &Path, volume: &str, id: &str) -> io::Result<()> {
+    let file = win32::create_file(
+        path,
+        win32::GENERIC_READ | win32::DELETE_ACCESS,
+        0,
+        windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT,
+    )?;
+    let handle = win32::raw_handle(&file);
+    // SAFETY: file は実体照合と削除予約の間生存し、DELETE 権限を持つ。
+    let identity = unsafe { win32::identity_of_handle(handle) }?;
+    if !identity.volume_serial.eq_ignore_ascii_case(volume)
+        || !identity.file_id.eq_ignore_ascii_case(id)
+    {
+        return Err(invalid_input("未完成ファイルの実体が変わりました"));
+    }
+    // SAFETY: 上で照合した同一の排他ハンドル。
+    unsafe { win32::mark_handle_for_delete(handle) }
 }
 
 /// 消せない残骸は起動時の検出に任せる（C# `TryDelete`）。

@@ -36,6 +36,63 @@ use crate::win32::{self, Win32FileIdentity};
 /// Detail に出す不一致内容の最大文字数。
 pub const MAX_DETAIL_LENGTH: usize = 480;
 
+mod plan;
+use plan::build_no_residual_files_check;
+pub(super) use plan::lock_source;
+
+/// 同一の計画に含まれる出力を、元動画の全読みを1回にして照合する。
+pub struct PlanVerification<'a> {
+    verifier: &'a OutputVerifier,
+    plan: &'a ExportPlan,
+    source: Result<File, String>,
+}
+
+impl OutputVerifier {
+    pub fn for_plan<'a>(&'a self, plan: &'a ExportPlan) -> PlanVerification<'a> {
+        PlanVerification {
+            verifier: self,
+            plan,
+            source: lock_source(plan),
+        }
+    }
+
+    /// 1クリップ分の出力を検証する。
+    pub fn verify(
+        &self,
+        plan: &ExportPlan,
+        clip: &ExportClip,
+        output_path: &str,
+        level: VerificationLevel,
+        cancel: &CancelToken,
+    ) -> MediaResult<VerificationReport> {
+        self.for_plan(plan).verify(clip, output_path, level, cancel)
+    }
+}
+
+impl PlanVerification<'_> {
+    pub fn verify(
+        &self,
+        clip: &ExportClip,
+        output_path: &str,
+        level: VerificationLevel,
+        cancel: &CancelToken,
+    ) -> MediaResult<VerificationReport> {
+        if let Err(message) = &self.source {
+            return Ok(self.verifier.build_report(
+                level,
+                vec![check(
+                    VerificationCheckCode::PlanMatch,
+                    false,
+                    message.clone(),
+                    0,
+                )],
+            ));
+        }
+        self.verifier
+            .verify_locked(self.plan, clip, output_path, level, cancel)
+    }
+}
+
 /// 保存出力の検証（C# `OutputVerifier`）。
 pub struct OutputVerifier {
     locator: Arc<MediaToolLocator>,
@@ -99,8 +156,8 @@ impl OutputVerifier {
         self.last_source_packet_source.lock().unwrap().clone()
     }
 
-    /// 1クリップ分の出力を検証する。
-    pub fn verify(
+    /// 呼び出し元で計画全体の元動画を保持済みの場合は再ハッシュを省く。
+    pub(super) fn verify_locked(
         &self,
         plan: &ExportPlan,
         clip: &ExportClip,
@@ -288,7 +345,12 @@ impl OutputVerifier {
 
         // 復号は出力だけに依存するので先に始め、payload 照合の待ち時間に重ねる。
         // Strong は全復号 1 回で「エラー0」「フレーム数」「先頭単独復号」をまとめて判定する。
-        checks.push(build_plan_match_check(plan, clip, output_path));
+        checks.push(build_plan_match_check(
+            plan,
+            clip,
+            output_path,
+            output_probe,
+        ));
 
         let video_payload = Mutex::new(None);
         let audio_payload = Mutex::new(None);
@@ -672,9 +734,6 @@ impl OutputVerifier {
             MediaError::Cancelled => error,
             other => verification_tool_error(other.to_string(), ""),
         })?;
-        if result.canceled {
-            return Err(MediaError::Cancelled);
-        }
         if result.timed_out {
             return Err(verification_tool_error(
                 format!(
@@ -683,6 +742,9 @@ impl OutputVerifier {
                 ),
                 &result.standard_error,
             ));
+        }
+        if result.canceled {
+            return Err(MediaError::Cancelled);
         }
         Ok(result)
     }
@@ -1027,6 +1089,7 @@ fn build_plan_match_check(
     plan: &ExportPlan,
     clip: &ExportClip,
     _output_path: &str,
+    output_probe: &FfprobeDocument,
 ) -> VerificationCheck {
     let mut problems = Vec::new();
     if clip.video.count != clip.video_frame_count {
@@ -1038,8 +1101,33 @@ fn build_plan_match_check(
     if clip.video_out_pts_exclusive <= clip.video_in_pts {
         problems.push("plan の映像区間が空です".to_string());
     }
-    if !plan.plan_id.is_empty() && uuid::Uuid::parse_str(&plan.plan_id).is_err() {
+    if uuid::Uuid::parse_str(&plan.plan_id).is_err() {
         problems.push("PlanId が Guid ではありません".to_string());
+    }
+    let video_streams = output_probe.video_streams();
+    if video_streams.len() != 1 {
+        problems.push(format!(
+            "出力の映像トラック数が計画と一致しません 期待=1 出力={}",
+            video_streams.len()
+        ));
+    }
+    let audio_streams = output_probe.audio_streams();
+    if audio_streams.len() != clip.audio.len() {
+        problems.push(format!(
+            "出力の音声トラック数が計画と一致しません 期待={} 出力={}",
+            clip.audio.len(),
+            audio_streams.len()
+        ));
+    }
+    let other_streams = output_probe
+        .streams
+        .iter()
+        .filter(|stream| !stream.is_video() && !stream.is_audio())
+        .count();
+    if other_streams != 0 {
+        problems.push(format!(
+            "出力に計画外の映像・音声以外のストリームがあります 件数={other_streams}"
+        ));
     }
 
     for audio in &clip.audio {
@@ -1620,13 +1708,16 @@ fn build_audio_timestamp_check(
             };
 
             let expected = source.pts - origin;
-            let actual = packets[(first_index + index) as usize].pts;
-            if actual != expected {
+            let packet = &packets[(first_index + index) as usize];
+            if packet.pts != expected || packet.duration != source.duration {
                 stream_mismatches += 1;
                 if first_mismatch.is_none() {
                     first_mismatch = Some(format!(
-                        "index={index} ordinal={} 期待PTS={expected} 出力PTS={actual}",
-                        selection.first_ordinal + index
+                        "index={index} ordinal={} 期待PTS={expected} 出力PTS={} 期待長={} 出力長={}",
+                        selection.first_ordinal + index,
+                        packet.pts,
+                        source.duration,
+                        packet.duration
                     ));
                 }
             }
@@ -1851,75 +1942,6 @@ fn build_full_decode_check(_clip: &ExportClip, decode: &DecodeRunOutcome) -> Ver
         detail,
         errors as i64,
     )
-}
-
-fn build_no_residual_files_check(clip: &ExportClip, output_path: &str) -> VerificationCheck {
-    let result = (|| -> std::io::Result<VerificationCheck> {
-        let full = full_path(output_path)?;
-        let directory = full.parent().map(|p| p.to_path_buf());
-        let Some(directory) = directory else {
-            return Ok(check(
-                VerificationCheckCode::NoResidualFiles,
-                true,
-                "出力先に残骸はありません",
-                0,
-            ));
-        };
-        if !directory.is_dir() {
-            return Ok(check(
-                VerificationCheckCode::NoResidualFiles,
-                true,
-                "出力先に残骸はありません",
-                0,
-            ));
-        }
-
-        let range_tag = clip.range_id.simple().to_string();
-        let output_full = full.to_string_lossy().to_lowercase();
-        let mut residuals = Vec::new();
-        for entry in std::fs::read_dir(&directory)? {
-            let entry = entry?;
-            let name = entry.file_name().to_string_lossy().to_string();
-            if !name.contains("cliptrim-partial") {
-                continue;
-            }
-            if full_path(entry.path().to_string_lossy().as_ref())
-                .map(|p| p.to_string_lossy().to_lowercase() == output_full)
-                .unwrap_or(false)
-            {
-                continue;
-            }
-            if !name.to_lowercase().contains(&range_tag) {
-                continue;
-            }
-            residuals.push(name);
-        }
-        residuals.sort();
-        if residuals.is_empty() {
-            Ok(check(
-                VerificationCheckCode::NoResidualFiles,
-                true,
-                "同じ範囲の残骸 partial はありません",
-                0,
-            ))
-        } else {
-            Ok(check(
-                VerificationCheckCode::NoResidualFiles,
-                false,
-                truncate(&format!("残骸 partial: {}", residuals.join(", "))),
-                residuals.len() as i64,
-            ))
-        }
-    })();
-    match result {
-        Ok(check) => check,
-        Err(error) => check(
-            VerificationCheckCode::NoResidualFiles,
-            false,
-            format!("残骸を確認できません: {error}"),
-            1,
-        ),
-    }
 }
 
 /// ffmpeg の -progress 出力から最後の frame= を読む。読めなければ -1。

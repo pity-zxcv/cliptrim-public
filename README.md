@@ -112,6 +112,7 @@ powershell -File tools\rust-check.ps1
 ## ヘッドレス CLI（`cliptrim`）
 
 解析・無劣化書き出し・検証・学習モデルの評価は CLI からも実行できます。
+書き出し計画を控える場合は `--plan-out` に未使用の `.json` ファイル名を指定してください。既存のファイルは上書きしません。
 
 ```powershell
 cliptrim probe  "<動画パス>"

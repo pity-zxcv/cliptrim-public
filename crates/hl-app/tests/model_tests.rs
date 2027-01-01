@@ -154,6 +154,39 @@ fn extend_start_beyond_history_fills_at_head_speed() {
     assert_valid(&model);
 }
 
+#[test]
+fn extend_start_clamps_to_source_head_from_clip_start_not_zero() {
+    // 非均一な速度カーブの履歴がある状態で素材先頭を超える延長を行うと、
+    // 延長前のクリップ先頭から後ろ向きに available 秒だけ戻る（t=0 から前向きではない）。
+    let mut model = EditorModel::new();
+    let source = model.add_source(meta());
+    model
+        .add_clip_from_source(source, 0.0, Some(6.0))
+        .expect("clip");
+    model.add_speed_key(0, 0.0, 0.5).expect("head slow");
+    model.add_speed_key(0, 1.0, 2.0).expect("tail fast");
+    // 先頭 1.0s を短縮（[0,1] は 0.5x->2.0x で素材 1.25s 消費 → source_start = 1.25）。
+    assert!(model.trim_clip_output_edge(0, ClipEdge::Start, 1.0));
+    model.add_impact(0, 0.5).expect("impact");
+    // 3.0s 延長を要求: chosen_map は [0,2] が 0.5x (1.0s)、[2,3] が 0.5x->2.0x (1.25s)。
+    // available=1.25s は後ろ側の [2,3]（長さ 1.0s）でちょうど使い切るため prepend=1.0s が正解。
+    assert!(model.trim_clip_output_edge(0, ClipEdge::Start, -3.0));
+    let clip = &model.video_clips()[0];
+    assert!(
+        clip.source_range.start.seconds().abs() < 1e-3,
+        "start={}",
+        clip.source_range.start.seconds()
+    );
+    // 実際に延びたのは 1.0s なので、演出は 0.5 + 1.0 = 1.5s に移る。
+    let hl_editlist::Effect::Impact { at, .. } = clip.effects[0];
+    assert!(
+        (at.seconds() - 1.5).abs() < 0.02,
+        "impact shifted to {} instead of ~1.5",
+        at.seconds()
+    );
+    assert_valid(&model);
+}
+
 fn three_clip_model() -> EditorModel {
     let mut model = EditorModel::new();
     let source = model.add_source(meta());
@@ -877,6 +910,33 @@ fn save_uses_exclusive_temp_and_complete_json_even_when_legacy_tmp_exists() {
         1,
         "only the pre-existing legacy file remains"
     );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn save_as_preserves_media_and_unrelated_json() {
+    let root = test_root("preserve-inputs");
+    let video = root.join("source.mp4");
+    let other = root.join("report.json");
+    std::fs::write(&video, b"video").unwrap();
+    std::fs::write(&other, b"{}").unwrap();
+    let mut model = EditorModel::new();
+    model.add_source(SourceMeta {
+        path: video.clone(),
+        ..meta()
+    });
+    for path in [&video, &other] {
+        assert!(model.save_to(path).is_err());
+        assert!(model.save_to_allowing_external_overwrite(path).is_err());
+    }
+    assert_eq!(std::fs::read(video).unwrap(), b"video");
+    assert_eq!(std::fs::read(other).unwrap(), b"{}");
+    let project = root.join("project.json");
+    let mut owner = model_with_clip();
+    owner.save_to(&project).unwrap();
+    std::fs::write(&project, b"{}").unwrap();
+    assert!(owner.save_to_allowing_external_overwrite(&project).is_err());
+    assert_eq!(std::fs::read(project).unwrap(), b"{}");
     let _ = std::fs::remove_dir_all(root);
 }
 

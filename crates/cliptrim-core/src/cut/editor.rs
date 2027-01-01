@@ -358,6 +358,14 @@ impl ClipListEditor {
     /// 対象にする（ui-spec §4.2）。開始 >= 終了は拒否し、完成範囲が既存クリップと
     /// 完全に重複する場合も拒否する（§4.5）。
     pub fn add_clip(&mut self, requested_start_pts: i64, requested_end_pts: i64) -> EditResult {
+        if requested_start_pts >= requested_end_pts {
+            return EditResult::unchanged(
+                self.state.clone(),
+                EditNotificationCode::RangeEmptyOrReversed,
+                None,
+                Some("開始が終了以降になります".to_string()),
+            );
+        }
         let start = self.planner.snap_start_pts(requested_start_pts);
         let end = self.planner.snap_end_pts(requested_end_pts, 1);
         if end <= start {
@@ -416,6 +424,14 @@ impl ClipListEditor {
         end_pts: i64,
         suggestion_id: Uuid,
     ) -> EditResult {
+        if start_pts >= end_pts {
+            return EditResult::unchanged(
+                self.state.clone(),
+                EditNotificationCode::RangeEmptyOrReversed,
+                None,
+                Some("開始が終了以降になります".to_string()),
+            );
+        }
         let start = self.planner.snap_start_pts(start_pts);
         let end = self.snap_exclusive_end_pts(end_pts);
         if end <= start {
@@ -845,6 +861,18 @@ impl ClipListEditor {
                 continue;
             }
 
+            if clip.is_awaiting_review() {
+                issues.push(EditNotification {
+                    code: EditNotificationCode::SuggestionNotReviewed,
+                    clip_id: Some(clip.id),
+                    detail: Some(
+                        "提案が未確認です（プレビュー再生を最後まで流して承認してください）"
+                            .to_string(),
+                    ),
+                });
+                continue;
+            }
+
             if !self.planner.is_start_boundary(start) || !self.planner.is_end_boundary(end) {
                 issues.push(EditNotification {
                     code: EditNotificationCode::RangeOffBoundary,
@@ -990,6 +1018,20 @@ impl ClipListEditor {
         None
     }
 
+    /// 完成した範囲のうち完全に重複している組の数。
+    fn duplicate_pair_count(clips: &[CutRange]) -> usize {
+        let complete: Vec<&CutRange> = clips.iter().filter(|clip| clip.is_complete()).collect();
+        let mut count = 0;
+        for (index, clip) in complete.iter().enumerate() {
+            for other in &complete[..index] {
+                if other.is_exact_duplicate_of(clip) {
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+
     fn is_duplicate_of_another(&self, clip: &CutRange, exclude_id: Uuid) -> bool {
         self.state
             .clips
@@ -1008,8 +1050,8 @@ impl ClipListEditor {
         detail: Option<String>,
     ) -> EditResult {
         // 既に重複を含む状態（Load で復元した場合）は、新しい重複を増やさない限り通す。
-        if let Some(duplicate_id) = Self::find_first_duplicate(&next.clips)
-            && Self::find_first_duplicate(&self.state.clips) != Some(duplicate_id)
+        if Self::duplicate_pair_count(&next.clips) > Self::duplicate_pair_count(&self.state.clips)
+            && let Some(duplicate_id) = Self::find_first_duplicate(&next.clips)
         {
             return EditResult::unchanged(
                 self.state.clone(),

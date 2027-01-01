@@ -137,6 +137,7 @@ fn recording(index: i32) -> (LearningExample, BaseSignals) {
     let sha = format!("{index:02x}").repeat(32);
     let recorded_at = DateTimeOffset::new(captured_at.utc_ticks(), 9 * 60);
     let example = LearningExample {
+        seconds_per_tick: None,
         source_sha256: sha,
         file_name: signals.header.file_name.clone(),
         directory: signals.header.directory.clone(),

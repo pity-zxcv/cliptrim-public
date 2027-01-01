@@ -345,6 +345,11 @@ fn validate_sources(edit: &EditList, report: &mut ValidationReport) {
                 format!("{path}.duration"),
                 "source duration must be a positive rational time",
             );
+        } else if source.duration.seconds() > 7.0 * 24.0 * 3600.0 {
+            report.error(
+                format!("{path}.duration"),
+                "source duration is unreasonably large (over 7 days)",
+            );
         }
     }
 }
@@ -362,6 +367,9 @@ fn validate_tracks(edit: &EditList, mode: ValidationMode, report: &mut Validatio
     }
     for (track_index, track) in edit.tracks.iter().enumerate() {
         let track_path = format!("tracks[{track_index}]");
+        if track.id.is_empty() {
+            report.error(format!("{track_path}.id"), "track id must not be empty");
+        }
         if track.kind != TrackKind::Video {
             report.error(
                 format!("{track_path}.kind"),
@@ -374,8 +382,17 @@ fn validate_tracks(edit: &EditList, mode: ValidationMode, report: &mut Validatio
                 "a video track must contain at least one clip",
             );
         }
+        let mut clip_ids = HashSet::new();
         for (clip_index, clip) in track.clips.iter().enumerate() {
             let path = format!("{track_path}.clips[{clip_index}]");
+            if clip.id.is_empty() {
+                report.error(format!("{path}.id"), "clip id must not be empty");
+            } else if !clip_ids.insert(clip.id.as_str()) {
+                report.error(
+                    format!("{path}.id"),
+                    format!("duplicate clip id '{}'", clip.id),
+                );
+            }
             let Some(source) = edit.sources.iter().find(|s| s.id == clip.source_id) else {
                 report.error(
                     format!("{path}.sourceId"),

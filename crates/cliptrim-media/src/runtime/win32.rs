@@ -53,10 +53,11 @@ pub fn try_read(path: &str) -> Option<Win32FileIdentity> {
 #[cfg(windows)]
 fn read_impl(full_path: &std::path::Path) -> MediaResult<Win32FileIdentity> {
     use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, INVALID_HANDLE_VALUE};
+    use std::os::windows::io::FromRawHandle;
+    use windows_sys::Win32::Foundation::{GetLastError, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE,
-        FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle, OPEN_EXISTING,
+        CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, OPEN_EXISTING,
     };
 
     let wide: Vec<u16> = full_path
@@ -83,29 +84,48 @@ fn read_impl(full_path: &std::path::Path) -> MediaResult<Win32FileIdentity> {
             )));
         }
 
-        let mut info: BY_HANDLE_FILE_INFORMATION = std::mem::zeroed();
-        let ok = GetFileInformationByHandle(handle, &mut info);
-        let error = if ok == 0 { GetLastError() } else { 0 };
-        CloseHandle(handle);
-        if ok == 0 {
-            return Err(MediaError::input(format!(
-                "ファイルの識別情報を取得できませんでした: {}（Win32 エラー {error}）",
-                full_path.display()
-            )));
+        // SAFETY: CreateFileW が返した有効なハンドルの所有権を一度だけ渡す。
+        read_file(&std::fs::File::from_raw_handle(handle))
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn read_file(file: &std::fs::File) -> MediaResult<Win32FileIdentity> {
+    let info = file_information(file)?;
+    Ok(identity_from_info(&info))
+}
+
+#[cfg(windows)]
+fn file_information(
+    file: &std::fs::File,
+) -> MediaResult<windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::GetFileInformationByHandle;
+    // SAFETY: file は呼び出し中生存し、成功時のみ初期化された情報を読む。
+    unsafe {
+        let mut info = std::mem::MaybeUninit::uninit();
+        if GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) == 0 {
+            return Err(MediaError::Io(std::io::Error::last_os_error()));
         }
+        Ok(info.assume_init())
+    }
+}
 
-        let file_index = ((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64;
-        let size = ((info.nFileSizeHigh as i64) << 32) | info.nFileSizeLow as i64;
-        let last_write = ((info.ftLastWriteTime.dwHighDateTime as u64) << 32)
-            | info.ftLastWriteTime.dwLowDateTime as u64;
+#[cfg(windows)]
+fn identity_from_info(
+    info: &windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION,
+) -> Win32FileIdentity {
+    let file_index = ((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64;
+    let size = ((info.nFileSizeHigh as i64) << 32) | info.nFileSizeLow as i64;
+    let last_write = ((info.ftLastWriteTime.dwHighDateTime as u64) << 32)
+        | info.ftLastWriteTime.dwLowDateTime as u64;
 
-        Ok(Win32FileIdentity {
-            volume_serial: format!("{:08X}", info.dwVolumeSerialNumber),
-            file_id: format!("{:016X}", file_index),
-            size,
-            last_write_utc_ticks: Timestamp::from_filetime(last_write).utc_ticks(),
-            captured_at_utc_ticks: Timestamp::now().utc_ticks(),
-        })
+    Win32FileIdentity {
+        volume_serial: format!("{:08X}", info.dwVolumeSerialNumber),
+        file_id: format!("{:016X}", file_index),
+        size,
+        last_write_utc_ticks: Timestamp::from_filetime(last_write).utc_ticks(),
+        captured_at_utc_ticks: Timestamp::now().utc_ticks(),
     }
 }
 

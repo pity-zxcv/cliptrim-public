@@ -888,6 +888,7 @@ impl AppView {
                                         .corner_radii(px(6.)),
                                 );
                                 let ent = ent.clone();
+                                let ent_up = ent.clone();
                                 window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
                                     if phase != DispatchPhase::Bubble {
                                         return;
@@ -899,6 +900,19 @@ impl AppView {
                                             } else {
                                                 set_from_x(this, ev.position.x);
                                             }
+                                            this.after(cx);
+                                        }
+                                    });
+                                });
+                                window.on_mouse_event(move |ev: &MouseUpEvent, phase, _, cx| {
+                                    if phase != DispatchPhase::Bubble
+                                        || ev.button != MouseButton::Left
+                                    {
+                                        return;
+                                    }
+                                    ent_up.update(cx, |this, cx| {
+                                        if this.vol_drag {
+                                            this.vol_drag = false;
                                             this.after(cx);
                                         }
                                     });
@@ -931,10 +945,17 @@ impl AppView {
     ) {
         let (ent, cell) = (view.clone(), strip.clone());
         window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
-            if phase != DispatchPhase::Bubble || ev.pressed_button != Some(MouseButton::Left) {
+            if phase != DispatchPhase::Bubble {
                 return;
             }
             ent.update(cx, |this, cx| {
+                if ev.pressed_button != Some(MouseButton::Left) {
+                    if this.m.dragging() {
+                        this.m.pointer_up();
+                        this.after(cx);
+                    }
+                    return;
+                }
                 if this.m.dragging() {
                     let b = cell.get();
                     this.m.pointer_move(

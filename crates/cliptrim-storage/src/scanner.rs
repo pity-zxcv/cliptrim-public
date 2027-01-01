@@ -168,9 +168,6 @@ impl ResidualOutputScanner {
         let mut deleted = 0;
         let mut freed = 0i64;
         let mut failed = Vec::new();
-        // ディレクトリごとの検証結果キャッシュ（OrdinalIgnoreCase）。
-        let mut verified_by_directory: Vec<(String, Option<Vec<String>>)> = Vec::new();
-
         // Distinct(OrdinalIgnoreCase)
         let mut deduped: Vec<String> = Vec::new();
         for approved in approved_paths {
@@ -192,22 +189,12 @@ impl ResidualOutputScanner {
                 continue;
             };
 
-            let verified_index = verified_by_directory
-                .iter()
-                .position(|(d, _)| pathutil::eq_ignore_case(d, &directory));
-            let verified = match verified_index {
-                Some(i) => verified_by_directory[i].1.clone(),
-                None => {
-                    let v = Some(self.journal.find_residual(&directory));
-                    verified_by_directory.push((directory.clone(), v.clone()));
-                    v
-                }
-            };
-
+            // 削除のたびに実体照合をやり直す。ディレクトリ内の検証結果を使い回すと、
+            // 直前の削除で変わったファイルを再照合せずに消してしまう。
+            let verified = self.journal.find_residual(&directory);
             let is_verified = verified
-                .as_ref()
-                .map(|list| list.iter().any(|v| pathutil::eq_ignore_case(v, &full_path)))
-                .unwrap_or(false);
+                .iter()
+                .any(|v| pathutil::eq_ignore_case(v, &full_path));
             if !is_verified {
                 // アプリが作ったと確認できない（または記録後に差し替えられた）ので触らない。
                 failed.push(full_path);
@@ -218,9 +205,6 @@ impl ResidualOutputScanner {
             match fs::remove_file(&full_path) {
                 Ok(()) => {
                     let _ = self.journal.remove(&full_path);
-                    if let Some(i) = verified_index {
-                        verified_by_directory[i].1 = None;
-                    }
                     deleted += 1;
                     freed += size;
                 }

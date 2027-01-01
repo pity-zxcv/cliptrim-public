@@ -279,7 +279,7 @@ pub(crate) fn verified_rows(recs: &[Rec]) -> Vec<usize> {
 /// 保存しない部分の盛り上がりが未確認のもの（削除のゲート）。
 pub(crate) fn blocked_rows(recs: &[Rec]) -> usize {
     pick(recs, |r| {
-        r.status == RecStatus::Saved && r.blocking_attention().is_some()
+        r.status == RecStatus::Saved && r.verified && r.blocking_attention().is_some()
     })
     .count()
 }

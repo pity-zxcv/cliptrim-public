@@ -160,7 +160,7 @@ pub(crate) fn integrated_loudness_f32(
         for channel in &filtered {
             energy += channel.iter().map(|v| v * v).sum::<f64>() / frames as f64;
         }
-        energies.push(energy / channel_count as f64);
+        energies.push(energy);
     } else {
         let mut start = 0usize;
         while start + block_frames <= frames {
@@ -172,7 +172,7 @@ pub(crate) fn integrated_loudness_f32(
                     .sum::<f64>()
                     / block_frames as f64;
             }
-            energies.push(energy / channel_count as f64);
+            energies.push(energy);
             start += hop_frames;
         }
     }
@@ -288,8 +288,8 @@ fn future_minima(values: &[f64], window: usize) -> Vec<f64> {
     let mut result = vec![1.0; values.len()];
     let mut deque = std::collections::VecDeque::new();
     for index in (0..values.len()).rev() {
-        while deque.back().is_some_and(|entry| *entry > index + window) {
-            deque.pop_back();
+        while deque.front().is_some_and(|entry| *entry > index + window) {
+            deque.pop_front();
         }
         while deque
             .back()
@@ -392,5 +392,14 @@ mod tests {
         let mut disabled = vec![0.95f32; frames * 2];
         apply_mastering(&mut disabled, AudioMasteringOptions::disabled());
         assert_eq!(disabled[0], 0.95);
+    }
+
+    #[test]
+    fn limiter_lookahead_uses_only_the_window_not_the_whole_tail() {
+        assert_eq!(future_minima(&[3.0, 2.0, 1.0], 1), vec![2.0, 1.0, 1.0]);
+        assert_eq!(
+            future_minima(&[3.0, 2.0, 1.0, 2.0, 3.0], 1),
+            vec![2.0, 1.0, 1.0, 2.0, 3.0]
+        );
     }
 }

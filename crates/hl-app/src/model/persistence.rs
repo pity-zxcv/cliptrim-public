@@ -136,10 +136,30 @@ impl EditorModel {
     fn save_to_internal(&mut self, path: &Path, allow_external_overwrite: bool) -> Result<()> {
         let same_file = self.file_path.as_deref().is_some_and(|current| {
             current == path
-                || std::fs::canonicalize(current).ok() == std::fs::canonicalize(path).ok()
+                || matches!((current.canonicalize(), path.canonicalize()),
+                (Ok(a), Ok(b)) if a == b)
         });
+        if !path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+            || path
+                .file_name()
+                .is_none_or(|n| n.to_string_lossy().contains(':'))
+        {
+            bail!("EditList の保存先は .json を指定してください");
+        }
         if same_file && !allow_external_overwrite && self.external_change_detected() {
             bail!("EditList は外部で変更されています。上書きせず中断しました");
+        }
+        let exists = path.try_exists()?;
+        // 外部変更を明示的に上書きする際も、置き換えるのは同じ形式の EditList だけ。
+        // 編集中に不正になった出力設定は、今回保存する正しい設定で修復できる。
+        if exists
+            && !cliptrim_storage::atomic_json::read::<EditList>(path)
+                .context("既存の EditList 以外には上書きできません")?
+                .is_some_and(|old| old.schema_version == self.edit.schema_version)
+        {
+            bail!("同じ版の EditList 以外には上書きできません");
         }
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
@@ -155,9 +175,52 @@ impl EditorModel {
             .unwrap_or_else(|| PathBuf::from("."));
         let mut write_edit = self.edit.clone();
         rebase_editlist_paths(&mut write_edit, &old_base, &new_base);
+        let target = path.canonicalize().unwrap_or_else(|_| path.to_owned());
+        let references_target = |raw: &str| {
+            let input = hl_editlist::resolve_editlist_path(&new_base, raw);
+            input.canonicalize().unwrap_or(input) == target
+        };
+        if write_edit
+            .sources
+            .iter()
+            .any(|v| references_target(&v.path))
+            || write_edit
+                .audio_tracks
+                .iter()
+                .any(|v| references_target(&v.path))
+            || write_edit
+                .project
+                .lut
+                .as_ref()
+                .is_some_and(|lut| references_target(&lut.path))
+            || write_edit.tracks.iter().flat_map(|t| &t.clips).any(|c| {
+                c.analysis_ref
+                    .as_ref()
+                    .is_some_and(|v| references_target(&v.path))
+                    || c.lut
+                        .as_ref()
+                        .is_some_and(|lut| references_target(&lut.path))
+            })
+        {
+            bail!("素材・解析結果と同じ場所には保存できません");
+        }
+        let report = validate_editlist_for_editing(&write_edit);
+        if !report.errors.is_empty() {
+            let details = report
+                .errors
+                .iter()
+                .map(|issue| format!("{}: {}", issue.path, issue.message))
+                .collect::<Vec<_>>()
+                .join("\n");
+            bail!("EditList の検証に失敗しました:\n{details}");
+        }
         let json = serde_json::to_string_pretty(&write_edit)?;
-        write_json_atomically(path, json.as_bytes())
-            .with_context(|| format!("保存済みファイルを置けません: {}", path.display()))?;
+        if exists {
+            write_json_atomically(path, json.as_bytes())
+        } else {
+            cliptrim_storage::atomic_json::create_bytes(path, json.as_bytes())
+        }
+        .with_context(|| format!("保存済みファイルを置けません: {}", path.display()))?;
         for snapshot in self.undo.iter_mut().chain(self.redo.iter_mut()) {
             rebase_editlist_paths(snapshot, &old_base, &new_base);
         }

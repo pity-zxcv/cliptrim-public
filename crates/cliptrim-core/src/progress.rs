@@ -88,13 +88,18 @@ impl ExportRunResult {
     ) -> crate::export_plan::ExportPlan {
         let mut exported = plan.clone();
         for clip in &mut exported.clips {
-            if let Some(effective) = self
+            if let Some(result) = self
                 .clips
                 .iter()
-                .find(|r| r.range_id == clip.range_id)
-                .and_then(|r| r.effective_clip.as_ref())
+                .find(|r| r.range_id == clip.range_id && r.succeeded)
             {
-                *clip = effective.clone();
+                if let Some(effective) = &result.effective_clip {
+                    *clip = effective.clone();
+                }
+                // 衝突を避けて確定した名前は、再検証にも使う。
+                if let Some(name) = std::path::Path::new(&result.output_path).file_name() {
+                    clip.output_file_name = name.to_string_lossy().into_owned();
+                }
             }
         }
         exported

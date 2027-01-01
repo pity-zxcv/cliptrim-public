@@ -995,7 +995,12 @@ impl MpvPlaybackController {
                     let reason = client
                         .broken_reason()
                         .unwrap_or_else(|| "接続が切断されました".to_string());
-                    if !self.try_auto_reconnect(&client, &reason, cancel)? {
+                    // Weak を保持してアドレス再利用（ABA）による誤認を防ぐ。
+                    let failed_weak = Arc::downgrade(&client);
+                    // ここで手元の Arc を落とさないと、旧パイプのハンドルが残って
+                    // 新しいクライアントが mpv の単一クライアント枠に接続できない。
+                    drop(client);
+                    if !self.try_auto_reconnect(&failed_weak, &reason, cancel)? {
                         if tolerate_command_error {
                             return Ok(None);
                         }
@@ -1027,7 +1032,7 @@ impl MpvPlaybackController {
     /// 新しい接続で再試行する。短期間の繰り返し切断では再起動を控え、Fail で通知する。
     fn try_auto_reconnect(
         &self,
-        failed_client: &Arc<MpvIpcClient>,
+        failed_client: &std::sync::Weak<MpvIpcClient>,
         reason: &str,
         cancel: &CancelToken,
     ) -> MediaResult<bool> {
@@ -1041,10 +1046,9 @@ impl MpvPlaybackController {
         };
 
         // 別の呼び出しが先に作り直した場合は、その接続で再試行すればよい。
-        if !self
-            .client()
-            .is_some_and(|current| Arc::ptr_eq(&current, failed_client))
-        {
+        if !self.client().is_some_and(|current| {
+            std::sync::Weak::ptr_eq(&Arc::downgrade(&current), failed_client)
+        }) {
             self.inner
                 .consecutive_auto_reconnects
                 .store(0, Ordering::SeqCst);

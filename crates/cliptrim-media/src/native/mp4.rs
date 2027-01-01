@@ -11,6 +11,9 @@ use shiguredo_mp4::{BoxHeader, BoxSize, BoxType, Decode, Either};
 use crate::error::{MediaError, MediaResult};
 use crate::native::fail_closed;
 
+/// ftyp / moov として読み込む上限。壊れたサイズ指定で巨大な配列を作らない。
+const MAX_HEADER_BOX_BYTES: u64 = 256 * 1024 * 1024;
+
 /// MP4 のヘッダー部分（ftyp + moov）。
 pub struct Mp4Header {
     pub ftyp: Option<FtypBox>,
@@ -34,7 +37,10 @@ pub fn read_header(path: &Path) -> MediaResult<Mp4Header> {
     let mut ftyp = None;
     let mut offset = 0u64;
     loop {
-        if offset + 16 > file_size {
+        let remaining = file_size
+            .checked_sub(offset)
+            .ok_or_else(|| fail_closed("トップレベルボックスの位置がファイル末尾を超えています"))?;
+        if remaining < 16 {
             return Err(fail_closed(
                 "moov ボックスが見つかりません（書き込み中か MP4 以外の可能性）",
             ));
@@ -58,8 +64,16 @@ pub fn read_header(path: &Path) -> MediaResult<Mp4Header> {
         if box_size < header_size as u64 {
             return Err(fail_closed("トップレベルボックスのサイズが不正です"));
         }
+        if box_size > remaining {
+            return Err(fail_closed(
+                "トップレベルボックスのサイズがファイル末尾を超えています（書き込み中か切り詰め）",
+            ));
+        }
 
         if header.box_type == BoxType::Normal(*b"ftyp") {
+            if box_size > MAX_HEADER_BOX_BYTES {
+                return Err(fail_closed("ftyp ボックスのサイズが大きすぎます"));
+            }
             let mut payload = vec![0u8; box_size as usize];
             file.seek(SeekFrom::Start(offset)).map_err(MediaError::Io)?;
             file.read_exact(&mut payload).map_err(MediaError::Io)?;
@@ -67,6 +81,9 @@ pub fn read_header(path: &Path) -> MediaResult<Mp4Header> {
                 ftyp = Some(box_);
             }
         } else if header.box_type == BoxType::Normal(*b"moov") {
+            if box_size > MAX_HEADER_BOX_BYTES {
+                return Err(fail_closed("moov ボックスのサイズが大きすぎます"));
+            }
             let mut payload = vec![0u8; box_size as usize];
             file.seek(SeekFrom::Start(offset)).map_err(MediaError::Io)?;
             file.read_exact(&mut payload).map_err(MediaError::Io)?;
@@ -146,10 +163,22 @@ pub fn expand_samples(
     let mut durations = Vec::with_capacity(count);
     let mut cursor = 0i64;
     for entry in &stbl.stts_box.entries {
-        for _ in 0..entry.sample_count {
+        let entry_count = entry.sample_count as usize;
+        if dts
+            .len()
+            .checked_add(entry_count)
+            .is_none_or(|total| total > count)
+        {
+            return Err(fail_closed(format!(
+                "stts のサンプル数が stsz を超えています（stsz={count}）"
+            )));
+        }
+        for _ in 0..entry_count {
             dts.push(cursor);
             durations.push(i64::from(entry.sample_delta));
-            cursor += i64::from(entry.sample_delta);
+            cursor = cursor
+                .checked_add(i64::from(entry.sample_delta))
+                .ok_or_else(|| fail_closed("DTS が時刻の上限を超えます"))?;
         }
     }
     if dts.len() != count {
@@ -167,7 +196,17 @@ pub fn expand_samples(
             if ctts.version == 1 && entry.sample_offset < 0 {
                 return Err(fail_closed("ctts v1 の負の合成オフセットは未検証です"));
             }
-            for _ in 0..entry.sample_count {
+            let entry_count = entry.sample_count as usize;
+            if offsets
+                .len()
+                .checked_add(entry_count)
+                .is_none_or(|total| total > count)
+            {
+                return Err(fail_closed(format!(
+                    "ctts のサンプル数が stsz を超えています（stsz={count}）"
+                )));
+            }
+            for _ in 0..entry_count {
                 offsets.push(entry.sample_offset);
             }
         }
@@ -178,7 +217,9 @@ pub fn expand_samples(
             )));
         }
         for (pts, offset) in pts.iter_mut().zip(offsets.iter()) {
-            *pts += offset;
+            *pts = pts
+                .checked_add(*offset)
+                .ok_or_else(|| fail_closed("PTS が時刻の上限を超えます"))?;
         }
     }
 
@@ -192,6 +233,18 @@ pub fn expand_samples(
     });
 
     // 位置・サイズ（stsc × stco/co64 × stsz）。
+    let entries = &stbl.stsc_box.entries;
+    if entries
+        .first()
+        .is_none_or(|entry| entry.first_chunk.get() != 1)
+        || entries
+            .windows(2)
+            .any(|pair| pair[0].first_chunk >= pair[1].first_chunk)
+    {
+        return Err(fail_closed(
+            "stsc は先頭チャンク 1 から昇順でなければなりません",
+        ));
+    }
     let chunk_offsets = chunk_offsets(stbl);
     if chunk_offsets.is_empty() {
         return Err(fail_closed("chunk offset（stco/co64）がありません"));

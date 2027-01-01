@@ -154,6 +154,7 @@ pub(crate) struct State {
     pub trashed: HashMap<PathBuf, recycle::Trashed>,
     pub failed: HashMap<PathBuf, (i64, i64)>,
     pub exporting: HashMap<PathBuf, ExportState>,
+    pub removing: HashSet<PathBuf>,
     /// 保存中に同名の別録画が見つかっても、一覧で保存中と表示しない。
     pub export_keys: HashMap<PathBuf, (i64, i64)>,
     pub verify: HashMap<PathBuf, VerifyEntry>,
@@ -233,10 +234,18 @@ pub(crate) struct Shared {
     /// 裏の作業を起こす（フォルダーが変わった・一覧が変わった）。
     pub wake: (Mutex<bool>, Condvar),
     /// 強検証の列（1 本ずつ）。
-    pub verify_queue: (Mutex<VecDeque<PathBuf>>, Condvar),
+    pub verify_queue: (Mutex<VecDeque<save::VerificationTarget>>, Condvar),
+    /// 実行中の強検証（ごみ箱移動・再保存時に中止して元動画ハンドルを解放する）。
+    pub active_verify: Mutex<Option<save::ActiveVerify>>,
+    /// 保存を 1 本ずつ直列化するゲート（空き容量判定と診断値の競合を防ぐ）。
+    pub export_gate: Mutex<()>,
     /// 保存済みクリップのハイライト事前解析（任意機能）。
     pub preanalysis: preanalysis::HighlightPreanalysis,
     settings_dirty: AtomicBool,
+    settings_gen: AtomicU64,
+    settings_saved: AtomicU64,
+    /// 提案のモデル世代。再学習・レベル変更のたびに進め、古い計算結果を捨てる。
+    pub suggestion_epoch: AtomicU64,
 }
 
 impl Shared {
@@ -296,11 +305,10 @@ impl Shared {
     }
 
     /// その録画のキャッシュ（大きさ・更新時刻が変わっていたら作り直す）を触る。
-    /// 実体キーの取得とキャッシュ世代の判定は同じロックの中で行う。読み込み系の
-    /// ジョブ登録がこの瞬間の世代にだけ結び付くようにするため。
+    /// ファイル I/O はロックの外で行い、遅いドライブでも画面スレッドを塞がない。
     pub fn with_media<R>(&self, path: &Path, f: impl FnOnce(&mut MediaEntry) -> R) -> R {
-        let mut st = self.st.lock().unwrap();
         let key = file_key(path);
+        let mut st = self.st.lock().unwrap();
         let entry = st.media.entry(path.to_path_buf()).or_default();
         if entry.key != key {
             *entry = MediaEntry {
@@ -319,10 +327,10 @@ impl Shared {
         key: (i64, i64),
         f: impl FnOnce(&mut MediaEntry) -> R,
     ) -> Option<R> {
-        let mut st = self.st.lock().unwrap();
         if file_key(path) != key {
             return None;
         }
+        let mut st = self.st.lock().unwrap();
         let entry = st.media.get_mut(path)?;
         if entry.key != key {
             return None;
@@ -336,14 +344,29 @@ impl Shared {
 
     fn mark_settings_dirty(self: &Arc<Self>) {
         // 音量のスライダーは 1 秒に何十回も来る。まとめて 300ms 後に 1 回だけ書く。
+        // 世代番号で管理し、書き込み完了後にだけ保存済み印を更新する（終了直前の変更を失わない）。
+        self.settings_gen.fetch_add(1, Ordering::SeqCst);
         if self.settings_dirty.swap(true, Ordering::SeqCst) {
             return;
         }
         let s = self.clone();
         std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(300));
-            s.settings_dirty.store(false, Ordering::SeqCst);
-            s.settings.save();
+            loop {
+                std::thread::sleep(Duration::from_millis(300));
+                let target_gen = s.settings_gen.load(Ordering::SeqCst);
+                s.settings.save();
+                s.settings_saved.store(target_gen, Ordering::SeqCst);
+                if s.settings_gen.load(Ordering::SeqCst) == target_gen {
+                    s.settings_dirty.store(false, Ordering::SeqCst);
+                    // 印を落とした直前に新しい変更が入った場合だけもう一度回す。
+                    if s.settings_gen.load(Ordering::SeqCst) != target_gen
+                        && !s.settings_dirty.swap(true, Ordering::SeqCst)
+                    {
+                        continue;
+                    }
+                    break;
+                }
+            }
         });
     }
 }
@@ -382,6 +405,7 @@ impl RealBackend {
 
     pub fn open(paths: ClipTrimPaths) -> Self {
         let _ = paths.ensure_directories();
+        recycle::recover_interrupted(&paths.base_directory().join("app").join("recycle-pending"));
         let settings = Arc::new(AppSettingsStore::new(paths.clone()));
         let locator = Arc::new(MediaToolLocator::create_default());
         let services = ExportServices::with_parts(
@@ -418,10 +442,15 @@ impl RealBackend {
             shutdown: AtomicBool::new(false),
             wake: (Mutex::new(false), Condvar::new()),
             verify_queue: (Mutex::new(VecDeque::new()), Condvar::new()),
+            active_verify: Mutex::new(None),
+            export_gate: Mutex::new(()),
             preanalysis: preanalysis::HighlightPreanalysis::production(
                 crate::ui_prefs::load().highlight_preanalysis,
             ),
             settings_dirty: AtomicBool::new(false),
+            settings_gen: AtomicU64::new(0),
+            settings_saved: AtomicU64::new(0),
+            suggestion_epoch: AtomicU64::new(0),
         });
         if shared.ledger.load_problem().is_some() {
             shared.emit(BackendEvent::Notice {
@@ -433,6 +462,7 @@ impl RealBackend {
             let _ = shared.learning.set(l);
         }
         if let Some(l) = shared.learning.get() {
+            let recorder = l.recorder.clone();
             let weak = Arc::downgrade(&shared);
             l.service.on_status_changed(Box::new(move |_| {
                 if let Some(s) = weak.upgrade() {
@@ -442,11 +472,30 @@ impl RealBackend {
                         .dirty = true;
                     {
                         let mut st = s.st.lock().unwrap_or_else(|e| e.into_inner());
+                        s.suggestion_epoch.fetch_add(1, Ordering::SeqCst);
                         st.prefetched.clear();
-                        for entry in st.media.values_mut() {
+                        let current_path = st.current.clone();
+                        let mut keep_key: Option<String> = None;
+                        for (path, entry) in st.media.iter_mut() {
+                            // すでに画面に表示中の提案は、確認中の録画を閉じるまで控えごと維持する。
+                            if current_path.as_deref() == Some(path.as_path())
+                                && entry.suggestion.is_some()
+                            {
+                                keep_key =
+                                    entry.index.as_ref().map(|idx| idx.recording_key()).or_else(
+                                        || {
+                                            entry
+                                                .probe
+                                                .as_ref()
+                                                .map(|p| LearningSignalCache::key_of(&p.identity))
+                                        },
+                                    );
+                                continue;
+                            }
                             entry.suggestion = None;
                             entry.sug_done = false;
                         }
+                        recorder.clear_pending_suggestions_except(keep_key.as_deref());
                     }
                     s.wake_worker();
                     s.emit(BackendEvent::LearningChanged);
@@ -480,6 +529,10 @@ impl RealBackend {
                     }
                 });
             }));
+        }
+        // 停電等で残った未使用の保存リース（.cliptrim-active-*.lock）を起動時に掃除する。
+        if let Some(out_dir) = shared.settings.last_output_directory() {
+            cliptrim_storage::transaction::ExportTransactionFactory::cleanup_stale_leases(&out_dir);
         }
         // 前回のフォルダー。
         if let Some(dir) = shared
@@ -525,7 +578,10 @@ impl RealBackend {
 impl Drop for RealBackend {
     fn drop(&mut self) {
         self.shutdown();
-        if self.s.settings_dirty.load(Ordering::SeqCst) {
+        if self.s.settings_dirty.load(Ordering::SeqCst)
+            || self.s.settings_saved.load(Ordering::SeqCst)
+                != self.s.settings_gen.load(Ordering::SeqCst)
+        {
             self.s.settings.save();
         }
     }

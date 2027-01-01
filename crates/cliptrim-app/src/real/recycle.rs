@@ -6,8 +6,9 @@ use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use cliptrim_core::SourceIdentity;
-use cliptrim_storage::win32;
+use cliptrim_core::{SourceIdentity, Timestamp};
+use cliptrim_storage::{atomic_json, win32};
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
@@ -68,8 +69,80 @@ fn rename_without_replace(file: &File, dest: &Path) -> io::Result<()> {
     Ok(())
 }
 
+#[derive(Serialize, Deserialize)]
+struct PendingRecycle {
+    staged: PathBuf,
+    canonical_path: String,
+    volume_serial: String,
+    file_id: String,
+    size: i64,
+    last_write_utc_ticks: i64,
+}
+
+impl PendingRecycle {
+    fn from_source(staged: &Path, source: &SourceIdentity) -> Self {
+        Self {
+            staged: staged.to_path_buf(),
+            canonical_path: source.canonical_path.clone(),
+            volume_serial: source.volume_serial.clone(),
+            file_id: source.file_id.clone(),
+            size: source.size,
+            last_write_utc_ticks: source.last_write_utc_ticks,
+        }
+    }
+
+    fn to_source(&self) -> SourceIdentity {
+        let time = Timestamp::from_utc_ticks(self.last_write_utc_ticks);
+        SourceIdentity::new(
+            &self.canonical_path,
+            &self.volume_serial,
+            &self.file_id,
+            self.size,
+            time,
+            time,
+            "",
+        )
+    }
+}
+
+/// 改名〜ごみ箱移動の途中で異常終了した録画を、実体照合のうえ元の名前へ戻す。
+pub(super) fn recover_interrupted(pending_dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(pending_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let record_path = entry.path();
+        if record_path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(raw) = std::fs::read(&record_path) else {
+            continue;
+        };
+        let Ok(record) = serde_json::from_slice::<PendingRecycle>(&raw) else {
+            let _ = std::fs::remove_file(&record_path);
+            continue;
+        };
+        if !record.staged.exists() {
+            let _ = std::fs::remove_file(&record_path);
+            continue;
+        }
+        let original = Path::new(&record.canonical_path);
+        if original.exists() {
+            continue;
+        }
+        let source = record.to_source();
+        if checked_file(&record.staged, &source)
+            .and_then(|f| rename_without_replace(&f, original))
+            .is_ok()
+        {
+            let _ = std::fs::remove_file(&record_path);
+        }
+    }
+}
+
 fn transfer(
     source: &SourceIdentity,
+    pending_dir: Option<&Path>,
     recycle: impl FnOnce(&Path) -> Result<(), String>,
 ) -> Result<PathBuf, String> {
     let path = Path::new(&source.canonical_path);
@@ -78,10 +151,17 @@ fn transfer(
     }
     let stem = path.file_stem().unwrap_or_default().to_string_lossy();
     let extension = path.extension().unwrap_or_default().to_string_lossy();
-    let staged = path.with_file_name(format!(
-        "{stem} (ClipTrim-{}).{extension}",
-        Uuid::new_v4().simple()
-    ));
+    let id = Uuid::new_v4().simple();
+    let staged = path.with_file_name(if extension.is_empty() {
+        format!("{stem} (ClipTrim-{id})")
+    } else {
+        format!("{stem} (ClipTrim-{id}).{extension}")
+    });
+    // 改名前に元の名前と実体 ID を控えておき、途中クラッシュ時に起動時復元できるようにする。
+    let record_path = pending_dir.map(|dir| dir.join(format!("{id}.json")));
+    if let Some(ref rec) = record_path {
+        let _ = atomic_json::write(rec, &PendingRecycle::from_source(&staged, source));
+    }
     // プレーヤーの解放は非同期。再試行でもファイル ID から照合し直す。
     for attempt in 0..=10 {
         match checked_file(path, source).and_then(|f| rename_without_replace(&f, &staged)) {
@@ -89,7 +169,12 @@ fn transfer(
             Err(e) if attempt < 10 && win32::is_sharing_violation(&e) => {
                 std::thread::sleep(Duration::from_millis(300));
             }
-            Err(e) => return Err(e.to_string()),
+            Err(e) => {
+                if let Some(ref rec) = record_path {
+                    let _ = std::fs::remove_file(rec);
+                }
+                return Err(e.to_string());
+            }
         }
     }
     // Shell はパスを再オープンする。失敗したら照合した同じ録画だけを戻す。
@@ -105,7 +190,13 @@ fn transfer(
                 staged.display()
             ));
         }
+        if let Some(ref rec) = record_path {
+            let _ = std::fs::remove_file(rec);
+        }
         return Err(reason);
+    }
+    if let Some(ref rec) = record_path {
+        let _ = std::fs::remove_file(rec);
     }
     Ok(staged)
 }
@@ -117,14 +208,31 @@ pub(crate) struct Trashed {
     staged: PathBuf,
 }
 
+fn normalize_parent_key(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    let trimmed = text.strip_prefix(r"\\?\").unwrap_or(&text);
+    let slashes = trimmed.replace('/', "\\");
+    let without_trailing = if slashes.len() > 3 {
+        slashes.trim_end_matches('\\')
+    } else {
+        slashes.as_str()
+    };
+    without_trailing.to_ascii_lowercase()
+}
+
 impl Trashed {
     /// ごみ箱から出して元の名前に戻す。同じ名前の別の録画があれば何も動かさない。
     pub(super) fn restore(&self) -> Result<(), String> {
         self.put_back(|staged| {
             let items = trash::os_limited::list().map_err(|e| e.to_string())?;
+            let staged_parent = staged.parent().map(normalize_parent_key);
             let item = items
                 .into_iter()
-                .find(|i| Some(i.name.as_os_str()) == staged.file_name())
+                .find(|i| {
+                    Some(i.name.as_os_str()) == staged.file_name()
+                        && staged_parent.as_deref()
+                            == Some(normalize_parent_key(&i.original_parent).as_str())
+                })
                 .ok_or("ごみ箱に見つかりません")?;
             trash::os_limited::restore_all([item]).map_err(|e| e.to_string())
         })
@@ -145,8 +253,11 @@ impl Trashed {
     }
 }
 
-pub(super) fn move_recording(source: &SourceIdentity) -> Result<Trashed, String> {
-    transfer(source, |p| {
+pub(super) fn move_recording(
+    source: &SourceIdentity,
+    pending_dir: &Path,
+) -> Result<Trashed, String> {
+    transfer(source, Some(pending_dir), |p| {
         // Shell に渡す直前も元のパスに戻らず、一意名の実体を確認する。
         drop(checked_file(p, source).map_err(|e| e.to_string())?);
         trash::delete(p).map_err(|e| e.to_string())
@@ -205,7 +316,7 @@ mod tests {
     fn shell_failure_restores_original_name() {
         let (_dir, source) = fixture();
         let path = Path::new(&source.canonical_path);
-        let error = transfer(&source, |staged| {
+        let error = transfer(&source, None, |staged| {
             assert!(!path.exists());
             assert_eq!(fs::read(staged).unwrap(), b"original");
             Err("refused".into())
@@ -220,7 +331,10 @@ mod tests {
         let (dir, source) = fixture();
         let path = Path::new(&source.canonical_path).to_path_buf();
         let bin = dir.path().join("bin");
-        let staged = transfer(&source, |p| fs::rename(p, &bin).map_err(|e| e.to_string())).unwrap();
+        let staged = transfer(&source, None, |p| {
+            fs::rename(p, &bin).map_err(|e| e.to_string())
+        })
+        .unwrap();
         let trashed = Trashed { source, staged };
         fs::write(&path, b"new").unwrap();
         assert!(trashed.put_back(|_| panic!("取り出さない")).is_err());
@@ -240,7 +354,7 @@ mod tests {
             let (dir, source) = fixture();
             let path = Path::new(&source.canonical_path);
             let mut original = dir.path().join("recycled");
-            let outcome = transfer(&source, |staged| {
+            let outcome = transfer(&source, None, |staged| {
                 fs::write(path, b"new").unwrap();
                 if success {
                     fs::rename(staged, &original).unwrap();
@@ -257,5 +371,25 @@ mod tests {
             assert_eq!(fs::read(&original).unwrap(), b"original");
             assert_eq!(fs::read(path).unwrap(), b"new");
         }
+    }
+
+    #[test]
+    fn recover_interrupted_restores_staged_recording_on_startup() {
+        let (dir, source) = fixture();
+        let pending = dir.path().join("pending");
+        let path = Path::new(&source.canonical_path);
+        let staged = path.with_file_name("録画 01 (ClipTrim-interrupted).mp4");
+        fs::rename(path, &staged).unwrap();
+        atomic_json::write(
+            &pending.join("interrupted.json"),
+            &PendingRecycle::from_source(&staged, &source),
+        )
+        .unwrap();
+
+        recover_interrupted(&pending);
+
+        assert!(!staged.exists());
+        assert_eq!(fs::read(path).unwrap(), b"original");
+        assert!(!pending.join("interrupted.json").exists());
     }
 }

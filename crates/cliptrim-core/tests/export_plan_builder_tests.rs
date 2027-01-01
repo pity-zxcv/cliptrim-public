@@ -67,6 +67,31 @@ fn 実素材の10_20から20_10秒は連続2750パケットの映像選択にな
 }
 
 #[test]
+fn 同じidの未確認や境界外クリップを保存計画に含めない() {
+    let id = uuid::Uuid::new_v4();
+    let manual = CutRange::new(
+        id,
+        None,
+        None,
+        None,
+        Some(16000),
+        Some(32000),
+        video_time_base(),
+    );
+    let mut pending = manual.clone();
+    pending.origin = cliptrim_core::ClipOrigin::Suggested;
+    pending.suggestion_id = Some(uuid::Uuid::new_v4());
+    pending.review = cliptrim_core::ReviewState::Pending;
+    let clips = ClipSet::new(vec![pending, manual], Some(id), 1);
+    assert_eq!(1, selector::select(&CutPlanner::new(small()), &clips).len());
+    let plan = build_default(small(), &clips);
+    assert_eq!(1, plan.clips.len());
+    assert_eq!(id, plan.clips[0].range_id);
+    assert_eq!(16000, plan.clips[0].video_in_pts);
+    assert_eq!(32000, plan.clips[0].video_out_pts_exclusive);
+}
+
+#[test]
 fn 実素材の音声は重なり538パケットを保持し既定で直前access_unitも物理保存する() {
     let plan = build_default(real(), &clip_set(144000, 320000));
 
