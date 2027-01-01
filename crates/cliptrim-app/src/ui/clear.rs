@@ -401,7 +401,7 @@ impl AppView {
             cx,
             |this| this.m.toggle_mute(),
         );
-        // 左右の余白 16・ボタン 44・間 18 を除いた幅。
+        // 左右の余白 16・ボタン 44・間 18（gap 6 + つまみ用の左右パディング 12）を除いた幅。
         let strip = self.look_strip(full_w - 32.0 - (44.0 + 18.0) * 2.0, window, cx);
         v_flex()
             .size_full()
@@ -412,7 +412,7 @@ impl AppView {
             .child(
                 h_flex()
                     .h(px(STRIP_H))
-                    .gap(px(18.))
+                    .gap(px(18.0 - tl::HANDLE_W))
                     .items_center()
                     .child(play)
                     .child(strip)
@@ -672,22 +672,14 @@ impl AppView {
         let cell = self.tl_bounds.clone();
         let hits = cell.clone();
         let focused = self.kbd_focus == Some("tl");
+        // 左右のつまみは帯の外側（-HANDLE_W..0 / w..w+HANDLE_W）にはみ出して描くため、
+        // 外側ラッパーに HANDLE_W 分のパディングを持たせてマウスダウンを受け取る。
         div()
             .id("tl")
-            .relative()
             .flex_1()
             .h(px(STRIP_H))
+            .px(px(tl::HANDLE_W))
             .cursor_pointer()
-            .when(focused, |d| {
-                d.child(
-                    div()
-                        .absolute()
-                        .inset(px(-6.))
-                        .rounded(px(13.))
-                        .border_2()
-                        .border_color(p.label_3),
-                )
-            })
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, ev: &MouseDownEvent, window, cx| {
@@ -716,39 +708,54 @@ impl AppView {
                 }),
             )
             .child(
-                canvas(
-                    move |b, window, _| {
-                        if cell.replace(b).size != b.size {
-                            window.refresh();
-                        }
-                        let handles: Vec<_> = data
-                            .edges
-                            .get(data.sel)
-                            .filter(|_| data.editable)
-                            .into_iter()
-                            .flat_map(|&(xs, xe)| [xs - tl::HANDLE_W, xe])
-                            .map(|x| {
-                                let at = Bounds::new(
-                                    point(b.origin.x + px(x), b.origin.y),
-                                    size(px(tl::HANDLE_W), b.size.height),
-                                );
-                                window.insert_hitbox(at, HitboxBehavior::Normal)
-                            })
-                            .collect();
-                        (data, handles)
-                    },
-                    move |b, (data, handles), window, _| {
-                        for hb in &handles {
-                            window.set_cursor_style(CursorStyle::ResizeLeftRight, hb);
-                        }
-                        paint_strip(window, b, &data, &p);
-                        AppView::track_drag(window, &entity, &hits);
-                    },
-                )
-                .absolute()
-                .size_full(),
+                div()
+                    .relative()
+                    .size_full()
+                    .when(focused, |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .inset(px(-6.))
+                                .rounded(px(13.))
+                                .border_2()
+                                .border_color(p.label_3),
+                        )
+                    })
+                    .child(
+                        canvas(
+                            move |b, window, _| {
+                                if cell.replace(b).size != b.size {
+                                    window.refresh();
+                                }
+                                let handles: Vec<_> = data
+                                    .edges
+                                    .get(data.sel)
+                                    .filter(|_| data.editable)
+                                    .into_iter()
+                                    .flat_map(|&(xs, xe)| [xs - tl::HANDLE_W, xe])
+                                    .map(|x| {
+                                        let at = Bounds::new(
+                                            point(b.origin.x + px(x), b.origin.y),
+                                            size(px(tl::HANDLE_W), b.size.height),
+                                        );
+                                        window.insert_hitbox(at, HitboxBehavior::Normal)
+                                    })
+                                    .collect();
+                                (data, handles)
+                            },
+                            move |b, (data, handles), window, _| {
+                                for hb in &handles {
+                                    window.set_cursor_style(CursorStyle::ResizeLeftRight, hb);
+                                }
+                                paint_strip(window, b, &data, &p);
+                                AppView::track_drag(window, &entity, &hits);
+                            },
+                        )
+                        .absolute()
+                        .size_full(),
+                    )
+                    .children(remove),
             )
-            .children(remove)
     }
 
     fn strip_data(&mut self, width: f32, window: &mut Window, cx: &mut Context<Self>) -> Strip {
